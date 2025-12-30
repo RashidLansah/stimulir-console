@@ -307,7 +307,7 @@ async def initiate_connection(
     
     return ConnectResponse(
         auth_url=auth_url,
-        connection_id=nango_connection_id
+        connection_id=end_user_id  # This is the end_user_id used for Nango Connect Sessions
     )
 
 
