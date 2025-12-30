@@ -418,6 +418,111 @@ async def handle_oauth_callback(
         )
 
 
+@router.post("/verify-nango", status_code=status.HTTP_200_OK)
+async def verify_nango_connection(
+    provider: str = Query(..., description="Provider key (xero, quickbooks, sage)"),
+    business_profile_id: UUID = Query(..., description="Business profile ID"),
+    req: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Verify if a connection exists in Nango and sync it to our database.
+    
+    Use this endpoint when OAuth completed in Nango but our database 
+    doesn't have the connection record.
+    """
+    # Verify user has access to business profile
+    profile = await get_user_business_profile(db, current_user["id"], business_profile_id)
+    
+    # Check if we already have an active connection
+    existing = await db.execute(
+        select(NangoConnection).where(
+            NangoConnection.business_profile_id == business_profile_id,
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    existing_connection = existing.scalar_one_or_none()
+    if existing_connection:
+        return {
+            "message": "Connection already exists in database",
+            "connection_id": str(existing_connection.id),
+            "status": existing_connection.status
+        }
+    
+    # Connection ID in Nango is the business_profile_id
+    nango_connection_id = str(business_profile_id)
+    
+    try:
+        # Check if connection exists in Nango
+        nango_connection = await nango_service.get_connection(provider, nango_connection_id)
+        
+        if not nango_connection:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No {provider} connection found in Nango for this business profile. "
+                       f"Please initiate the OAuth flow first."
+            )
+        
+        # Get organization info for tenant details
+        tenant_id = None
+        tenant_name = None
+        
+        if provider == "xero":
+            try:
+                org_data = await nango_service.get_xero_organisation(nango_connection_id)
+                if org_data.get("Organisations"):
+                    org = org_data["Organisations"][0]
+                    tenant_id = org.get("OrganisationID")
+                    tenant_name = org.get("Name")
+            except NangoError as e:
+                print(f"Failed to get Xero org info: {e.message}")
+        
+        # Create local connection record
+        db_connection = NangoConnection(
+            business_profile_id=business_profile_id,
+            provider=provider,
+            connection_id=nango_connection_id,
+            tenant_id=tenant_id,
+            tenant_name=tenant_name,
+            status=ConnectionStatus.ACTIVE.value,
+            connected_by=UUID(current_user["id"]),
+            connected_at=datetime.utcnow(),
+            sync_frequency="realtime",
+            enabled_syncs=["bank-transactions", "invoices", "contacts"]
+        )
+        db.add(db_connection)
+        
+        # Log successful sync
+        await log_audit(
+            db=db,
+            business_profile_id=business_profile_id,
+            user_id=current_user["id"],
+            action="connection_synced_from_nango",
+            provider=provider,
+            connection_id=db_connection.id,
+            details={"tenant_id": tenant_id, "tenant_name": tenant_name},
+            ip_address=req.client.host if req and req.client else None,
+            user_agent=req.headers.get("user-agent") if req else None
+        )
+        
+        await db.commit()
+        await db.refresh(db_connection)
+        
+        return {
+            "message": f"Successfully synced {provider} connection from Nango",
+            "connection_id": str(db_connection.id),
+            "tenant_name": tenant_name,
+            "status": "active"
+        }
+        
+    except NangoError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to verify connection with Nango: {e.message}"
+        )
+
+
 @router.get("/{connection_id}", response_model=ConnectionOut)
 async def get_integration(
     connection_id: UUID,

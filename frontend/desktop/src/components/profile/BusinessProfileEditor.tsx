@@ -258,6 +258,27 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  const handleVerifyNango = async (providerKey: string) => {
+    if (!profile) return;
+    setConnecting(true);
+    try {
+      const response = await apiClient.post('/api/v1/integrations/verify-nango', null, {
+        params: {
+          provider: providerKey,
+          business_profile_id: profile.id
+        }
+      });
+      
+      addToast(response.data.message || 'Connection synced successfully!', 'success');
+      await fetchIntegrationData();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'No connection found in Nango. Please complete OAuth first.';
+      addToast(detail, 'error');
+    } finally {
+      setConnecting(false);
+    }
+  };
+
   const fetchMembers = async () => {
     if (!profile) return;
     setLoadingMembers(true);
@@ -718,13 +739,23 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                           </div>
                           
                           {provider.available ? (
-                            <button
-                              onClick={() => handleConnect(provider)}
-                              disabled={connecting}
-                              className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                            >
-                              {connecting ? 'Connecting...' : 'Connect'}
-                            </button>
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => handleVerifyNango(provider.key)}
+                                disabled={connecting}
+                                className="px-3 py-2 bg-secondary text-foreground border border-border rounded-lg text-sm font-medium hover:bg-secondary/80 disabled:opacity-50"
+                                title="If you completed OAuth but don't see the connection, click to sync from Nango"
+                              >
+                                <RefreshCw className={cn("w-4 h-4", connecting && "animate-spin")} />
+                              </button>
+                              <button
+                                onClick={() => handleConnect(provider)}
+                                disabled={connecting}
+                                className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                              >
+                                {connecting ? 'Connecting...' : 'Connect'}
+                              </button>
+                            </div>
                           ) : (
                             <span className="px-3 py-1.5 bg-secondary text-muted-foreground rounded-lg text-xs">
                               Coming Soon
@@ -733,6 +764,11 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                         </div>
                       ))}
                     </div>
+                    
+                    <p className="text-xs text-muted-foreground text-center pt-2">
+                      <RefreshCw className="w-3 h-3 inline-block mr-1" />
+                      Click the sync button if you completed OAuth but don't see the connection.
+                    </p>
                   </div>
                 )}
               </motion.div>
