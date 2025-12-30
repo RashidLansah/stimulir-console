@@ -15,6 +15,7 @@ Endpoints:
 - GET    /integrations/{id}/data/bank-transactions - Get bank transactions
 """
 
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -23,6 +24,8 @@ from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from uuid import UUID
+
+logger = logging.getLogger(__name__)
 
 from app.core.database import get_db
 from app.api import deps
@@ -344,13 +347,29 @@ async def handle_oauth_callback(
         )
     
     try:
-        # Verify connection exists in Nango
+        # Try to find connection in Nango
+        # First try with the provided connection_id
         nango_connection = await nango_service.get_connection(provider, connection_id)
+        found_connection_id = connection_id
+        
+        if not nango_connection:
+            # Search for any connection of this provider
+            logger.info(f"Connection {connection_id} not found, searching for any {provider} connection...")
+            provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
+            integration_id = provider_config["integration_id"] if provider_config else provider
+            
+            all_connections = await nango_service.list_connections(integration_id)
+            
+            if all_connections:
+                # Take the most recent connection
+                found_connection_id = all_connections[0].get("connection_id")
+                nango_connection = await nango_service.get_connection(provider, found_connection_id)
+                logger.info(f"Found existing Nango connection: {found_connection_id}")
         
         if not nango_connection:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Connection not found in Nango. OAuth may have failed."
+                detail=f"No {provider} connection found in Nango. OAuth may have failed or connection was deleted."
             )
         
         # Get organization info for tenant details (Xero specific)
@@ -359,7 +378,7 @@ async def handle_oauth_callback(
         
         if provider == "xero":
             try:
-                org_data = await nango_service.get_xero_organisation(connection_id)
+                org_data = await nango_service.get_xero_organisation(found_connection_id)
                 if org_data.get("Organisations"):
                     org = org_data["Organisations"][0]
                     tenant_id = org.get("OrganisationID")
@@ -371,7 +390,7 @@ async def handle_oauth_callback(
         db_connection = NangoConnection(
             business_profile_id=business_profile_id,
             provider=provider,
-            connection_id=connection_id,
+            connection_id=found_connection_id,  # Use the actual Nango connection ID
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
@@ -418,10 +437,49 @@ async def handle_oauth_callback(
         )
 
 
+@router.get("/nango-connections", status_code=status.HTTP_200_OK)
+async def list_nango_connections(
+    provider: str = Query(None, description="Filter by provider (xero, quickbooks, sage)"),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    List all connections in Nango account.
+    
+    Useful for debugging and finding existing connections to link.
+    """
+    try:
+        integration_id = None
+        if provider:
+            provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
+            if provider_config:
+                integration_id = provider_config["integration_id"]
+        
+        connections = await nango_service.list_connections(integration_id)
+        
+        return {
+            "connections": [
+                {
+                    "connection_id": c.get("connection_id"),
+                    "provider": c.get("provider_config_key"),
+                    "created_at": c.get("created_at"),
+                    "end_user_id": c.get("end_user", {}).get("id") if isinstance(c.get("end_user"), dict) else c.get("end_user_id"),
+                }
+                for c in connections
+            ],
+            "count": len(connections)
+        }
+    except NangoError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to list Nango connections: {e.message}"
+        )
+
+
 @router.post("/verify-nango", status_code=status.HTTP_200_OK)
 async def verify_nango_connection(
     provider: str = Query(..., description="Provider key (xero, quickbooks, sage)"),
     business_profile_id: UUID = Query(..., description="Business profile ID"),
+    nango_connection_id: Optional[str] = Query(None, description="Specific Nango connection ID to link (if known)"),
     req: Request = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
@@ -431,6 +489,9 @@ async def verify_nango_connection(
     
     Use this endpoint when OAuth completed in Nango but our database 
     doesn't have the connection record.
+    
+    If nango_connection_id is not provided, it will search for any 
+    connection of the specified provider.
     """
     # Verify user has access to business profile
     profile = await get_user_business_profile(db, current_user["id"], business_profile_id)
@@ -450,18 +511,40 @@ async def verify_nango_connection(
             "status": existing_connection.status
         }
     
-    # Connection ID in Nango is the business_profile_id
-    nango_connection_id = str(business_profile_id)
-    
     try:
-        # Check if connection exists in Nango
-        nango_connection = await nango_service.get_connection(provider, nango_connection_id)
+        found_connection_id = nango_connection_id
+        
+        if not found_connection_id:
+            # First try with business_profile_id as connection_id
+            nango_connection = await nango_service.get_connection(provider, str(business_profile_id))
+            
+            if nango_connection:
+                found_connection_id = str(business_profile_id)
+            else:
+                # Search for any connection of this provider
+                provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
+                integration_id = provider_config["integration_id"] if provider_config else provider
+                
+                all_connections = await nango_service.list_connections(integration_id)
+                
+                if all_connections:
+                    # Take the most recent connection
+                    found_connection_id = all_connections[0].get("connection_id")
+                    logger.info(f"Found existing Nango connection: {found_connection_id}")
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"No {provider} connections found in Nango. "
+                               f"Please complete the OAuth flow first."
+                    )
+        
+        # Verify the connection is valid
+        nango_connection = await nango_service.get_connection(provider, found_connection_id)
         
         if not nango_connection:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"No {provider} connection found in Nango for this business profile. "
-                       f"Please initiate the OAuth flow first."
+                detail=f"Connection {found_connection_id} not found in Nango."
             )
         
         # Get organization info for tenant details
@@ -470,19 +553,19 @@ async def verify_nango_connection(
         
         if provider == "xero":
             try:
-                org_data = await nango_service.get_xero_organisation(nango_connection_id)
+                org_data = await nango_service.get_xero_organisation(found_connection_id)
                 if org_data.get("Organisations"):
                     org = org_data["Organisations"][0]
                     tenant_id = org.get("OrganisationID")
                     tenant_name = org.get("Name")
             except NangoError as e:
-                print(f"Failed to get Xero org info: {e.message}")
+                logger.warning(f"Failed to get Xero org info: {e.message}")
         
         # Create local connection record
         db_connection = NangoConnection(
             business_profile_id=business_profile_id,
             provider=provider,
-            connection_id=nango_connection_id,
+            connection_id=found_connection_id,  # Use the actual Nango connection ID
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
@@ -501,7 +584,11 @@ async def verify_nango_connection(
             action="connection_synced_from_nango",
             provider=provider,
             connection_id=db_connection.id,
-            details={"tenant_id": tenant_id, "tenant_name": tenant_name},
+            details={
+                "tenant_id": tenant_id, 
+                "tenant_name": tenant_name,
+                "nango_connection_id": found_connection_id
+            },
             ip_address=req.client.host if req and req.client else None,
             user_agent=req.headers.get("user-agent") if req else None
         )
@@ -512,6 +599,7 @@ async def verify_nango_connection(
         return {
             "message": f"Successfully synced {provider} connection from Nango",
             "connection_id": str(db_connection.id),
+            "nango_connection_id": found_connection_id,
             "tenant_name": tenant_name,
             "status": "active"
         }
