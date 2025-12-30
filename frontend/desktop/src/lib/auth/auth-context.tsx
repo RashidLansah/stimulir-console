@@ -3,6 +3,94 @@ import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../supabase'
 import apiClient from '../api/client'
 
+// Extension IDs for Stimulir Browser Extension (dev and prod)
+const EXTENSION_IDS = [
+  // Add your extension ID here after loading it in Chrome
+  // Format: chrome-extension://<id>
+];
+
+/**
+ * Broadcast session to Stimulir Browser Extension
+ * This enables seamless SSO between Console and Extension
+ */
+const broadcastSessionToExtension = (session: Session | null) => {
+  if (!session) return;
+  
+  try {
+    // Method 1: Try chrome.runtime.sendMessage if extension is installed
+    // This requires the extension to have externally_connectable in manifest
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      EXTENSION_IDS.forEach(extId => {
+        try {
+          chrome.runtime.sendMessage(extId, {
+            type: 'CONSOLE_SESSION_UPDATE',
+            session: {
+              access_token: session.access_token,
+              refresh_token: session.refresh_token,
+              expires_at: session.expires_at,
+              expires_in: session.expires_in,
+              token_type: session.token_type,
+              user: {
+                id: session.user.id,
+                email: session.user.email,
+                user_metadata: session.user.user_metadata,
+              }
+            }
+          }, (response) => {
+            if (chrome.runtime.lastError) {
+              console.log('Extension not responding (may not be installed):', chrome.runtime.lastError);
+            } else if (response?.success) {
+              console.log('Session broadcast to extension successful');
+            }
+          });
+        } catch (e) {
+          // Extension not installed or not connectable
+        }
+      });
+    }
+    
+    // Method 2: Store in localStorage for extension content script to read
+    localStorage.setItem('stimulir_extension_session', JSON.stringify({
+      type: 'CONSOLE_SESSION_UPDATE',
+      timestamp: Date.now(),
+      session: {
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        expires_at: session.expires_at,
+        expires_in: session.expires_in,
+        token_type: session.token_type,
+        user: {
+          id: session.user.id,
+          email: session.user.email,
+          user_metadata: session.user.user_metadata,
+        }
+      }
+    }));
+    
+    // Method 3: Dispatch custom event for content script
+    window.dispatchEvent(new CustomEvent('stimulir-session-update', {
+      detail: {
+        session: {
+          access_token: session.access_token,
+          refresh_token: session.refresh_token,
+          expires_at: session.expires_at,
+          expires_in: session.expires_in,
+          token_type: session.token_type,
+          user: {
+            id: session.user.id,
+            email: session.user.email,
+            user_metadata: session.user.user_metadata,
+          }
+        }
+      }
+    }));
+    
+    console.log('Session broadcast to extension via localStorage and event');
+  } catch (error) {
+    console.error('Failed to broadcast session to extension:', error);
+  }
+};
+
 interface AuthContextType {
   user: User | null
   session: Session | null
@@ -82,6 +170,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       
       if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED')) {
         syncUserWithBackend();
+        
+        // Broadcast session to Stimulir Browser Extension
+        broadcastSessionToExtension(session);
       }
 
       if (typeof window !== 'undefined') {
