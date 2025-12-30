@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
     ALERT_CONSECUTIVE_FAILURES_THRESHOLD: int = 3
     
+    # ============================================
+    # Global LLM API Keys (used when business settings have "use_global")
+    # ============================================
+    NEBIUS_API_KEY: str = ""  # Nebius AI Studio (Cloud provider)
+    ANTHROPIC_API_KEY: str = ""  # Anthropic Claude
+    HYBRIE_API_URL: str = "http://localhost:9090"  # Local HybrIE server
+    HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
+    
     # Environment
     ENVIRONMENT: str = "development"
     SECRET_KEY: str

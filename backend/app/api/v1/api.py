@@ -1,10 +1,11 @@
 from fastapi import APIRouter
-from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks
+from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings
 
 api_router = APIRouter()
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
 api_router.include_router(business_profiles.router, prefix="/business-profiles", tags=["business-profiles"])
+api_router.include_router(business_settings.router, prefix="/business-settings", tags=["business-settings"])
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(context.router, prefix="/context", tags=["context"])

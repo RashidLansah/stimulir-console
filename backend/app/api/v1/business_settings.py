@@ -1,0 +1,545 @@
+"""
+Business Settings API Endpoints
+
+CRUD operations for business-level settings that control browser extension behavior.
+Settings are scoped per business profile.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from pydantic import BaseModel, Field
+from typing import Optional, Dict, Any, List
+from uuid import UUID
+from datetime import datetime
+
+from app.core.database import get_db
+from app.api import deps
+from app.models.business_settings import BusinessSettings, get_default_settings
+from app.models.task import BusinessProfile
+from app.models.user import ProfileMember
+
+router = APIRouter()
+
+
+# ============================================
+# PYDANTIC SCHEMAS
+# ============================================
+
+class FirewallSettingsIn(BaseModel):
+    """Firewall configuration input"""
+    enabled: bool = True
+    allow_list: List[str] = Field(default_factory=list, description="URLs/domains to allow")
+    deny_list: List[str] = Field(default_factory=list, description="URLs/domains to block")
+
+
+class AgentSettingsIn(BaseModel):
+    """Agent general settings input"""
+    max_steps: int = Field(default=100, ge=1, le=1000)
+    max_actions_per_step: int = Field(default=5, ge=1, le=20)
+    max_failures: int = Field(default=3, ge=1, le=20)
+    use_vision: bool = False
+    use_vision_for_planner: bool = False
+    planning_interval: int = Field(default=3, ge=1, le=20)
+    display_highlights: bool = False
+    min_wait_page_load: int = Field(default=250, ge=100, le=10000)
+    replay_historical_tasks: bool = False
+
+
+class LLMProviderConfig(BaseModel):
+    """Single LLM provider configuration"""
+    api_key: str = Field(default="use_global", description="API key or 'use_global' to use env var")
+    base_url: Optional[str] = None
+    models: List[str] = Field(default_factory=list)
+
+
+class AgentModelConfig(BaseModel):
+    """Single agent model configuration"""
+    provider: str
+    model: str
+    temperature: float = Field(default=0.5, ge=0, le=2)
+    top_p: float = Field(default=0.9, ge=0, le=1)
+
+
+class AutomationSettingsIn(BaseModel):
+    """Task automation settings"""
+    auto_approve_threshold: float = Field(default=0.95, ge=0, le=1)
+    auto_reject_threshold: float = Field(default=0.1, ge=0, le=1)
+    require_human_review: bool = True
+
+
+class BusinessSettingsIn(BaseModel):
+    """Full business settings input for create/update"""
+    firewall: Optional[FirewallSettingsIn] = None
+    agent: Optional[AgentSettingsIn] = None
+    llm_providers: Optional[Dict[str, LLMProviderConfig]] = None
+    agent_models: Optional[Dict[str, AgentModelConfig]] = None
+    automation: Optional[AutomationSettingsIn] = None
+
+
+class BusinessSettingsOut(BaseModel):
+    """Business settings output"""
+    id: UUID
+    business_profile_id: UUID
+    
+    # Firewall
+    firewall_enabled: bool
+    firewall_allow_list: List[str]
+    firewall_deny_list: List[str]
+    
+    # Agent
+    agent_max_steps: int
+    agent_max_actions_per_step: int
+    agent_max_failures: int
+    agent_use_vision: bool
+    agent_use_vision_for_planner: bool
+    agent_planning_interval: int
+    agent_display_highlights: bool
+    agent_min_wait_page_load: int
+    agent_replay_historical_tasks: bool
+    
+    # LLM
+    llm_providers: Dict[str, Any]
+    agent_models: Dict[str, Any]
+    
+    # Automation
+    auto_approve_threshold: float
+    auto_reject_threshold: float
+    require_human_review: bool
+    
+    # Meta
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ExtensionSettingsOut(BaseModel):
+    """
+    Compact settings format optimized for browser extension consumption.
+    Combines all settings into a flat structure the extension can directly use.
+    """
+    business_profile_id: str
+    business_name: str
+    
+    # Firewall (matches extension's FirewallConfig)
+    firewall: Dict[str, Any]
+    
+    # General settings (matches extension's GeneralSettingsConfig)
+    general: Dict[str, Any]
+    
+    # LLM providers (matches extension's LLMKeyRecord)
+    llm_providers: Dict[str, Any]
+    
+    # Agent models (matches extension's AgentModelRecord)
+    agent_models: Dict[str, Any]
+    
+    # Automation thresholds
+    automation: Dict[str, Any]
+
+
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
+async def check_business_access(
+    db: AsyncSession, 
+    business_profile_id: UUID, 
+    user_id: str
+) -> BusinessProfile:
+    """Verify user has access to the business profile"""
+    # Check if business exists
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
+    )
+    profile = result.scalar_one_or_none()
+    
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Business profile not found"
+        )
+    
+    # Check membership
+    member_result = await db.execute(
+        select(ProfileMember).where(
+            ProfileMember.profile_id == business_profile_id,
+            ProfileMember.user_id == user_id
+        )
+    )
+    member = member_result.scalar_one_or_none()
+    
+    if not member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to this business profile"
+        )
+    
+    return profile
+
+
+async def get_or_create_settings(
+    db: AsyncSession, 
+    business_profile_id: UUID
+) -> BusinessSettings:
+    """Get existing settings or create default ones"""
+    result = await db.execute(
+        select(BusinessSettings).where(
+            BusinessSettings.business_profile_id == business_profile_id
+        )
+    )
+    settings = result.scalar_one_or_none()
+    
+    if not settings:
+        # Create default settings
+        defaults = get_default_settings()
+        settings = BusinessSettings(
+            business_profile_id=business_profile_id,
+            firewall_enabled=defaults["firewall_enabled"],
+            firewall_allow_list=defaults["firewall_allow_list"],
+            firewall_deny_list=defaults["firewall_deny_list"],
+            agent_max_steps=defaults["agent_max_steps"],
+            agent_max_actions_per_step=defaults["agent_max_actions_per_step"],
+            agent_max_failures=defaults["agent_max_failures"],
+            agent_use_vision=defaults["agent_use_vision"],
+            agent_use_vision_for_planner=defaults["agent_use_vision_for_planner"],
+            agent_planning_interval=defaults["agent_planning_interval"],
+            agent_display_highlights=defaults["agent_display_highlights"],
+            agent_min_wait_page_load=defaults["agent_min_wait_page_load"],
+            agent_replay_historical_tasks=defaults["agent_replay_historical_tasks"],
+            llm_providers=defaults["llm_providers"],
+            agent_models=defaults["agent_models"],
+            auto_approve_threshold=defaults["auto_approve_threshold"],
+            auto_reject_threshold=defaults["auto_reject_threshold"],
+            require_human_review=defaults["require_human_review"],
+        )
+        db.add(settings)
+        await db.commit()
+        await db.refresh(settings)
+    
+    return settings
+
+
+# ============================================
+# API ENDPOINTS
+# ============================================
+
+@router.get("/{business_profile_id}", response_model=BusinessSettingsOut)
+async def get_business_settings(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get settings for a business profile.
+    Creates default settings if none exist.
+    """
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    return settings
+
+
+@router.get("/{business_profile_id}/extension", response_model=ExtensionSettingsOut)
+async def get_extension_settings(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get settings in a format optimized for browser extension consumption.
+    This is the primary endpoint the extension should call.
+    """
+    profile = await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    return ExtensionSettingsOut(
+        business_profile_id=str(business_profile_id),
+        business_name=profile.name,
+        firewall={
+            "enabled": settings.firewall_enabled,
+            "allowList": settings.firewall_allow_list,
+            "denyList": settings.firewall_deny_list,
+        },
+        general={
+            "maxSteps": settings.agent_max_steps,
+            "maxActionsPerStep": settings.agent_max_actions_per_step,
+            "maxFailures": settings.agent_max_failures,
+            "useVision": settings.agent_use_vision,
+            "useVisionForPlanner": settings.agent_use_vision_for_planner,
+            "planningInterval": settings.agent_planning_interval,
+            "displayHighlights": settings.agent_display_highlights,
+            "minWaitPageLoad": settings.agent_min_wait_page_load,
+            "replayHistoricalTasks": settings.agent_replay_historical_tasks,
+        },
+        llm_providers=settings.llm_providers,
+        agent_models=settings.agent_models,
+        automation={
+            "autoApproveThreshold": settings.auto_approve_threshold,
+            "autoRejectThreshold": settings.auto_reject_threshold,
+            "requireHumanReview": settings.require_human_review,
+        }
+    )
+
+
+@router.put("/{business_profile_id}", response_model=BusinessSettingsOut)
+async def update_business_settings(
+    business_profile_id: UUID,
+    settings_in: BusinessSettingsIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Update settings for a business profile.
+    Only provided fields are updated (partial update).
+    """
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    # Update firewall settings
+    if settings_in.firewall:
+        settings.firewall_enabled = settings_in.firewall.enabled
+        settings.firewall_allow_list = settings_in.firewall.allow_list
+        settings.firewall_deny_list = settings_in.firewall.deny_list
+    
+    # Update agent settings
+    if settings_in.agent:
+        settings.agent_max_steps = settings_in.agent.max_steps
+        settings.agent_max_actions_per_step = settings_in.agent.max_actions_per_step
+        settings.agent_max_failures = settings_in.agent.max_failures
+        settings.agent_use_vision = settings_in.agent.use_vision
+        settings.agent_use_vision_for_planner = settings_in.agent.use_vision_for_planner
+        settings.agent_planning_interval = settings_in.agent.planning_interval
+        settings.agent_display_highlights = settings_in.agent.display_highlights
+        settings.agent_min_wait_page_load = settings_in.agent.min_wait_page_load
+        settings.agent_replay_historical_tasks = settings_in.agent.replay_historical_tasks
+    
+    # Update LLM providers
+    if settings_in.llm_providers:
+        settings.llm_providers = {
+            k: v.model_dump() for k, v in settings_in.llm_providers.items()
+        }
+    
+    # Update agent models
+    if settings_in.agent_models:
+        settings.agent_models = {
+            k: v.model_dump() for k, v in settings_in.agent_models.items()
+        }
+    
+    # Update automation settings
+    if settings_in.automation:
+        settings.auto_approve_threshold = settings_in.automation.auto_approve_threshold
+        settings.auto_reject_threshold = settings_in.automation.auto_reject_threshold
+        settings.require_human_review = settings_in.automation.require_human_review
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.put("/{business_profile_id}/firewall", response_model=BusinessSettingsOut)
+async def update_firewall_settings(
+    business_profile_id: UUID,
+    firewall: FirewallSettingsIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update only firewall settings for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    settings.firewall_enabled = firewall.enabled
+    settings.firewall_allow_list = firewall.allow_list
+    settings.firewall_deny_list = firewall.deny_list
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.post("/{business_profile_id}/firewall/allow", response_model=BusinessSettingsOut)
+async def add_to_firewall_allow_list(
+    business_profile_id: UUID,
+    url: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Add a URL/domain to the firewall allow list."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    normalized = url.strip().lower().replace("https://", "").replace("http://", "")
+    
+    # Remove from deny list if present
+    if normalized in settings.firewall_deny_list:
+        settings.firewall_deny_list = [u for u in settings.firewall_deny_list if u != normalized]
+    
+    # Add to allow list if not already present
+    if normalized not in settings.firewall_allow_list:
+        settings.firewall_allow_list = settings.firewall_allow_list + [normalized]
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.delete("/{business_profile_id}/firewall/allow", response_model=BusinessSettingsOut)
+async def remove_from_firewall_allow_list(
+    business_profile_id: UUID,
+    url: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Remove a URL/domain from the firewall allow list."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    normalized = url.strip().lower().replace("https://", "").replace("http://", "")
+    settings.firewall_allow_list = [u for u in settings.firewall_allow_list if u != normalized]
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.post("/{business_profile_id}/firewall/deny", response_model=BusinessSettingsOut)
+async def add_to_firewall_deny_list(
+    business_profile_id: UUID,
+    url: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Add a URL/domain to the firewall deny list."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    normalized = url.strip().lower().replace("https://", "").replace("http://", "")
+    
+    # Remove from allow list if present
+    if normalized in settings.firewall_allow_list:
+        settings.firewall_allow_list = [u for u in settings.firewall_allow_list if u != normalized]
+    
+    # Add to deny list if not already present
+    if normalized not in settings.firewall_deny_list:
+        settings.firewall_deny_list = settings.firewall_deny_list + [normalized]
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.delete("/{business_profile_id}/firewall/deny", response_model=BusinessSettingsOut)
+async def remove_from_firewall_deny_list(
+    business_profile_id: UUID,
+    url: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Remove a URL/domain from the firewall deny list."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    normalized = url.strip().lower().replace("https://", "").replace("http://", "")
+    settings.firewall_deny_list = [u for u in settings.firewall_deny_list if u != normalized]
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.put("/{business_profile_id}/agent", response_model=BusinessSettingsOut)
+async def update_agent_settings(
+    business_profile_id: UUID,
+    agent: AgentSettingsIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update only agent settings for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    settings.agent_max_steps = agent.max_steps
+    settings.agent_max_actions_per_step = agent.max_actions_per_step
+    settings.agent_max_failures = agent.max_failures
+    settings.agent_use_vision = agent.use_vision
+    settings.agent_use_vision_for_planner = agent.use_vision_for_planner
+    settings.agent_planning_interval = agent.planning_interval
+    settings.agent_display_highlights = agent.display_highlights
+    settings.agent_min_wait_page_load = agent.min_wait_page_load
+    settings.agent_replay_historical_tasks = agent.replay_historical_tasks
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.put("/{business_profile_id}/llm-providers", response_model=BusinessSettingsOut)
+async def update_llm_providers(
+    business_profile_id: UUID,
+    providers: Dict[str, LLMProviderConfig],
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update LLM provider configurations for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    settings.llm_providers = {k: v.model_dump() for k, v in providers.items()}
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.put("/{business_profile_id}/agent-models", response_model=BusinessSettingsOut)
+async def update_agent_models(
+    business_profile_id: UUID,
+    models: Dict[str, AgentModelConfig],
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update agent model selections for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    settings.agent_models = {k: v.model_dump() for k, v in models.items()}
+    
+    await db.commit()
+    await db.refresh(settings)
+    
+    return settings
+
+
+@router.post("/{business_profile_id}/reset", response_model=BusinessSettingsOut)
+async def reset_to_defaults(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Reset all settings to defaults for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    
+    # Delete existing settings
+    result = await db.execute(
+        select(BusinessSettings).where(
+            BusinessSettings.business_profile_id == business_profile_id
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        await db.commit()
+    
+    # Create fresh default settings
+    settings = await get_or_create_settings(db, business_profile_id)
+    
+    return settings
+

@@ -9,7 +9,7 @@ app = FastAPI(
     openapi_url=f"{settings.API_V1_STR}/openapi.json"
 )
 
-# Set up CORS - allow all localhost ports for development
+# Set up CORS - allow all localhost ports for development + Chrome extension
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -18,7 +18,9 @@ app.add_middleware(
         "http://localhost:5175",
         "http://localhost:5176",
         "http://localhost:3000",
+        "chrome-extension://*",  # Allow Chrome extension
     ],
+    allow_origin_regex=r"chrome-extension://.*",  # Allow any Chrome extension ID
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
