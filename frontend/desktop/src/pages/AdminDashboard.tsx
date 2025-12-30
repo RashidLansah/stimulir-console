@@ -1,0 +1,882 @@
+import React, { useState, useEffect } from 'react';
+import apiClient from '@/lib/api/client';
+import { useAuth } from '@/lib/auth/auth-context';
+import { 
+  ShieldAlert, 
+  Users, 
+  Building2, 
+  Activity, 
+  ArrowUpRight, 
+  ArrowDownRight,
+  Search,
+  Eye,
+  Settings,
+  RefreshCw,
+  Link2,
+  Link2Off,
+  CheckCircle2,
+  AlertCircle,
+  XCircle,
+  X,
+  Trash2,
+  Clock,
+  Mail,
+  Calendar,
+  FileText
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { cn } from '@/lib/utils';
+import { Link, useNavigate } from 'react-router-dom';
+import { useToast } from '@/components/ui/toaster';
+import { PROVIDER_ICONS } from '@/lib/types/integration';
+
+interface AdminStats {
+  total_users: number;
+  total_businesses: number;
+  total_tasks: number;
+  active_users_24h: number;
+  task_growth_7d: number;
+}
+
+interface BusinessIntegration {
+  provider: string;
+  status: 'active' | 'expired' | 'error' | 'disconnected' | 'pending';
+  tenant_name: string | null;
+  last_sync_at: string | null;
+}
+
+interface BusinessSummary {
+  id: string;
+  name: string;
+  owner_email: string | null;
+  member_count: number;
+  task_count: number;
+  created_at: string;
+  integration: BusinessIntegration | null;
+}
+
+interface IntegrationHealth {
+  total: number;
+  by_status: Record<string, number>;
+  by_provider: Record<string, number>;
+  recent_failures: number;
+  stale_connections: number;
+}
+
+interface SyncTelemetry {
+  total_syncs: number;
+  success_rate: number;
+  avg_duration_ms: number;
+  records_synced: number;
+  by_provider: Record<string, number>;
+  by_status: Record<string, number>;
+}
+
+interface AdminAlert {
+  id: string;
+  business_profile_id: string;
+  business_name: string;
+  provider: string | null;
+  alert_type: string;
+  severity: 'info' | 'warning' | 'critical';
+  title: string;
+  message: string;
+  status: string;
+  created_at: string;
+}
+
+interface RecentFailure {
+  id: string;
+  business_name: string;
+  provider: string;
+  sync_type: string;
+  error_message: string;
+  started_at: string;
+}
+
+export function AdminDashboard() {
+  const [stats, setStats] = useState<AdminStats | null>(null);
+  const [businesses, setBusinesses] = useState<BusinessSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedBusiness, setSelectedBusiness] = useState<BusinessSummary | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [activeTab, setActiveTab] = useState<'businesses' | 'integrations'>('businesses');
+  
+  // Integration monitoring state
+  const [integrationHealth, setIntegrationHealth] = useState<IntegrationHealth | null>(null);
+  const [telemetry, setTelemetry] = useState<SyncTelemetry | null>(null);
+  const [alerts, setAlerts] = useState<AdminAlert[]>([]);
+  const [recentFailures, setRecentFailures] = useState<RecentFailure[]>([]);
+  const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+  
+  const { user, loading: authLoading, isSynced } = useAuth();
+  const { addToast } = useToast();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (authLoading || !isSynced) return;
+
+    if (!user || !(user as any).is_superadmin) {
+      navigate('/');
+      return;
+    }
+    fetchAdminData();
+  }, [user, authLoading, isSynced]);
+
+  const fetchAdminData = async () => {
+    setLoading(true);
+    try {
+      const [statsRes, bizRes] = await Promise.all([
+        apiClient.get('/api/v1/admin/stats'),
+        apiClient.get('/api/v1/admin/businesses')
+      ]);
+      setStats(statsRes.data);
+      setBusinesses(bizRes.data);
+    } catch (error) {
+      console.error('Failed to fetch admin data:', error);
+      addToast('Failed to load Overlord data', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchIntegrationData = async () => {
+    setLoadingIntegrations(true);
+    try {
+      const [healthRes, telemetryRes, alertsRes, failuresRes] = await Promise.all([
+        apiClient.get('/api/v1/admin/integrations/health'),
+        apiClient.get('/api/v1/admin/telemetry'),
+        apiClient.get('/api/v1/admin/alerts', { params: { status: 'active' } }),
+        apiClient.get('/api/v1/admin/telemetry/failures', { params: { limit: 10 } })
+      ]);
+      setIntegrationHealth(healthRes.data);
+      setTelemetry(telemetryRes.data);
+      setAlerts(alertsRes.data);
+      setRecentFailures(failuresRes.data);
+    } catch (error) {
+      console.error('Failed to fetch integration data:', error);
+    } finally {
+      setLoadingIntegrations(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'integrations' && !integrationHealth) {
+      fetchIntegrationData();
+    }
+  }, [activeTab]);
+
+  const handleImpersonate = async (biz: BusinessSummary) => {
+    if (!biz.owner_email) {
+      addToast('Cannot impersonate: No owner found for this business', 'warning');
+      return;
+    }
+    
+    addToast(`Entering 'View As' mode for ${biz.name}...`, 'info');
+    // For now, we'll just navigate to the business view
+    // In a real system, we would swap the active profile and user session
+    localStorage.setItem('stimulir_active_profile_id', biz.id);
+    window.location.href = '/';
+  };
+
+  const handleAdminResync = async (biz: BusinessSummary) => {
+    if (!biz.integration) return;
+    setSyncing(true);
+    try {
+      // Need to get the integration ID first
+      const integrationsRes = await apiClient.get('/api/v1/admin/integrations', {
+        params: { business_id: biz.id }
+      });
+      const connection = integrationsRes.data.find((i: any) => i.status !== 'disconnected');
+      
+      if (connection) {
+        await apiClient.post(`/api/v1/admin/integrations/${connection.id}/resync`, {
+          reason: 'Admin-triggered resync from Overlord dashboard'
+        });
+        addToast(`Sync triggered for ${biz.name}`, 'success');
+        await fetchAdminData();
+      }
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to trigger sync', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleAdminDisconnect = async (biz: BusinessSummary) => {
+    if (!biz.integration) return;
+    if (!confirm(`Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`)) return;
+    
+    try {
+      const integrationsRes = await apiClient.get('/api/v1/admin/integrations', {
+        params: { business_id: biz.id }
+      });
+      const connection = integrationsRes.data.find((i: any) => i.status !== 'disconnected');
+      
+      if (connection) {
+        await apiClient.post(`/api/v1/admin/integrations/${connection.id}/disconnect`, null, {
+          params: { reason: 'Admin disconnected from Overlord dashboard' }
+        });
+        addToast(`Disconnected integration for ${biz.name}`, 'success');
+        setSelectedBusiness(null);
+        await fetchAdminData();
+      }
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to disconnect', 'error');
+    }
+  };
+
+  const filteredBusinesses = businesses.filter(b => 
+    b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    b.owner_email?.toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-background">
+        <div className="flex flex-col items-center gap-4">
+          <ShieldAlert className="w-12 h-12 text-primary animate-pulse" />
+          <p className="text-muted-foreground font-mono uppercase tracking-widest text-xs">
+            Initializing Overlord Access...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      {/* Header */}
+      <header className="bg-card border-b border-border px-8 py-4 sticky top-0 z-10">
+        <div className="max-w-7xl mx-auto">
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-4">
+              <div className="p-3 bg-primary text-primary-foreground rounded-xl shadow-lg shadow-primary/20">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight">Stimulir Overlord</h1>
+            </div>
+            </div>
+            
+            <div className="flex items-center gap-4">
+              <button 
+                onClick={() => {
+                  fetchAdminData();
+                  if (activeTab === 'integrations') fetchIntegrationData();
+                }}
+                className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground"
+              >
+                <RefreshCw className="w-5 h-5" />
+              </button>
+              <div className="h-8 w-px bg-border" />
+              <Link 
+                to="/"
+                className="text-sm font-medium hover:text-primary transition-colors"
+              >
+                Back to App
+              </Link>
+            </div>
+          </div>
+
+          {/* Tabs */}
+          <div className="flex gap-1 border-b border-border -mb-px">
+            <button
+              onClick={() => setActiveTab('businesses')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'businesses'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Building2 className="w-4 h-4 inline-block mr-2" />
+              Businesses
+            </button>
+            <button
+              onClick={() => setActiveTab('integrations')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'integrations'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Link2 className="w-4 h-4 inline-block mr-2" />
+              Integrations
+              {alerts.length > 0 && (
+                <span className="ml-2 px-1.5 py-0.5 bg-red-500 text-white text-[10px] font-bold rounded-full">
+                  {alerts.length}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-8 py-8">
+        {activeTab === 'businesses' && (
+          <>
+            {/* Stats Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
+              <AdminStatCard 
+                label="Total Users" 
+                value={stats?.total_users || 0} 
+                icon={<Users className="w-5 h-5" />}
+                trend="+4.2%"
+                trendUp={true}
+              />
+              <AdminStatCard 
+                label="Active Businesses" 
+                value={stats?.total_businesses || 0} 
+                icon={<Building2 className="w-5 h-5" />}
+                trend="+2"
+                trendUp={true}
+              />
+              <AdminStatCard 
+                label="Verification Volume" 
+                value={stats?.total_tasks || 0} 
+                icon={<Activity className="w-5 h-5" />}
+                trend="+18%"
+                trendUp={true}
+              />
+              <AdminStatCard 
+                label="Active Today" 
+                value={stats?.active_users_24h || 0} 
+                icon={<RefreshCw className="w-5 h-5" />}
+                trend="-2%"
+                trendUp={false}
+              />
+            </div>
+
+            {/* Business Management Table */}
+            <div className="bg-card border border-border rounded-2xl overflow-hidden shadow-sm">
+              <div className="px-6 py-5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <h2 className="text-lg font-bold">Platform Businesses</h2>
+                <div className="relative w-full sm:w-80">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                  <input
+                    type="text"
+                    placeholder="Search by name or owner..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2 bg-secondary/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  />
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr className="bg-secondary/30 text-left text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                      <th className="px-6 py-4">Business Name</th>
+                      <th className="px-6 py-4">Owner</th>
+                      <th className="px-6 py-4">Integration</th>
+                      <th className="px-6 py-4">Members</th>
+                      <th className="px-6 py-4">Tasks</th>
+                      <th className="px-6 py-4">Joined</th>
+                      <th className="px-6 py-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredBusinesses.map((biz) => (
+                      <tr key={biz.id} className="hover:bg-secondary/10 transition-colors group">
+                        <td className="px-6 py-4">
+                          <div className="font-semibold text-foreground">{biz.name}</div>
+                          <div className="text-[10px] text-muted-foreground font-mono">{biz.id}</div>
+                        </td>
+                        <td className="px-6 py-4">
+                          <div className="text-sm">{biz.owner_email || 'N/A'}</div>
+                        </td>
+                        <td className="px-6 py-4">
+                          {biz.integration ? (
+                            <div className="flex items-center gap-2">
+                              {PROVIDER_ICONS[biz.integration.provider] ? (
+                                <img 
+                                  src={PROVIDER_ICONS[biz.integration.provider]} 
+                                  alt={biz.integration.provider} 
+                                  className="w-5 h-5"
+                                />
+                              ) : (
+                                <Link2 className="w-4 h-4 text-muted-foreground" />
+                              )}
+                              <div className="flex flex-col">
+                                <span className="text-xs font-medium capitalize">
+                                  {biz.integration.tenant_name || biz.integration.provider}
+                                </span>
+                                <span className={cn(
+                                  "text-[10px] capitalize flex items-center gap-1",
+                                  biz.integration.status === 'active' && "text-green-600",
+                                  biz.integration.status === 'expired' && "text-yellow-600",
+                                  biz.integration.status === 'error' && "text-red-600"
+                                )}>
+                                  {biz.integration.status === 'active' && <CheckCircle2 className="w-3 h-3" />}
+                                  {biz.integration.status === 'expired' && <AlertCircle className="w-3 h-3" />}
+                                  {biz.integration.status === 'error' && <XCircle className="w-3 h-3" />}
+                                  {biz.integration.status}
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5 text-muted-foreground">
+                              <Link2Off className="w-4 h-4" />
+                              <span className="text-xs">None</span>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 text-sm text-center">
+                          <span className="px-2 py-1 bg-secondary rounded-md font-medium">{biz.member_count}</span>
+                        </td>
+                        <td className="px-6 py-4 text-sm text-center">
+                          <span className="px-2 py-1 bg-secondary rounded-md font-medium">{biz.task_count}</span>
+                        </td>
+                        <td className="px-6 py-4 text-sm text-muted-foreground">
+                          {new Date(biz.created_at).toLocaleDateString()}
+                        </td>
+                        <td className="px-6 py-4 text-right">
+                          <div className="flex justify-end gap-2">
+                            <button 
+                              onClick={() => handleImpersonate(biz)}
+                              className="flex items-center gap-1.5 px-3 py-1.5 bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground rounded-lg text-xs font-bold transition-all"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Impersonate
+                            </button>
+                            <button 
+                              onClick={() => setSelectedBusiness(biz)}
+                              className={cn(
+                                "p-1.5 rounded-lg transition-colors",
+                                selectedBusiness?.id === biz.id 
+                                  ? "bg-primary text-primary-foreground" 
+                                  : "text-muted-foreground hover:text-foreground hover:bg-secondary"
+                              )}
+                            >
+                              <Settings className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              
+              {filteredBusinesses.length === 0 && (
+                <div className="py-20 text-center text-muted-foreground">
+                  <Building2 className="w-12 h-12 mx-auto mb-4 opacity-20" />
+                  <p>No businesses matching your search criteria.</p>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Integrations Tab Content */}
+        {activeTab === 'integrations' && (
+          <>
+            {loadingIntegrations ? (
+              <div className="flex items-center justify-center py-20">
+                <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+              </div>
+            ) : (
+              <>
+                {/* Integration Health Stats */}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
+                        <Link2 className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Total</span>
+                    </div>
+                    <p className="text-3xl font-bold">{integrationHealth?.total || 0}</p>
+                  </div>
+                  
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-green-100 dark:bg-green-900/30 rounded-lg">
+                        <CheckCircle2 className="w-5 h-5 text-green-600 dark:text-green-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Active</span>
+                    </div>
+                    <p className="text-3xl font-bold text-green-600">{integrationHealth?.by_status?.active || 0}</p>
+                  </div>
+                  
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-yellow-100 dark:bg-yellow-900/30 rounded-lg">
+                        <AlertCircle className="w-5 h-5 text-yellow-600 dark:text-yellow-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Expired</span>
+                    </div>
+                    <p className="text-3xl font-bold text-yellow-600">{integrationHealth?.by_status?.expired || 0}</p>
+                  </div>
+                  
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-red-100 dark:bg-red-900/30 rounded-lg">
+                        <XCircle className="w-5 h-5 text-red-600 dark:text-red-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Errors</span>
+                    </div>
+                    <p className="text-3xl font-bold text-red-600">{integrationHealth?.by_status?.error || 0}</p>
+                  </div>
+                  
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-purple-100 dark:bg-purple-900/30 rounded-lg">
+                        <Activity className="w-5 h-5 text-purple-600 dark:text-purple-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Success Rate</span>
+                    </div>
+                    <p className="text-3xl font-bold">{telemetry?.success_rate?.toFixed(1) || 0}%</p>
+                  </div>
+                </div>
+
+                {/* Provider Distribution */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
+                  <div className="bg-card border border-border rounded-2xl p-6">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-4">
+                      By Provider
+                    </h3>
+                    <div className="space-y-3">
+                      {Object.entries(integrationHealth?.by_provider || {}).map(([provider, count]) => (
+                        <div key={provider} className="flex items-center justify-between">
+                          <div className="flex items-center gap-3">
+                            {PROVIDER_ICONS[provider] ? (
+                              <img src={PROVIDER_ICONS[provider]} alt={provider} className="w-6 h-6" />
+                            ) : (
+                              <div className="w-6 h-6 bg-secondary rounded flex items-center justify-center">
+                                <Link2 className="w-4 h-4 text-muted-foreground" />
+                              </div>
+                            )}
+                            <span className="font-medium capitalize">{provider}</span>
+                          </div>
+                          <span className="text-lg font-bold">{count}</span>
+                        </div>
+                      ))}
+                      {Object.keys(integrationHealth?.by_provider || {}).length === 0 && (
+                        <p className="text-sm text-muted-foreground text-center py-4">No integrations yet</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Sync Metrics */}
+                  <div className="bg-card border border-border rounded-2xl p-6">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-4">
+                      Sync Metrics
+                    </h3>
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between p-3 bg-secondary/30 rounded-lg">
+                        <span className="text-sm text-muted-foreground">Total Syncs</span>
+                        <span className="font-bold">{telemetry?.total_syncs || 0}</span>
+                      </div>
+                      <div className="flex items-center justify-between p-3 bg-secondary/30 rounded-lg">
+                        <span className="text-sm text-muted-foreground">Avg Duration</span>
+                        <span className="font-bold">{((telemetry?.avg_duration_ms || 0) / 1000).toFixed(1)}s</span>
+                      </div>
+                      <div className="flex items-center justify-between p-3 bg-secondary/30 rounded-lg">
+                        <span className="text-sm text-muted-foreground">Records Synced</span>
+                        <span className="font-bold">{(telemetry?.records_synced || 0).toLocaleString()}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Active Alerts */}
+                  <div className="bg-card border border-border rounded-2xl p-6">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-4 flex items-center gap-2">
+                      Active Alerts
+                      {alerts.length > 0 && (
+                        <span className="px-2 py-0.5 bg-red-500 text-white text-xs font-bold rounded-full">
+                          {alerts.length}
+                        </span>
+                      )}
+                    </h3>
+                    <div className="space-y-3 max-h-64 overflow-y-auto">
+                      {alerts.slice(0, 5).map((alert) => (
+                        <div 
+                          key={alert.id} 
+                          className={cn(
+                            "p-3 rounded-lg border-l-4",
+                            alert.severity === 'critical' && "bg-red-50 dark:bg-red-950/30 border-red-500",
+                            alert.severity === 'warning' && "bg-yellow-50 dark:bg-yellow-950/30 border-yellow-500",
+                            alert.severity === 'info' && "bg-blue-50 dark:bg-blue-950/30 border-blue-500"
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-semibold">{alert.title}</p>
+                              <p className="text-xs text-muted-foreground">{alert.business_name}</p>
+                            </div>
+                            <span className={cn(
+                              "text-[10px] font-bold uppercase px-1.5 py-0.5 rounded",
+                              alert.severity === 'critical' && "bg-red-200 text-red-800",
+                              alert.severity === 'warning' && "bg-yellow-200 text-yellow-800",
+                              alert.severity === 'info' && "bg-blue-200 text-blue-800"
+                            )}>
+                              {alert.severity}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                      {alerts.length === 0 && (
+                        <div className="text-center py-8 text-muted-foreground">
+                          <CheckCircle2 className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                          <p className="text-sm">No active alerts</p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Recent Sync Failures */}
+                <div className="bg-card border border-border rounded-2xl overflow-hidden">
+                  <div className="px-6 py-4 border-b border-border">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider">
+                      Recent Sync Failures
+                    </h3>
+                  </div>
+                  <div className="divide-y divide-border">
+                    {recentFailures.length > 0 ? (
+                      recentFailures.map((failure) => (
+                        <div key={failure.id} className="px-6 py-4 flex items-center justify-between hover:bg-secondary/10">
+                          <div className="flex items-center gap-4">
+                            <div className="p-2 bg-red-100 dark:bg-red-900/30 rounded-lg">
+                              <XCircle className="w-4 h-4 text-red-600" />
+                            </div>
+                            <div>
+                              <p className="font-medium">{failure.business_name}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {failure.provider} • {failure.sync_type}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-sm text-red-600 max-w-xs truncate">{failure.error_message}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {new Date(failure.started_at).toLocaleString()}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <div className="py-12 text-center text-muted-foreground">
+                        <CheckCircle2 className="w-10 h-10 mx-auto mb-3 opacity-20" />
+                        <p>No recent sync failures</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </main>
+
+      {/* Business Detail Panel */}
+      <AnimatePresence>
+        {selectedBusiness && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm"
+            onClick={() => setSelectedBusiness(null)}
+          >
+            <motion.div
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ type: 'spring', damping: 30, stiffness: 300 }}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-0 top-0 h-full w-full max-w-md bg-card border-l border-border shadow-2xl overflow-y-auto"
+            >
+              {/* Panel Header */}
+              <div className="sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10">
+                <div>
+                  <h2 className="text-lg font-bold">{selectedBusiness.name}</h2>
+                  <p className="text-xs text-muted-foreground font-mono">{selectedBusiness.id}</p>
+                </div>
+                <button
+                  onClick={() => setSelectedBusiness(null)}
+                  className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                >
+                  <X className="w-5 h-5 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-6">
+                {/* Business Info */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Business Details
+                  </h3>
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
+                      <Mail className="w-4 h-4 text-muted-foreground" />
+                      <div>
+                        <p className="text-xs text-muted-foreground">Owner</p>
+                        <p className="text-sm font-medium">{selectedBusiness.owner_email || 'N/A'}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
+                      <Users className="w-4 h-4 text-muted-foreground" />
+                      <div>
+                        <p className="text-xs text-muted-foreground">Team Members</p>
+                        <p className="text-sm font-medium">{selectedBusiness.member_count}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
+                      <FileText className="w-4 h-4 text-muted-foreground" />
+                      <div>
+                        <p className="text-xs text-muted-foreground">Total Tasks</p>
+                        <p className="text-sm font-medium">{selectedBusiness.task_count}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
+                      <Calendar className="w-4 h-4 text-muted-foreground" />
+                      <div>
+                        <p className="text-xs text-muted-foreground">Joined</p>
+                        <p className="text-sm font-medium">{new Date(selectedBusiness.created_at).toLocaleDateString()}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Integration Status */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Integration Status
+                  </h3>
+                  
+                  {selectedBusiness.integration ? (
+                    <div className={cn(
+                      "p-4 rounded-xl border-2",
+                      selectedBusiness.integration.status === 'active' 
+                        ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800" 
+                        : selectedBusiness.integration.status === 'expired'
+                          ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
+                          : "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
+                    )}>
+                      <div className="flex items-center gap-3 mb-3">
+                        {PROVIDER_ICONS[selectedBusiness.integration.provider] ? (
+                          <img 
+                            src={PROVIDER_ICONS[selectedBusiness.integration.provider]} 
+                            alt={selectedBusiness.integration.provider} 
+                            className="w-12 h-12 rounded-xl"
+                          />
+                        ) : (
+                          <div className="w-12 h-12 bg-secondary rounded-xl flex items-center justify-center">
+                            <Link2 className="w-6 h-6 text-muted-foreground" />
+                          </div>
+                        )}
+                        <div>
+                          <p className="font-bold capitalize">
+                            {selectedBusiness.integration.tenant_name || selectedBusiness.integration.provider}
+                          </p>
+                          <p className={cn(
+                            "text-sm flex items-center gap-1",
+                            selectedBusiness.integration.status === 'active' && "text-green-700",
+                            selectedBusiness.integration.status === 'expired' && "text-yellow-700",
+                            selectedBusiness.integration.status === 'error' && "text-red-700"
+                          )}>
+                            {selectedBusiness.integration.status === 'active' && <CheckCircle2 className="w-4 h-4" />}
+                            {selectedBusiness.integration.status === 'expired' && <AlertCircle className="w-4 h-4" />}
+                            {selectedBusiness.integration.status === 'error' && <XCircle className="w-4 h-4" />}
+                            <span className="capitalize">{selectedBusiness.integration.status}</span>
+                          </p>
+                        </div>
+                      </div>
+                      
+                      {selectedBusiness.integration.last_sync_at && (
+                        <p className="text-xs text-muted-foreground flex items-center gap-1 mb-4">
+                          <Clock className="w-3 h-3" />
+                          Last sync: {new Date(selectedBusiness.integration.last_sync_at).toLocaleString()}
+                        </p>
+                      )}
+                      
+                      {/* Admin Actions */}
+                      <div className="space-y-2">
+                        <button
+                          onClick={() => handleAdminResync(selectedBusiness)}
+                          disabled={syncing || selectedBusiness.integration.status !== 'active'}
+                          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50"
+                        >
+                          <RefreshCw className={cn("w-4 h-4", syncing && "animate-spin")} />
+                          {syncing ? 'Syncing...' : 'Force Resync'}
+                        </button>
+                        <button
+                          onClick={() => handleAdminDisconnect(selectedBusiness)}
+                          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          Force Disconnect
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-secondary/30 rounded-xl border border-dashed border-border text-center">
+                      <Link2Off className="w-8 h-8 mx-auto mb-2 text-muted-foreground/40" />
+                      <p className="text-sm text-muted-foreground">No integration connected</p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Quick Actions */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Quick Actions
+                  </h3>
+                  <div className="space-y-2">
+                    <button
+                      onClick={() => {
+                        handleImpersonate(selectedBusiness);
+                        setSelectedBusiness(null);
+                      }}
+                      className="w-full flex items-center gap-3 px-4 py-3 bg-primary/10 hover:bg-primary/20 text-primary rounded-lg transition-colors"
+                    >
+                      <Eye className="w-5 h-5" />
+                      <div className="text-left">
+                        <p className="font-medium">Impersonate Business</p>
+                        <p className="text-xs opacity-70">View app as this business</p>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function AdminStatCard({ label, value, icon, trend, trendUp }: { 
+  label: string; 
+  value: string | number; 
+  icon: React.ReactNode;
+  trend: string;
+  trendUp: boolean;
+}) {
+  return (
+    <div className="bg-card border border-border p-6 rounded-2xl">
+      <div className="flex items-center justify-between mb-4">
+        <div className="p-2 bg-secondary rounded-lg text-muted-foreground">
+          {icon}
+        </div>
+        <div className={cn(
+          "flex items-center gap-0.5 text-xs font-bold px-2 py-1 rounded-full",
+          trendUp ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
+        )}>
+          {trendUp ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+          {trend}
+        </div>
+      </div>
+      <div className="text-3xl font-bold mb-1">{value}</div>
+      <p className="text-sm text-muted-foreground font-medium">{label}</p>
+    </div>
+  );
+}
+

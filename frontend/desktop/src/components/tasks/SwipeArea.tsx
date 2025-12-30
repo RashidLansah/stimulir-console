@@ -1,0 +1,153 @@
+import React from "react";
+import { motion, useMotionValue, useTransform, PanInfo, AnimatePresence } from "framer-motion";
+import { TaskCard, Task } from "./TaskCard";
+import { Check, X, MessageSquare, SkipForward } from "lucide-react";
+
+interface SwipeAreaProps {
+  task: Task;
+  onSwipe: (direction: "left" | "right" | "up" | "down") => void;
+  onClick?: () => void;
+}
+
+export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
+  const x = useMotionValue(0);
+  const y = useMotionValue(0);
+  const rotate = useTransform(x, [-200, 200], [-15, 15]);
+  
+  // Opacity for the card as it's being swiped
+  const cardOpacity = useTransform(
+    x,
+    [-200, -100, 0, 100, 200],
+    [0.5, 1, 1, 1, 0.5]
+  );
+
+  // Background overlay opacity based on swipe direction
+  const approveOpacity = useTransform(x, [0, 100], [0, 1]);
+  const rejectOpacity = useTransform(x, [-100, 0], [1, 0]);
+  const skipOpacity = useTransform(y, [-100, 0], [1, 0]);
+  const contextOpacity = useTransform(y, [0, 100], [0, 1]);
+
+  const handleDragEnd = (event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    const threshold = 100;
+    const { offset, velocity } = info;
+
+    // Check which direction has the largest offset
+    const absX = Math.abs(offset.x);
+    const absY = Math.abs(offset.y);
+
+    if (absX > absY) {
+      // Horizontal swipe
+      if (offset.x > threshold || (offset.x > 50 && velocity.x > 500)) {
+        onSwipe("right");
+      } else if (offset.x < -threshold || (offset.x < -50 && velocity.x < -500)) {
+        onSwipe("left");
+      }
+    } else {
+      // Vertical swipe
+      if (offset.y < -threshold || (offset.y < -50 && velocity.y < -500)) {
+        onSwipe("up");
+      } else if (offset.y > threshold || (offset.y > 50 && velocity.y > 500)) {
+        onSwipe("down");
+      }
+    }
+  };
+
+  return (
+    <div className="relative w-full max-w-md h-[480px] flex items-center justify-center">
+      {/* Swipe direction indicators (background) */}
+      <motion.div 
+        style={{ opacity: approveOpacity }}
+        className="absolute inset-0 bg-green-500/20 rounded-3xl flex items-center justify-end pr-8 pointer-events-none"
+      >
+        <div className="bg-green-500 text-white p-4 rounded-full">
+          <Check className="w-8 h-8" />
+        </div>
+      </motion.div>
+      
+      <motion.div 
+        style={{ opacity: rejectOpacity }}
+        className="absolute inset-0 bg-red-500/20 rounded-3xl flex items-center justify-start pl-8 pointer-events-none"
+      >
+        <div className="bg-red-500 text-white p-4 rounded-full">
+          <X className="w-8 h-8" />
+        </div>
+      </motion.div>
+
+      <motion.div 
+        style={{ opacity: skipOpacity }}
+        className="absolute inset-0 bg-gray-500/20 rounded-3xl flex items-start justify-center pt-8 pointer-events-none"
+      >
+        <div className="bg-gray-500 text-white p-4 rounded-full">
+          <SkipForward className="w-8 h-8" />
+        </div>
+      </motion.div>
+
+      <motion.div 
+        style={{ opacity: contextOpacity }}
+        className="absolute inset-0 bg-blue-500/20 rounded-3xl flex items-end justify-center pb-8 pointer-events-none"
+      >
+        <div className="bg-blue-500 text-white p-4 rounded-full">
+          <MessageSquare className="w-8 h-8" />
+        </div>
+      </motion.div>
+
+      {/* The draggable card */}
+      <AnimatePresence mode="wait">
+        <motion.div
+          key={task.id}
+          style={{ x, y, rotate, opacity: cardOpacity }}
+          drag
+          dragConstraints={{ left: 0, right: 0, top: 0, bottom: 0 }}
+          dragElastic={0.9}
+          onDragEnd={handleDragEnd}
+          onTap={() => onClick?.()}
+          initial={{ scale: 0.95, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          exit={{ scale: 0.8, opacity: 0 }}
+          transition={{ type: "spring", stiffness: 300, damping: 25 }}
+          className="cursor-grab active:cursor-grabbing z-10"
+          whileTap={{ scale: 1.02 }}
+        >
+          <TaskCard task={task} />
+          
+          {/* Swipe direction labels on the card */}
+          <motion.div 
+            style={{ opacity: approveOpacity, scale: approveOpacity }}
+            className="absolute top-6 right-6 bg-green-500 text-white font-bold px-4 py-2 rounded-lg rotate-12 shadow-lg pointer-events-none"
+          >
+            APPROVE ✓
+          </motion.div>
+          
+          <motion.div 
+            style={{ opacity: rejectOpacity, scale: rejectOpacity }}
+            className="absolute top-6 left-6 bg-red-500 text-white font-bold px-4 py-2 rounded-lg -rotate-12 shadow-lg pointer-events-none"
+          >
+            REJECT ✗
+          </motion.div>
+
+          <motion.div 
+            style={{ opacity: skipOpacity, scale: skipOpacity }}
+            className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-gray-500 text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
+          >
+            SKIP ⏭
+          </motion.div>
+
+          <motion.div 
+            style={{ opacity: contextOpacity, scale: contextOpacity }}
+            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-blue-500 text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
+          >
+            NEED CONTEXT 📝
+          </motion.div>
+        </motion.div>
+      </AnimatePresence>
+
+      {/* Swipe hints (subtle arrows) */}
+      <div className="absolute inset-0 pointer-events-none">
+        <div className="absolute left-2 top-1/2 -translate-y-1/2 text-red-300/50 text-2xl">←</div>
+        <div className="absolute right-2 top-1/2 -translate-y-1/2 text-green-300/50 text-2xl">→</div>
+        <div className="absolute top-2 left-1/2 -translate-x-1/2 text-gray-300/50 text-2xl">↑</div>
+        <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-blue-300/50 text-2xl">↓</div>
+      </div>
+    </div>
+  );
+}

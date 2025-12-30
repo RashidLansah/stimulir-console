@@ -1,0 +1,850 @@
+import React, { useState, useEffect } from 'react';
+import { cn } from '@/lib/utils';
+import { BusinessProfile } from './BusinessProfileCard';
+import apiClient from '@/lib/api/client';
+import { useToast } from '@/components/ui/toaster';
+import { 
+  X, 
+  Save, 
+  Building2, 
+  Settings2, 
+  Users, 
+  FileText, 
+  TrendingUp,
+  Plus,
+  Trash2,
+  Edit2,
+  ChevronDown,
+  ChevronRight,
+  AlertCircle,
+  Check,
+  Mail,
+  Shield,
+  UserPlus,
+  Link2,
+  Link2Off,
+  RefreshCw,
+  CheckCircle2,
+  XCircle,
+  ExternalLink
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
+
+interface BusinessProfileEditorProps {
+  profile: BusinessProfile | null;
+  onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
+  onClose: () => void;
+  isCreating?: boolean;
+}
+
+interface Member {
+  id: string;
+  email: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  role: string;
+  joined_at: string;
+}
+
+export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: BusinessProfileEditorProps) {
+  const [activeTab, setActiveTab] = useState<'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations'>('general');
+  const [saving, setSaving] = useState(false);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState('staff');
+  const { addToast } = useToast();
+  
+  // Integration state
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [integration, setIntegration] = useState<Integration | null>(null);
+  const [loadingIntegration, setLoadingIntegration] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  
+  const [formData, setFormData] = useState({
+    name: profile?.name || '',
+    industry: profile?.industry || '',
+    metadata: profile?.metadata || { size: '', location: '' },
+    vendor_patterns: profile?.vendor_patterns || {},
+    approval_workflows: profile?.approval_workflows || { threshold: 1000, requires_approval: true },
+  });
+  
+  // New vendor form
+  const [newVendor, setNewVendor] = useState({ name: '', category: '' });
+
+  useEffect(() => {
+    if (activeTab === 'team' && profile && !isCreating) {
+      fetchMembers();
+    }
+    if (activeTab === 'integrations' && profile && !isCreating) {
+      fetchIntegrationData();
+    }
+  }, [activeTab, profile, isCreating]);
+
+  const fetchIntegrationData = async () => {
+    if (!profile) return;
+    setLoadingIntegration(true);
+    try {
+      const [providersRes, integrationsRes] = await Promise.all([
+        apiClient.get('/api/v1/integrations/providers'),
+        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id } })
+      ]);
+      setProviders(providersRes.data);
+      // Get the active (non-disconnected) integration
+      const activeIntegration = integrationsRes.data.find((i: Integration) => i.status !== 'disconnected');
+      setIntegration(activeIntegration || null);
+    } catch (error) {
+      console.error('Failed to fetch integration data:', error);
+    } finally {
+      setLoadingIntegration(false);
+    }
+  };
+
+  const handleConnect = async (provider: Provider) => {
+    if (!profile) return;
+    setConnecting(true);
+    try {
+      const redirectUri = `${window.location.origin}/profiles`;
+      const response = await apiClient.post('/api/v1/integrations/connect', {
+        business_profile_id: profile.id,
+        provider: provider.key,
+        redirect_uri: redirectUri,
+        scopes: provider.scopes,
+      });
+      
+      const { auth_url, connection_id } = response.data;
+      
+      // Open OAuth window
+      const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=700');
+      
+      // Poll for connection completion
+      const pollInterval = setInterval(async () => {
+        try {
+          const checkRes = await apiClient.get('/api/v1/integrations', { 
+            params: { business_profile_id: profile.id } 
+          });
+          const connected = checkRes.data.find(
+            (i: Integration) => i.connection_id === connection_id && i.status === 'active'
+          );
+          if (connected) {
+            clearInterval(pollInterval);
+            oauthWindow?.close();
+            setIntegration(connected);
+            addToast(`Connected to ${provider.display_name}!`, 'success');
+            setConnecting(false);
+          }
+        } catch (e) {
+          // Keep polling
+        }
+      }, 2000);
+      
+      // Stop polling after 2 minutes
+      setTimeout(() => {
+        clearInterval(pollInterval);
+        setConnecting(false);
+      }, 120000);
+      
+      // Stop if window closed
+      const windowCheck = setInterval(() => {
+        if (oauthWindow?.closed) {
+          clearInterval(windowCheck);
+          clearInterval(pollInterval);
+          setConnecting(false);
+        }
+      }, 1000);
+      
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to connect', 'error');
+      setConnecting(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (!integration) return;
+    if (!confirm('Are you sure you want to disconnect? This will stop syncing data.')) return;
+    
+    try {
+      await apiClient.delete(`/api/v1/integrations/${integration.id}`);
+      setIntegration(null);
+      addToast('Integration disconnected', 'success');
+    } catch (error) {
+      addToast('Failed to disconnect', 'error');
+    }
+  };
+
+  const handleSync = async () => {
+    if (!integration) return;
+    setSyncing(true);
+    try {
+      await apiClient.post(`/api/v1/integrations/${integration.id}/resync`);
+      addToast('Sync triggered', 'success');
+      await fetchIntegrationData();
+    } catch (error) {
+      addToast('Failed to sync', 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const fetchMembers = async () => {
+    if (!profile) return;
+    setLoadingMembers(true);
+    try {
+      const response = await apiClient.get(`/api/v1/business-profiles/${profile.id}/members`);
+      setMembers(response.data);
+    } catch (error) {
+      console.error('Failed to fetch members:', error);
+      addToast('Failed to load team members', 'error');
+    } finally {
+      setLoadingMembers(false);
+    }
+  };
+
+  const handleInvite = async () => {
+    if (!profile || !inviteEmail) return;
+    try {
+      await apiClient.post(`/api/v1/business-profiles/${profile.id}/members`, {
+        email: inviteEmail,
+        role: inviteRole
+      });
+      addToast(`Invitation sent to ${inviteEmail}`, 'success');
+      setInviteEmail('');
+      fetchMembers();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to invite member';
+      addToast(detail, 'error');
+    }
+  };
+
+  const handleRemoveMember = async (userId: string) => {
+    if (!profile) return;
+    if (!confirm('Are you sure you want to remove this member?')) return;
+    
+    try {
+      await apiClient.delete(`/api/v1/business-profiles/${profile.id}/members/${userId}`);
+      addToast('Member removed', 'success');
+      fetchMembers();
+    } catch (error) {
+      addToast('Failed to remove member', 'error');
+    }
+  };
+  
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await onSave(formData);
+      onClose();
+    } catch (error) {
+      console.error('Failed to save profile:', error);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addVendorPattern = () => {
+    if (newVendor.name && newVendor.category) {
+      setFormData(prev => ({
+        ...prev,
+        vendor_patterns: {
+          ...prev.vendor_patterns,
+          [newVendor.name]: newVendor.category,
+        },
+      }));
+      setNewVendor({ name: '', category: '' });
+    }
+  };
+
+  const removeVendorPattern = (vendorName: string) => {
+    setFormData(prev => {
+      const newPatterns = { ...prev.vendor_patterns };
+      delete newPatterns[vendorName];
+      return { ...prev, vendor_patterns: newPatterns };
+    });
+  };
+
+  const tabs = [
+    { id: 'general' as const, label: 'General', icon: Building2 },
+    { id: 'team' as const, label: 'Team', icon: Users, disabled: isCreating },
+    { id: 'integrations' as const, label: 'Integrations', icon: Link2, disabled: isCreating },
+    { id: 'vendors' as const, label: 'Vendors', icon: FileText },
+    { id: 'workflows' as const, label: 'Workflows', icon: Settings2 },
+    { id: 'patterns' as const, label: 'Patterns', icon: TrendingUp },
+  ];
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <motion.div
+        initial={{ scale: 0.95, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={{ scale: 0.95, opacity: 0 }}
+        onClick={(e) => e.stopPropagation()}
+        className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+      >
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-border flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="p-2 bg-primary/10 rounded-lg">
+              <Building2 className="w-5 h-5 text-primary" />
+            </div>
+            <div>
+              <h2 className="text-lg font-semibold text-foreground">
+                {isCreating ? 'Create Business Profile' : 'Edit Business Profile'}
+              </h2>
+              {!isCreating && profile && (
+                <p className="text-sm text-muted-foreground">Version {profile.version.toFixed(2)}</p>
+              )}
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-2 hover:bg-secondary rounded-lg transition-colors"
+          >
+            <X className="w-5 h-5 text-muted-foreground" />
+          </button>
+        </div>
+
+        {/* Tabs */}
+        <div className="px-6 pt-4 flex gap-2 border-b border-border">
+          {tabs.map(tab => {
+            const Icon = tab.icon;
+            if (tab.disabled) return null;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={cn(
+                  "flex items-center gap-2 px-4 py-2 rounded-t-lg text-sm font-medium transition-colors -mb-px",
+                  activeTab === tab.id 
+                    ? "bg-card border border-border border-b-card text-foreground" 
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+                )}
+              >
+                <Icon className="w-4 h-4" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Content */}
+        <div className="flex-1 overflow-y-auto p-6">
+          <AnimatePresence mode="wait">
+            {activeTab === 'general' && (
+              <motion.div
+                key="general"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div>
+                  <label className="block text-sm font-medium text-foreground mb-1.5">
+                    Business Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.name}
+                    onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
+                    className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    placeholder="Enter business name"
+                  />
+                </div>
+                
+                <div>
+                  <label className="block text-sm font-medium text-foreground mb-1.5">
+                    Industry
+                  </label>
+                  <select
+                    value={formData.industry}
+                    onChange={(e) => setFormData(prev => ({ ...prev, industry: e.target.value }))}
+                    className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  >
+                    <option value="">Select industry</option>
+                    <option value="Technology">Technology</option>
+                    <option value="Finance">Finance</option>
+                    <option value="Healthcare">Healthcare</option>
+                    <option value="Retail">Retail</option>
+                    <option value="Manufacturing">Manufacturing</option>
+                    <option value="Professional Services">Professional Services</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Company Size
+                    </label>
+                    <select
+                      value={formData.metadata.size || ''}
+                      onChange={(e) => setFormData(prev => ({ 
+                        ...prev, 
+                        metadata: { ...prev.metadata, size: e.target.value } 
+                      }))}
+                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    >
+                      <option value="">Select size</option>
+                      <option value="1-10">1-10 employees</option>
+                      <option value="11-50">11-50 employees</option>
+                      <option value="51-200">51-200 employees</option>
+                      <option value="201-500">201-500 employees</option>
+                      <option value="500+">500+ employees</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Location
+                    </label>
+                    <input
+                      type="text"
+                      value={formData.metadata.location || ''}
+                      onChange={(e) => setFormData(prev => ({ 
+                        ...prev, 
+                        metadata: { ...prev.metadata, location: e.target.value } 
+                      }))}
+                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+                      placeholder="e.g., London, UK"
+                    />
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'team' && (
+              <motion.div
+                key="team"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-6"
+              >
+                {/* Invite Section */}
+                <div className="bg-secondary/30 p-4 rounded-xl border border-border">
+                  <h3 className="text-sm font-semibold text-foreground mb-3 flex items-center gap-2">
+                    <UserPlus className="w-4 h-4" />
+                    Invite Team Member
+                  </h3>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                      <input
+                        type="email"
+                        value={inviteEmail}
+                        onChange={(e) => setInviteEmail(e.target.value)}
+                        className="w-full pl-10 pr-4 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                        placeholder="colleague@company.com"
+                      />
+                    </div>
+                    <select
+                      value={inviteRole}
+                      onChange={(e) => setInviteRole(e.target.value)}
+                      className="px-3 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none"
+                    >
+                      <option value="owner">Owner</option>
+                      <option value="accountant">Accountant</option>
+                      <option value="staff">Staff</option>
+                      <option value="viewer">Viewer</option>
+                    </select>
+                    <button
+                      onClick={handleInvite}
+                      disabled={!inviteEmail}
+                      className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                    >
+                      Invite
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground mt-2">
+                    Note: Users must have signed into Stimulir at least once to be invited.
+                  </p>
+                </div>
+
+                {/* Members List */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    Current Members ({members.length})
+                  </h3>
+                  
+                  {loadingMembers ? (
+                    <div className="flex justify-center py-8">
+                      <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {members.map((member) => (
+                        <div key={member.id} className="flex items-center justify-between p-3 bg-secondary/20 rounded-lg border border-transparent hover:border-border transition-colors">
+                          <div className="flex items-center gap-3">
+                            <div className="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center text-primary font-bold overflow-hidden">
+                              {member.avatar_url ? (
+                                <img src={member.avatar_url} alt="" className="w-full h-full object-cover" />
+                              ) : (
+                                member.email[0].toUpperCase()
+                              )}
+                            </div>
+                            <div>
+                              <p className="text-sm font-medium text-foreground">{member.full_name || member.email}</p>
+                              <div className="flex items-center gap-2">
+                                <span className={cn(
+                                  "text-[10px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider",
+                                  member.role === 'owner' ? "bg-red-100 text-red-700" :
+                                  member.role === 'accountant' ? "bg-purple-100 text-purple-700" :
+                                  "bg-blue-100 text-blue-700"
+                                )}>
+                                  {member.role}
+                                </span>
+                                <span className="text-[10px] text-muted-foreground">Joined {new Date(member.joined_at).toLocaleDateString()}</span>
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handleRemoveMember(member.id)}
+                            className="p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-lg transition-colors"
+                            title="Remove from team"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'integrations' && (
+              <motion.div
+                key="integrations"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-6"
+              >
+                {loadingIntegration ? (
+                  <div className="flex justify-center py-12">
+                    <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+                  </div>
+                ) : integration ? (
+                  /* Connected State */
+                  <div className="space-y-4">
+                    <div className={cn(
+                      "p-5 rounded-xl border-2",
+                      integration.status === 'active' 
+                        ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800" 
+                        : integration.status === 'expired'
+                          ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
+                          : "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
+                    )}>
+                      <div className="flex items-center gap-4 mb-4">
+                        {PROVIDER_ICONS[integration.provider] ? (
+                          <img 
+                            src={PROVIDER_ICONS[integration.provider]} 
+                            alt={integration.provider} 
+                            className="w-14 h-14 rounded-xl"
+                          />
+                        ) : (
+                          <div className="w-14 h-14 bg-secondary rounded-xl flex items-center justify-center">
+                            <Link2 className="w-7 h-7 text-muted-foreground" />
+                          </div>
+                        )}
+                        <div className="flex-1">
+                          <h3 className="text-lg font-bold capitalize">
+                            {integration.tenant_name || integration.provider}
+                          </h3>
+                          <div className="flex items-center gap-2 mt-1">
+                            {integration.status === 'active' && (
+                              <span className="flex items-center gap-1 text-sm text-green-700 dark:text-green-400">
+                                <CheckCircle2 className="w-4 h-4" /> Connected
+                              </span>
+                            )}
+                            {integration.status === 'expired' && (
+                              <span className="flex items-center gap-1 text-sm text-yellow-700 dark:text-yellow-400">
+                                <AlertCircle className="w-4 h-4" /> Token Expired
+                              </span>
+                            )}
+                            {integration.status === 'error' && (
+                              <span className="flex items-center gap-1 text-sm text-red-700 dark:text-red-400">
+                                <XCircle className="w-4 h-4" /> Connection Error
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      
+                      {integration.last_sync_at && (
+                        <p className="text-sm text-muted-foreground mb-4">
+                          Last synced: {new Date(integration.last_sync_at).toLocaleString()}
+                        </p>
+                      )}
+                      
+                      <div className="flex gap-2">
+                        <button
+                          onClick={handleSync}
+                          disabled={syncing || integration.status !== 'active'}
+                          className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50"
+                        >
+                          <RefreshCw className={cn("w-4 h-4", syncing && "animate-spin")} />
+                          {syncing ? 'Syncing...' : 'Sync Now'}
+                        </button>
+                        <button
+                          onClick={handleDisconnect}
+                          className="px-4 py-2.5 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                    
+                    <p className="text-xs text-muted-foreground text-center">
+                      Only one accounting integration per business is allowed.
+                    </p>
+                  </div>
+                ) : (
+                  /* Not Connected State */
+                  <div className="space-y-4">
+                    <div className="text-center py-4">
+                      <Link2Off className="w-12 h-12 mx-auto mb-3 text-muted-foreground/40" />
+                      <h3 className="font-semibold text-foreground mb-1">No Integration Connected</h3>
+                      <p className="text-sm text-muted-foreground">
+                        Connect your accounting software to sync transactions automatically.
+                      </p>
+                    </div>
+                    
+                    <div className="space-y-2">
+                      {providers.map((provider) => (
+                        <div 
+                          key={provider.key}
+                          className={cn(
+                            "flex items-center justify-between p-4 rounded-xl border transition-all",
+                            provider.available 
+                              ? "bg-secondary/30 border-border hover:border-primary/50 hover:bg-secondary/50" 
+                              : "bg-secondary/10 border-border/50 opacity-60"
+                          )}
+                        >
+                          <div className="flex items-center gap-3">
+                            {PROVIDER_ICONS[provider.key] ? (
+                              <img 
+                                src={PROVIDER_ICONS[provider.key]} 
+                                alt={provider.display_name} 
+                                className={cn("w-10 h-10 rounded-lg", !provider.available && "grayscale")}
+                              />
+                            ) : (
+                              <div className="w-10 h-10 bg-secondary rounded-lg flex items-center justify-center">
+                                <Link2 className="w-5 h-5 text-muted-foreground" />
+                              </div>
+                            )}
+                            <div>
+                              <p className="font-medium">{provider.display_name}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {provider.available ? 'Available' : 'Coming Soon'}
+                              </p>
+                            </div>
+                          </div>
+                          
+                          {provider.available ? (
+                            <button
+                              onClick={() => handleConnect(provider)}
+                              disabled={connecting}
+                              className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                            >
+                              {connecting ? 'Connecting...' : 'Connect'}
+                            </button>
+                          ) : (
+                            <span className="px-3 py-1.5 bg-secondary text-muted-foreground rounded-lg text-xs">
+                              Coming Soon
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </motion.div>
+            )}
+
+            {activeTab === 'vendors' && (
+              <motion.div
+                key="vendors"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <p className="text-sm text-muted-foreground">
+                  Define vendor patterns to automatically categorize transactions.
+                </p>
+
+                {/* Add new vendor */}
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newVendor.name}
+                    onChange={(e) => setNewVendor(prev => ({ ...prev, name: e.target.value }))}
+                    className="flex-1 px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm"
+                    placeholder="Vendor name (e.g., Booking.com)"
+                  />
+                  <input
+                    type="text"
+                    value={newVendor.category}
+                    onChange={(e) => setNewVendor(prev => ({ ...prev, category: e.target.value }))}
+                    className="flex-1 px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm"
+                    placeholder="Category (e.g., Travel)"
+                  />
+                  <button
+                    onClick={addVendorPattern}
+                    disabled={!newVendor.name || !newVendor.category}
+                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Vendor list */}
+                <div className="space-y-2">
+                  {Object.entries(formData.vendor_patterns).map(([vendor, category]) => (
+                    <div
+                      key={vendor}
+                      className="flex items-center justify-between px-4 py-3 bg-secondary/50 rounded-lg"
+                    >
+                      <div className="flex items-center gap-3">
+                        <Building2 className="w-4 h-4 text-muted-foreground" />
+                        <span className="font-medium">{vendor}</span>
+                        <span className="text-muted-foreground">→</span>
+                        <span className="px-2 py-0.5 bg-primary/10 text-primary text-sm rounded">
+                          {typeof category === 'string' ? category : (category as any).category}
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => removeVendorPattern(vendor)}
+                        className="p-1.5 hover:bg-destructive/10 text-destructive rounded transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'workflows' && (
+              <motion.div
+                key="workflows"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <p className="text-sm text-muted-foreground">
+                  Configure approval workflows and thresholds.
+                </p>
+
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between p-4 bg-secondary/50 rounded-lg">
+                    <div>
+                      <p className="font-medium">Require Approval</p>
+                      <p className="text-sm text-muted-foreground">Tasks above threshold require manual approval</p>
+                    </div>
+                    <button
+                      onClick={() => setFormData(prev => ({
+                        ...prev,
+                        approval_workflows: {
+                          ...prev.approval_workflows,
+                          requires_approval: !prev.approval_workflows.requires_approval,
+                        },
+                      }))}
+                      className={cn(
+                        "w-12 h-7 rounded-full transition-colors relative",
+                        formData.approval_workflows.requires_approval ? "bg-primary" : "bg-secondary"
+                      )}
+                    >
+                      <div className={cn(
+                        "absolute top-1 w-5 h-5 bg-white rounded-full shadow transition-transform",
+                        formData.approval_workflows.requires_approval ? "translate-x-6" : "translate-x-1"
+                      )} />
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Approval Threshold (Amount)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-4 top-1/2 -translate-y-1/2 text-muted-foreground">£</span>
+                      <input
+                        type="number"
+                        value={formData.approval_workflows.threshold || 1000}
+                        onChange={(e) => setFormData(prev => ({
+                          ...prev,
+                          approval_workflows: {
+                            ...prev.approval_workflows,
+                            threshold: parseFloat(e.target.value),
+                          },
+                        }))}
+                        className="w-full pl-8 pr-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'patterns' && (
+              <motion.div
+                key="patterns"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded-lg p-4">
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-blue-500 mt-0.5" />
+                    <div>
+                      <p className="font-medium text-blue-700 dark:text-blue-300">Auto-Learning Patterns</p>
+                      <p className="text-sm text-blue-600 dark:text-blue-400">
+                        Context patterns are automatically learned from your verification decisions.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
+          <button
+            onClick={onClose}
+            className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"
+          >
+            Cancel
+          </button>
+          <button
+            onClick={handleSave}
+            disabled={!formData.name || saving}
+            className="flex items-center gap-2 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {saving ? (
+              <>
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                Saving...
+              </>
+            ) : (
+              <>
+                <Save className="w-4 h-4" />
+                {isCreating ? 'Create Profile' : 'Save Changes'}
+              </>
+            )}
+          </button>
+        </div>
+      </motion.div>
+    </motion.div>
+  );
+}

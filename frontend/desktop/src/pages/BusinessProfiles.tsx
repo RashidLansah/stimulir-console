@@ -1,0 +1,424 @@
+import React, { useEffect, useState } from 'react';
+import { BusinessProfileCard, BusinessProfile } from '@/components/profile/BusinessProfileCard';
+import { BusinessProfileEditor } from '@/components/profile/BusinessProfileEditor';
+import { UserProfile } from '@/components/auth/UserProfile';
+import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
+import { useToast } from '@/components/ui/toaster';
+import apiClient from '@/lib/api/client';
+import { cn } from '@/lib/utils';
+import { 
+  Plus, 
+  Building2, 
+  Search, 
+  TrendingUp,
+  Activity,
+  PieChart,
+  ArrowLeft,
+  Link2,
+  Link2Off,
+  CheckCircle2
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { Link } from 'react-router-dom';
+import { PROVIDER_ICONS } from '@/lib/types/integration';
+
+interface ProfileStats {
+  total_tasks: number;
+  pending_tasks: number;
+  approved_tasks: number;
+  rejected_tasks: number;
+  needs_context_tasks: number;
+  avg_confidence: number;
+  top_vendors: { name: string; count: number }[];
+  top_categories: { name: string; count: number }[];
+  verification_rate: number;
+}
+
+export function BusinessProfiles() {
+  const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedProfile, setSelectedProfile] = useState<BusinessProfile | null>(null);
+  const [selectedStats, setSelectedStats] = useState<ProfileStats | null>(null);
+  const [isEditorOpen, setIsEditorOpen] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  
+  const { addToast } = useToast();
+
+  useEffect(() => {
+    fetchProfiles();
+  }, []);
+
+  const fetchProfiles = async () => {
+    try {
+      const response = await apiClient.get('/api/v1/business-profiles/');
+      setProfiles(response.data);
+    } catch (error) {
+      console.error('Failed to fetch profiles:', error);
+      addToast('Failed to load business profiles', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchProfileStats = async (profileId: string) => {
+    try {
+      const response = await apiClient.get(`/api/v1/business-profiles/${profileId}/stats`);
+      setSelectedStats(response.data);
+    } catch (error) {
+      console.error('Failed to fetch profile stats:', error);
+    }
+  };
+
+  const handleProfileSelect = async (profile: BusinessProfile) => {
+    setSelectedProfile(profile);
+    await fetchProfileStats(profile.id);
+  };
+
+  const handleCreateProfile = async (data: Partial<BusinessProfile>) => {
+    try {
+      const response = await apiClient.post('/api/v1/business-profiles/', data);
+      setProfiles(prev => [response.data, ...prev]);
+      addToast('Business profile created successfully', 'success');
+    } catch (error) {
+      console.error('Failed to create profile:', error);
+      addToast('Failed to create profile', 'error');
+      throw error;
+    }
+  };
+
+  const handleUpdateProfile = async (data: Partial<BusinessProfile>) => {
+    if (!selectedProfile) return;
+    
+    try {
+      const response = await apiClient.put(`/api/v1/business-profiles/${selectedProfile.id}`, data);
+      setProfiles(prev => prev.map(p => p.id === selectedProfile.id ? response.data : p));
+      setSelectedProfile(response.data);
+      addToast('Profile updated successfully', 'success');
+    } catch (error) {
+      console.error('Failed to update profile:', error);
+      addToast('Failed to update profile', 'error');
+      throw error;
+    }
+  };
+
+  const filteredProfiles = profiles.filter(p => 
+    p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    p.industry?.toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-background">
+        <div className="flex flex-col items-center gap-4">
+          <div className="w-12 h-12 border-4 border-primary border-t-transparent rounded-full animate-spin" />
+          <p className="text-muted-foreground">Loading profiles...</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-background">
+      {/* Header */}
+      <header className="bg-card border-b border-border px-6 py-4 sticky top-0 z-10">
+        <div className="max-w-7xl mx-auto flex items-center justify-between">
+          <div className="flex items-center gap-4">
+            <Link 
+              to="/"
+              className="p-2 hover:bg-secondary rounded-lg transition-colors"
+            >
+              <ArrowLeft className="w-5 h-5 text-muted-foreground" />
+            </Link>
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-primary/10 rounded-lg">
+                <Building2 className="w-6 h-6 text-primary" />
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-foreground">Business Profiles</h1>
+                <p className="text-sm text-muted-foreground">Manage your organization contexts</p>
+              </div>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-3">
+            <BusinessSwitcher />
+            <div className="h-6 w-px bg-border mx-2" />
+            <button
+              onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
+              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              New Profile
+            </button>
+            <div className="h-6 w-px bg-border" />
+            <UserProfile />
+          </div>
+        </div>
+      </header>
+
+      <div className="max-w-7xl mx-auto px-6 py-6">
+        <div className="flex gap-6">
+          {/* Left: Profile List */}
+          <div className="w-96 flex-shrink-0">
+            {/* Search */}
+            <div className="relative mb-4">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search profiles..."
+                className="w-full pl-10 pr-4 py-2.5 bg-card border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+
+            {/* Profile Cards */}
+            <div className="space-y-3">
+              <AnimatePresence mode="popLayout">
+                {filteredProfiles.map((profile, index) => (
+                  <motion.div
+                    key={profile.id}
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -20 }}
+                    transition={{ delay: index * 0.05 }}
+                  >
+                    <BusinessProfileCard
+                      profile={profile}
+                      isSelected={selectedProfile?.id === profile.id}
+                      onClick={() => handleProfileSelect(profile)}
+                      onSettings={() => { setSelectedProfile(profile); setIsCreating(false); setIsEditorOpen(true); }}
+                    />
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+
+              {filteredProfiles.length === 0 && (
+                <div className="text-center py-12 text-muted-foreground">
+                  <Building2 className="w-12 h-12 mx-auto mb-3 opacity-50" />
+                  <p className="font-medium">No profiles found</p>
+                  <p className="text-sm">Create your first business profile to get started</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Stats Panel */}
+          <div className="flex-1">
+            {selectedProfile && selectedStats ? (
+              <motion.div
+                initial={{ opacity: 0, x: 20 }}
+                animate={{ opacity: 1, x: 0 }}
+                className="bg-card border border-border rounded-xl p-6"
+              >
+                <div className="flex items-center justify-between mb-6">
+                  <div>
+                    <h2 className="text-2xl font-bold text-foreground">{selectedProfile.name}</h2>
+                    {selectedProfile.industry && (
+                      <p className="text-muted-foreground">{selectedProfile.industry}</p>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => { setIsCreating(false); setIsEditorOpen(true); }}
+                    className="px-4 py-2 border border-border rounded-lg hover:bg-secondary transition-colors"
+                  >
+                    Edit Profile
+                  </button>
+                </div>
+
+                {/* Stats Grid */}
+                <div className="grid grid-cols-4 gap-4 mb-6">
+                  <StatCard 
+                    label="Total Tasks" 
+                    value={selectedStats.total_tasks} 
+                    icon={<Activity className="w-5 h-5" />}
+                    color="blue"
+                  />
+                  <StatCard 
+                    label="Approved" 
+                    value={selectedStats.approved_tasks} 
+                    icon={<TrendingUp className="w-5 h-5" />}
+                    color="green"
+                  />
+                  <StatCard 
+                    label="Avg Confidence" 
+                    value={`${selectedStats.avg_confidence}%`} 
+                    icon={<PieChart className="w-5 h-5" />}
+                    color="purple"
+                  />
+                  <StatCard 
+                    label="Verification Rate" 
+                    value={`${Math.round(selectedStats.verification_rate * 100)}%`} 
+                    icon={<Activity className="w-5 h-5" />}
+                    color="orange"
+                  />
+                </div>
+
+                {/* Top Vendors & Categories */}
+                <div className="grid grid-cols-2 gap-6">
+                  <div>
+                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                      Top Vendors
+                    </h3>
+                    {selectedStats.top_vendors.length > 0 ? (
+                      <div className="space-y-2">
+                        {selectedStats.top_vendors.map((vendor, i) => (
+                          <div key={vendor.name} className="flex items-center justify-between px-3 py-2 bg-secondary/50 rounded-lg">
+                            <span className="text-sm font-medium">{vendor.name}</span>
+                            <span className="text-xs text-muted-foreground">{vendor.count} tasks</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">No vendors yet</p>
+                    )}
+                  </div>
+                  
+                  <div>
+                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                      Top Categories
+                    </h3>
+                    {selectedStats.top_categories.length > 0 ? (
+                      <div className="space-y-2">
+                        {selectedStats.top_categories.map((cat, i) => (
+                          <div key={cat.name} className="flex items-center justify-between px-3 py-2 bg-secondary/50 rounded-lg">
+                            <span className="text-sm font-medium">{cat.name}</span>
+                            <span className="text-xs text-muted-foreground">{cat.count} tasks</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">No categories yet</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Task Distribution */}
+                <div className="mt-6 pt-6 border-t border-border">
+                  <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                    Task Distribution
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    {selectedStats.total_tasks > 0 && (
+                      <>
+                        <div 
+                          className="h-3 bg-yellow-500 rounded-l-full" 
+                          style={{ width: `${(selectedStats.pending_tasks / selectedStats.total_tasks) * 100}%` }}
+                          title={`Pending: ${selectedStats.pending_tasks}`}
+                        />
+                        <div 
+                          className="h-3 bg-green-500" 
+                          style={{ width: `${(selectedStats.approved_tasks / selectedStats.total_tasks) * 100}%` }}
+                          title={`Approved: ${selectedStats.approved_tasks}`}
+                        />
+                        <div 
+                          className="h-3 bg-red-500" 
+                          style={{ width: `${(selectedStats.rejected_tasks / selectedStats.total_tasks) * 100}%` }}
+                          title={`Rejected: ${selectedStats.rejected_tasks}`}
+                        />
+                        <div 
+                          className="h-3 bg-blue-500 rounded-r-full" 
+                          style={{ width: `${(selectedStats.needs_context_tasks / selectedStats.total_tasks) * 100}%` }}
+                          title={`Needs Context: ${selectedStats.needs_context_tasks}`}
+                        />
+                      </>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground">
+                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-yellow-500 rounded-full" /> Pending</span>
+                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-green-500 rounded-full" /> Approved</span>
+                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-red-500 rounded-full" /> Rejected</span>
+                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-blue-500 rounded-full" /> Needs Context</span>
+                  </div>
+                </div>
+
+                {/* Accounting Integration Quick View */}
+                <div className="mt-6 pt-6 border-t border-border">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                      Accounting Integration
+                    </h3>
+                    <button
+                      onClick={() => { setIsCreating(false); setIsEditorOpen(true); }}
+                      className="text-xs text-primary hover:underline"
+                    >
+                      Manage →
+                    </button>
+                  </div>
+                  
+                  {selectedProfile.integration ? (
+                    <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
+                      {PROVIDER_ICONS[selectedProfile.integration.provider] ? (
+                        <img 
+                          src={PROVIDER_ICONS[selectedProfile.integration.provider]} 
+                          alt={selectedProfile.integration.provider} 
+                          className="w-8 h-8 rounded"
+                        />
+                      ) : (
+                        <Link2 className="w-6 h-6 text-green-600" />
+                      )}
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-medium truncate capitalize">
+                          {selectedProfile.integration.tenant_name || selectedProfile.integration.provider}
+                        </p>
+                        <p className="text-xs text-green-600 flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" /> Connected
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg border border-dashed border-border">
+                      <Link2Off className="w-6 h-6 text-muted-foreground/50" />
+                      <p className="text-sm text-muted-foreground">No integration connected</p>
+                    </div>
+                  )}
+                </div>
+              </motion.div>
+            ) : (
+              <div className="bg-card border border-border rounded-xl p-12 text-center">
+                <Building2 className="w-16 h-16 mx-auto mb-4 text-muted-foreground/30" />
+                <h3 className="text-lg font-medium text-foreground mb-2">Select a Profile</h3>
+                <p className="text-muted-foreground">
+                  Choose a business profile from the list to view its statistics and patterns.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Editor Modal */}
+      <AnimatePresence>
+        {isEditorOpen && (
+          <BusinessProfileEditor
+            profile={isCreating ? null : selectedProfile}
+            onSave={isCreating ? handleCreateProfile : handleUpdateProfile}
+            onClose={() => { setIsEditorOpen(false); setIsCreating(false); }}
+            isCreating={isCreating}
+          />
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function StatCard({ label, value, icon, color }: { label: string; value: string | number; icon: React.ReactNode; color: string }) {
+  const colors = {
+    blue: 'bg-blue-100 text-blue-600',
+    green: 'bg-green-100 text-green-600',
+    purple: 'bg-purple-100 text-purple-600',
+    orange: 'bg-orange-100 text-orange-600',
+  };
+  
+  return (
+    <div className="bg-secondary/30 rounded-xl p-4">
+      <div className={cn("p-2 rounded-lg w-fit mb-2", colors[color as keyof typeof colors])}>
+        {icon}
+      </div>
+      <p className="text-2xl font-bold text-foreground">{value}</p>
+      <p className="text-sm text-muted-foreground">{label}</p>
+    </div>
+  );
+}
+

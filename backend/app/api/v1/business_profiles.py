@@ -1,0 +1,640 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from sqlalchemy.orm import selectinload
+from sqlalchemy import func
+from typing import List, Optional
+from pydantic import BaseModel, Field
+from datetime import datetime
+import uuid
+
+from app.core.database import get_db
+from app.models.task import BusinessProfile, Task, TaskStatus
+from app.models.user import User, ProfileMember, UserRole
+from app.models.integration import NangoConnection, ConnectionStatus
+from app.api import deps, rbac
+
+router = APIRouter()
+
+# Pydantic models
+class MemberOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    full_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    role: str
+    joined_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class AddMemberRequest(BaseModel):
+    email: str
+    role: str = UserRole.STAFF.value
+
+# Pydantic models
+class VendorPattern(BaseModel):
+    """Pattern for recognizing and categorizing vendors"""
+    vendor_name: str
+    category: str
+    default_account_code: Optional[str] = None
+    notes: Optional[str] = None
+
+class ApprovalWorkflow(BaseModel):
+    """Approval workflow configuration"""
+    threshold: float = Field(default=1000.0, description="Amount threshold requiring approval")
+    requires_approval: bool = True
+    approvers: List[str] = []
+    auto_approve_categories: List[str] = []
+
+class EntityMapping(BaseModel):
+    """Mapping between external entities and internal representations"""
+    external_name: str
+    internal_name: str
+    entity_type: str  # vendor, category, account, etc.
+    confidence: float = 1.0
+
+class ContextPattern(BaseModel):
+    """Learned context patterns from user verification"""
+    pattern_type: str  # expense_category, vendor_recognition, date_format, etc.
+    pattern_value: dict
+    frequency: int = 1
+    last_used: Optional[datetime] = None
+
+class BusinessProfileCreate(BaseModel):
+    name: str
+    industry: Optional[str] = None
+    metadata_: Optional[dict] = Field(default={}, alias="metadata")
+    vendor_patterns: Optional[dict] = {}
+    approval_workflows: Optional[dict] = {}
+    
+    class Config:
+        populate_by_name = True
+
+class BusinessProfileUpdate(BaseModel):
+    name: Optional[str] = None
+    industry: Optional[str] = None
+    metadata_: Optional[dict] = Field(default=None, alias="metadata")
+    vendor_patterns: Optional[dict] = None
+    approval_workflows: Optional[dict] = None
+    entity_mappings: Optional[dict] = None
+    context_patterns: Optional[dict] = None
+    
+    class Config:
+        populate_by_name = True
+
+class ProfileIntegrationOut(BaseModel):
+    """Integration summary for a business profile"""
+    provider: str
+    status: str
+    tenant_name: Optional[str] = None
+    last_sync_at: Optional[datetime] = None
+    
+    class Config:
+        from_attributes = True
+
+class BusinessProfileOut(BaseModel):
+    id: str
+    name: str
+    industry: Optional[str]
+    metadata_: dict = Field(alias="metadata")
+    vendor_patterns: dict
+    approval_workflows: dict
+    entity_mappings: dict
+    context_patterns: dict
+    created_at: datetime
+    updated_at: datetime
+    version: float
+    
+    # Computed stats
+    task_count: Optional[int] = None
+    approved_count: Optional[int] = None
+    rejected_count: Optional[int] = None
+    
+    # Integration info
+    integration: Optional[ProfileIntegrationOut] = None
+
+    class Config:
+        from_attributes = True
+        populate_by_name = True
+
+class ProfileStatsOut(BaseModel):
+    total_tasks: int
+    pending_tasks: int
+    approved_tasks: int
+    rejected_tasks: int
+    needs_context_tasks: int
+    avg_confidence: float
+    top_vendors: List[dict]
+    top_categories: List[dict]
+    verification_rate: float  # approved / (approved + rejected)
+
+class LearnFromVerificationRequest(BaseModel):
+    """Request to update profile based on a verification decision"""
+    task_id: str
+    decision: str  # approved, rejected
+    corrections: Optional[dict] = None  # Any manual corrections made
+    context_provided: Optional[dict] = None  # Additional context the user provided
+
+
+# Routes
+@router.post("/", response_model=BusinessProfileOut)
+async def create_business_profile(
+    profile: BusinessProfileCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Create a new business profile and set creator as OWNER"""
+    user_id = uuid.UUID(current_user["id"])
+    
+    db_profile = BusinessProfile(
+        id=uuid.uuid4(),
+        name=profile.name,
+        industry=profile.industry,
+        metadata_=profile.metadata_,
+        vendor_patterns=profile.vendor_patterns,
+        approval_workflows=profile.approval_workflows,
+        entity_mappings={},
+        context_patterns={},
+    )
+    db.add(db_profile)
+    
+    # Auto-add creator as OWNER
+    membership = ProfileMember(
+        profile_id=db_profile.id,
+        user_id=user_id,
+        role=UserRole.OWNER.value
+    )
+    db.add(membership)
+    
+    await db.commit()
+    await db.refresh(db_profile)
+    return db_profile
+
+@router.get("/", response_model=List[BusinessProfileOut])
+async def list_business_profiles(
+    skip: int = 0,
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """List all business profiles the user belongs to"""
+    user_id = uuid.UUID(current_user["id"])
+    
+    # Check if user is superadmin
+    user_result = await db.execute(select(User).where(User.id == user_id))
+    db_user = user_result.scalar_one_or_none()
+    
+    if db_user and db_user.is_superadmin:
+        # Superadmins see everything
+        result = await db.execute(
+            select(BusinessProfile).offset(skip).limit(limit).order_by(BusinessProfile.created_at.desc())
+        )
+    else:
+        # Regular users only see profiles they are members of
+        result = await db.execute(
+            select(BusinessProfile)
+            .join(ProfileMember)
+            .where(ProfileMember.user_id == user_id)
+            .offset(skip)
+            .limit(limit)
+            .order_by(BusinessProfile.created_at.desc())
+        )
+    
+    profiles = result.scalars().all()
+    
+    # Add task counts and integration info
+    profile_list = []
+    for profile in profiles:
+        task_count_result = await db.execute(
+            select(func.count(Task.id)).where(Task.business_profile_id == profile.id)
+        )
+        task_count = task_count_result.scalar()
+        
+        # Get active integration for this profile (only one allowed per business)
+        integration_result = await db.execute(
+            select(NangoConnection)
+            .where(
+                NangoConnection.business_profile_id == profile.id,
+                NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+            )
+            .order_by(NangoConnection.connected_at.desc())
+            .limit(1)
+        )
+        active_integration = integration_result.scalar_one_or_none()
+        
+        integration_data = None
+        if active_integration:
+            integration_data = {
+                "provider": active_integration.provider,
+                "status": active_integration.status,
+                "tenant_name": active_integration.tenant_name,
+                "last_sync_at": active_integration.last_sync_at,
+            }
+        
+        profile_dict = {
+            "id": str(profile.id),
+            "name": profile.name,
+            "industry": profile.industry,
+            "metadata": profile.metadata_,
+            "vendor_patterns": profile.vendor_patterns,
+            "approval_workflows": profile.approval_workflows,
+            "entity_mappings": profile.entity_mappings,
+            "context_patterns": profile.context_patterns,
+            "created_at": profile.created_at,
+            "updated_at": profile.updated_at,
+            "version": profile.version,
+            "task_count": task_count,
+            "integration": integration_data,
+        }
+        profile_list.append(profile_dict)
+    
+    return profile_list
+
+@router.get("/{profile_id}", response_model=BusinessProfileOut)
+async def get_business_profile(
+    profile_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Get a specific business profile by ID"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    return profile
+
+@router.put("/{profile_id}", response_model=BusinessProfileOut)
+async def update_business_profile(
+    profile_id: str,
+    profile_update: BusinessProfileUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update a business profile"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    update_data = profile_update.model_dump(exclude_unset=True, by_alias=False)
+    for key, value in update_data.items():
+        if value is not None:
+            setattr(db_profile, key, value)
+    
+    # Increment version on update
+    db_profile.version += 0.1
+    
+    await db.commit()
+    await db.refresh(db_profile)
+    return db_profile
+
+@router.delete("/{profile_id}")
+async def delete_business_profile(
+    profile_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Delete a business profile"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    await db.delete(db_profile)
+    await db.commit()
+    return {"message": "Business profile deleted"}
+
+@router.get("/{profile_id}/stats", response_model=ProfileStatsOut)
+async def get_profile_stats(
+    profile_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Get statistics for a business profile"""
+    # Verify profile exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    if not profile_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    # Get task counts by status
+    tasks_result = await db.execute(
+        select(Task).where(Task.business_profile_id == uuid.UUID(profile_id))
+    )
+    tasks = tasks_result.scalars().all()
+    
+    total = len(tasks)
+    pending = sum(1 for t in tasks if t.status == TaskStatus.PENDING.value)
+    approved = sum(1 for t in tasks if t.status == TaskStatus.APPROVED.value)
+    rejected = sum(1 for t in tasks if t.status == TaskStatus.REJECTED.value)
+    needs_context = sum(1 for t in tasks if t.status == TaskStatus.NEEDS_CONTEXT.value)
+    
+    # Calculate average confidence
+    confidence_scores = [t.confidence_score for t in tasks if t.confidence_score]
+    avg_confidence = sum(confidence_scores) / len(confidence_scores) if confidence_scores else 0.0
+    
+    # Extract top vendors from extracted_data
+    vendor_counts = {}
+    category_counts = {}
+    for task in tasks:
+        if task.extracted_data:
+            vendor = task.extracted_data.get("vendor")
+            category = task.extracted_data.get("category")
+            if vendor:
+                vendor_counts[vendor] = vendor_counts.get(vendor, 0) + 1
+            if category:
+                category_counts[category] = category_counts.get(category, 0) + 1
+    
+    top_vendors = sorted(
+        [{"name": k, "count": v} for k, v in vendor_counts.items()],
+        key=lambda x: x["count"],
+        reverse=True
+    )[:5]
+    
+    top_categories = sorted(
+        [{"name": k, "count": v} for k, v in category_counts.items()],
+        key=lambda x: x["count"],
+        reverse=True
+    )[:5]
+    
+    verification_rate = approved / (approved + rejected) if (approved + rejected) > 0 else 0.0
+    
+    return {
+        "total_tasks": total,
+        "pending_tasks": pending,
+        "approved_tasks": approved,
+        "rejected_tasks": rejected,
+        "needs_context_tasks": needs_context,
+        "avg_confidence": round(avg_confidence, 2),
+        "top_vendors": top_vendors,
+        "top_categories": top_categories,
+        "verification_rate": round(verification_rate, 2),
+    }
+
+@router.post("/{profile_id}/learn")
+async def learn_from_verification(
+    profile_id: str,
+    request: LearnFromVerificationRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Update the business profile based on a verification decision.
+    This allows the profile to evolve and improve over time.
+    """
+    # Get the profile
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = profile_result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    # Get the task
+    task_result = await db.execute(
+        select(Task).where(Task.id == uuid.UUID(request.task_id))
+    )
+    task = task_result.scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    # Update vendor patterns if corrections were provided
+    if request.corrections:
+        vendor_patterns = dict(db_profile.vendor_patterns) if db_profile.vendor_patterns else {}
+        
+        # Learn from vendor correction
+        if "vendor" in request.corrections:
+            vendor_name = request.corrections["vendor"]
+            category = request.corrections.get("category", task.extracted_data.get("category", "Unknown"))
+            vendor_patterns[vendor_name] = category
+        
+        db_profile.vendor_patterns = vendor_patterns
+    
+    # Update context patterns based on the decision
+    context_patterns = dict(db_profile.context_patterns) if db_profile.context_patterns else {}
+    
+    if task.extracted_data:
+        # Track category patterns
+        category = task.extracted_data.get("category")
+        if category:
+            cat_key = f"category_{category}"
+            if cat_key not in context_patterns:
+                context_patterns[cat_key] = {"approved": 0, "rejected": 0}
+            context_patterns[cat_key][request.decision] = context_patterns[cat_key].get(request.decision, 0) + 1
+        
+        # Track vendor patterns
+        vendor = task.extracted_data.get("vendor")
+        if vendor:
+            vendor_key = f"vendor_{vendor}"
+            if vendor_key not in context_patterns:
+                context_patterns[vendor_key] = {"approved": 0, "rejected": 0}
+            context_patterns[vendor_key][request.decision] = context_patterns[vendor_key].get(request.decision, 0) + 1
+    
+    # Store any additional context provided
+    if request.context_provided:
+        context_key = f"context_{datetime.utcnow().isoformat()}"
+        context_patterns[context_key] = {
+            "task_type": task.task_type,
+            "context": request.context_provided,
+            "decision": request.decision,
+        }
+    
+    db_profile.context_patterns = context_patterns
+    
+    # Increment version to track evolution
+    db_profile.version += 0.01
+    
+    await db.commit()
+    await db.refresh(db_profile)
+    
+    return {
+        "message": "Profile updated successfully",
+        "new_version": db_profile.version,
+        "patterns_learned": len(context_patterns),
+    }
+
+@router.post("/{profile_id}/add-vendor-pattern")
+async def add_vendor_pattern(
+    profile_id: str,
+    pattern: VendorPattern,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Add or update a vendor pattern"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    vendor_patterns = dict(db_profile.vendor_patterns) if db_profile.vendor_patterns else {}
+    vendor_patterns[pattern.vendor_name] = {
+        "category": pattern.category,
+        "default_account_code": pattern.default_account_code,
+        "notes": pattern.notes,
+    }
+    db_profile.vendor_patterns = vendor_patterns
+    
+    await db.commit()
+    return {"message": f"Vendor pattern for '{pattern.vendor_name}' added"}
+
+@router.post("/{profile_id}/add-entity-mapping")
+async def add_entity_mapping(
+    profile_id: str,
+    mapping: EntityMapping,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Add or update an entity mapping"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    entity_mappings = dict(db_profile.entity_mappings) if db_profile.entity_mappings else {}
+    mapping_key = f"{mapping.entity_type}_{mapping.external_name}"
+    entity_mappings[mapping_key] = {
+        "internal_name": mapping.internal_name,
+        "entity_type": mapping.entity_type,
+        "confidence": mapping.confidence,
+    }
+    db_profile.entity_mappings = entity_mappings
+    
+    await db.commit()
+    return {"message": f"Entity mapping for '{mapping.external_name}' added"}
+
+@router.put("/{profile_id}/approval-workflow")
+async def update_approval_workflow(
+    profile_id: str,
+    workflow: ApprovalWorkflow,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Update the approval workflow configuration"""
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+    )
+    db_profile = result.scalar_one_or_none()
+    if not db_profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    
+    db_profile.approval_workflows = {
+        "threshold": workflow.threshold,
+        "requires_approval": workflow.requires_approval,
+        "approvers": workflow.approvers,
+        "auto_approve_categories": workflow.auto_approve_categories,
+    }
+    
+    await db.commit()
+    return {"message": "Approval workflow updated"}
+
+@router.get("/{profile_id}/members", response_model=List[MemberOut])
+async def list_profile_members(
+    profile_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """List all members of a business profile"""
+    # Verify user has access to this profile
+    role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    result = await db.execute(
+        select(ProfileMember)
+        .where(ProfileMember.profile_id == profile_id)
+        .options(selectinload(ProfileMember.user))
+    )
+    memberships = result.scalars().all()
+    
+    return [
+        {
+            "id": m.user.id,
+            "email": m.user.email,
+            "full_name": m.user.full_name,
+            "avatar_url": m.user.avatar_url,
+            "role": m.role,
+            "joined_at": m.joined_at
+        } for m in memberships
+    ]
+
+@router.post("/{profile_id}/members", status_code=201)
+async def add_profile_member(
+    profile_id: uuid.UUID,
+    request: AddMemberRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Add a member to a business profile by email"""
+    # Only Owners and Accountants can add members
+    role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
+    if role not in [UserRole.OWNER.value, UserRole.ACCOUNTANT.value, "superadmin"]:
+        raise HTTPException(status_code=403, detail="Only owners and accountants can add members")
+
+    # Find user by email
+    result = await db.execute(select(User).where(User.email == request.email))
+    target_user = result.scalar_one_or_none()
+    
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found. They must sign in to Stimulir once first.")
+
+    # Check if already a member
+    result = await db.execute(
+        select(ProfileMember).where(
+            ProfileMember.profile_id == profile_id,
+            ProfileMember.user_id == target_user.id
+        )
+    )
+    if result.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="User is already a member")
+
+    membership = ProfileMember(
+        profile_id=profile_id,
+        user_id=target_user.id,
+        role=request.role
+    )
+    db.add(membership)
+    await db.commit()
+    return {"message": f"User {request.email} added as {request.role}"}
+
+@router.delete("/{profile_id}/members/{user_id}")
+async def remove_profile_member(
+    profile_id: uuid.UUID,
+    user_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Remove a member from a business profile"""
+    # Only Owners can remove members (or themselves)
+    role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
+    current_user_id = uuid.UUID(current_user["id"])
+    
+    if role != UserRole.OWNER.value and current_user_id != user_id and role != "superadmin":
+        raise HTTPException(status_code=403, detail="Only owners can remove members")
+
+    result = await db.execute(
+        select(ProfileMember).where(
+            ProfileMember.profile_id == profile_id,
+            ProfileMember.user_id == user_id
+        )
+    )
+    membership = result.scalar_one_or_none()
+    if not membership:
+        raise HTTPException(status_code=404, detail="Membership not found")
+
+    await db.delete(membership)
+    await db.commit()
+    return {"message": "Member removed"}
+
+

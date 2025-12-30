@@ -1,0 +1,175 @@
+import React from 'react';
+import { cn } from "@/lib/utils"
+import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus } from 'lucide-react';
+
+export interface Task {
+  id: string;
+  type: 'invoice' | 'expense' | 'reconciliation';
+  summary: string;
+  amount?: number;
+  currency?: string;
+  confidence: number;
+  status: 'pending' | 'approved' | 'rejected' | 'needs_context';
+  createdAt: string;
+  extractedData?: Record<string, any>;
+}
+
+interface TaskCardProps {
+  task: Task;
+  className?: string;
+  style?: React.CSSProperties;
+}
+
+const getConfidenceColor = (score: number) => {
+  if (score >= 90) return { bg: "bg-green-100", text: "text-green-700", border: "border-green-300" };
+  if (score >= 70) return { bg: "bg-yellow-100", text: "text-yellow-700", border: "border-yellow-300" };
+  if (score >= 50) return { bg: "bg-orange-100", text: "text-orange-700", border: "border-orange-300" };
+  return { bg: "bg-red-100", text: "text-red-700", border: "border-red-300" };
+};
+
+const getTypeIcon = (type: Task['type']) => {
+  switch (type) {
+    case 'invoice': return <FileText className="w-5 h-5" />;
+    case 'expense': return <Receipt className="w-5 h-5" />;
+    case 'reconciliation': return <RefreshCw className="w-5 h-5" />;
+    default: return <FileText className="w-5 h-5" />;
+  }
+};
+
+const getTypeColor = (type: Task['type']) => {
+  switch (type) {
+    case 'invoice': return 'bg-blue-100 text-blue-700';
+    case 'expense': return 'bg-purple-100 text-purple-700';
+    case 'reconciliation': return 'bg-orange-100 text-orange-700';
+    default: return 'bg-gray-100 text-gray-700';
+  }
+};
+
+const formatCurrency = (amount: number, currency: string = 'GBP') => {
+  const symbols: Record<string, string> = { GBP: '£', USD: '$', EUR: '€' };
+  return `${symbols[currency] || currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
+
+const formatTimeAgo = (dateString: string) => {
+  const date = new Date(dateString);
+  const now = new Date();
+  const diffMs = now.getTime() - date.getTime();
+  const diffMins = Math.floor(diffMs / 60000);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+
+  if (diffMins < 1) return 'Just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  if (diffHours < 24) return `${diffHours}h ago`;
+  return `${diffDays}d ago`;
+};
+
+export function TaskCard({ task, className, style }: TaskCardProps) {
+  const confidenceColors = getConfidenceColor(task.confidence);
+  const typeColor = getTypeColor(task.type);
+  
+  return (
+    <div 
+      className={cn(
+        "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden",
+        confidenceColors.border,
+        className
+      )} 
+      style={style}
+    >
+      {/* Header */}
+      <div className="px-5 pt-5 pb-3 border-b border-border/50">
+        <div className="flex items-start justify-between">
+          <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
+            {getTypeIcon(task.type)}
+            <span className="capitalize">{task.type}</span>
+          </div>
+          <div className="flex items-center gap-2 text-muted-foreground text-sm">
+            <Clock className="w-4 h-4" />
+            <span>{formatTimeAgo(task.createdAt)}</span>
+          </div>
+        </div>
+        
+        <h3 className="mt-4 text-lg font-semibold text-foreground leading-tight">
+          {task.summary}
+        </h3>
+      </div>
+
+      {/* Body */}
+      <div className="px-5 py-4 space-y-4">
+        {/* Amount */}
+        {task.amount && (
+          <div className="flex justify-between items-center">
+            <span className="text-muted-foreground">Amount</span>
+            <span className="text-2xl font-bold text-foreground">
+              {formatCurrency(task.amount, task.currency)}
+            </span>
+          </div>
+        )}
+
+        {/* Extracted Data */}
+        {task.extractedData && (
+          <div className="grid grid-cols-2 gap-3">
+            {task.extractedData.vendor && (
+              <div className="bg-secondary/50 rounded-lg p-3">
+                <p className="text-xs text-muted-foreground">Vendor</p>
+                <p className="text-sm font-medium text-foreground truncate">{task.extractedData.vendor}</p>
+              </div>
+            )}
+            {task.extractedData.category && (
+              <div className="bg-secondary/50 rounded-lg p-3">
+                <p className="text-xs text-muted-foreground">Category</p>
+                <p className="text-sm font-medium text-foreground truncate">{task.extractedData.category}</p>
+              </div>
+            )}
+            {task.extractedData.date && (
+              <div className="bg-secondary/50 rounded-lg p-3">
+                <p className="text-xs text-muted-foreground">Date</p>
+                <p className="text-sm font-medium text-foreground">{task.extractedData.date}</p>
+              </div>
+            )}
+            {task.extractedData.description && (
+              <div className="bg-secondary/50 rounded-lg p-3 col-span-2">
+                <p className="text-xs text-muted-foreground">Description</p>
+                <p className="text-sm font-medium text-foreground">{task.extractedData.description}</p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer - Confidence */}
+      <div className={cn("px-5 py-4 border-t border-border/50", confidenceColors.bg)}>
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {task.confidence >= 70 ? (
+              <TrendingUp className={cn("w-5 h-5", confidenceColors.text)} />
+            ) : task.confidence >= 50 ? (
+              <Minus className={cn("w-5 h-5", confidenceColors.text)} />
+            ) : (
+              <TrendingDown className={cn("w-5 h-5", confidenceColors.text)} />
+            )}
+            <span className={cn("font-semibold", confidenceColors.text)}>
+              {task.confidence}% Confidence
+            </span>
+          </div>
+          <div className="text-xs text-muted-foreground">
+            ID: {task.id.slice(0, 8)}
+          </div>
+        </div>
+        
+        {/* Confidence bar */}
+        <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">
+          <div 
+            className={cn("h-full rounded-full transition-all", 
+              task.confidence >= 90 ? "bg-green-500" :
+              task.confidence >= 70 ? "bg-yellow-500" :
+              task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
+            )}
+            style={{ width: `${task.confidence}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}

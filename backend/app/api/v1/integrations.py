@@ -1,0 +1,807 @@
+"""
+Integrations API Endpoints
+
+Handles connection management for accounting integrations (Xero, QuickBooks, Sage).
+Uses Nango as unified API layer.
+
+Endpoints:
+- GET    /integrations/providers      - List available providers
+- GET    /integrations                - List user's integrations
+- POST   /integrations/connect        - Start OAuth flow
+- GET    /integrations/{id}           - Get integration details
+- DELETE /integrations/{id}           - Disconnect integration
+- POST   /integrations/{id}/resync    - Trigger manual sync
+- GET    /integrations/{id}/syncs     - Get sync history
+- GET    /integrations/{id}/data/bank-transactions - Get bank transactions
+"""
+
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from sqlalchemy import desc
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any
+from datetime import datetime
+from uuid import UUID
+
+from app.core.database import get_db
+from app.api import deps
+from app.models.integration import (
+    NangoConnection,
+    SyncTelemetry,
+    IntegrationAuditLog,
+    IntegrationAlert,
+    ConnectionStatus,
+    SyncStatus,
+    SyncTrigger,
+    AlertType,
+    AlertSeverity,
+    AlertStatus
+)
+from app.models.task import BusinessProfile
+from app.services.nango import nango_service, NangoError
+
+router = APIRouter()
+
+
+# =============================================================================
+# PYDANTIC SCHEMAS
+# =============================================================================
+
+class ProviderInfo(BaseModel):
+    key: str
+    display_name: str
+    logo: str
+    available: bool
+    scopes: List[str]
+
+class ConnectRequest(BaseModel):
+    provider: str = Field(..., description="Provider key (xero, quickbooks, sage)")
+    business_profile_id: UUID = Field(..., description="Business profile to connect")
+    redirect_uri: Optional[str] = Field(None, description="Custom redirect URI after OAuth")
+
+class ConnectResponse(BaseModel):
+    auth_url: str
+    connection_id: str
+
+class ConnectionOut(BaseModel):
+    id: UUID
+    business_profile_id: UUID
+    provider: str
+    connection_id: str
+    tenant_id: Optional[str]
+    tenant_name: Optional[str]
+    status: str
+    error_message: Optional[str]
+    connected_at: Optional[datetime]
+    last_sync_at: Optional[datetime]
+    sync_frequency: str
+    enabled_syncs: List[str]
+    
+    class Config:
+        from_attributes = True
+
+class SyncTelemetryOut(BaseModel):
+    id: UUID
+    sync_type: str
+    status: str
+    started_at: datetime
+    completed_at: Optional[datetime]
+    duration_ms: Optional[int]
+    records_added: int
+    records_updated: int
+    records_deleted: int
+    triggered_by: str
+    error_message: Optional[str]
+    
+    class Config:
+        from_attributes = True
+
+class AlertOut(BaseModel):
+    id: UUID
+    alert_type: str
+    severity: str
+    title: str
+    message: str
+    status: str
+    created_at: datetime
+    acknowledged_at: Optional[datetime]
+    resolved_at: Optional[datetime]
+    
+    class Config:
+        from_attributes = True
+
+class ResyncRequest(BaseModel):
+    sync_types: Optional[List[str]] = Field(None, description="Specific sync types to trigger")
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+async def get_user_business_profile(
+    db: AsyncSession, 
+    user_id: str, 
+    business_profile_id: UUID
+) -> BusinessProfile:
+    """Get business profile and verify user has access."""
+    # TODO: Add proper access control check via ProfileMember
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
+    )
+    profile = result.scalar_one_or_none()
+    
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Business profile not found"
+        )
+    
+    return profile
+
+async def get_connection_for_user(
+    db: AsyncSession,
+    user_id: str,
+    connection_id: UUID
+) -> NangoConnection:
+    """Get connection and verify user has access."""
+    result = await db.execute(
+        select(NangoConnection).where(NangoConnection.id == connection_id)
+    )
+    connection = result.scalar_one_or_none()
+    
+    if not connection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Connection not found"
+        )
+    
+    # TODO: Verify user has access to the business profile
+    return connection
+
+async def log_audit(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    user_id: str,
+    action: str,
+    provider: Optional[str] = None,
+    connection_id: Optional[UUID] = None,
+    details: Optional[Dict] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    is_admin: bool = False
+):
+    """Create an audit log entry."""
+    audit_log = IntegrationAuditLog(
+        business_profile_id=business_profile_id,
+        user_id=UUID(user_id),
+        action=action,
+        provider=provider,
+        connection_id=connection_id,
+        details=details or {},
+        ip_address=ip_address,
+        user_agent=user_agent,
+        is_admin_action=is_admin
+    )
+    db.add(audit_log)
+    # Don't commit here - let caller handle transaction
+
+
+# =============================================================================
+# ENDPOINTS
+# =============================================================================
+
+@router.get("/providers", response_model=List[ProviderInfo])
+async def list_providers():
+    """
+    List all available integration providers.
+    
+    Returns provider info including availability status and required scopes.
+    """
+    providers = nango_service.get_available_providers()
+    return [
+        ProviderInfo(
+            key=p["key"],
+            display_name=p["display_name"],
+            logo=p["logo"],
+            available=p["available"],
+            scopes=p["scopes"]
+        )
+        for p in providers
+    ]
+
+
+@router.get("", response_model=List[ConnectionOut])
+async def list_integrations(
+    business_profile_id: Optional[UUID] = Query(None, description="Filter by business profile"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    List all integrations for the current user's business profiles.
+    
+    Optionally filter by a specific business profile.
+    """
+    query = select(NangoConnection)
+    
+    if business_profile_id:
+        # Verify user has access
+        await get_user_business_profile(db, current_user["id"], business_profile_id)
+        query = query.where(NangoConnection.business_profile_id == business_profile_id)
+    else:
+        # TODO: Filter by user's business profiles
+        pass
+    
+    query = query.order_by(desc(NangoConnection.created_at))
+    result = await db.execute(query)
+    connections = result.scalars().all()
+    
+    return connections
+
+
+@router.post("/connect", response_model=ConnectResponse, status_code=status.HTTP_200_OK)
+async def initiate_connection(
+    request: ConnectRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Start OAuth flow to connect a new integration.
+    
+    Returns the OAuth authorization URL. Redirect the user to this URL
+    to complete the authorization. After completion, Nango will redirect
+    back and the connection will be established.
+    """
+    # Verify user has access to business profile
+    profile = await get_user_business_profile(db, current_user["id"], request.business_profile_id)
+    
+    # BUSINESS RULE: A business can only have ONE accounting integration at a time
+    # Check if ANY active accounting integration exists for this business
+    existing = await db.execute(
+        select(NangoConnection).where(
+            NangoConnection.business_profile_id == request.business_profile_id,
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    existing_connection = existing.scalar_one_or_none()
+    if existing_connection:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This business already has an active {existing_connection.provider} integration. "
+                   f"A business can only have one accounting integration at a time. "
+                   f"Please disconnect the existing integration first."
+        )
+    
+    # Generate unique connection ID for Nango
+    # Using business_profile_id as the connection_id for simplicity
+    nango_connection_id = str(request.business_profile_id)
+    
+    try:
+        auth_url = await nango_service.get_auth_url(
+            provider=request.provider,
+            connection_id=nango_connection_id,
+            redirect_uri=request.redirect_uri
+        )
+    except NangoError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=e.message
+        )
+    
+    # Log the connection attempt
+    await log_audit(
+        db=db,
+        business_profile_id=request.business_profile_id,
+        user_id=current_user["id"],
+        action="connection_initiated",
+        provider=request.provider,
+        details={"redirect_uri": request.redirect_uri},
+        ip_address=req.client.host if req.client else None,
+        user_agent=req.headers.get("user-agent")
+    )
+    await db.commit()
+    
+    return ConnectResponse(
+        auth_url=auth_url,
+        connection_id=nango_connection_id
+    )
+
+
+@router.post("/callback", status_code=status.HTTP_200_OK)
+async def handle_oauth_callback(
+    provider: str,
+    connection_id: str,
+    business_profile_id: UUID,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Handle OAuth callback and finalize connection.
+    
+    This endpoint is called after the user completes OAuth on the provider side.
+    It verifies the connection with Nango and creates the local database record.
+    
+    BUSINESS RULE: A business can only have ONE accounting integration at a time.
+    """
+    # Verify user has access to business profile
+    profile = await get_user_business_profile(db, current_user["id"], business_profile_id)
+    
+    # BUSINESS RULE: Check if any active integration already exists
+    existing = await db.execute(
+        select(NangoConnection).where(
+            NangoConnection.business_profile_id == business_profile_id,
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    existing_connection = existing.scalar_one_or_none()
+    if existing_connection:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This business already has an active {existing_connection.provider} integration. "
+                   f"Only one accounting integration is allowed per business."
+        )
+    
+    try:
+        # Verify connection exists in Nango
+        nango_connection = await nango_service.get_connection(provider, connection_id)
+        
+        if not nango_connection:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Connection not found in Nango. OAuth may have failed."
+            )
+        
+        # Get organization info for tenant details (Xero specific)
+        tenant_id = None
+        tenant_name = None
+        
+        if provider == "xero":
+            try:
+                org_data = await nango_service.get_xero_organisation(connection_id)
+                if org_data.get("Organisations"):
+                    org = org_data["Organisations"][0]
+                    tenant_id = org.get("OrganisationID")
+                    tenant_name = org.get("Name")
+            except NangoError:
+                pass  # Non-fatal, continue without tenant info
+        
+        # Create local connection record
+        db_connection = NangoConnection(
+            business_profile_id=business_profile_id,
+            provider=provider,
+            connection_id=connection_id,
+            tenant_id=tenant_id,
+            tenant_name=tenant_name,
+            status=ConnectionStatus.ACTIVE.value,
+            connected_by=UUID(current_user["id"]),
+            connected_at=datetime.utcnow(),
+            sync_frequency="realtime",
+            enabled_syncs=["bank-transactions"]
+        )
+        db.add(db_connection)
+        
+        # Log successful connection
+        await log_audit(
+            db=db,
+            business_profile_id=business_profile_id,
+            user_id=current_user["id"],
+            action="connected",
+            provider=provider,
+            connection_id=db_connection.id,
+            details={"tenant_id": tenant_id, "tenant_name": tenant_name},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent")
+        )
+        
+        await db.commit()
+        await db.refresh(db_connection)
+        
+        return {"message": "Connection successful", "connection_id": str(db_connection.id)}
+        
+    except NangoError as e:
+        # Log failed connection
+        await log_audit(
+            db=db,
+            business_profile_id=business_profile_id,
+            user_id=current_user["id"],
+            action="connection_failed",
+            provider=provider,
+            details={"error": e.message}
+        )
+        await db.commit()
+        
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to verify connection: {e.message}"
+        )
+
+
+@router.get("/{connection_id}", response_model=ConnectionOut)
+async def get_integration(
+    connection_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get details for a specific integration.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    return connection
+
+
+@router.delete("/{connection_id}", status_code=status.HTTP_200_OK)
+async def disconnect_integration(
+    connection_id: UUID,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Disconnect an integration.
+    
+    This revokes access and removes the connection from both Nango and locally.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    try:
+        # Delete from Nango
+        await nango_service.delete_connection(
+            provider=connection.provider,
+            connection_id=connection.connection_id
+        )
+    except NangoError as e:
+        # Log but continue - connection might already be gone in Nango
+        pass
+    
+    # Update local status
+    connection.status = ConnectionStatus.DISCONNECTED.value
+    connection.disconnected_at = datetime.utcnow()
+    connection.disconnected_by = UUID(current_user["id"])
+    
+    # Log disconnection
+    await log_audit(
+        db=db,
+        business_profile_id=connection.business_profile_id,
+        user_id=current_user["id"],
+        action="disconnected",
+        provider=connection.provider,
+        connection_id=connection.id,
+        ip_address=req.client.host if req.client else None,
+        user_agent=req.headers.get("user-agent")
+    )
+    
+    await db.commit()
+    
+    return {"message": "Integration disconnected"}
+
+
+@router.post("/{connection_id}/resync", status_code=status.HTTP_200_OK)
+async def trigger_resync(
+    connection_id: UUID,
+    request: ResyncRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Trigger a manual data sync for an integration.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    if connection.status != ConnectionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot sync - connection status is {connection.status}"
+        )
+    
+    # Create telemetry record
+    telemetry = SyncTelemetry(
+        connection_id=connection.id,
+        sync_type=",".join(request.sync_types) if request.sync_types else "all",
+        status=SyncStatus.RUNNING.value,
+        started_at=datetime.utcnow(),
+        triggered_by=SyncTrigger.MANUAL.value,
+        triggered_by_user_id=UUID(current_user["id"])
+    )
+    db.add(telemetry)
+    
+    try:
+        # Trigger sync via Nango
+        result = await nango_service.trigger_sync(
+            provider=connection.provider,
+            connection_id=connection.connection_id,
+            sync_types=request.sync_types
+        )
+        
+        telemetry.status = SyncStatus.SUCCESS.value
+        telemetry.completed_at = datetime.utcnow()
+        telemetry.duration_ms = int((telemetry.completed_at - telemetry.started_at).total_seconds() * 1000)
+        
+        # Update connection last sync time
+        connection.last_sync_at = datetime.utcnow()
+        
+        # Log successful sync
+        await log_audit(
+            db=db,
+            business_profile_id=connection.business_profile_id,
+            user_id=current_user["id"],
+            action="sync_triggered",
+            provider=connection.provider,
+            connection_id=connection.id,
+            details={"sync_types": request.sync_types, "result": result},
+            ip_address=req.client.host if req.client else None
+        )
+        
+        await db.commit()
+        
+        return {"message": "Sync triggered successfully", "sync_id": str(telemetry.id)}
+        
+    except NangoError as e:
+        telemetry.status = SyncStatus.FAILED.value
+        telemetry.completed_at = datetime.utcnow()
+        telemetry.error_message = e.message
+        
+        await db.commit()
+        
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Sync failed: {e.message}"
+        )
+
+
+@router.get("/{connection_id}/syncs", response_model=List[SyncTelemetryOut])
+async def get_sync_history(
+    connection_id: UUID,
+    limit: int = Query(20, le=100),
+    offset: int = Query(0),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get sync history for an integration.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    result = await db.execute(
+        select(SyncTelemetry)
+        .where(SyncTelemetry.connection_id == connection.id)
+        .order_by(desc(SyncTelemetry.started_at))
+        .offset(offset)
+        .limit(limit)
+    )
+    
+    return result.scalars().all()
+
+
+@router.get("/{connection_id}/alerts", response_model=List[AlertOut])
+async def get_integration_alerts(
+    connection_id: UUID,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get alerts for an integration.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    query = select(IntegrationAlert).where(IntegrationAlert.connection_id == connection.id)
+    
+    if status_filter:
+        query = query.where(IntegrationAlert.status == status_filter)
+    
+    result = await db.execute(query.order_by(desc(IntegrationAlert.created_at)))
+    
+    return result.scalars().all()
+
+
+@router.post("/{connection_id}/alerts/{alert_id}/acknowledge", response_model=AlertOut)
+async def acknowledge_alert(
+    connection_id: UUID,
+    alert_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Acknowledge an alert.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    result = await db.execute(
+        select(IntegrationAlert).where(
+            IntegrationAlert.id == alert_id,
+            IntegrationAlert.connection_id == connection.id
+        )
+    )
+    alert = result.scalar_one_or_none()
+    
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    
+    alert.status = AlertStatus.ACKNOWLEDGED.value
+    alert.acknowledged_by = UUID(current_user["id"])
+    alert.acknowledged_at = datetime.utcnow()
+    
+    await db.commit()
+    await db.refresh(alert)
+    
+    return alert
+
+
+# =============================================================================
+# DATA ENDPOINTS
+# =============================================================================
+
+@router.get("/{connection_id}/data/bank-transactions")
+async def get_bank_transactions(
+    connection_id: UUID,
+    page: int = Query(1, ge=1),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get bank transactions from the connected accounting system.
+    
+    This is a passthrough to the provider's API via Nango proxy.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    if connection.status != ConnectionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Connection is not active"
+        )
+    
+    try:
+        if connection.provider == "xero":
+            data = await nango_service.get_xero_bank_transactions(
+                connection_id=connection.connection_id,
+                page=page
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"Provider {connection.provider} not supported yet"
+            )
+        
+        # Log data access
+        await log_audit(
+            db=db,
+            business_profile_id=connection.business_profile_id,
+            user_id=current_user["id"],
+            action="data_accessed",
+            provider=connection.provider,
+            connection_id=connection.id,
+            details={"data_type": "bank-transactions", "page": page}
+        )
+        await db.commit()
+        
+        return data
+        
+    except NangoError as e:
+        raise HTTPException(
+            status_code=e.status_code or 500,
+            detail=f"Failed to fetch data: {e.message}"
+        )
+
+
+@router.get("/{connection_id}/data/invoices")
+async def get_invoices(
+    connection_id: UUID,
+    page: int = Query(1, ge=1),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get invoices from the connected accounting system.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    if connection.status != ConnectionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Connection is not active"
+        )
+    
+    try:
+        if connection.provider == "xero":
+            data = await nango_service.get_xero_invoices(
+                connection_id=connection.connection_id,
+                page=page,
+                status=status_filter
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"Provider {connection.provider} not supported yet"
+            )
+        
+        return data
+        
+    except NangoError as e:
+        raise HTTPException(
+            status_code=e.status_code or 500,
+            detail=f"Failed to fetch data: {e.message}"
+        )
+
+
+@router.get("/{connection_id}/data/contacts")
+async def get_contacts(
+    connection_id: UUID,
+    page: int = Query(1, ge=1),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get contacts (customers/suppliers) from the connected accounting system.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    if connection.status != ConnectionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Connection is not active"
+        )
+    
+    try:
+        if connection.provider == "xero":
+            data = await nango_service.get_xero_contacts(
+                connection_id=connection.connection_id,
+                page=page
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"Provider {connection.provider} not supported yet"
+            )
+        
+        return data
+        
+    except NangoError as e:
+        raise HTTPException(
+            status_code=e.status_code or 500,
+            detail=f"Failed to fetch data: {e.message}"
+        )
+
+
+@router.get("/{connection_id}/data/organisation")
+async def get_organisation(
+    connection_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get organisation details from the connected accounting system.
+    
+    Useful for verifying the connection and displaying account info.
+    """
+    connection = await get_connection_for_user(db, current_user["id"], connection_id)
+    
+    if connection.status != ConnectionStatus.ACTIVE.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Connection is not active"
+        )
+    
+    try:
+        if connection.provider == "xero":
+            data = await nango_service.get_xero_organisation(
+                connection_id=connection.connection_id
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=f"Provider {connection.provider} not supported yet"
+            )
+        
+        return data
+        
+    except NangoError as e:
+        raise HTTPException(
+            status_code=e.status_code or 500,
+            detail=f"Failed to fetch data: {e.message}"
+        )
+
