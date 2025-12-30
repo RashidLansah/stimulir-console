@@ -104,18 +104,18 @@ class NangoService:
     async def get_auth_url(
         self, 
         provider: str, 
-        connection_id: str,
+        end_user_id: str,
         redirect_uri: Optional[str] = None
     ) -> str:
         """
-        Get the OAuth authorization URL for a provider.
+        Get the OAuth authorization URL for a provider using Nango Connect Sessions.
         
-        The connection_id should be unique per business (e.g., business_profile_id).
-        Nango will redirect back after OAuth completion.
+        IMPORTANT: Nango auto-generates the connection_id. We use end_user_id 
+        (business_profile_id) to identify which user/business owns the connection.
         
         Args:
             provider: Provider key (e.g., "xero")
-            connection_id: Unique identifier for this connection
+            end_user_id: Unique identifier for the end user (business_profile_id)
             redirect_uri: Optional custom redirect URI after OAuth
             
         Returns:
@@ -134,8 +134,9 @@ class NangoService:
             raise NangoError("NANGO_SECRET_KEY not configured. Get it from https://app.nango.dev -> Settings -> Secrets")
         
         # Create a Connect Session via Nango API
-        # This is the recommended approach - creates a secure session for OAuth
         # Docs: https://docs.nango.dev/integrate/guides/authorize-an-api
+        # IMPORTANT: Nango generates connection_id automatically
+        # We track by end_user.id which should be the business_profile_id
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 response = await client.post(
@@ -143,23 +144,17 @@ class NangoService:
                     headers=self.headers,
                     json={
                         "end_user": {
-                            "id": connection_id,  # Use business_profile_id as end_user id
+                            "id": end_user_id,  # business_profile_id
+                            "display_name": f"Business {end_user_id[:8]}..."
                         },
-                        "allowed_integrations": [integration_id],
-                        "integrations_config_defaults": {
-                            integration_id: {
-                                "connection_config": {
-                                    "connection_id": connection_id
-                                }
-                            }
-                        }
+                        "allowed_integrations": [integration_id]
                     }
                 )
                 response.raise_for_status()
                 session_data = response.json()
                 
-                # The session returns a connect_url or we build it with the token
-                connect_url = session_data.get("data", {}).get("url")
+                # Get the connect URL from response
+                connect_url = session_data.get("data", {}).get("connect_link")
                 
                 if not connect_url:
                     # Fallback: build URL with session token
@@ -169,7 +164,7 @@ class NangoService:
                     else:
                         raise NangoError("Failed to get connect URL from Nango session")
                 
-                logger.info(f"Created Nango connect session for {provider}, connection_id={connection_id}")
+                logger.info(f"Created Nango connect session for {provider}, end_user_id={end_user_id}")
                 return connect_url
                 
             except httpx.HTTPStatusError as e:
@@ -254,6 +249,55 @@ class NangoService:
                     f"Failed to list connections from Nango",
                     status_code=e.response.status_code
                 )
+
+    async def find_connection_by_end_user(
+        self, 
+        provider: str, 
+        end_user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Find a connection by end_user_id (business_profile_id).
+        
+        This is the recommended way to find connections when using Connect Sessions,
+        since Nango auto-generates the connection_id.
+        
+        Args:
+            provider: Provider key (e.g., "xero")
+            end_user_id: The end_user.id used when creating the session (business_profile_id)
+            
+        Returns:
+            Connection details if found, None otherwise
+        """
+        provider_config = self.SUPPORTED_PROVIDERS.get(provider)
+        if not provider_config:
+            raise NangoError(f"Unsupported provider: {provider}")
+        
+        integration_id = provider_config["integration_id"]
+        
+        try:
+            # List all connections for this integration
+            connections = await self.list_connections(integration_id)
+            
+            # Find the one matching our end_user_id
+            for conn in connections:
+                # Check both possible locations for end_user_id
+                conn_end_user = conn.get("end_user", {})
+                conn_end_user_id = conn_end_user.get("id") if isinstance(conn_end_user, dict) else conn.get("end_user_id")
+                
+                if conn_end_user_id == end_user_id:
+                    # Found it! Get full connection details
+                    connection_id = conn.get("connection_id")
+                    if connection_id:
+                        return await self.get_connection(provider, connection_id)
+                    return conn
+            
+            return None
+            
+        except NangoError:
+            raise
+        except Exception as e:
+            logger.error(f"Error finding connection by end_user: {e}")
+            return None
 
     async def delete_connection(self, provider: str, connection_id: str) -> bool:
         """

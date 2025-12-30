@@ -276,14 +276,14 @@ async def initiate_connection(
                    f"Please disconnect the existing integration first."
         )
     
-    # Generate unique connection ID for Nango
-    # Using business_profile_id as the connection_id for simplicity
-    nango_connection_id = str(request.business_profile_id)
+    # Use business_profile_id as the end_user_id for Nango
+    # Nango will auto-generate the connection_id, but we track by end_user_id
+    end_user_id = str(request.business_profile_id)
     
     try:
         auth_url = await nango_service.get_auth_url(
             provider=request.provider,
-            connection_id=nango_connection_id,
+            end_user_id=end_user_id,
             redirect_uri=request.redirect_uri
         )
     except NangoError as e:
@@ -347,14 +347,22 @@ async def handle_oauth_callback(
         )
     
     try:
-        # Try to find connection in Nango
-        # First try with the provided connection_id
-        nango_connection = await nango_service.get_connection(provider, connection_id)
-        found_connection_id = connection_id
+        # Find connection in Nango by end_user_id (business_profile_id)
+        # Since Nango auto-generates connection_id, we search by end_user_id
+        end_user_id = str(business_profile_id)
+        
+        logger.info(f"Looking for {provider} connection with end_user_id={end_user_id}")
+        
+        # First try to find by end_user_id (the recommended way for Connect Sessions)
+        nango_connection = await nango_service.find_connection_by_end_user(provider, end_user_id)
         
         if not nango_connection:
-            # Search for any connection of this provider
-            logger.info(f"Connection {connection_id} not found, searching for any {provider} connection...")
+            # Fallback: try with the provided connection_id directly
+            nango_connection = await nango_service.get_connection(provider, connection_id)
+        
+        if not nango_connection:
+            # Last resort: list all connections and take the most recent one
+            logger.info(f"Connection not found by end_user_id, searching all {provider} connections...")
             provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
             integration_id = provider_config["integration_id"] if provider_config else provider
             
@@ -371,6 +379,9 @@ async def handle_oauth_callback(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"No {provider} connection found in Nango. OAuth may have failed or connection was deleted."
             )
+        
+        # Get the actual Nango connection_id
+        found_connection_id = nango_connection.get("connection_id", connection_id)
         
         # Get organization info for tenant details (Xero specific)
         tenant_id = None
@@ -513,15 +524,18 @@ async def verify_nango_connection(
     
     try:
         found_connection_id = nango_connection_id
+        nango_connection = None
+        end_user_id = str(business_profile_id)
         
         if not found_connection_id:
-            # First try with business_profile_id as connection_id
-            nango_connection = await nango_service.get_connection(provider, str(business_profile_id))
+            # First try to find by end_user_id (the Connect Sessions way)
+            logger.info(f"Searching for {provider} connection with end_user_id={end_user_id}")
+            nango_connection = await nango_service.find_connection_by_end_user(provider, end_user_id)
             
             if nango_connection:
-                found_connection_id = str(business_profile_id)
+                found_connection_id = nango_connection.get("connection_id")
             else:
-                # Search for any connection of this provider
+                # Fallback: list all connections and take the most recent one
                 provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
                 integration_id = provider_config["integration_id"] if provider_config else provider
                 
@@ -538,8 +552,9 @@ async def verify_nango_connection(
                                f"Please complete the OAuth flow first."
                     )
         
-        # Verify the connection is valid
-        nango_connection = await nango_service.get_connection(provider, found_connection_id)
+        # Verify the connection is valid (if not already fetched)
+        if not nango_connection:
+            nango_connection = await nango_service.get_connection(provider, found_connection_id)
         
         if not nango_connection:
             raise HTTPException(
