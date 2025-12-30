@@ -227,7 +227,7 @@ function Header({ pendingCount, stats }: { pendingCount: number; stats: { approv
       <div className="flex justify-between items-center max-w-4xl mx-auto">
         <div className="flex items-center gap-3">
           <img 
-            src="/assets/icon-48.png" 
+            src="/icon-48.png" 
             alt="Stimulir" 
             className="w-10 h-10"
           />

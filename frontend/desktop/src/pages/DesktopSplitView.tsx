@@ -415,7 +415,7 @@ export function DesktopSplitView() {
         <header className="bg-card border-b border-border px-6 py-4 flex-shrink-0">
           <div className="flex justify-between items-center">
             <div className="flex items-center gap-3">
-              <img src="/assets/icon-48.png" alt="Stimulir" className="w-10 h-10" />
+              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
               <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
             </div>
             <UserProfile />
@@ -446,7 +446,7 @@ export function DesktopSplitView() {
         <div className="flex justify-between items-center">
           <div className="flex items-center gap-3">
             <img 
-              src="/assets/icon-48.png" 
+              src="/icon-48.png" 
               alt="Stimulir" 
               className="w-10 h-10"
             />

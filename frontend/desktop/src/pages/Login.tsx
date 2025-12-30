@@ -77,7 +77,7 @@ export function Login() {
       <div className="bg-card border border-border rounded-xl shadow-lg w-full max-w-md p-8">
         <div className="flex flex-col items-center mb-8">
             <img 
-              src="/assets/icon-48.png" 
+              src="/icon-48.png" 
               alt="Stimulir" 
               className="w-12 h-12 mb-4"
             />

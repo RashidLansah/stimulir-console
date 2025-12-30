@@ -75,7 +75,7 @@ export function IntegrationsCallback() {
         {/* Logo/Branding */}
         <div className="mb-6">
           <img 
-            src="/assets/icon-48.png" 
+            src="/icon-48.png" 
             alt="Stimulir" 
             className="w-12 h-12 mx-auto"
           />
