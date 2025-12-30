@@ -230,18 +230,24 @@ class NangoService:
         """
         async with httpx.AsyncClient() as client:
             try:
-                params = {}
-                if integration_id:
-                    params["integration_id"] = integration_id
-                
+                # Nango's /connections endpoint doesn't support query filters
+                # Fetch all connections and filter client-side
                 response = await client.get(
                     f"{self.base_url}/connections",
-                    headers=self.headers,
-                    params=params
+                    headers=self.headers
                 )
                 response.raise_for_status()
                 data = response.json()
-                return data.get("connections", [])
+                connections = data.get("connections", [])
+                
+                # Filter by integration_id client-side if specified
+                if integration_id:
+                    connections = [
+                        c for c in connections 
+                        if c.get("provider_config_key") == integration_id or c.get("provider") == integration_id
+                    ]
+                
+                return connections
                 
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango API error listing connections: {e}")

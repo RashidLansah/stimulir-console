@@ -26,7 +26,8 @@ import {
   RefreshCw,
   CheckCircle2,
   XCircle,
-  ExternalLink
+  ExternalLink,
+  Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
@@ -624,70 +625,82 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                 ) : integration ? (
                   /* Connected State */
                   <div className="space-y-4">
-                    <div className={cn(
-                      "p-5 rounded-xl border-2",
-                      integration.status === 'active' 
-                        ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800" 
-                        : integration.status === 'expired'
-                          ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
-                          : "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
-                    )}>
-                      <div className="flex items-center gap-4 mb-4">
+                    {/* Success Header */}
+                    <div className="flex items-center justify-center gap-2 py-3 bg-green-50 dark:bg-green-950/30 rounded-xl border border-green-200 dark:border-green-800">
+                      <CheckCircle2 className="w-5 h-5 text-green-600" />
+                      <span className="font-medium text-green-700 dark:text-green-400">Integration Active</span>
+                    </div>
+                    
+                    {/* Connection Card */}
+                    <div className="p-5 rounded-xl bg-card border border-border">
+                      {/* Provider & Org Info */}
+                      <div className="flex items-start gap-4 mb-5">
                         {PROVIDER_ICONS[integration.provider] ? (
-                          <img 
-                            src={PROVIDER_ICONS[integration.provider]} 
-                            alt={integration.provider} 
-                            className="w-14 h-14 rounded-xl"
-                          />
+                          <div className="p-2 bg-slate-100 dark:bg-slate-800 rounded-xl">
+                            <img 
+                              src={PROVIDER_ICONS[integration.provider]} 
+                              alt={integration.provider} 
+                              className="w-10 h-10"
+                            />
+                          </div>
                         ) : (
                           <div className="w-14 h-14 bg-secondary rounded-xl flex items-center justify-center">
                             <Link2 className="w-7 h-7 text-muted-foreground" />
                           </div>
                         )}
-                        <div className="flex-1">
-                          <h3 className="text-lg font-bold capitalize">
-                            {integration.tenant_name || integration.provider}
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs text-muted-foreground uppercase tracking-wider mb-1">
+                            Connected via {integration.provider}
+                          </p>
+                          <h3 className="text-lg font-bold text-foreground truncate">
+                            {integration.tenant_name || 'Organization Connected'}
                           </h3>
-                          <div className="flex items-center gap-2 mt-1">
-                            {integration.status === 'active' && (
-                              <span className="flex items-center gap-1 text-sm text-green-700 dark:text-green-400">
-                                <CheckCircle2 className="w-4 h-4" /> Connected
-                              </span>
-                            )}
-                            {integration.status === 'expired' && (
-                              <span className="flex items-center gap-1 text-sm text-yellow-700 dark:text-yellow-400">
-                                <AlertCircle className="w-4 h-4" /> Token Expired
-                              </span>
-                            )}
-                            {integration.status === 'error' && (
-                              <span className="flex items-center gap-1 text-sm text-red-700 dark:text-red-400">
-                                <XCircle className="w-4 h-4" /> Connection Error
+                          <div className="flex items-center gap-3 mt-2 text-xs text-muted-foreground">
+                            {integration.connected_at && (
+                              <span className="flex items-center gap-1">
+                                <Clock className="w-3 h-3" />
+                                Connected {new Date(integration.connected_at).toLocaleDateString()}
                               </span>
                             )}
                           </div>
                         </div>
                       </div>
                       
-                      {integration.last_sync_at && (
-                        <p className="text-sm text-muted-foreground mb-4">
-                          Last synced: {new Date(integration.last_sync_at).toLocaleString()}
-                        </p>
-                      )}
+                      {/* Sync Status */}
+                      <div className="flex items-center justify-between p-3 bg-secondary/50 rounded-lg mb-4">
+                        <div className="flex items-center gap-2">
+                          <RefreshCw className="w-4 h-4 text-muted-foreground" />
+                          <span className="text-sm text-muted-foreground">Last sync</span>
+                        </div>
+                        <span className="text-sm font-medium">
+                          {integration.last_sync_at 
+                            ? new Date(integration.last_sync_at).toLocaleString(undefined, {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })
+                            : 'Never'
+                          }
+                        </span>
+                      </div>
                       
-                      <div className="flex gap-2">
+                      {/* Actions */}
+                      <div className="flex gap-3">
                         <button
                           onClick={handleSync}
                           disabled={syncing || integration.status !== 'active'}
-                          className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50"
+                          className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50 transition-all"
                         >
                           <RefreshCw className={cn("w-4 h-4", syncing && "animate-spin")} />
                           {syncing ? 'Syncing...' : 'Sync Now'}
                         </button>
                         <button
                           onClick={handleDisconnect}
-                          className="px-4 py-2.5 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50"
+                          className="flex items-center gap-2 px-4 py-2.5 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Link2Off className="w-4 h-4" />
+                          Disconnect
                         </button>
                       </div>
                     </div>
