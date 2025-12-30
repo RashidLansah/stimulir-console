@@ -105,13 +105,74 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const handleConnect = async (provider: Provider) => {
     if (!profile) return;
     setConnecting(true);
+    
+    let pollInterval: NodeJS.Timeout | null = null;
+    let windowCheck: NodeJS.Timeout | null = null;
+    let timeoutId: NodeJS.Timeout | null = null;
+    let hasCompleted = false;
+    
+    const cleanup = () => {
+      if (pollInterval) clearInterval(pollInterval);
+      if (windowCheck) clearInterval(windowCheck);
+      if (timeoutId) clearTimeout(timeoutId);
+    };
+    
+    const finalizeConnection = async (connectionId: string) => {
+      if (hasCompleted) return;
+      hasCompleted = true;
+      cleanup();
+      
+      try {
+        // Call callback to verify with Nango and create DB record
+        await apiClient.post('/api/v1/integrations/callback', null, {
+          params: {
+            provider: provider.key,
+            connection_id: connectionId,
+            business_profile_id: profile.id
+          }
+        });
+        
+        // Fetch the newly created connection
+        const checkRes = await apiClient.get('/api/v1/integrations', { 
+          params: { business_profile_id: profile.id } 
+        });
+        const connected = checkRes.data.find(
+          (i: Integration) => i.status === 'active'
+        );
+        
+        if (connected) {
+          setIntegration(connected);
+          addToast(`Connected to ${provider.display_name}!`, 'success');
+        } else {
+          addToast(`Connected! Refresh to see integration.`, 'success');
+        }
+      } catch (error: any) {
+        console.error('Callback error:', error);
+        // Connection might still have worked - check integrations
+        try {
+          const checkRes = await apiClient.get('/api/v1/integrations', { 
+            params: { business_profile_id: profile.id } 
+          });
+          const connected = checkRes.data.find((i: Integration) => i.status === 'active');
+          if (connected) {
+            setIntegration(connected);
+            addToast(`Connected to ${provider.display_name}!`, 'success');
+          } else {
+            addToast(error.response?.data?.detail || 'Connection may have failed. Please try again.', 'error');
+          }
+        } catch (e) {
+          addToast('Failed to verify connection', 'error');
+        }
+      }
+      setConnecting(false);
+    };
+    
     try {
-      const redirectUri = `${window.location.origin}/profiles`;
+      const redirectUri = `${window.location.origin}/integrations/callback`;
       const response = await apiClient.post('/api/v1/integrations/connect', {
         business_profile_id: profile.id,
         provider: provider.key,
         redirect_uri: redirectUri,
-        scopes: provider.scopes,
       });
       
       const { auth_url, connection_id } = response.data;
@@ -119,17 +180,19 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       // Open OAuth window
       const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=700');
       
-      // Poll for connection completion
-      const pollInterval = setInterval(async () => {
+      // Poll for connection completion (in case webhook creates it)
+      pollInterval = setInterval(async () => {
+        if (hasCompleted) return;
         try {
           const checkRes = await apiClient.get('/api/v1/integrations', { 
             params: { business_profile_id: profile.id } 
           });
           const connected = checkRes.data.find(
-            (i: Integration) => i.connection_id === connection_id && i.status === 'active'
+            (i: Integration) => i.status === 'active'
           );
           if (connected) {
-            clearInterval(pollInterval);
+            hasCompleted = true;
+            cleanup();
             oauthWindow?.close();
             setIntegration(connected);
             addToast(`Connected to ${provider.display_name}!`, 'success');
@@ -141,21 +204,28 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       }, 2000);
       
       // Stop polling after 2 minutes
-      setTimeout(() => {
-        clearInterval(pollInterval);
-        setConnecting(false);
+      timeoutId = setTimeout(() => {
+        if (!hasCompleted) {
+          cleanup();
+          setConnecting(false);
+          addToast('Connection timeout. If you completed OAuth, please refresh.', 'warning');
+        }
       }, 120000);
       
-      // Stop if window closed
-      const windowCheck = setInterval(() => {
-        if (oauthWindow?.closed) {
-          clearInterval(windowCheck);
-          clearInterval(pollInterval);
-          setConnecting(false);
+      // When window closes, try to finalize the connection
+      windowCheck = setInterval(() => {
+        if (oauthWindow?.closed && !hasCompleted) {
+          // Give Nango a moment to process, then finalize
+          setTimeout(() => {
+            if (!hasCompleted) {
+              finalizeConnection(connection_id);
+            }
+          }, 1500);
         }
       }, 1000);
       
     } catch (error: any) {
+      cleanup();
       addToast(error.response?.data?.detail || 'Failed to connect', 'error');
       setConnecting(false);
     }
