@@ -89,6 +89,45 @@ const broadcastSessionToExtension = (session: Session | null) => {
   } catch (error) {
     console.error('Failed to broadcast session to extension:', error);
   }
+}
+
+/**
+ * Broadcast logout to Stimulir Browser Extension
+ * This logs out the extension when user logs out of Console
+ */
+const broadcastLogoutToExtension = () => {
+  try {
+    // Method 1: Try chrome.runtime.sendMessage
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      EXTENSION_IDS.forEach(extId => {
+        try {
+          chrome.runtime.sendMessage(extId, {
+            type: 'CONSOLE_SIGN_OUT',
+          }, (response) => {
+            if (chrome.runtime.lastError) {
+              console.log('Extension not responding for logout:', chrome.runtime.lastError);
+            } else if (response?.success) {
+              console.log('Logout broadcast to extension successful');
+            }
+          });
+        } catch (e) {
+          // Extension not installed
+        }
+      });
+    }
+    
+    // Method 2: Clear localStorage
+    localStorage.removeItem('stimulir_extension_session');
+    
+    // Method 3: Dispatch logout event for content script
+    window.dispatchEvent(new CustomEvent('stimulir-session-logout', {
+      detail: { timestamp: Date.now() }
+    }));
+    
+    console.log('Logout broadcast to extension');
+  } catch (error) {
+    console.error('Failed to broadcast logout to extension:', error);
+  }
 };
 
 interface AuthContextType {
@@ -239,6 +278,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const signOut = async () => {
+    // Notify extension BEFORE signing out (while we still have context)
+    broadcastLogoutToExtension()
+    
     await supabase.auth.signOut()
     setSession(null)
     setUser(null)
