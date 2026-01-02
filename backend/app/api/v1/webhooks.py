@@ -8,6 +8,7 @@ Handles incoming webhooks from external services:
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import cast, String
 from typing import Optional, Dict, Any
 from datetime import datetime
 import hmac
@@ -29,8 +30,29 @@ from app.models.integration import (
     AlertSeverity,
     AlertStatus
 )
+from app.models.task import Task, TaskStatus, TaskType, SourceStatus
+from app.services.nango import nango_service, NangoError
+from app.api.websocket import broadcast_task_created
 
 logger = logging.getLogger(__name__)
+
+
+def task_to_broadcast_dict(task: Task) -> dict:
+    """Convert a Task model to a dictionary for WebSocket broadcast"""
+    return {
+        "id": str(task.id),
+        "task_type": task.task_type,
+        "summary": task.summary,
+        "status": task.status,
+        "confidence_score": task.confidence_score,
+        "extracted_data": task.extracted_data,
+        "business_profile_id": str(task.business_profile_id) if task.business_profile_id else None,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "verified_at": task.verified_at.isoformat() if task.verified_at else None,
+        "verified_by": str(task.verified_by) if task.verified_by else None,
+        "source_connection_id": str(task.source_connection_id) if task.source_connection_id else None,
+        "source_status": task.source_status or "active",
+    }
 
 router = APIRouter()
 
@@ -56,6 +78,126 @@ def verify_nango_signature(payload: bytes, signature: str, secret: str) -> bool:
     ).hexdigest()
     
     return hmac.compare_digest(expected, signature)
+
+
+# =============================================================================
+# TASK CREATION FROM BANK TRANSACTIONS
+# =============================================================================
+
+async def create_tasks_from_bank_transactions(
+    db: AsyncSession,
+    connection: NangoConnection
+) -> int:
+    """
+    Fetch bank transactions from Nango and create tasks for new ones.
+
+    Returns the number of tasks created.
+    """
+    tasks_created = 0
+    created_tasks = []  # Store tasks for broadcasting after commit
+
+    try:
+        # Fetch bank transactions from Xero via Nango
+        response = await nango_service.get_xero_bank_transactions(
+            connection_id=connection.connection_id
+        )
+
+        transactions = response.get("BankTransactions", [])
+        logger.info(f"Fetched {len(transactions)} bank transactions for connection {connection.id}")
+
+        for txn in transactions:
+            txn_id = txn.get("BankTransactionID")
+            if not txn_id:
+                continue
+
+            # Check if task already exists for this transaction (deduplication)
+            existing = await db.execute(
+                select(Task).where(
+                    Task.business_profile_id == connection.business_profile_id,
+                    cast(Task.extracted_data["xero_transaction_id"], String) == txn_id
+                )
+            )
+            if existing.scalar_one_or_none():
+                continue  # Already processed
+
+            # Extract transaction details
+            txn_type = txn.get("Type", "UNKNOWN")  # SPEND, RECEIVE
+            contact = txn.get("Contact", {})
+            contact_name = contact.get("Name", "Unknown")
+
+            # Calculate total amount from line items
+            line_items = txn.get("LineItems", [])
+            total_amount = sum(
+                float(item.get("LineAmount", 0))
+                for item in line_items
+            )
+
+            # Get currency
+            currency = txn.get("CurrencyCode", "GBP")
+
+            # Build summary
+            if txn_type == "SPEND":
+                summary = f"Categorize payment of {currency} {abs(total_amount):.2f} to {contact_name}"
+            elif txn_type == "RECEIVE":
+                summary = f"Categorize receipt of {currency} {abs(total_amount):.2f} from {contact_name}"
+            else:
+                summary = f"Review bank transaction: {currency} {total_amount:.2f} - {contact_name}"
+
+            # Create task with LOW confidence (0.1) - needs browser agent context
+            task = Task(
+                task_type=TaskType.BANK_TRANSACTION.value,
+                summary=summary,
+                status=TaskStatus.PENDING.value,
+                confidence_score=0.1,  # LOW - needs context from browser agent
+                business_profile_id=connection.business_profile_id,
+                source_connection_id=connection.id,  # Track which integration created this
+                source_status=SourceStatus.ACTIVE.value,
+                extracted_data={
+                    "xero_transaction_id": txn_id,
+                    "transaction_type": txn_type,
+                    "contact_name": contact_name,
+                    "contact_id": contact.get("ContactID"),
+                    "amount": total_amount,
+                    "currency": currency,
+                    "date": txn.get("Date"),
+                    "reference": txn.get("Reference"),
+                    "bank_account": txn.get("BankAccount", {}).get("Name"),
+                    "line_items": [
+                        {
+                            "description": item.get("Description"),
+                            "amount": item.get("LineAmount"),
+                            "account_code": item.get("AccountCode"),
+                            "tax_type": item.get("TaxType")
+                        }
+                        for item in line_items
+                    ],
+                    "source": "nango_xero_sync",
+                    "needs_context": True  # Flag for browser agent
+                }
+            )
+            db.add(task)
+            created_tasks.append(task)
+            tasks_created += 1
+
+        # Flush to get task IDs assigned
+        await db.flush()
+
+        # Broadcast task_created events for each new task
+        profile_id = str(connection.business_profile_id) if connection.business_profile_id else None
+        if profile_id:
+            for task in created_tasks:
+                await db.refresh(task)  # Ensure we have the generated ID and timestamp
+                await broadcast_task_created(profile_id, task_to_broadcast_dict(task))
+
+        logger.info(f"Created {tasks_created} tasks from bank transactions for business {connection.business_profile_id}")
+        return tasks_created
+
+    except NangoError as e:
+        logger.error(f"Nango error fetching bank transactions: {e.message}")
+        return 0
+    except Exception as e:
+        logger.error(f"Error creating tasks from bank transactions: {e}")
+        return 0
 
 
 # =============================================================================
@@ -196,6 +338,12 @@ async def handle_sync_event(
                 alert.status = AlertStatus.RESOLVED.value
                 alert.resolved_at = datetime.utcnow()
                 alert.resolution_note = "Auto-resolved on successful sync"
+
+        # Create tasks from bank transactions if this was a bank transaction sync
+        if "bank" in sync_type.lower() or sync_type == "unknown":
+            # Sync type might be "bank-transactions", "BankTransactions", or similar
+            tasks_created = await create_tasks_from_bank_transactions(db, connection)
+            logger.info(f"Sync webhook created {tasks_created} new bank transaction tasks")
     else:
         # Update connection with error
         connection.status = ConnectionStatus.ERROR.value

@@ -137,6 +137,10 @@ class NangoService:
         # Docs: https://docs.nango.dev/integrate/guides/authorize-an-api
         # IMPORTANT: Nango generates connection_id automatically
         # We track by end_user.id which should be the business_profile_id
+        #
+        # CRITICAL: Scopes (especially offline_access) must be configured in:
+        # 1. Nango Dashboard -> Integration Settings -> Xero -> Scopes field
+        # 2. Xero Developer Portal -> App -> OAuth 2.0 Scopes
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 response = await client.post(
@@ -403,6 +407,86 @@ class NangoService:
                     details={"endpoint": endpoint, "response": e.response.text}
                 )
 
+    async def get_xero_credentials(self, connection_id: str) -> Dict[str, Any]:
+        """
+        Get Xero access token and tenant ID from Nango connection.
+
+        Returns:
+            Dict with 'access_token' and 'tenant_id'
+        """
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                response = await client.get(
+                    f"{self.base_url}/connection/{connection_id}",
+                    params={"provider_config_key": "xero"},
+                    headers=self.headers
+                )
+                response.raise_for_status()
+                data = response.json()
+
+                creds = data.get("credentials", {})
+                connection_config = data.get("connection_config", {})
+
+                return {
+                    "access_token": creds.get("access_token"),
+                    "tenant_id": connection_config.get("tenant_id")
+                }
+
+            except httpx.HTTPStatusError as e:
+                logger.error(f"Failed to get Xero credentials: {e}")
+                raise NangoError(
+                    "Failed to get connection credentials",
+                    status_code=e.response.status_code
+                )
+
+    async def xero_direct_request(
+        self,
+        method: str,
+        endpoint: str,
+        connection_id: str,
+        params: Optional[Dict] = None,
+        data: Optional[Dict] = None
+    ) -> Dict[str, Any]:
+        """
+        Make a direct API request to Xero using credentials from Nango.
+
+        This bypasses the Nango proxy and calls Xero directly.
+        """
+        # Get credentials from Nango
+        creds = await self.get_xero_credentials(connection_id)
+
+        if not creds.get("access_token") or not creds.get("tenant_id"):
+            raise NangoError("Missing access token or tenant ID for Xero connection")
+
+        headers = {
+            "Authorization": f"Bearer {creds['access_token']}",
+            "Xero-Tenant-Id": creds["tenant_id"],
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+        }
+
+        url = f"https://api.xero.com{endpoint}"
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                response = await client.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    json=data
+                )
+                response.raise_for_status()
+                return response.json()
+
+            except httpx.HTTPStatusError as e:
+                logger.error(f"Xero API error: {e.response.status_code} - {e.response.text}")
+                raise NangoError(
+                    f"Xero API request failed",
+                    status_code=e.response.status_code,
+                    details={"endpoint": endpoint, "response": e.response.text}
+                )
+
     async def get_xero_bank_transactions(
         self,
         connection_id: str,
@@ -411,26 +495,21 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Fetch bank transactions from Xero.
-        
+
         Args:
             connection_id: Nango connection ID
             page: Page number for pagination
             modified_since: Only fetch transactions modified after this date
-            
+
         Returns:
             Bank transactions data from Xero
         """
         params = {"page": page}
-        
-        # Xero uses If-Modified-Since header for filtering
-        headers_extra = {}
-        if modified_since:
-            headers_extra["If-Modified-Since"] = modified_since.strftime("%Y-%m-%dT%H:%M:%S")
-        
-        return await self.proxy_request(
+
+        # Use direct Xero API call instead of Nango proxy
+        return await self.xero_direct_request(
             method="GET",
             endpoint="/api.xro/2.0/BankTransactions",
-            provider="xero",
             connection_id=connection_id,
             params=params
         )

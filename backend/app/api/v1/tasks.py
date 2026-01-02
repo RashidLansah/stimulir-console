@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.core.database import get_db
 from app.api import deps, rbac
+from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from app.models.task import Task, TaskStatus, BusinessProfile
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel, field_validator
@@ -11,6 +12,24 @@ from datetime import datetime
 from uuid import UUID
 
 router = APIRouter()
+
+
+def task_to_dict(task: Task) -> dict:
+    """Convert a Task model to a dictionary for WebSocket broadcast"""
+    return {
+        "id": str(task.id),
+        "task_type": task.task_type,
+        "summary": task.summary,
+        "status": task.status,
+        "confidence_score": task.confidence_score,
+        "extracted_data": task.extracted_data,
+        "business_profile_id": str(task.business_profile_id) if task.business_profile_id else None,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "verified_at": task.verified_at.isoformat() if task.verified_at else None,
+        "verified_by": str(task.verified_by) if task.verified_by else None,
+        "source_connection_id": str(task.source_connection_id) if task.source_connection_id else None,
+        "source_status": task.source_status or "active",
+    }
 
 class TaskBase(BaseModel):
     task_type: str
@@ -23,11 +42,23 @@ class TaskBase(BaseModel):
 class TaskCreate(TaskBase):
     pass
 
+class BrowserExecution(BaseModel):
+    """Browser agent execution details"""
+    sessionId: Optional[str] = None
+    startedAt: Optional[str] = None
+    completedAt: Optional[str] = None
+    result: Optional[str] = None  # success, partial, failed, needs_human
+    contextGathered: Optional[dict] = None
+    error: Optional[str] = None
+
+
 class TaskUpdate(BaseModel):
     status: Optional[str] = None
     verified_at: Optional[Any] = None  # Accept any, we'll convert
     verified_by: Optional[UUID] = None
-    
+    confidenceScore: Optional[float] = None  # Allow updating confidence from browser
+    browserExecution: Optional[BrowserExecution] = None  # Browser agent execution data
+
     @field_validator('verified_at', mode='before')
     @classmethod
     def convert_verified_at(cls, v):
@@ -55,6 +86,8 @@ class TaskOut(TaskBase):
     created_at: datetime
     verified_at: Optional[datetime]
     verified_by: Optional[UUID]
+    source_connection_id: Optional[UUID] = None
+    source_status: Optional[str] = "active"
 
     class Config:
         from_attributes = True
@@ -87,16 +120,22 @@ async def read_tasks(
             if not db_user or not db_user.is_superadmin:
                 raise HTTPException(status_code=403, detail="Not a member of this business profile")
         
-        query = select(Task).where(Task.business_profile_id == business_profile_id)
+        query = select(Task).where(
+            Task.business_profile_id == business_profile_id,
+            Task.deleted_at.is_(None)  # Exclude soft-deleted tasks
+        )
     else:
         # Check if user is superadmin
         user_result = await db.execute(select(User).where(User.id == user_id))
         db_user = user_result.scalar_one_or_none()
-        
+
         if db_user and db_user.is_superadmin:
-            query = select(Task)
+            query = select(Task).where(Task.deleted_at.is_(None))
         else:
-            query = select(Task).where(Task.business_profile_id.in_(user_profile_ids))
+            query = select(Task).where(
+                Task.business_profile_id.in_(user_profile_ids),
+                Task.deleted_at.is_(None)
+            )
 
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))
     tasks = result.scalars().all()
@@ -104,7 +143,7 @@ async def read_tasks(
 
 @router.post("/", response_model=TaskOut)
 async def create_task(
-    task: TaskCreate, 
+    task: TaskCreate,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -112,6 +151,11 @@ async def create_task(
     db.add(db_task)
     await db.commit()
     await db.refresh(db_task)
+
+    # Broadcast task_created event to connected WebSocket clients
+    if db_task.business_profile_id:
+        await broadcast_task_created(str(db_task.business_profile_id), task_to_dict(db_task))
+
     return db_task
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -128,8 +172,8 @@ async def read_task(
 
 @router.put("/{task_id}", response_model=TaskOut)
 async def update_task(
-    task_id: UUID, 
-    task_update: TaskUpdate, 
+    task_id: UUID,
+    task_update: TaskUpdate,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -137,17 +181,43 @@ async def update_task(
     db_task = result.scalars().first()
     if db_task is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    
+
     # Check permissions (Owner, Accountant, or Staff of the business)
     if db_task.business_profile_id:
         role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
         if not role:
-             raise HTTPException(status_code=403, detail="Permission denied")
-    
+            raise HTTPException(status_code=403, detail="Permission denied")
+
     update_data = task_update.model_dump(exclude_unset=True)
+
+    # Handle browser execution data separately
+    browser_execution = update_data.pop('browserExecution', None)
+    confidence_score = update_data.pop('confidenceScore', None)
+
+    # Update confidence score if provided
+    if confidence_score is not None:
+        db_task.confidence_score = confidence_score
+
+    # Merge browser execution data into extracted_data
+    if browser_execution:
+        existing_data = db_task.extracted_data or {}
+        existing_browser = existing_data.get('browserExecution', {})
+        # Merge new browser execution data with existing
+        merged_browser = {**existing_browser, **{k: v for k, v in browser_execution.items() if v is not None}}
+        existing_data['browserExecution'] = merged_browser
+        db_task.extracted_data = existing_data
+
+        # Update browser_session_id if provided
+        if browser_execution.get('sessionId'):
+            try:
+                db_task.browser_session_id = UUID(browser_execution['sessionId'])
+            except ValueError:
+                pass  # Invalid UUID, ignore
+
+    # Apply remaining standard updates
     for key, value in update_data.items():
         setattr(db_task, key, value)
-        
+
     # Automatically set verified_by if not provided
     if not db_task.verified_by:
         user_id = current_user.get("id")
@@ -156,7 +226,75 @@ async def update_task(
                 db_task.verified_by = UUID(user_id)
             except ValueError:
                 pass
-        
+
     await db.commit()
     await db.refresh(db_task)
+
+    # Broadcast task_updated event to connected WebSocket clients
+    if db_task.business_profile_id:
+        await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))
+
     return db_task
+
+
+@router.patch("/{task_id}", response_model=TaskOut)
+async def patch_task(
+    task_id: UUID,
+    task_update: TaskUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """PATCH endpoint for task updates (alias for PUT)"""
+    return await update_task(task_id, task_update, db, current_user)
+
+
+@router.delete("/{task_id}", status_code=200)
+async def delete_task(
+    task_id: UUID,
+    hard_delete: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Delete a task. By default, performs soft delete (sets deleted_at).
+    Use hard_delete=true to permanently remove the task.
+    """
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    db_task = result.scalars().first()
+    if db_task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    # Store profile_id before potential deletion
+    profile_id = str(db_task.business_profile_id) if db_task.business_profile_id else None
+
+    # Check permissions (Owner, Accountant of the business)
+    if db_task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
+        if not role or role not in ["owner", "accountant"]:
+            # Check if user is superadmin
+            user_id = UUID(current_user["id"])
+            user_result = await db.execute(select(User).where(User.id == user_id))
+            db_user = user_result.scalar_one_or_none()
+            if not db_user or not db_user.is_superadmin:
+                raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
+
+    if hard_delete:
+        # Permanently delete
+        await db.delete(db_task)
+        await db.commit()
+
+        # Broadcast task_deleted event
+        if profile_id:
+            await broadcast_task_deleted(profile_id, str(task_id))
+
+        return {"message": "Task permanently deleted", "task_id": str(task_id)}
+    else:
+        # Soft delete - set deleted_at timestamp
+        db_task.deleted_at = datetime.utcnow()
+        await db.commit()
+
+        # Broadcast task_deleted event (soft delete still removes from active list)
+        if profile_id:
+            await broadcast_task_deleted(profile_id, str(task_id))
+
+        return {"message": "Task deleted", "task_id": str(task_id), "deleted_at": db_task.deleted_at.isoformat()}

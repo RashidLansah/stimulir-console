@@ -41,8 +41,9 @@ from app.models.integration import (
     AlertSeverity,
     AlertStatus
 )
-from app.models.task import BusinessProfile
+from app.models.task import BusinessProfile, Task, SourceStatus
 from app.services.nango import nango_service, NangoError
+from app.api.v1.webhooks import create_tasks_from_bank_transactions
 
 router = APIRouter()
 
@@ -667,7 +668,16 @@ async def disconnect_integration(
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.disconnected_at = datetime.utcnow()
     connection.disconnected_by = UUID(current_user["id"])
-    
+
+    # Mark all tasks from this connection as source_disconnected
+    tasks_result = await db.execute(
+        select(Task).where(Task.source_connection_id == connection.id)
+    )
+    tasks_to_update = tasks_result.scalars().all()
+    for task in tasks_to_update:
+        task.source_status = SourceStatus.DISCONNECTED.value
+    logger.info(f"Marked {len(tasks_to_update)} tasks as source_disconnected for connection {connection_id}")
+
     # Log disconnection
     await log_audit(
         db=db,
@@ -726,10 +736,20 @@ async def trigger_resync(
         telemetry.status = SyncStatus.SUCCESS.value
         telemetry.completed_at = datetime.utcnow()
         telemetry.duration_ms = int((telemetry.completed_at - telemetry.started_at).total_seconds() * 1000)
-        
+
+        # Create tasks from bank transactions (if applicable)
+        tasks_created = 0
+        sync_types = request.sync_types or []
+        if not sync_types or any("bank" in st.lower() for st in sync_types):
+            try:
+                tasks_created = await create_tasks_from_bank_transactions(db, connection)
+                logger.info(f"Created {tasks_created} tasks from bank transactions for connection {connection_id}")
+            except Exception as e:
+                logger.warning(f"Failed to create tasks from bank transactions: {e}")
+
         # Update connection last sync time
         connection.last_sync_at = datetime.utcnow()
-        
+
         # Log successful sync
         await log_audit(
             db=db,
@@ -743,9 +763,13 @@ async def trigger_resync(
         )
         
         await db.commit()
-        
-        return {"message": "Sync triggered successfully", "sync_id": str(telemetry.id)}
-        
+
+        return {
+            "message": "Sync triggered successfully",
+            "sync_id": str(telemetry.id),
+            "tasks_created": tasks_created
+        }
+
     except NangoError as e:
         telemetry.status = SyncStatus.FAILED.value
         telemetry.completed_at = datetime.utcnow()

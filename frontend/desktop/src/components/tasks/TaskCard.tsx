@@ -1,10 +1,10 @@
 import React from 'react';
 import { cn } from "@/lib/utils"
-import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus } from 'lucide-react';
+import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug } from 'lucide-react';
 
 export interface Task {
   id: string;
-  type: 'invoice' | 'expense' | 'reconciliation';
+  type: 'invoice' | 'expense' | 'reconciliation' | 'bank_transaction';
   summary: string;
   amount?: number;
   currency?: string;
@@ -12,12 +12,15 @@ export interface Task {
   status: 'pending' | 'approved' | 'rejected' | 'needs_context';
   createdAt: string;
   extractedData?: Record<string, any>;
+  sourceStatus?: 'active' | 'disconnected' | 'expired';
 }
 
 interface TaskCardProps {
   task: Task;
   className?: string;
   style?: React.CSSProperties;
+  onDelete?: (taskId: string) => void;
+  showDeleteButton?: boolean;
 }
 
 const getConfidenceColor = (score: number) => {
@@ -32,6 +35,7 @@ const getTypeIcon = (type: Task['type']) => {
     case 'invoice': return <FileText className="w-5 h-5" />;
     case 'expense': return <Receipt className="w-5 h-5" />;
     case 'reconciliation': return <RefreshCw className="w-5 h-5" />;
+    case 'bank_transaction': return <Banknote className="w-5 h-5" />;
     default: return <FileText className="w-5 h-5" />;
   }
 };
@@ -41,6 +45,7 @@ const getTypeColor = (type: Task['type']) => {
     case 'invoice': return 'bg-blue-100 text-blue-700';
     case 'expense': return 'bg-purple-100 text-purple-700';
     case 'reconciliation': return 'bg-orange-100 text-orange-700';
+    case 'bank_transaction': return 'bg-emerald-100 text-emerald-700';
     default: return 'bg-gray-100 text-gray-700';
   }
 };
@@ -64,29 +69,59 @@ const formatTimeAgo = (dateString: string) => {
   return `${diffDays}d ago`;
 };
 
-export function TaskCard({ task, className, style }: TaskCardProps) {
+export function TaskCard({ task, className, style, onDelete, showDeleteButton = true }: TaskCardProps) {
   const confidenceColors = getConfidenceColor(task.confidence);
   const typeColor = getTypeColor(task.type);
-  
+  const isSourceDisconnected = task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired';
+
+  const handleDelete = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (onDelete) {
+      onDelete(task.id);
+    }
+  };
+
   return (
-    <div 
+    <div
       className={cn(
-        "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden",
+        "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden relative",
         confidenceColors.border,
+        isSourceDisconnected && "opacity-75",
         className
-      )} 
+      )}
       style={style}
     >
+      {/* Source Disconnected Indicator */}
+      {isSourceDisconnected && (
+        <div className="absolute top-2 right-2 z-10">
+          <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
+            <Unplug className="w-3 h-3" />
+            <span>Source {task.sourceStatus}</span>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="px-5 pt-5 pb-3 border-b border-border/50">
         <div className="flex items-start justify-between">
           <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
             {getTypeIcon(task.type)}
-            <span className="capitalize">{task.type}</span>
+            <span className="capitalize">{task.type.replace('_', ' ')}</span>
           </div>
-          <div className="flex items-center gap-2 text-muted-foreground text-sm">
-            <Clock className="w-4 h-4" />
-            <span>{formatTimeAgo(task.createdAt)}</span>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 text-muted-foreground text-sm">
+              <Clock className="w-4 h-4" />
+              <span>{formatTimeAgo(task.createdAt)}</span>
+            </div>
+            {showDeleteButton && onDelete && (
+              <button
+                onClick={handleDelete}
+                className="p-1.5 rounded-lg text-muted-foreground hover:text-red-600 hover:bg-red-50 transition-colors"
+                title="Delete task"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
         

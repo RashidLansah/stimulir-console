@@ -71,7 +71,8 @@ export function TaskFeed() {
         confidence: t.confidence_score,
         status: t.status,
         createdAt: t.created_at,
-        extractedData: t.extracted_data
+        extractedData: t.extracted_data,
+        sourceStatus: t.source_status || 'active'
       })).sort((a: any, b: any) => b.confidence - a.confidence); // Sort high to low confidence
       // Only show pending tasks
       const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');

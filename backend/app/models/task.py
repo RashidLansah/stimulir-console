@@ -8,14 +8,25 @@ import enum
 
 class TaskStatus(str, enum.Enum):
     PENDING = "pending"
+    IN_PROGRESS = "in_progress"  # Browser agent is working on this task
+    COMPLETED = "completed"  # Task completed successfully
     APPROVED = "approved"
     REJECTED = "rejected"
     NEEDS_CONTEXT = "needs_context"
+
+
+class SourceStatus(str, enum.Enum):
+    """Status of the integration source that created this task"""
+    ACTIVE = "active"
+    DISCONNECTED = "disconnected"
+    EXPIRED = "expired"
+
 
 class TaskType(str, enum.Enum):
     INVOICE = "invoice"
     EXPENSE = "expense"
     RECONCILIATION = "reconciliation"
+    BANK_TRANSACTION = "bank_transaction"
 
 class BusinessProfile(Base):
     __tablename__ = "business_profiles"
@@ -49,7 +60,11 @@ class Task(Base):
     # External References
     browser_session_id = Column(UUID(as_uuid=True), nullable=True)
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=True)
-    
+
+    # Source Tracking (for integration-created tasks)
+    source_connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id"), nullable=True)
+    source_status = Column(String, default=SourceStatus.ACTIVE.value)
+
     # Data
     extracted_data = Column(JSON, default={})
     
@@ -57,7 +72,9 @@ class Task(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     verified_at = Column(DateTime, nullable=True)
     verified_by = Column(UUID(as_uuid=True), nullable=True)  # User ID from Auth
-    
+    deleted_at = Column(DateTime, nullable=True)  # Soft delete timestamp
+
     # Relationships
     business_profile = relationship("BusinessProfile", back_populates="tasks")
-    context_requests = relationship("app.models.context.ContextRequest", back_populates="task", cascade="all, delete-orphan")
+    source_connection = relationship("NangoConnection", back_populates="tasks")
+    context_requests = relationship("ContextRequest", back_populates="task", cascade="all, delete-orphan")

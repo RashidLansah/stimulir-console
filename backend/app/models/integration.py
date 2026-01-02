@@ -111,6 +111,7 @@ class NangoConnection(Base):
     disconnected_by_user = relationship("User", foreign_keys=[disconnected_by])
     sync_telemetry = relationship("SyncTelemetry", back_populates="connection", cascade="all, delete-orphan")
     alerts = relationship("IntegrationAlert", back_populates="connection", cascade="all, delete-orphan")
+    tasks = relationship("Task", back_populates="source_connection")
 
 
 # =============================================================================

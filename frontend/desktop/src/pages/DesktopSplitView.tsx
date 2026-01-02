@@ -186,7 +186,8 @@ export function DesktopSplitView() {
         confidence: t.confidence_score,
         status: t.status,
         createdAt: t.created_at,
-        extractedData: t.extracted_data
+        extractedData: t.extracted_data,
+        sourceStatus: t.source_status || 'active'
       })).sort((a: any, b: any) => b.confidence - a.confidence); // Sort high to low confidence
       setAllTasks(mappedTasks);
       const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');
@@ -388,6 +389,42 @@ export function DesktopSplitView() {
         setSelectedTask(prev => prev ? { ...prev, status: oldStatus as Task['status'] } : null);
       }
       updateStats(newStatus, oldStatus);
+    }
+  }, [allTasks, selectedTask, addToast]);
+
+  // Handle task deletion
+  const handleDeleteTask = useCallback(async (taskId: string) => {
+    const task = allTasks.find(t => t.id === taskId);
+    if (!task) return;
+
+    // Optimistic UI update - remove from lists
+    setAllTasks(prev => prev.filter(t => t.id !== taskId));
+    setTasks(prev => prev.filter(t => t.id !== taskId));
+
+    // Clear selection if deleted task was selected
+    if (selectedTask?.id === taskId) {
+      setSelectedTask(null);
+    }
+
+    // Update stats
+    if (task.status === 'approved') setStats(prev => ({ ...prev, approved: Math.max(0, prev.approved - 1) }));
+    if (task.status === 'rejected') setStats(prev => ({ ...prev, rejected: Math.max(0, prev.rejected - 1) }));
+    if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: Math.max(0, prev.needsContext - 1) }));
+
+    addToast(`Deleted: ${task.summary.slice(0, 40)}...`, "info", 3000);
+
+    // API call
+    try {
+      await apiClient.delete(`/api/v1/tasks/${taskId}`);
+    } catch (error) {
+      console.error("Failed to delete task:", error);
+      addToast("Failed to delete task", "error");
+      // Revert on error
+      setAllTasks(prev => [...prev, task]);
+      setTasks(prev => [...prev, task]);
+      if (task.status === 'approved') setStats(prev => ({ ...prev, approved: prev.approved + 1 }));
+      if (task.status === 'rejected') setStats(prev => ({ ...prev, rejected: prev.rejected + 1 }));
+      if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: prev.needsContext + 1 }));
     }
   }, [allTasks, selectedTask, addToast]);
 
@@ -647,7 +684,7 @@ export function DesktopSplitView() {
                           selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2"
                         )}
                       >
-                        <TaskCard task={task} />
+                        <TaskCard task={task} showDeleteButton={false} />
                         
                         {/* Quick action buttons */}
                         {task.status === 'pending' && (
@@ -740,6 +777,7 @@ export function DesktopSplitView() {
                   setContextRequestTask(task);
                   setShowContextModal(true);
                 }}
+                onDelete={handleDeleteTask}
               />
             </motion.div>
           )}

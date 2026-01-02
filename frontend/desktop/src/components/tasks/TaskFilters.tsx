@@ -1,6 +1,6 @@
 import React from 'react';
 import { cn } from '@/lib/utils';
-import { Filter, X, TrendingUp, TrendingDown, Minus, FileText, Receipt, RefreshCw } from 'lucide-react';
+import { Filter, X, TrendingUp, TrendingDown, Minus, FileText, Receipt, RefreshCw, Banknote } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 export interface TaskFiltersState {
@@ -27,6 +27,7 @@ const TYPE_OPTIONS = [
   { value: 'invoice', label: 'Invoice', icon: FileText, color: 'bg-blue-100 text-blue-700' },
   { value: 'expense', label: 'Expense', icon: Receipt, color: 'bg-purple-100 text-purple-700' },
   { value: 'reconciliation', label: 'Reconciliation', icon: RefreshCw, color: 'bg-orange-100 text-orange-700' },
+  { value: 'bank_transaction', label: 'Bank Transaction', icon: Banknote, color: 'bg-emerald-100 text-emerald-700' },
 ];
 
 const CONFIDENCE_RANGES = [

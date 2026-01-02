@@ -1,14 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
-import { 
-  X, 
-  FileText, 
-  Receipt, 
-  RefreshCw, 
-  Clock, 
-  TrendingUp, 
-  TrendingDown, 
+import {
+  X,
+  FileText,
+  Receipt,
+  RefreshCw,
+  Clock,
+  TrendingUp,
+  TrendingDown,
   Minus,
   ExternalLink,
   Play,
@@ -25,7 +25,9 @@ import {
   Plus,
   Image,
   AlertCircle,
-  CheckCircle
+  CheckCircle,
+  Trash2,
+  Unplug
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ContextResponseForm } from '../context/ContextResponseForm';
@@ -57,6 +59,7 @@ interface TaskDetailPanelProps {
   onViewReplay?: () => void;
   onStatusChange?: (taskId: string, newStatus: string) => void;
   onRequestContext?: (task: Task) => void;
+  onDelete?: (taskId: string) => void;
 }
 
 const getConfidenceColor = (score: number) => {
@@ -98,7 +101,7 @@ const CONTEXT_TYPE_COLORS: Record<string, string> = {
   link: "bg-cyan-100 text-cyan-600",
 };
 
-export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, onRequestContext }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, onRequestContext, onDelete }: TaskDetailPanelProps) {
   const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
   const [showAddContext, setShowAddContext] = useState<string | null>(null);
@@ -150,12 +153,31 @@ export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, o
                 <p className="text-xs text-muted-foreground">ID: {task.id.slice(0, 8)}</p>
               </div>
             </div>
-            <button
-              onClick={onClose}
-              className="p-2 hover:bg-secondary rounded-lg transition-colors"
-            >
-              <X className="w-5 h-5 text-muted-foreground" />
-            </button>
+            <div className="flex items-center gap-2">
+              {/* Source Disconnected Indicator */}
+              {(task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired') && (
+                <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
+                  <Unplug className="w-3 h-3" />
+                  <span>Source {task.sourceStatus}</span>
+                </div>
+              )}
+              {/* Delete Button */}
+              {onDelete && (
+                <button
+                  onClick={() => onDelete(task.id)}
+                  className="p-2 hover:bg-red-50 hover:text-red-600 rounded-lg transition-colors text-muted-foreground"
+                  title="Delete task"
+                >
+                  <Trash2 className="w-5 h-5" />
+                </button>
+              )}
+              <button
+                onClick={onClose}
+                className="p-2 hover:bg-secondary rounded-lg transition-colors"
+              >
+                <X className="w-5 h-5 text-muted-foreground" />
+              </button>
+            </div>
           </div>
 
           {/* Content */}
