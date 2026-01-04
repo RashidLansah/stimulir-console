@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -8,11 +8,13 @@ import enum
 
 class TaskStatus(str, enum.Enum):
     PENDING = "pending"
-    IN_PROGRESS = "in_progress"  # Browser agent is working on this task
+    LEASED = "leased"  # Worker has acquired lease and is executing
     COMPLETED = "completed"  # Task completed successfully
     APPROVED = "approved"
     REJECTED = "rejected"
     NEEDS_CONTEXT = "needs_context"
+    NEEDS_HUMAN = "needs_human"  # Exceeded max attempts, needs manual intervention
+    FAILED = "failed"  # Terminal failure state
 
 
 class SourceStatus(str, enum.Enum):
@@ -65,9 +67,21 @@ class Task(Base):
     source_connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id"), nullable=True)
     source_status = Column(String, default=SourceStatus.ACTIVE.value)
 
+    # Execution mode (determines how task is executed)
+    execution_mode = Column(String, default="api")  # api | browser
+
     # Data
     extracted_data = Column(JSON, default={})
-    
+
+    # Leasing fields for worker-based execution
+    lease_id = Column(UUID(as_uuid=True), nullable=True)
+    leased_by = Column(String, nullable=True)  # worker_id (extension install ID)
+    leased_at = Column(DateTime, nullable=True)
+    lease_expires_at = Column(DateTime, nullable=True)
+    attempt_count = Column(Integer, default=0)
+    last_attempt_at = Column(DateTime, nullable=True)
+    max_attempts = Column(Integer, default=3)
+
     # Metadata
     created_at = Column(DateTime, default=datetime.utcnow)
     verified_at = Column(DateTime, nullable=True)
@@ -78,3 +92,4 @@ class Task(Base):
     business_profile = relationship("BusinessProfile", back_populates="tasks")
     source_connection = relationship("NangoConnection", back_populates="tasks")
     context_requests = relationship("ContextRequest", back_populates="task", cascade="all, delete-orphan")
+    browser_context_requests = relationship("BrowserContextRequest", back_populates="task", cascade="all, delete-orphan")

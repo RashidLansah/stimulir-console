@@ -5,6 +5,7 @@ import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
 import { ContextRequestModal } from '@/components/context/ContextRequestModal';
+import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { useToast } from '@/components/ui/toaster';
@@ -77,6 +78,7 @@ export function DesktopSplitView() {
   const [showContextModal, setShowContextModal] = useState(false);
   const [contextRequestTask, setContextRequestTask] = useState<Task | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
+  const [showLivePopover, setShowLivePopover] = useState(false);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
     type: [],
@@ -89,10 +91,7 @@ export function DesktopSplitView() {
 
   useEffect(() => {
     fetchTasks();
-    const ws = connectWebSocket();
-    return () => {
-      ws.close();
-    };
+    // WebSocket removed - using REST polling approach
   }, [session, activeProfile]);
 
   // Apply filters
@@ -205,25 +204,6 @@ export function DesktopSplitView() {
     } finally {
       setLoading(false);
     }
-  };
-
-  const connectWebSocket = () => {
-    const wsUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/ws';
-    const ws = new WebSocket(wsUrl);
-
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === 'task_update') {
-        addToast(data.message, 'info');
-        fetchTasks();
-      }
-    };
-
-    ws.onerror = () => {
-      console.log("WebSocket connection failed (non-critical)");
-    };
-
-    return ws;
   };
 
   const handleSwipe = useCallback(async (taskId: string, direction: "left" | "right" | "up" | "down") => {
@@ -518,6 +498,12 @@ export function DesktopSplitView() {
                 List
               </button>
             </div>
+
+            {/* Live Button */}
+            <LiveButton
+              onClick={() => setShowLivePopover(!showLivePopover)}
+              isActive={showLivePopover}
+            />
 
             <div className="h-6 w-px bg-border" />
 
@@ -834,6 +820,12 @@ export function DesktopSplitView() {
           }}
         />
       )}
+
+      {/* Worker Status Popover */}
+      <WorkerStatusPopover
+        isOpen={showLivePopover}
+        onClose={() => setShowLivePopover(false)}
+      />
     </div>
   );
 }

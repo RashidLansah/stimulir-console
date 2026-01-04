@@ -3,7 +3,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.core.database import get_db
 from app.api import deps, rbac
-from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
+# WebSocket deprecated - replaced by lease-based worker loop (polling)
+# from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from app.models.task import Task, TaskStatus, BusinessProfile
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel, field_validator
@@ -152,9 +153,9 @@ async def create_task(
     await db.commit()
     await db.refresh(db_task)
 
-    # Broadcast task_created event to connected WebSocket clients
-    if db_task.business_profile_id:
-        await broadcast_task_created(str(db_task.business_profile_id), task_to_dict(db_task))
+    # WebSocket deprecated - clients poll via worker loop instead
+    # if db_task.business_profile_id:
+    #     await broadcast_task_created(str(db_task.business_profile_id), task_to_dict(db_task))
 
     return db_task
 
@@ -230,9 +231,9 @@ async def update_task(
     await db.commit()
     await db.refresh(db_task)
 
-    # Broadcast task_updated event to connected WebSocket clients
-    if db_task.business_profile_id:
-        await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))
+    # WebSocket deprecated - clients poll via worker loop instead
+    # if db_task.business_profile_id:
+    #     await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))
 
     return db_task
 
@@ -283,9 +284,9 @@ async def delete_task(
         await db.delete(db_task)
         await db.commit()
 
-        # Broadcast task_deleted event
-        if profile_id:
-            await broadcast_task_deleted(profile_id, str(task_id))
+        # WebSocket deprecated - clients poll via worker loop instead
+        # if profile_id:
+        #     await broadcast_task_deleted(profile_id, str(task_id))
 
         return {"message": "Task permanently deleted", "task_id": str(task_id)}
     else:
@@ -293,8 +294,8 @@ async def delete_task(
         db_task.deleted_at = datetime.utcnow()
         await db.commit()
 
-        # Broadcast task_deleted event (soft delete still removes from active list)
-        if profile_id:
-            await broadcast_task_deleted(profile_id, str(task_id))
+        # WebSocket deprecated - clients poll via worker loop instead
+        # if profile_id:
+        #     await broadcast_task_deleted(profile_id, str(task_id))
 
         return {"message": "Task deleted", "task_id": str(task_id), "deleted_at": db_task.deleted_at.isoformat()}

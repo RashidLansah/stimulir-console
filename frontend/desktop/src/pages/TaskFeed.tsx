@@ -15,10 +15,7 @@ export function TaskFeed() {
 
   useEffect(() => {
     fetchTasks();
-    const ws = connectWebSocket();
-    return () => {
-      ws.close();
-    };
+    // WebSocket removed - using REST polling approach
   }, [session, activeProfile]);
 
   // Keyboard shortcuts
@@ -82,21 +79,6 @@ export function TaskFeed() {
     } finally {
       setLoading(false);
     }
-  };
-
-  const connectWebSocket = () => {
-    const wsUrl = import.meta.env.VITE_WS_URL || 'ws://localhost:8000/ws';
-    const ws = new WebSocket(wsUrl);
-
-    ws.onmessage = (event) => {
-      console.log("WebSocket message:", event.data);
-    };
-
-    ws.onerror = (error) => {
-      console.log("WebSocket error (non-critical):", error);
-    };
-
-    return ws;
   };
 
   const handleSwipe = useCallback(async (taskId: string, direction: "left" | "right" | "up" | "down") => {

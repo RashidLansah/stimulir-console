@@ -1,12 +1,45 @@
-from fastapi import FastAPI, Depends, HTTPException, Header, WebSocket
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.api.v1.api import api_router
-from app.api import websocket, deps
+from app.api import deps
+from app.services import WorkerExecutor
+
+logger = logging.getLogger(__name__)
+
+# Background worker task
+worker_task: asyncio.Task | None = None
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage application lifespan - start/stop background worker."""
+    global worker_task
+
+    # Start the background worker
+    logger.info("Starting background worker...")
+    worker = WorkerExecutor()
+    worker_task = asyncio.create_task(worker.run_loop())
+    logger.info("Background worker started")
+
+    yield
+
+    # Shutdown: stop the worker
+    logger.info("Stopping background worker...")
+    if worker_task:
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+    logger.info("Background worker stopped")
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json"
+    openapi_url=f"{settings.API_V1_STR}/openapi.json",
+    lifespan=lifespan
 )
 
 # Set up CORS - allow all localhost ports for development + Chrome extension
@@ -27,7 +60,8 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
-app.include_router(websocket.router)
+# WebSocket deprecated - replaced by lease-based worker loop (polling)
+# app.include_router(websocket.router)
 
 @app.get("/health")
 def health_check():

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
 from app.core.config import settings
@@ -27,5 +28,25 @@ async def get_db():
     async with AsyncSessionLocal() as session:
         try:
             yield session
+        finally:
+            await session.close()
+
+
+@asynccontextmanager
+async def get_async_session():
+    """
+    Async context manager for getting a database session.
+    Use this for background workers and scripts that need their own session.
+
+    Usage:
+        async with get_async_session() as session:
+            # use session
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
         finally:
             await session.close()

@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { cn } from "@/lib/utils"
-import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug } from 'lucide-react';
+import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug, Play, Globe, Cpu } from 'lucide-react';
+import { LiveSessionModal } from './LiveSessionModal';
 
 export interface Task {
   id: string;
@@ -9,10 +10,12 @@ export interface Task {
   amount?: number;
   currency?: string;
   confidence: number;
-  status: 'pending' | 'approved' | 'rejected' | 'needs_context';
+  status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'leased';
   createdAt: string;
   extractedData?: Record<string, any>;
   sourceStatus?: 'active' | 'disconnected' | 'expired';
+  executionMode?: 'api' | 'browser';
+  isExecuting?: boolean;
 }
 
 interface TaskCardProps {
@@ -70,9 +73,12 @@ const formatTimeAgo = (dateString: string) => {
 };
 
 export function TaskCard({ task, className, style, onDelete, showDeleteButton = true }: TaskCardProps) {
+  const [showLiveSession, setShowLiveSession] = useState(false);
   const confidenceColors = getConfidenceColor(task.confidence);
   const typeColor = getTypeColor(task.type);
   const isSourceDisconnected = task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired';
+  const isBrowserMode = task.executionMode === 'browser';
+  const isExecuting = task.isExecuting || task.status === 'leased';
 
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -81,54 +87,96 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     }
   };
 
-  return (
-    <div
-      className={cn(
-        "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden relative",
-        confidenceColors.border,
-        isSourceDisconnected && "opacity-75",
-        className
-      )}
-      style={style}
-    >
-      {/* Source Disconnected Indicator */}
-      {isSourceDisconnected && (
-        <div className="absolute top-2 right-2 z-10">
-          <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
-            <Unplug className="w-3 h-3" />
-            <span>Source {task.sourceStatus}</span>
-          </div>
-        </div>
-      )}
+  const handleWatchLive = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setShowLiveSession(true);
+  };
 
-      {/* Header */}
-      <div className="px-5 pt-5 pb-3 border-b border-border/50">
-        <div className="flex items-start justify-between">
-          <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
-            {getTypeIcon(task.type)}
-            <span className="capitalize">{task.type.replace('_', ' ')}</span>
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 text-muted-foreground text-sm">
-              <Clock className="w-4 h-4" />
-              <span>{formatTimeAgo(task.createdAt)}</span>
+  return (
+    <>
+      <div
+        className={cn(
+          "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden relative",
+          confidenceColors.border,
+          isSourceDisconnected && "opacity-75",
+          isExecuting && "ring-2 ring-blue-400 ring-offset-2",
+          className
+        )}
+        style={style}
+      >
+        {/* Source Disconnected Indicator */}
+        {isSourceDisconnected && (
+          <div className="absolute top-2 right-2 z-10">
+            <div className="flex items-center gap-1 px-2 py-1 bg-amber-100 text-amber-700 rounded-full text-xs font-medium">
+              <Unplug className="w-3 h-3" />
+              <span>Source {task.sourceStatus}</span>
             </div>
-            {showDeleteButton && onDelete && (
-              <button
-                onClick={handleDelete}
-                className="p-1.5 rounded-lg text-muted-foreground hover:text-red-600 hover:bg-red-50 transition-colors"
-                title="Delete task"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            )}
           </div>
+        )}
+
+        {/* Executing Indicator */}
+        {isExecuting && !isSourceDisconnected && (
+          <div className="absolute top-2 right-2 z-10">
+            <div className="flex items-center gap-1 px-2 py-1 bg-blue-100 text-blue-700 rounded-full text-xs font-medium animate-pulse">
+              <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+              <span>Executing</span>
+            </div>
+          </div>
+        )}
+
+        {/* Header */}
+        <div className="px-5 pt-5 pb-3 border-b border-border/50">
+          <div className="flex items-start justify-between">
+            <div className="flex items-center gap-2">
+              <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
+                {getTypeIcon(task.type)}
+                <span className="capitalize">{task.type.replace('_', ' ')}</span>
+              </div>
+              {/* Execution Mode Badge */}
+              {task.executionMode && (
+                <div className={cn(
+                  "flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium",
+                  isBrowserMode
+                    ? "bg-violet-100 text-violet-700"
+                    : "bg-slate-100 text-slate-600"
+                )}>
+                  {isBrowserMode ? <Globe className="w-3 h-3" /> : <Cpu className="w-3 h-3" />}
+                  <span>{isBrowserMode ? 'Browser' : 'API'}</span>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {/* Watch Live Button - Only for browser mode tasks that are executing */}
+              {isBrowserMode && isExecuting && (
+                <button
+                  onClick={handleWatchLive}
+                  className="flex items-center gap-1 px-2 py-1 bg-green-100 hover:bg-green-200 text-green-700 rounded-lg text-xs font-medium transition-colors"
+                  title="Watch live execution"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>Live</span>
+                </button>
+              )}
+              <div className="flex items-center gap-2 text-muted-foreground text-sm">
+                <Clock className="w-4 h-4" />
+                <span>{formatTimeAgo(task.createdAt)}</span>
+              </div>
+              {showDeleteButton && onDelete && (
+                <button
+                  onClick={handleDelete}
+                  className="p-1.5 rounded-lg text-muted-foreground hover:text-red-600 hover:bg-red-50 transition-colors"
+                  title="Delete task"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <h3 className="mt-4 text-lg font-semibold text-foreground leading-tight">
+            {task.summary}
+          </h3>
         </div>
-        
-        <h3 className="mt-4 text-lg font-semibold text-foreground leading-tight">
-          {task.summary}
-        </h3>
-      </div>
 
       {/* Body */}
       <div className="px-5 py-4 space-y-4">
@@ -195,8 +243,8 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         
         {/* Confidence bar */}
         <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">
-          <div 
-            className={cn("h-full rounded-full transition-all", 
+          <div
+            className={cn("h-full rounded-full transition-all",
               task.confidence >= 90 ? "bg-green-500" :
               task.confidence >= 70 ? "bg-yellow-500" :
               task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
@@ -205,6 +253,14 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           />
         </div>
       </div>
-    </div>
+      </div>
+
+      {/* Live Session Modal */}
+      <LiveSessionModal
+        isOpen={showLiveSession}
+        onClose={() => setShowLiveSession(false)}
+        task={task}
+      />
+    </>
   );
 }

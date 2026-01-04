@@ -37,6 +37,14 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = ""  # Anthropic Claude
     HYBRIE_API_URL: str = "http://localhost:9090"  # Local HybrIE server
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
+
+    # ============================================
+    # Browser-Use / noVNC Configuration
+    # ============================================
+    # noVNC URL for live browser view (e.g., http://localhost:6080/vnc.html?autoconnect=true)
+    NOVNC_URL: str = ""
+    # Enable live view feature (requires Docker container with Xvfb + noVNC)
+    LIVE_VIEW_ENABLED: bool = False
     
     # Environment
     ENVIRONMENT: str = "development"

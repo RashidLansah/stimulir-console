@@ -1,0 +1,93 @@
+#!/bin/bash
+set -e
+
+# Browser-Use Service Entrypoint
+# Starts Xvfb, x11vnc, noVNC, and the application
+
+echo "Starting browser-use service..."
+
+# Start Xvfb (virtual framebuffer)
+echo "Starting Xvfb on display :99..."
+Xvfb :99 -screen 0 1920x1080x24 -ac &
+XVFB_PID=$!
+
+# Wait for Xvfb to start
+sleep 2
+
+# Verify Xvfb is running
+if ! kill -0 $XVFB_PID 2>/dev/null; then
+    echo "ERROR: Xvfb failed to start"
+    exit 1
+fi
+echo "Xvfb started (PID: $XVFB_PID)"
+
+# Start x11vnc (VNC server)
+echo "Starting x11vnc on port ${VNC_PORT:-5900}..."
+x11vnc -display :99 \
+    -forever \
+    -shared \
+    -rfbport ${VNC_PORT:-5900} \
+    -passwd "${VNC_PASSWORD:-stimulir}" \
+    -xkb \
+    -noxrecord \
+    -noxfixes \
+    -noxdamage \
+    -bg
+
+# Wait for x11vnc to start
+sleep 2
+
+echo "x11vnc started on port ${VNC_PORT:-5900}"
+
+# Start noVNC (web-based VNC client)
+echo "Starting noVNC on port ${NOVNC_PORT:-6080}..."
+
+# Find noVNC installation
+NOVNC_PATH="/usr/share/novnc"
+if [ ! -d "$NOVNC_PATH" ]; then
+    NOVNC_PATH="/opt/novnc"
+fi
+
+# Start websockify (noVNC proxy)
+websockify \
+    --web=$NOVNC_PATH \
+    ${NOVNC_PORT:-6080} \
+    localhost:${VNC_PORT:-5900} &
+WEBSOCKIFY_PID=$!
+
+# Wait for websockify to start
+sleep 2
+
+if ! kill -0 $WEBSOCKIFY_PID 2>/dev/null; then
+    echo "WARNING: noVNC/websockify may not have started properly"
+else
+    echo "noVNC started on port ${NOVNC_PORT:-6080}"
+    echo "Access browser view at: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
+fi
+
+# Print status
+echo ""
+echo "========================================="
+echo "Browser-Use Service Ready"
+echo "========================================="
+echo "Display: :99"
+echo "VNC Port: ${VNC_PORT:-5900}"
+echo "noVNC Port: ${NOVNC_PORT:-6080}"
+echo "noVNC URL: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
+echo "========================================="
+echo ""
+
+# If a command was passed, execute it
+if [ "$#" -gt 0 ]; then
+    exec "$@"
+else
+    # Keep the container running
+    echo "Browser service running. Press Ctrl+C to stop."
+
+    # Wait for any child process to exit
+    wait -n
+
+    # If a process exits unexpectedly, log and exit
+    echo "A service exited unexpectedly. Shutting down..."
+    exit 1
+fi

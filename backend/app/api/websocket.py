@@ -1,3 +1,13 @@
+"""
+DEPRECATED: WebSocket module for real-time task updates.
+
+This module has been replaced by the lease-based worker loop system.
+Browser extensions now poll for tasks via /api/v1/worker/lease-task endpoint.
+
+Kept for reference but no longer registered in main.py.
+To be removed in a future version.
+"""
+
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from typing import List, Dict
 import json

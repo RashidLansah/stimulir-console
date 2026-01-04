@@ -4,7 +4,7 @@ import { supabase } from '../supabase'
 import apiClient from '../api/client'
 
 // Extension IDs for Stimulir Browser Extension (dev and prod)
-const EXTENSION_IDS = [
+const EXTENSION_IDS: string[] = [
   // Add your extension ID here after loading it in Chrome
   // Format: chrome-extension://<id>
 ];
@@ -19,10 +19,11 @@ const broadcastSessionToExtension = (session: Session | null) => {
   try {
     // Method 1: Try chrome.runtime.sendMessage if extension is installed
     // This requires the extension to have externally_connectable in manifest
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    const chromeRuntime = typeof chrome !== 'undefined' ? chrome?.runtime : undefined;
+    if (chromeRuntime?.sendMessage) {
       EXTENSION_IDS.forEach(extId => {
         try {
-          chrome.runtime.sendMessage(extId, {
+          chromeRuntime.sendMessage(extId, {
             type: 'CONSOLE_SESSION_UPDATE',
             session: {
               access_token: session.access_token,
@@ -37,8 +38,8 @@ const broadcastSessionToExtension = (session: Session | null) => {
               }
             }
           }, (response) => {
-            if (chrome.runtime.lastError) {
-              console.log('Extension not responding (may not be installed):', chrome.runtime.lastError);
+            if (chromeRuntime.lastError) {
+              console.log('Extension not responding (may not be installed):', chromeRuntime.lastError);
             } else if (response?.success) {
               console.log('Session broadcast to extension successful');
             }
@@ -98,14 +99,15 @@ const broadcastSessionToExtension = (session: Session | null) => {
 const broadcastLogoutToExtension = () => {
   try {
     // Method 1: Try chrome.runtime.sendMessage
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    const chromeRuntime = typeof chrome !== 'undefined' ? chrome?.runtime : undefined;
+    if (chromeRuntime?.sendMessage) {
       EXTENSION_IDS.forEach(extId => {
         try {
-          chrome.runtime.sendMessage(extId, {
+          chromeRuntime.sendMessage(extId, {
             type: 'CONSOLE_SIGN_OUT',
           }, (response) => {
-            if (chrome.runtime.lastError) {
-              console.log('Extension not responding for logout:', chrome.runtime.lastError);
+            if (chromeRuntime.lastError) {
+              console.log('Extension not responding for logout:', chromeRuntime.lastError);
             } else if (response?.success) {
               console.log('Logout broadcast to extension successful');
             }

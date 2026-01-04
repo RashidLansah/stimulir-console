@@ -1,0 +1,86 @@
+# Stimulir Console Docker Compose
+#
+# Services:
+# - backend: FastAPI backend server
+# - browser-service: Browser-use with noVNC for live view
+# - db: PostgreSQL database (optional, for local dev)
+
+services:
+  # Backend API Server
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - browser-service
+    networks:
+      - stimulir-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Browser-Use Service (with noVNC)
+  browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-stimulir}
+    ports:
+      - "6080:6080"  # noVNC web client
+      - "5900:5900"  # VNC server (optional, for native VNC clients)
+    volumes:
+      - /tmp/browser-sessions:/tmp/browser-sessions
+    networks:
+      - stimulir-network
+    # Resource limits for browser instances
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # PostgreSQL Database (for local development)
+  # Comment out if using Supabase hosted
+  # db:
+  #   image: postgres:15-alpine
+  #   environment:
+  #     - POSTGRES_USER=${POSTGRES_USER:-stimulir}
+  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-stimulir}
+  #     - POSTGRES_DB=${POSTGRES_DB:-stimulir_console}
+  #   ports:
+  #     - "5432:5432"
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #   networks:
+  #     - stimulir-network
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-stimulir}"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+
+networks:
+  stimulir-network:
+    driver: bridge
+
+# volumes:
+#   postgres_data:

@@ -1,0 +1,18 @@
+# Browser-Use Service Dependencies
+
+# Browser automation
+browser-use>=0.1.0
+playwright>=1.40.0
+
+# LangChain for LLM integration
+langchain>=0.1.0
+langchain-openai>=0.0.2
+
+# Async HTTP client
+httpx>=0.25.0
+aiohttp>=3.9.0
+
+# Utilities
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+loguru>=0.7.0
