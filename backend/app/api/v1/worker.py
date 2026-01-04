@@ -25,6 +25,7 @@ router = APIRouter()
 
 # Configuration
 LEASE_DURATION_SECONDS = 90  # 90 seconds lease duration
+LOW_CONFIDENCE_THRESHOLD = 0.5  # Tasks below this are queued for research
 
 
 class LeaseTaskRequest(BaseModel):
@@ -181,12 +182,14 @@ async def lease_task(
 
     # Find the oldest runnable task with FOR UPDATE SKIP LOCKED
     # This prevents race conditions when multiple workers try to lease simultaneously
+    # Only lease tasks with low confidence - high confidence tasks should go to human review
     query = (
         select(Task)
         .where(
             and_(
                 Task.task_type == TaskType.BANK_TRANSACTION.value,  # MVP: only bank transactions
                 Task.status == TaskStatus.PENDING.value,
+                Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,  # Only research low-confidence tasks
                 Task.attempt_count < Task.max_attempts,
                 Task.business_profile_id == request.business_profile_id,
                 Task.deleted_at.is_(None),
@@ -458,9 +461,6 @@ async def get_worker_status(
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     today = date.today()
-
-    # LOW_CONFIDENCE_THRESHOLD - tasks below this are queued for research
-    LOW_CONFIDENCE_THRESHOLD = 0.5
 
     # Count queued tasks (low-confidence bank_transaction pending tasks)
     queued_result = await db.execute(
