@@ -13,7 +13,8 @@ from sqlalchemy.future import select
 from sqlalchemy import and_
 from app.core.database import get_db
 from app.api import deps, rbac
-from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus, BrowserContextAuditLog
+from fastapi import Request
 from app.models.task import Task, BusinessProfile
 from app.services.crypto import ContextCrypto
 from pydantic import BaseModel
@@ -77,6 +78,19 @@ class DeclineContextRequest(BaseModel):
 class PendingContextRequestsResponse(BaseModel):
     """Response wrapper for pending context requests."""
     requests: List[PendingContextRequest]
+
+
+class BrowserContextAuditCreate(BaseModel):
+    """Request from extension to log a context provision audit entry."""
+    request_id: UUID
+    task_id: UUID
+    action: str  # context_provided, context_declined
+    domains: List[str] = []
+    cookie_count: int = 0
+    local_storage_count: int = 0
+    history_count: int = 0
+    tab_count: int = 0
+    decline_reason: Optional[str] = None
 
 
 @router.post("/", response_model=CreateBrowserContextResponse)
@@ -364,3 +378,53 @@ async def mark_needs_reauth(
     await db.commit()
 
     return {"status": "needs_reauth", "request_id": str(request_id)}
+
+
+@router.post("/audit")
+async def log_browser_context_audit(
+    audit_data: BrowserContextAuditCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Log a browser context audit entry.
+
+    Called by the extension after providing or declining context.
+    Stores audit trail for security and compliance.
+    """
+    # Get the context request to verify it exists and get business_profile_id
+    result = await db.execute(
+        select(BrowserContextRequest).where(BrowserContextRequest.id == audit_data.request_id)
+    )
+    context_request = result.scalar_one_or_none()
+
+    if not context_request:
+        raise HTTPException(status_code=404, detail="Context request not found")
+
+    # Verify user has access to the business profile
+    role = await rbac.get_user_role_in_profile(context_request.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    # Create audit log entry
+    audit_log = BrowserContextAuditLog(
+        business_profile_id=context_request.business_profile_id,
+        request_id=audit_data.request_id,
+        task_id=audit_data.task_id,
+        action=audit_data.action,
+        domains=audit_data.domains,
+        cookie_count=audit_data.cookie_count,
+        local_storage_count=audit_data.local_storage_count,
+        history_count=audit_data.history_count,
+        tab_count=audit_data.tab_count,
+        decline_reason=audit_data.decline_reason,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    db.add(audit_log)
+    await db.commit()
+
+    logger.info(f"Audit logged: request={audit_data.request_id}, action={audit_data.action}")
+
+    return {"status": "logged", "request_id": str(audit_data.request_id)}

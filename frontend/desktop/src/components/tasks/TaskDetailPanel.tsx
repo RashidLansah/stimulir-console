@@ -27,7 +27,8 @@ import {
   AlertCircle,
   CheckCircle,
   Trash2,
-  Unplug
+  Unplug,
+  Zap
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ContextResponseForm } from '../context/ContextResponseForm';
@@ -60,6 +61,8 @@ interface TaskDetailPanelProps {
   onStatusChange?: (taskId: string, newStatus: string) => void;
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
+  onResetForResearch?: (taskId: string, resetAttempts?: boolean) => void;
+  isResetting?: boolean;
 }
 
 const getConfidenceColor = (score: number) => {
@@ -101,7 +104,7 @@ const CONTEXT_TYPE_COLORS: Record<string, string> = {
   link: "bg-cyan-100 text-cyan-600",
 };
 
-export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, onRequestContext, onDelete }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, onRequestContext, onDelete, onResetForResearch, isResetting }: TaskDetailPanelProps) {
   const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
   const [showAddContext, setShowAddContext] = useState<string | null>(null);
@@ -480,6 +483,33 @@ export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, o
                   <MessageSquare className="w-4 h-4" />
                   Request Context
                 </button>
+
+                {/* Re-queue for Research - only show if confidence is high (already researched) */}
+                {onResetForResearch && task.confidence >= 50 && (
+                  <div className="pt-2 border-t border-border/50">
+                    <p className="text-xs text-muted-foreground mb-2">
+                      Need more research? Re-queue to gather fresh context.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => onResetForResearch(task.id, false)}
+                        disabled={isResetting}
+                        className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                      >
+                        <Zap className={cn("w-4 h-4", isResetting && "animate-spin")} />
+                        {isResetting ? 'Resetting...' : 'Re-research'}
+                      </button>
+                      <button
+                        onClick={() => onResetForResearch(task.id, true)}
+                        disabled={isResetting}
+                        className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-orange-100 hover:bg-orange-200 text-orange-700 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw className={cn("w-4 h-4", isResetting && "animate-spin")} />
+                        {isResetting ? 'Resetting...' : 'Fresh Start'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -68,3 +68,39 @@ class BrowserContextRequest(Base):
     # Relationships
     task = relationship("Task", back_populates="browser_context_requests")
     business_profile = relationship("BusinessProfile")
+
+
+class BrowserContextAuditLog(Base):
+    """
+    Audit trail for browser context extractions.
+    Tracks each time the extension provides or declines context.
+    """
+    __tablename__ = "browser_context_audit_logs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
+    request_id = Column(UUID(as_uuid=True), ForeignKey("browser_context_requests.id"), nullable=False)
+    task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=False)
+
+    # Action: context_provided, context_declined, context_expired
+    action = Column(String, nullable=False)
+
+    # Context stats (no sensitive data, just counts)
+    domains = Column(JSON, default=[])
+    cookie_count = Column(Integer, default=0)
+    local_storage_count = Column(Integer, default=0)
+    history_count = Column(Integer, default=0)
+    tab_count = Column(Integer, default=0)
+
+    # Decline reason if action is context_declined
+    decline_reason = Column(String, nullable=True)
+
+    # Request metadata for security audit
+    ip_address = Column(String, nullable=True)
+    user_agent = Column(String, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    browser_context_request = relationship("BrowserContextRequest")
+    business_profile = relationship("BusinessProfile")

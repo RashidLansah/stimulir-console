@@ -13,12 +13,12 @@ import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { cn } from '@/lib/utils';
-import { 
-  Check, 
-  X, 
-  MessageSquare, 
-  SkipForward, 
-  PanelRightOpen, 
+import {
+  Check,
+  X,
+  MessageSquare,
+  SkipForward,
+  PanelRightOpen,
   PanelRightClose,
   RefreshCw,
   LayoutGrid,
@@ -84,7 +84,8 @@ export function DesktopSplitView() {
     type: [],
     confidenceRange: [0, 100],
   });
-  
+  const [isResettingTask, setIsResettingTask] = useState(false);
+
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
@@ -410,6 +411,70 @@ export function DesktopSplitView() {
       if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: prev.needsContext + 1 }));
     }
   }, [allTasks, selectedTask, addToast]);
+
+  // Handle reset for research (re-queue task with low confidence to trigger re-research)
+  const handleResetForResearch = useCallback(async (taskId: string, resetAttempts: boolean = false) => {
+    const task = allTasks.find(t => t.id === taskId);
+    if (!task || !session?.access_token) return;
+
+    setIsResettingTask(true);
+
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/reset-task/${taskId}`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            reset_attempts: resetAttempts,
+            reset_confidence: true, // Always reset confidence to trigger re-research
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Failed to reset task');
+      }
+
+      // Update local state - task goes back to pending with low confidence
+      const updatedTask = { ...task, status: 'pending' as const, confidence: 30 };
+      setAllTasks(prev => prev.map(t => t.id === taskId ? updatedTask : t));
+
+      // If filters include pending, add to displayed tasks
+      if (filters.status.length === 0 || filters.status.includes('pending')) {
+        setTasks(prev => {
+          // Remove if exists, then add back
+          const withoutCurrent = prev.filter(t => t.id !== taskId);
+          return [...withoutCurrent, updatedTask];
+        });
+      }
+
+      // Update selected task if it's the one being reset
+      if (selectedTask?.id === taskId) {
+        setSelectedTask(updatedTask);
+      }
+
+      addToast(
+        `Re-queued for research: ${task.summary.slice(0, 40)}...`,
+        "info",
+        3000
+      );
+
+      // Refresh tasks to get updated data
+      fetchTasks();
+
+    } catch (err) {
+      console.error('Failed to reset task for research:', err);
+      addToast(err instanceof Error ? err.message : 'Failed to reset task', "error");
+    } finally {
+      setIsResettingTask(false);
+    }
+  }, [allTasks, selectedTask, session, filters.status, addToast]);
 
   if (loading) {
     return (
@@ -767,6 +832,8 @@ export function DesktopSplitView() {
                   setShowContextModal(true);
                 }}
                 onDelete={handleDeleteTask}
+                onResetForResearch={handleResetForResearch}
+                isResetting={isResettingTask}
               />
             </motion.div>
           )}

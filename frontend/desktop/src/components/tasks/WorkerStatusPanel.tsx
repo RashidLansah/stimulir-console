@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Clock, Play, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle } from 'lucide-react';
+import { Clock, Play, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, RotateCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
@@ -74,6 +74,44 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const [watchingTask, setWatchingTask] = useState<Task | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
   const [selectedTask, setSelectedTask] = useState<ResearchedTask | null>(null);
+  const [resettingTask, setResettingTask] = useState<string | null>(null);
+
+  const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
+    if (!session?.access_token) return;
+
+    setResettingTask(taskId);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/reset-task/${taskId}`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            reset_attempts: options.resetAttempts || false,
+            reset_confidence: options.resetConfidence || false,
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.detail || 'Failed to reset task');
+      }
+
+      // Refresh status after reset
+      await fetchStatus();
+      setSelectedTask(null);
+    } catch (err) {
+      console.error('Failed to reset task:', err);
+      alert(err instanceof Error ? err.message : 'Failed to reset task');
+    } finally {
+      setResettingTask(null);
+    }
+  };
 
   const fetchStatus = async () => {
     if (!session?.access_token || !activeProfile?.id) {
@@ -319,30 +357,88 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           </div>
                         </div>
                       )}
+
+                      {/* Reset & Retry Actions - only show for resettable statuses */}
+                      {['pending', 'leased', 'needs_human'].includes(selectedTask.status) ? (
+                        <div className="pt-2 border-t border-border/50 space-y-2">
+                          <button
+                            onClick={() => resetTask(selectedTask.id, { resetConfidence: true })}
+                            disabled={resettingTask === selectedTask.id}
+                            className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                          >
+                            <RotateCcw className={cn("w-3 h-3", resettingTask === selectedTask.id && "animate-spin")} />
+                            {resettingTask === selectedTask.id ? 'Resetting...' : 'Re-queue for Research'}
+                          </button>
+                          <button
+                            onClick={() => resetTask(selectedTask.id, { resetAttempts: true, resetConfidence: true })}
+                            disabled={resettingTask === selectedTask.id}
+                            className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw className={cn("w-3 h-3", resettingTask === selectedTask.id && "animate-spin")} />
+                            {resettingTask === selectedTask.id ? 'Resetting...' : 'Reset & Start Fresh'}
+                          </button>
+                          <p className="text-[10px] text-muted-foreground text-center">
+                            Both options re-queue for research. "Start Fresh" also resets attempt count.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="pt-2 border-t border-border/50">
+                          <div className="p-2 bg-green-50 dark:bg-green-950/30 rounded-lg text-center">
+                            <CheckCircle className="w-4 h-4 text-green-500 mx-auto mb-1" />
+                            <p className="text-xs font-medium text-green-700 dark:text-green-400">
+                              Task {selectedTask.status === 'approved' || selectedTask.status === 'completed' ? 'Approved' : selectedTask.status}
+                            </p>
+                            <p className="text-[10px] text-muted-foreground">
+                              Cannot reset {selectedTask.status} tasks
+                            </p>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ) : (
                   /* Research Tasks List */
                   <div className="space-y-1 max-h-[50vh] overflow-y-auto">
-                    {(status.all_researched || status.recent_research).map((task: ResearchedTask) => (
-                      <button
-                        key={task.id}
-                        onClick={() => setSelectedTask(task)}
-                        className="w-full flex items-center gap-2 p-2 bg-secondary/20 hover:bg-secondary/40 rounded-lg text-left transition-colors"
-                      >
-                        <Zap className="w-4 h-4 text-green-500 flex-shrink-0" />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-medium text-foreground truncate">{task.summary}</p>
-                          <p className="text-[10px] text-muted-foreground">{formatTimeAgo(task.researched_at)}</p>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <span className="text-xs text-green-600 font-medium">
-                            {(task.confidence_score * 100).toFixed(0)}%
-                          </span>
-                          <ChevronRight className="w-3 h-3 text-muted-foreground" />
-                        </div>
-                      </button>
-                    ))}
+                    {(status.all_researched || status.recent_research).map((task: ResearchedTask) => {
+                      const isApproved = task.status === 'approved' || task.status === 'completed';
+                      return (
+                        <button
+                          key={task.id}
+                          onClick={() => setSelectedTask(task)}
+                          className={cn(
+                            "w-full flex items-center gap-2 p-2 rounded-lg text-left transition-colors",
+                            isApproved
+                              ? "bg-green-50/50 dark:bg-green-950/20 hover:bg-green-50 dark:hover:bg-green-950/30"
+                              : "bg-secondary/20 hover:bg-secondary/40"
+                          )}
+                        >
+                          {isApproved ? (
+                            <CheckCircle className="w-4 h-4 text-green-500 flex-shrink-0" />
+                          ) : (
+                            <Zap className="w-4 h-4 text-amber-500 flex-shrink-0" />
+                          )}
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">{task.summary}</p>
+                            <p className="text-[10px] text-muted-foreground">{formatTimeAgo(task.researched_at)}</p>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {isApproved ? (
+                              <span className="text-[10px] px-1.5 py-0.5 bg-green-100 text-green-700 rounded font-medium">
+                                Approved
+                              </span>
+                            ) : (
+                              <span className="text-[10px] px-1.5 py-0.5 bg-amber-100 text-amber-700 rounded font-medium">
+                                {task.status === 'pending' ? 'Pending' : task.status}
+                              </span>
+                            )}
+                            <span className="text-xs text-green-600 font-medium">
+                              {(task.confidence_score * 100).toFixed(0)}%
+                            </span>
+                            <ChevronRight className="w-3 h-3 text-muted-foreground" />
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -364,17 +460,37 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   </h3>
                 </div>
 
-                <div className="space-y-1 max-h-[50vh] overflow-y-auto">
+                <div className="space-y-2 max-h-[50vh] overflow-y-auto">
                   {(status.failed_tasks || []).length > 0 ? (
                     status.failed_tasks?.map((task: ResearchedTask) => (
                       <div
                         key={task.id}
-                        className="flex items-center gap-2 p-2 bg-red-50 dark:bg-red-950/20 rounded-lg"
+                        className="p-2 bg-red-50 dark:bg-red-950/20 rounded-lg"
                       >
-                        <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0" />
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-medium text-foreground truncate">{task.summary}</p>
-                          <p className="text-[10px] text-red-500">{formatTimeAgo(task.researched_at)}</p>
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0" />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">{task.summary}</p>
+                            <p className="text-[10px] text-red-500">{formatTimeAgo(task.researched_at)}</p>
+                          </div>
+                        </div>
+                        <div className="flex gap-2 mt-2">
+                          <button
+                            onClick={() => resetTask(task.id, { resetConfidence: true })}
+                            disabled={resettingTask === task.id}
+                            className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded text-[10px] font-medium transition-colors disabled:opacity-50"
+                          >
+                            <RotateCcw className={cn("w-3 h-3", resettingTask === task.id && "animate-spin")} />
+                            Retry
+                          </button>
+                          <button
+                            onClick={() => resetTask(task.id, { resetAttempts: true, resetConfidence: true })}
+                            disabled={resettingTask === task.id}
+                            className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded text-[10px] font-medium transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw className={cn("w-3 h-3", resettingTask === task.id && "animate-spin")} />
+                            Fresh Start
+                          </button>
                         </div>
                       </div>
                     ))

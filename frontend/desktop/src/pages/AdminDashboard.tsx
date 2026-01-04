@@ -94,6 +94,27 @@ interface RecentFailure {
   started_at: string;
 }
 
+interface TaskStats {
+  business_id: string;
+  business_name: string;
+  total_tasks: number;
+  by_status: Record<string, number>;
+  by_type: Record<string, number>;
+  researched_count: number;
+  soft_deleted_count: number;
+}
+
+interface AdminTask {
+  id: string;
+  task_type: string;
+  summary: string;
+  status: string;
+  confidence_score: number;
+  attempt_count: number;
+  created_at: string;
+  source_status: string | null;
+}
+
 export function AdminDashboard() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [businesses, setBusinesses] = useState<BusinessSummary[]>([]);
@@ -109,19 +130,44 @@ export function AdminDashboard() {
   const [alerts, setAlerts] = useState<AdminAlert[]>([]);
   const [recentFailures, setRecentFailures] = useState<RecentFailure[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
-  
+
+  // Task management state
+  const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
+  const [loadingTaskStats, setLoadingTaskStats] = useState(false);
+  const [deletingTasks, setDeletingTasks] = useState(false);
+  const [tasksList, setTasksList] = useState<AdminTask[]>([]);
+  const [loadingTasks, setLoadingTasks] = useState(false);
+  const [showTasksList, setShowTasksList] = useState(false);
+  const [taskStatusFilter, setTaskStatusFilter] = useState<string>('');
+  const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
+
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
 
   useEffect(() => {
+    // Don't do anything while auth is still loading or syncing
     if (authLoading || !isSynced) return;
 
-    if (!user || !(user as any).is_superadmin) {
+    // Only redirect if we're certain the user is not a superadmin
+    // (i.e., user exists but is_superadmin is explicitly false)
+    if (!user) {
       navigate('/');
       return;
     }
-    fetchAdminData();
+
+    // Check superadmin status - only redirect if explicitly not superadmin
+    const isSuperadmin = (user as any).is_superadmin;
+    if (isSuperadmin === false) {
+      navigate('/');
+      return;
+    }
+
+    // If is_superadmin is true OR undefined (still being set), fetch data
+    // This prevents redirect during the brief moment when user is set but is_superadmin isn't yet
+    if (isSuperadmin === true) {
+      fetchAdminData();
+    }
   }, [user, authLoading, isSynced]);
 
   const fetchAdminData = async () => {
@@ -207,13 +253,13 @@ export function AdminDashboard() {
   const handleAdminDisconnect = async (biz: BusinessSummary) => {
     if (!biz.integration) return;
     if (!confirm(`Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`)) return;
-    
+
     try {
       const integrationsRes = await apiClient.get('/api/v1/admin/integrations', {
         params: { business_id: biz.id }
       });
       const connection = integrationsRes.data.find((i: any) => i.status !== 'disconnected');
-      
+
       if (connection) {
         await apiClient.post(`/api/v1/admin/integrations/${connection.id}/disconnect`, null, {
           params: { reason: 'Admin disconnected from Overlord dashboard' }
@@ -227,12 +273,144 @@ export function AdminDashboard() {
     }
   };
 
+  // Fetch task stats for a business
+  const fetchTaskStats = async (businessId: string) => {
+    setLoadingTaskStats(true);
+    try {
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/tasks/stats`);
+      setTaskStats(res.data);
+    } catch (error: any) {
+      console.error('Failed to fetch task stats:', error);
+      addToast('Failed to load task statistics', 'error');
+    } finally {
+      setLoadingTaskStats(false);
+    }
+  };
+
+  // Bulk delete tasks for a business
+  const handleBulkDeleteTasks = async (
+    businessId: string,
+    options: {
+      taskType?: string;
+      statusFilter?: string[];
+      hardDelete?: boolean;
+      includeResearched?: boolean;
+    } = {}
+  ) => {
+    const confirmMsg = options.hardDelete
+      ? `PERMANENTLY DELETE all tasks for this business? This cannot be undone!`
+      : `Delete all tasks for this business? (Can be restored)`;
+
+    if (!confirm(confirmMsg)) return;
+
+    setDeletingTasks(true);
+    try {
+      const res = await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks`, {
+        data: {
+          task_type: options.taskType || null,
+          status_filter: options.statusFilter || null,
+          hard_delete: options.hardDelete || false,
+          include_researched: options.includeResearched !== false
+        }
+      });
+
+      addToast(res.data.message, 'success');
+
+      // Refresh task stats and business list
+      await fetchTaskStats(businessId);
+      await fetchAdminData();
+
+      // Update selected business task count
+      if (selectedBusiness) {
+        setSelectedBusiness({
+          ...selectedBusiness,
+          task_count: selectedBusiness.task_count - res.data.deleted_count
+        });
+      }
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to delete tasks', 'error');
+    } finally {
+      setDeletingTasks(false);
+    }
+  };
+
+  // Fetch tasks list for a business
+  const fetchTasksList = async (businessId: string, status?: string) => {
+    setLoadingTasks(true);
+    try {
+      const params: any = { limit: 50 };
+      if (status) params.status = status;
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/tasks`, { params });
+      setTasksList(res.data);
+    } catch (error: any) {
+      console.error('Failed to fetch tasks:', error);
+      addToast('Failed to load tasks list', 'error');
+    } finally {
+      setLoadingTasks(false);
+    }
+  };
+
+  // Delete a single task
+  const handleDeleteTask = async (businessId: string, taskId: string, hardDelete: boolean = false) => {
+    const confirmMsg = hardDelete
+      ? 'PERMANENTLY delete this task? This cannot be undone!'
+      : 'Delete this task? (Can be restored)';
+
+    if (!confirm(confirmMsg)) return;
+
+    setDeletingTaskId(taskId);
+    try {
+      await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/${taskId}`, {
+        params: { hard_delete: hardDelete }
+      });
+      addToast('Task deleted successfully', 'success');
+
+      // Refresh tasks list and stats
+      await fetchTasksList(businessId, taskStatusFilter || undefined);
+      await fetchTaskStats(businessId);
+      await fetchAdminData();
+
+      // Update selected business task count
+      if (selectedBusiness) {
+        setSelectedBusiness({
+          ...selectedBusiness,
+          task_count: selectedBusiness.task_count - 1
+        });
+      }
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to delete task', 'error');
+    } finally {
+      setDeletingTaskId(null);
+    }
+  };
+
+  // Fetch task stats when business is selected
+  useEffect(() => {
+    if (selectedBusiness) {
+      fetchTaskStats(selectedBusiness.id);
+      setShowTasksList(false);
+      setTasksList([]);
+      setTaskStatusFilter('');
+    } else {
+      setTaskStats(null);
+      setTasksList([]);
+    }
+  }, [selectedBusiness?.id]);
+
   const filteredBusinesses = businesses.filter(b => 
     b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     b.owner_email?.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  if (loading) {
+  // Show loading state while:
+  // 1. Data is loading
+  // 2. Auth is loading
+  // 3. User sync is not complete
+  // 4. We have a user but is_superadmin status is not yet determined
+  const isSuperadmin = user ? (user as any).is_superadmin : undefined;
+  const isAuthLoading = authLoading || !isSynced || (user && isSuperadmin === undefined);
+
+  if (loading || isAuthLoading) {
     return (
       <div className="flex items-center justify-center h-screen bg-background">
         <div className="flex flex-col items-center gap-4">
@@ -819,6 +997,205 @@ export function AdminDashboard() {
                     <div className="p-4 bg-secondary/30 rounded-xl border border-dashed border-border text-center">
                       <Link2Off className="w-8 h-8 mx-auto mb-2 text-muted-foreground/40" />
                       <p className="text-sm text-muted-foreground">No integration connected</p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Task Management */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+                    <FileText className="w-4 h-4" />
+                    Task Management
+                  </h3>
+
+                  {loadingTaskStats ? (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <RefreshCw className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
+                      <p className="text-xs text-muted-foreground mt-2">Loading task stats...</p>
+                    </div>
+                  ) : taskStats ? (
+                    <div className="space-y-3">
+                      {/* Task Stats Summary */}
+                      <div className="p-4 bg-secondary/30 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm text-muted-foreground">Total Tasks</span>
+                          <span className="font-bold text-lg">{taskStats.total_tasks}</span>
+                        </div>
+
+                        {/* By Status */}
+                        {Object.keys(taskStats.by_status).length > 0 && (
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-xs text-muted-foreground mb-2">By Status:</p>
+                            <div className="flex flex-wrap gap-2">
+                              {Object.entries(taskStats.by_status).map(([status, count]) => (
+                                <span
+                                  key={status}
+                                  className={cn(
+                                    "px-2 py-1 text-xs rounded-full font-medium",
+                                    status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                    status === 'approved' && "bg-green-100 text-green-700",
+                                    status === 'rejected' && "bg-red-100 text-red-700",
+                                    status === 'needs_context' && "bg-blue-100 text-blue-700",
+                                    status === 'leased' && "bg-purple-100 text-purple-700",
+                                    !['pending', 'approved', 'rejected', 'needs_context', 'leased'].includes(status) && "bg-gray-100 text-gray-700"
+                                  )}
+                                >
+                                  {status}: {count}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Research Stats */}
+                        <div className="pt-2 border-t border-border/50 flex items-center justify-between">
+                          <span className="text-xs text-muted-foreground">Researched</span>
+                          <span className="text-sm font-medium text-purple-600">{taskStats.researched_count}</span>
+                        </div>
+
+                        {taskStats.soft_deleted_count > 0 && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-muted-foreground">Soft Deleted</span>
+                            <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Delete Actions */}
+                      {taskStats.total_tasks > 0 && (
+                        <div className="space-y-2">
+                          {/* Toggle Task List View */}
+                          <button
+                            onClick={() => {
+                              if (!showTasksList) {
+                                fetchTasksList(selectedBusiness.id, taskStatusFilter || undefined);
+                              }
+                              setShowTasksList(!showTasksList);
+                            }}
+                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium hover:bg-blue-200 dark:hover:bg-blue-900/50"
+                          >
+                            <Eye className="w-4 h-4" />
+                            {showTasksList ? 'Hide Tasks' : 'View Individual Tasks'}
+                          </button>
+
+                          {/* Individual Tasks List */}
+                          {showTasksList && (
+                            <div className="border border-border rounded-lg overflow-hidden">
+                              {/* Filter by status */}
+                              <div className="p-2 bg-secondary/30 border-b border-border">
+                                <select
+                                  value={taskStatusFilter}
+                                  onChange={(e) => {
+                                    setTaskStatusFilter(e.target.value);
+                                    fetchTasksList(selectedBusiness.id, e.target.value || undefined);
+                                  }}
+                                  className="w-full px-2 py-1 text-xs bg-background border border-border rounded"
+                                >
+                                  <option value="">All statuses</option>
+                                  <option value="pending">Pending</option>
+                                  <option value="approved">Approved</option>
+                                  <option value="rejected">Rejected</option>
+                                  <option value="leased">Leased</option>
+                                  <option value="needs_context">Needs Context</option>
+                                </select>
+                              </div>
+
+                              {/* Tasks List */}
+                              <div className="max-h-64 overflow-y-auto">
+                                {loadingTasks ? (
+                                  <div className="p-4 text-center">
+                                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-muted-foreground" />
+                                  </div>
+                                ) : tasksList.length > 0 ? (
+                                  <div className="divide-y divide-border">
+                                    {tasksList.map((task) => (
+                                      <div key={task.id} className="p-2 hover:bg-secondary/20 flex items-start justify-between gap-2">
+                                        <div className="flex-1 min-w-0">
+                                          <p className="text-xs font-medium truncate" title={task.summary}>
+                                            {task.summary}
+                                          </p>
+                                          <div className="flex items-center gap-2 mt-1">
+                                            <span className={cn(
+                                              "px-1.5 py-0.5 text-[10px] rounded font-medium",
+                                              task.status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                              task.status === 'approved' && "bg-green-100 text-green-700",
+                                              task.status === 'rejected' && "bg-red-100 text-red-700",
+                                              task.status === 'leased' && "bg-purple-100 text-purple-700",
+                                              !['pending', 'approved', 'rejected', 'leased'].includes(task.status) && "bg-gray-100 text-gray-700"
+                                            )}>
+                                              {task.status}
+                                            </span>
+                                            <span className="text-[10px] text-muted-foreground">
+                                              {Math.round(task.confidence_score * 100)}%
+                                            </span>
+                                            {task.attempt_count > 0 && (
+                                              <span className="text-[10px] text-purple-600">
+                                                R×{task.attempt_count}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, false)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-amber-100 rounded text-amber-600 disabled:opacity-50"
+                                            title="Soft delete"
+                                          >
+                                            <Trash2 className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, true)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-red-100 rounded text-red-600 disabled:opacity-50"
+                                            title="Permanent delete"
+                                          >
+                                            <XCircle className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="p-4 text-center text-xs text-muted-foreground">
+                                    No tasks found
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-[10px] text-muted-foreground mb-2 text-center font-medium">Bulk Actions</p>
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: false })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded-lg font-medium hover:bg-amber-200 dark:hover:bg-amber-900/50 disabled:opacity-50"
+                            >
+                              <Trash2 className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : `Soft Delete All (${taskStats.total_tasks})`}
+                            </button>
+
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: true })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
+                            >
+                              <XCircle className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : 'PERMANENTLY Delete All'}
+                            </button>
+
+                            <p className="text-[10px] text-muted-foreground text-center mt-2">
+                              Soft delete can be restored. Permanent delete cannot be undone.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <FileText className="w-6 h-6 mx-auto mb-2 text-muted-foreground/40" />
+                      <p className="text-xs text-muted-foreground">No task data available</p>
                     </div>
                   )}
                 </div>

@@ -668,6 +668,20 @@ async def get_worker_status(
     )
 
 
+class ResetTaskRequest(BaseModel):
+    """Request to reset a stuck or researched task."""
+    reset_attempts: bool = False  # If true, also reset attempt_count to 0
+    reset_confidence: bool = False  # If true, reset confidence to trigger re-research
+
+
+class ResetTaskResponse(BaseModel):
+    """Response from resetting a task."""
+    success: bool
+    task_id: str
+    new_status: str
+    message: str
+
+
 class ExecutionDetailResponse(BaseModel):
     """Detailed execution info for a task including timeline."""
     task_id: str
@@ -794,4 +808,104 @@ async def get_execution_detail(
         timeline=timeline,
         last_research_at=browser_execution.get("last_research_at"),
         vnc_url=vnc_url,
+    )
+
+
+@router.post("/reset-task/{task_id}", response_model=ResetTaskResponse)
+async def reset_task(
+    task_id: UUID,
+    request: ResetTaskRequest = ResetTaskRequest(),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Reset a stuck or researched task for retry.
+
+    Clears lease fields and returns task to PENDING status.
+    Any business profile member can reset tasks for their profile.
+
+    Use cases:
+    - Task stuck in LEASED state (worker crashed)
+    - Task in NEEDS_HUMAN but want to retry research
+    - Task researched but want to retry with fresh context
+    """
+    # Find the task
+    result = await db.execute(
+        select(Task).where(Task.id == task_id)
+    )
+    task = result.scalar_one_or_none()
+
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    # Verify user is member of the business profile
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    # Can reset from these statuses
+    resettable_statuses = [
+        TaskStatus.LEASED.value,
+        TaskStatus.NEEDS_HUMAN.value,
+        TaskStatus.PENDING.value,  # Re-research even if already pending
+    ]
+
+    if task.status not in resettable_statuses:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot reset task in '{task.status}' status. Can only reset: {resettable_statuses}"
+        )
+
+    # Store previous state for message
+    previous_status = task.status
+    previous_attempts = task.attempt_count
+    previous_confidence = task.confidence_score
+
+    # Clear lease fields
+    task.status = TaskStatus.PENDING.value
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    # Optionally reset attempt count to allow fresh retries
+    if request.reset_attempts:
+        task.attempt_count = 0
+
+    # Optionally reset confidence to trigger re-research
+    # Sets to 0.3 which is below LOW_CONFIDENCE_THRESHOLD (0.5)
+    if request.reset_confidence:
+        task.confidence_score = 0.3
+
+    # Log the reset in extracted_data
+    existing_data = task.extracted_data or {}
+    browser_execution = existing_data.get("browserExecution", {})
+    resets = browser_execution.get("resets", [])
+    resets.append({
+        "reset_at": datetime.utcnow().isoformat(),
+        "reset_by": current_user.get("email") or current_user.get("id"),
+        "previous_status": previous_status,
+        "previous_attempts": previous_attempts,
+        "previous_confidence": previous_confidence,
+        "reset_attempts": request.reset_attempts,
+        "reset_confidence": request.reset_confidence,
+    })
+    browser_execution["resets"] = resets
+    existing_data["browserExecution"] = browser_execution
+    task.extracted_data = existing_data
+
+    await db.commit()
+
+    message = f"Task reset from '{previous_status}' to 'pending'"
+    if request.reset_attempts:
+        message += f", attempt count reset from {previous_attempts} to 0"
+    if request.reset_confidence:
+        message += f", confidence reset from {previous_confidence:.0%} to 30% (will re-queue for research)"
+
+    return ResetTaskResponse(
+        success=True,
+        task_id=str(task.id),
+        new_status=task.status,
+        message=message,
     )

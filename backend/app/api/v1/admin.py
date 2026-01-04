@@ -682,6 +682,332 @@ async def admin_force_disconnect(
     db.add(audit_log)
     
     await db.commit()
-    
+
     return {"message": "Integration disconnected by admin"}
+
+
+# =============================================================================
+# ADMIN TASK MANAGEMENT
+# =============================================================================
+
+class BulkDeleteTasksRequest(BaseModel):
+    """Request for bulk task deletion"""
+    task_type: Optional[str] = Field(None, description="Filter by task type (e.g., 'bank_transaction')")
+    status_filter: Optional[List[str]] = Field(None, description="Filter by statuses (e.g., ['pending', 'approved'])")
+    hard_delete: bool = Field(False, description="If true, permanently delete. If false, soft delete.")
+    include_researched: bool = Field(True, description="Include tasks that have been researched (attempt_count > 0)")
+
+class BulkDeleteTasksResponse(BaseModel):
+    """Response from bulk task deletion"""
+    success: bool
+    deleted_count: int
+    hard_deleted: bool
+    message: str
+    business_id: str
+    business_name: str
+
+
+@router.delete("/businesses/{business_id}/tasks", response_model=BulkDeleteTasksResponse)
+async def admin_bulk_delete_tasks(
+    business_id: uuid.UUID,
+    request: BulkDeleteTasksRequest = BulkDeleteTasksRequest(),
+    req: Request = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """
+    Bulk delete all tasks for a business profile.
+
+    Admin-only endpoint for cleaning up task data during testing or maintenance.
+    Supports filtering by task type and status.
+    """
+    # Verify business exists
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    # Build query for tasks to delete
+    query_conditions = [
+        Task.business_profile_id == business_id,
+        Task.deleted_at.is_(None)  # Only non-deleted tasks
+    ]
+
+    if request.task_type:
+        query_conditions.append(Task.task_type == request.task_type)
+
+    if request.status_filter:
+        query_conditions.append(Task.status.in_(request.status_filter))
+
+    if not request.include_researched:
+        query_conditions.append(Task.attempt_count == 0)
+
+    # Count tasks to be deleted
+    count_result = await db.execute(
+        select(func.count(Task.id)).where(and_(*query_conditions))
+    )
+    task_count = count_result.scalar() or 0
+
+    if task_count == 0:
+        return BulkDeleteTasksResponse(
+            success=True,
+            deleted_count=0,
+            hard_deleted=request.hard_delete,
+            message="No tasks found matching criteria",
+            business_id=str(business_id),
+            business_name=business.name
+        )
+
+    # Perform deletion
+    if request.hard_delete:
+        # Permanently delete tasks
+        await db.execute(
+            Task.__table__.delete().where(and_(*query_conditions))
+        )
+    else:
+        # Soft delete - set deleted_at
+        await db.execute(
+            Task.__table__.update()
+            .where(and_(*query_conditions))
+            .values(deleted_at=datetime.utcnow())
+        )
+
+    # Log admin action
+    audit_log = IntegrationAuditLog(
+        business_profile_id=business_id,
+        user_id=admin.id,
+        action="admin_bulk_delete_tasks",
+        provider=None,
+        connection_id=None,
+        details={
+            "task_type": request.task_type,
+            "status_filter": request.status_filter,
+            "hard_delete": request.hard_delete,
+            "include_researched": request.include_researched,
+            "deleted_count": task_count
+        },
+        ip_address=req.client.host if req and req.client else None,
+        is_admin_action=True
+    )
+    db.add(audit_log)
+
+    await db.commit()
+
+    delete_type = "permanently deleted" if request.hard_delete else "soft deleted"
+
+    return BulkDeleteTasksResponse(
+        success=True,
+        deleted_count=task_count,
+        hard_deleted=request.hard_delete,
+        message=f"Successfully {delete_type} {task_count} tasks",
+        business_id=str(business_id),
+        business_name=business.name
+    )
+
+
+class AdminTaskOut(BaseModel):
+    """Task output for admin view"""
+    id: str
+    task_type: str
+    summary: str
+    status: str
+    confidence_score: float
+    attempt_count: int
+    created_at: datetime
+    source_status: Optional[str] = None
+
+
+@router.get("/businesses/{business_id}/tasks", response_model=List[AdminTaskOut])
+async def admin_list_business_tasks(
+    business_id: uuid.UUID,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    limit: int = Query(50, le=200),
+    offset: int = Query(0),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """
+    List tasks for a business profile with optional filtering.
+
+    Admin-only endpoint to view and manage individual tasks.
+    """
+    # Verify business exists
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    # Build query
+    query = select(Task).where(
+        Task.business_profile_id == business_id,
+        Task.deleted_at.is_(None)
+    )
+
+    if status_filter:
+        query = query.where(Task.status == status_filter)
+
+    query = query.order_by(desc(Task.created_at)).offset(offset).limit(limit)
+
+    result = await db.execute(query)
+    tasks = result.scalars().all()
+
+    return [
+        AdminTaskOut(
+            id=str(t.id),
+            task_type=t.task_type,
+            summary=t.summary,
+            status=t.status,
+            confidence_score=t.confidence_score,
+            attempt_count=t.attempt_count,
+            created_at=t.created_at,
+            source_status=t.source_status
+        )
+        for t in tasks
+    ]
+
+
+@router.delete("/businesses/{business_id}/tasks/{task_id}")
+async def admin_delete_single_task(
+    business_id: uuid.UUID,
+    task_id: uuid.UUID,
+    hard_delete: bool = Query(False),
+    req: Request = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """
+    Delete a single task for a business profile.
+
+    Admin-only endpoint for granular task deletion.
+    """
+    # Verify business exists
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    # Find the task
+    task_result = await db.execute(
+        select(Task).where(
+            Task.id == task_id,
+            Task.business_profile_id == business_id
+        )
+    )
+    task = task_result.scalar_one_or_none()
+
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    task_summary = task.summary
+
+    # Perform deletion
+    if hard_delete:
+        await db.delete(task)
+    else:
+        task.deleted_at = datetime.utcnow()
+
+    # Log admin action
+    audit_log = IntegrationAuditLog(
+        business_profile_id=business_id,
+        user_id=admin.id,
+        action="admin_delete_task",
+        provider=None,
+        connection_id=None,
+        details={
+            "task_id": str(task_id),
+            "task_summary": task_summary,
+            "hard_delete": hard_delete
+        },
+        ip_address=req.client.host if req and req.client else None,
+        is_admin_action=True
+    )
+    db.add(audit_log)
+
+    await db.commit()
+
+    delete_type = "permanently deleted" if hard_delete else "soft deleted"
+    return {
+        "success": True,
+        "message": f"Task {delete_type}",
+        "task_id": str(task_id)
+    }
+
+
+@router.get("/businesses/{business_id}/tasks/stats")
+async def admin_get_business_task_stats(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """
+    Get detailed task statistics for a business profile.
+
+    Useful for admin to understand task distribution before bulk operations.
+    """
+    # Verify business exists
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    # Total tasks (excluding soft-deleted)
+    total = (await db.execute(
+        select(func.count(Task.id)).where(
+            Task.business_profile_id == business_id,
+            Task.deleted_at.is_(None)
+        )
+    )).scalar() or 0
+
+    # By status
+    status_result = await db.execute(
+        select(Task.status, func.count(Task.id))
+        .where(
+            Task.business_profile_id == business_id,
+            Task.deleted_at.is_(None)
+        )
+        .group_by(Task.status)
+    )
+    by_status = {row[0]: row[1] for row in status_result.all()}
+
+    # By task type
+    type_result = await db.execute(
+        select(Task.task_type, func.count(Task.id))
+        .where(
+            Task.business_profile_id == business_id,
+            Task.deleted_at.is_(None)
+        )
+        .group_by(Task.task_type)
+    )
+    by_type = {row[0]: row[1] for row in type_result.all()}
+
+    # Researched tasks (attempt_count > 0)
+    researched = (await db.execute(
+        select(func.count(Task.id)).where(
+            Task.business_profile_id == business_id,
+            Task.attempt_count > 0,
+            Task.deleted_at.is_(None)
+        )
+    )).scalar() or 0
+
+    # Soft-deleted tasks (can be restored)
+    soft_deleted = (await db.execute(
+        select(func.count(Task.id)).where(
+            Task.business_profile_id == business_id,
+            Task.deleted_at.isnot(None)
+        )
+    )).scalar() or 0
+
+    return {
+        "business_id": str(business_id),
+        "business_name": business.name,
+        "total_tasks": total,
+        "by_status": by_status,
+        "by_type": by_type,
+        "researched_count": researched,
+        "soft_deleted_count": soft_deleted
+    }
 
