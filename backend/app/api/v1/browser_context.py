@@ -56,6 +56,7 @@ class PendingContextRequest(BaseModel):
     business_profile_id: UUID
     domains: List[str]
     storage_types: List[str]
+    status: str
     public_key: str
     expires_at: datetime
     needs_reauth: bool = False
@@ -71,6 +72,11 @@ class ProvideContextRequest(BaseModel):
 class DeclineContextRequest(BaseModel):
     """Request from extension to decline providing context."""
     reason: str  # permissions_denied, user_declined, etc.
+
+
+class PendingContextRequestsResponse(BaseModel):
+    """Response wrapper for pending context requests."""
+    requests: List[PendingContextRequest]
 
 
 @router.post("/", response_model=CreateBrowserContextResponse)
@@ -135,7 +141,7 @@ async def create_browser_context_request(
     )
 
 
-@router.get("/pending", response_model=List[PendingContextRequest])
+@router.get("/pending", response_model=PendingContextRequestsResponse)
 async def get_pending_context_requests(
     business_profile_id: UUID,
     db: AsyncSession = Depends(get_db),
@@ -164,6 +170,7 @@ async def get_pending_context_requests(
         )
         .values(status=BrowserContextRequestStatus.EXPIRED.value)
     )
+    await db.commit()
 
     # Get pending requests
     result = await db.execute(
@@ -182,20 +189,23 @@ async def get_pending_context_requests(
     )
     requests = result.scalars().all()
 
-    return [
-        PendingContextRequest(
-            id=req.id,
-            task_id=req.task_id,
-            business_profile_id=req.business_profile_id,
-            domains=req.domains,
-            storage_types=req.storage_types,
-            public_key=req.public_key,
-            expires_at=req.expires_at,
-            needs_reauth=req.status == BrowserContextRequestStatus.NEEDS_REAUTH.value,
-            reauth_message=req.decline_reason if req.status == BrowserContextRequestStatus.NEEDS_REAUTH.value else None,
-        )
-        for req in requests
-    ]
+    return PendingContextRequestsResponse(
+        requests=[
+            PendingContextRequest(
+                id=req.id,
+                task_id=req.task_id,
+                business_profile_id=req.business_profile_id,
+                domains=req.domains,
+                storage_types=req.storage_types,
+                status=req.status,
+                public_key=req.public_key,
+                expires_at=req.expires_at,
+                needs_reauth=req.status == BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                reauth_message=req.decline_reason if req.status == BrowserContextRequestStatus.NEEDS_REAUTH.value else None,
+            )
+            for req in requests
+        ]
+    )
 
 
 @router.post("/{request_id}/provide")

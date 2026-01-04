@@ -107,7 +107,8 @@ class WorkerExecutor:
             # Determine effective execution mode:
             # - Use browser mode if explicitly set OR if confidence is low and domains are available
             effective_mode = task.execution_mode
-            if task.confidence_score < LOW_CONFIDENCE_THRESHOLD:
+            confidence_score = task.confidence_score if task.confidence_score is not None else 0.0
+            if confidence_score < LOW_CONFIDENCE_THRESHOLD:
                 # Low confidence - check if browser mode could help
                 domains = self._get_required_domains(task)
                 if domains:
@@ -115,9 +116,13 @@ class WorkerExecutor:
                     # Update the task's execution_mode in DB for visibility
                     task.execution_mode = "browser"
                     await db.commit()
-                    logger.info(f"Switched task {task.id} to browser mode due to low confidence ({task.confidence_score:.2f})")
+                    logger.info(
+                        f"Switched task {task.id} to browser mode due to low confidence ({confidence_score:.2f})"
+                    )
 
-            logger.info(f"Leased task {task.id} (type: {task.task_type}, mode: {effective_mode}, confidence: {task.confidence_score:.2f})")
+            logger.info(
+                f"Leased task {task.id} (type: {task.task_type}, mode: {effective_mode}, confidence: {confidence_score:.2f})"
+            )
 
             try:
                 # Execute based on effective mode

@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     NOVNC_URL: str = ""
     # Enable live view feature (requires Docker container with Xvfb + noVNC)
     LIVE_VIEW_ENABLED: bool = False
+    # Optional browser-service URL for remote browser-use execution (e.g., http://browser-service:8001)
+    BROWSER_SERVICE_URL: str = ""
     
     # Environment
     ENVIRONMENT: str = "development"

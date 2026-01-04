@@ -65,6 +65,20 @@ else
     echo "Access browser view at: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
 fi
 
+# Start browser-use API service
+echo "Starting browser-use API on port ${BROWSER_SERVICE_PORT:-8888}..."
+uvicorn app:app --host 0.0.0.0 --port ${BROWSER_SERVICE_PORT:-8888} &
+API_PID=$!
+
+# Wait for API to start
+sleep 1
+
+if ! kill -0 $API_PID 2>/dev/null; then
+    echo "WARNING: browser-use API may not have started properly"
+else
+    echo "browser-use API started on port ${BROWSER_SERVICE_PORT:-8888}"
+fi
+
 # Print status
 echo ""
 echo "========================================="
@@ -74,6 +88,7 @@ echo "Display: :99"
 echo "VNC Port: ${VNC_PORT:-5900}"
 echo "noVNC Port: ${NOVNC_PORT:-6080}"
 echo "noVNC URL: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
+echo "API Port: ${BROWSER_SERVICE_PORT:-8888}"
 echo "========================================="
 echo ""
 

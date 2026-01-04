@@ -91,7 +91,10 @@ export function DesktopSplitView() {
 
   useEffect(() => {
     fetchTasks();
-    // WebSocket removed - using REST polling approach
+
+    // Poll every 30 seconds to pick up researched tasks
+    const interval = setInterval(fetchTasks, 30000);
+    return () => clearInterval(interval);
   }, [session, activeProfile]);
 
   // Apply filters

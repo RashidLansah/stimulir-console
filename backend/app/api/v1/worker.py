@@ -426,13 +426,13 @@ class WorkerStatusResponse(BaseModel):
     """Response containing worker and task execution status."""
     tasks_queued: int  # Low-confidence bank_transaction tasks waiting for research
     tasks_executing: int  # Currently leased tasks
-    tasks_researched_today: int  # Tasks that had research completed today
-    tasks_failed_today: int
+    tasks_researched: int  # Total tasks that have been researched (attempt_count > 0)
+    tasks_failed: int  # Tasks in needs_human status
     currently_executing: Optional[dict] = None
     queued_tasks: list = []  # Next tasks in queue for research
     recent_research: list = []  # Recently researched tasks (top 5)
-    all_researched_today: list = []  # All tasks researched today with details
-    failed_tasks_today: list = []  # Failed tasks today with details
+    all_researched: list = []  # All researched tasks with details
+    failed_tasks: list = []  # Failed tasks with details
 
 
 @router.get("/status", response_model=WorkerStatusResponse)
@@ -490,33 +490,30 @@ async def get_worker_status(
     )
     tasks_executing = executing_result.scalar() or 0
 
-    # Count researched today (tasks with browserExecution attempts today)
-    # Since we return to PENDING after research, check extracted_data for research
+    # Count all researched tasks (attempt_count > 0 means it was researched)
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
-                func.date(Task.last_attempt_at) == today,
                 Task.attempt_count > 0,
                 Task.deleted_at.is_(None)
             )
         )
     )
-    tasks_researched_today = researched_result.scalar() or 0
+    tasks_researched = researched_result.scalar() or 0
 
-    # Count failed today (needs_human status set today)
+    # Count failed tasks (needs_human status)
     failed_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.status == TaskStatus.NEEDS_HUMAN.value,
-                func.date(Task.last_attempt_at) == today,
                 Task.deleted_at.is_(None)
             )
         )
     )
-    tasks_failed_today = failed_result.scalar() or 0
+    tasks_failed = failed_result.scalar() or 0
 
     # Get currently executing task (leased)
     currently_executing = None
@@ -631,45 +628,43 @@ async def get_worker_status(
     recent_tasks = recent_research_result.scalars().all()
     recent_research = [extract_research_details(t) for t in recent_tasks]
 
-    # Get all researched tasks today (with full details)
+    # Get all researched tasks (with full details)
     all_researched_result = await db.execute(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
-                func.date(Task.last_attempt_at) == today,
                 Task.attempt_count > 0,
                 Task.deleted_at.is_(None)
             )
-        ).order_by(Task.last_attempt_at.desc()).limit(50)  # Limit to 50 for performance
+        ).order_by(Task.last_attempt_at.desc()).limit(100)  # Limit to 100 for performance
     )
     all_researched_tasks = all_researched_result.scalars().all()
-    all_researched_today = [extract_research_details(t) for t in all_researched_tasks]
+    all_researched_list = [extract_research_details(t) for t in all_researched_tasks]
 
-    # Get failed tasks today (needs_human status)
+    # Get failed tasks (needs_human status)
     failed_result_list = await db.execute(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.status == TaskStatus.NEEDS_HUMAN.value,
-                func.date(Task.last_attempt_at) == today,
                 Task.deleted_at.is_(None)
             )
-        ).order_by(Task.last_attempt_at.desc()).limit(20)
+        ).order_by(Task.last_attempt_at.desc()).limit(50)
     )
     failed_tasks_list = failed_result_list.scalars().all()
-    failed_tasks_today_list = [extract_research_details(t) for t in failed_tasks_list]
+    failed_tasks_details = [extract_research_details(t) for t in failed_tasks_list]
 
     return WorkerStatusResponse(
         tasks_queued=tasks_queued,
         tasks_executing=tasks_executing,
-        tasks_researched_today=tasks_researched_today,
-        tasks_failed_today=tasks_failed_today,
+        tasks_researched=tasks_researched,
+        tasks_failed=tasks_failed,
         currently_executing=currently_executing,
         queued_tasks=queued_tasks,
         recent_research=recent_research,
-        all_researched_today=all_researched_today,
-        failed_tasks_today=failed_tasks_today_list,
+        all_researched=all_researched_list,
+        failed_tasks=failed_tasks_details,
     )
 
 

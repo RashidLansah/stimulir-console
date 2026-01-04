@@ -77,11 +77,12 @@ ENV NEBIUS_API_KEY=""
 ENV VNC_PASSWORD="stimulir"
 ENV VNC_PORT=5900
 ENV NOVNC_PORT=6080
+ENV BROWSER_SERVICE_PORT=8888
 
 # Expose VNC ports
 # 5900: VNC server
 # 6080: noVNC web client
-EXPOSE 5900 6080
+EXPOSE 5900 6080 8888
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \

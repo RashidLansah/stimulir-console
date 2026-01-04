@@ -35,8 +35,8 @@ interface ResearchedTask {
 interface WorkerStatus {
   tasks_queued: number;
   tasks_executing: number;
-  tasks_researched_today: number;
-  tasks_failed_today: number;
+  tasks_researched: number;
+  tasks_failed: number;
   currently_executing: {
     id: string;
     task_type: string;
@@ -56,8 +56,8 @@ interface WorkerStatus {
     created_at: string;
   }>;
   recent_research: Array<ResearchedTask>;
-  all_researched_today?: Array<ResearchedTask>;
-  failed_tasks_today?: Array<ResearchedTask>;
+  all_researched?: Array<ResearchedTask>;
+  failed_tasks?: Array<ResearchedTask>;
 }
 
 interface WorkerStatusPopoverProps {
@@ -200,25 +200,25 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 <div className="text-[10px] text-blue-600/80 uppercase font-medium">Executing</div>
               </div>
               <button
-                onClick={() => status.tasks_researched_today > 0 && setViewMode('researched')}
-                disabled={status.tasks_researched_today === 0}
+                onClick={() => status.tasks_researched > 0 && setViewMode('researched')}
+                disabled={status.tasks_researched === 0}
                 className={cn(
                   "text-center p-2 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800 transition-all",
-                  status.tasks_researched_today > 0 && "hover:bg-green-100 dark:hover:bg-green-900/40 hover:border-green-300 cursor-pointer"
+                  status.tasks_researched > 0 && "hover:bg-green-100 dark:hover:bg-green-900/40 hover:border-green-300 cursor-pointer"
                 )}
               >
-                <div className="text-xl font-bold text-green-600">{status.tasks_researched_today}</div>
+                <div className="text-xl font-bold text-green-600">{status.tasks_researched}</div>
                 <div className="text-[10px] text-green-600/80 uppercase font-medium">Researched</div>
               </button>
               <button
-                onClick={() => status.tasks_failed_today > 0 && setViewMode('failed')}
-                disabled={status.tasks_failed_today === 0}
+                onClick={() => status.tasks_failed > 0 && setViewMode('failed')}
+                disabled={status.tasks_failed === 0}
                 className={cn(
                   "text-center p-2 bg-red-50 dark:bg-red-950/30 rounded-lg border border-red-200 dark:border-red-800 transition-all",
-                  status.tasks_failed_today > 0 && "hover:bg-red-100 dark:hover:bg-red-900/40 hover:border-red-300 cursor-pointer"
+                  status.tasks_failed > 0 && "hover:bg-red-100 dark:hover:bg-red-900/40 hover:border-red-300 cursor-pointer"
                 )}
               >
-                <div className="text-xl font-bold text-red-600">{status.tasks_failed_today}</div>
+                <div className="text-xl font-bold text-red-600">{status.tasks_failed}</div>
                 <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
               </button>
             </div>
@@ -235,7 +235,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   </button>
                   <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-green-500" />
-                    Researched Today ({status.tasks_researched_today})
+                    Researched ({status.tasks_researched})
                   </h3>
                 </div>
 
@@ -324,7 +324,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 ) : (
                   /* Research Tasks List */
                   <div className="space-y-1 max-h-[50vh] overflow-y-auto">
-                    {(status.all_researched_today || status.recent_research).map((task) => (
+                    {(status.all_researched || status.recent_research).map((task: ResearchedTask) => (
                       <button
                         key={task.id}
                         onClick={() => setSelectedTask(task)}
@@ -360,13 +360,13 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   </button>
                   <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
                     <XCircle className="w-4 h-4 text-red-500" />
-                    Failed Today ({status.tasks_failed_today})
+                    Failed ({status.tasks_failed})
                   </h3>
                 </div>
 
                 <div className="space-y-1 max-h-[50vh] overflow-y-auto">
-                  {(status.failed_tasks_today || []).length > 0 ? (
-                    status.failed_tasks_today?.map((task) => (
+                  {(status.failed_tasks || []).length > 0 ? (
+                    status.failed_tasks?.map((task: ResearchedTask) => (
                       <div
                         key={task.id}
                         className="flex items-center gap-2 p-2 bg-red-50 dark:bg-red-950/20 rounded-lg"

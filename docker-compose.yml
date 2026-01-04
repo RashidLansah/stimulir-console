@@ -20,6 +20,7 @@ services:
       - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - BROWSER_SERVICE_URL=http://browser-service:8888
     volumes:
       - ./backend:/app
     depends_on:
@@ -44,6 +45,7 @@ services:
     ports:
       - "6080:6080"  # noVNC web client
       - "5900:5900"  # VNC server (optional, for native VNC clients)
+      - "8888:8888"  # browser-use API
     volumes:
       - /tmp/browser-sessions:/tmp/browser-sessions
     networks:

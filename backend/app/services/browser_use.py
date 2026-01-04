@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import tempfile
+import httpx
 from typing import Any
 from datetime import datetime, timezone
 
@@ -92,8 +93,6 @@ class BrowserUseService:
             - needs_reauth: bool (if auth failure detected)
             - reason: Error reason if failed
         """
-        await self._ensure_initialized()
-
         # Convert to Playwright storage_state format
         storage_state = convert_to_storage_state(cookies, local_storage)
 
@@ -105,6 +104,17 @@ class BrowserUseService:
                 'success': False,
                 'reason': f'invalid_storage_state: {error}',
             }
+
+        # If browser-service URL is configured, execute remotely
+        if settings.BROWSER_SERVICE_URL:
+            return await self._execute_remote(
+                task_description=task_description,
+                storage_state=storage_state,
+                extension_context=extension_context or {},
+            )
+
+        # Local execution (fallback)
+        await self._ensure_initialized()
 
         # Write storage_state to temp file (browser-use accepts file path)
         storage_state_path = None
@@ -269,6 +279,52 @@ class BrowserUseService:
                 await browser.close()
             except Exception as close_error:
                 logger.warning(f"Failed to close browser: {close_error}")
+
+    async def _execute_remote(
+        self,
+        task_description: str,
+        storage_state: dict[str, Any],
+        extension_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Execute task via remote browser-service container.
+
+        Sends storage_state and task description to browser-service, which runs
+        browser-use on a headed browser with Xvfb/noVNC.
+        """
+        browser_service_url = settings.BROWSER_SERVICE_URL.rstrip("/")
+        execute_url = f"{browser_service_url}/execute"
+
+        payload = {
+            "task_description": task_description,
+            "storage_state": storage_state,
+            "extension_context": extension_context,
+        }
+
+        timeout = httpx.Timeout(600.0, connect=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            try:
+                response = await client.post(execute_url, json=payload)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as http_error:
+                logger.error(
+                    "Browser-service error (%s): %s",
+                    http_error.response.status_code,
+                    http_error.response.text,
+                )
+                return {
+                    "success": False,
+                    "reason": "browser_service_error",
+                    "message": http_error.response.text,
+                }
+            except httpx.RequestError as request_error:
+                logger.error("Browser-service request failed: %s", request_error)
+                return {
+                    "success": False,
+                    "reason": "browser_service_unreachable",
+                    "message": str(request_error),
+                }
 
     async def health_check(self) -> dict[str, Any]:
         """
