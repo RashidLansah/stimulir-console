@@ -121,7 +121,7 @@ VITE_SUPABASE_ANON_KEY=your-anon-key
 npm run dev
 ```
 
-Frontend will be available at `http://localhost:5173`
+Frontend will be available at `http://localhost:5174`
 
 ### 4. Start Electron (Desktop App)
 
@@ -246,7 +246,7 @@ curl -X POST http://localhost:8000/api/v1/tasks \
 
 ### 3. Verify Task in UI
 
-Open `http://localhost:5173` and check the task feed.
+Open `http://localhost:5174` and check the task feed.
 
 ## Development Workflow
 

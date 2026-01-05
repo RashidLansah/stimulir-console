@@ -131,7 +131,7 @@ uvicorn app.main:app --reload --port 8000
 ```bash
 cd frontend/desktop
 npm install
-npm run dev                   # Vite dev server on :5173
+npm run dev                   # Vite dev server on :5174
 npm run build                 # Production build
 npm run lint                  # ESLint
 ```
