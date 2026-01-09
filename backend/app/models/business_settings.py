@@ -103,6 +103,11 @@ class BusinessSettings(Base):
     auto_approve_threshold = Column(Float, default=0.95)  # Confidence threshold for auto-approval
     auto_reject_threshold = Column(Float, default=0.1)    # Below this = auto-reject
     require_human_review = Column(Boolean, default=True)  # Always require human for certain task types
+
+    # ============================================
+    # WORKER QUEUE SETTINGS
+    # ============================================
+    worker_queue_paused = Column(Boolean, default=False)
     
     # ============================================
     # METADATA
@@ -162,6 +167,7 @@ def get_default_settings() -> dict:
         },
         "auto_approve_threshold": 0.95,
         "auto_reject_threshold": 0.1,
-        "require_human_review": True
+        "require_human_review": True,
+        "worker_queue_paused": False
     }
 

@@ -11,7 +11,6 @@ import {
   TrendingDown,
   Minus,
   ExternalLink,
-  Play,
   Calendar,
   Mail,
   Link2,
@@ -28,10 +27,13 @@ import {
   CheckCircle,
   Trash2,
   Unplug,
-  Zap
+  Zap,
+  Video
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ContextResponseForm } from '../context/ContextResponseForm';
+import { AgentInputForm } from '../context/AgentInputForm';
+import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import apiClient from '@/lib/api/client';
 
 interface ContextResponse {
@@ -52,12 +54,21 @@ interface ContextRequest {
   status: string;
   created_at: string;
   responses: ContextResponse[];
+  // Agent GUI Protocol fields
+  input_schema?: Record<string, any>;
+  requested_by_agent?: boolean;
+  agent_context?: {
+    reason?: string;
+    step?: string;
+    attempts?: number;
+    url?: string;
+    [key: string]: any;
+  };
 }
 
 interface TaskDetailPanelProps {
   task: Task | null;
   onClose: () => void;
-  onViewReplay?: () => void;
   onStatusChange?: (taskId: string, newStatus: string) => void;
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
@@ -104,10 +115,11 @@ const CONTEXT_TYPE_COLORS: Record<string, string> = {
   link: "bg-cyan-100 text-cyan-600",
 };
 
-export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, onRequestContext, onDelete, onResetForResearch, isResetting }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContext, onDelete, onResetForResearch, isResetting }: TaskDetailPanelProps) {
   const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
   const [showAddContext, setShowAddContext] = useState<string | null>(null);
+  const [showVideoReplay, setShowVideoReplay] = useState(false);
 
   // Fetch context requests when task changes
   useEffect(() => {
@@ -345,9 +357,18 @@ export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, o
                       {/* Add context button for pending requests */}
                       {request.status !== 'fulfilled' && (
                         <>
-                          {showAddContext === request.id ? (
+                          {/* Agent Input Form - for structured agent requests */}
+                          {request.request_type === 'agent_input' && request.input_schema ? (
                             <div className="mt-3">
-                              <ContextResponseForm 
+                              <AgentInputForm
+                                request={request}
+                                onResponseAdded={handleContextAdded}
+                                onCancel={() => setShowAddContext(null)}
+                              />
+                            </div>
+                          ) : showAddContext === request.id ? (
+                            <div className="mt-3">
+                              <ContextResponseForm
                                 request={request}
                                 onResponseAdded={handleContextAdded}
                                 onCancel={() => setShowAddContext(null)}
@@ -399,23 +420,37 @@ export function TaskDetailPanel({ task, onClose, onViewReplay, onStatusChange, o
               </div>
             </div>
 
-            {/* Session Replay Button - Above actions */}
-            {onViewReplay && (
+            {/* Session Replay Button - Only show if recording exists */}
+            {task.sessionRecordingUrl && (
               <button
-                onClick={onViewReplay}
+                onClick={() => setShowVideoReplay(true)}
                 className="w-full flex items-center justify-between px-4 py-3 bg-gradient-to-r from-primary/10 to-accent/10 rounded-xl border border-primary/20 hover:border-primary/40 transition-colors group"
               >
                 <div className="flex items-center gap-3">
                   <div className="p-2 bg-primary/10 rounded-lg">
-                    <Play className="w-5 h-5 text-primary" />
+                    <Video className="w-5 h-5 text-primary" />
                   </div>
                   <div className="text-left">
-                    <p className="font-medium text-foreground">View Session Replay</p>
-                    <p className="text-xs text-muted-foreground">Watch the browser agent in action</p>
+                    <p className="font-medium text-foreground">View Session Recording</p>
+                    <p className="text-xs text-muted-foreground">
+                      {task.sessionRecordingDuration
+                        ? `${Math.floor(task.sessionRecordingDuration / 60)}:${Math.floor(task.sessionRecordingDuration % 60).toString().padStart(2, '0')} recording`
+                        : 'Watch the browser agent in action'}
+                    </p>
                   </div>
                 </div>
                 <ChevronRight className="w-5 h-5 text-muted-foreground group-hover:text-foreground transition-colors" />
               </button>
+            )}
+
+            {/* Video Replay Modal */}
+            {showVideoReplay && task.sessionRecordingUrl && (
+              <VideoReplayViewer
+                videoUrl={task.sessionRecordingUrl}
+                duration={task.sessionRecordingDuration}
+                taskSummary={task.summary}
+                onClose={() => setShowVideoReplay(false)}
+              />
             )}
 
             {/* Action Buttons - for changing task status */}

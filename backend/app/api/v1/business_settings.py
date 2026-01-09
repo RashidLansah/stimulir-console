@@ -213,6 +213,7 @@ async def get_or_create_settings(
             auto_approve_threshold=defaults["auto_approve_threshold"],
             auto_reject_threshold=defaults["auto_reject_threshold"],
             require_human_review=defaults["require_human_review"],
+            worker_queue_paused=defaults["worker_queue_paused"],
         )
         db.add(settings)
         await db.commit()

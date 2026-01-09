@@ -179,6 +179,13 @@ show_status() {
     echo -e "${GREEN}Stimulir Console Services Status${NC}"
     echo "=========================================="
 
+    # Load backend env for status checks when not already present
+    if [ -z "${NOVNC_URL:-}" ] && [ -f "$PROJECT_ROOT/backend/.env" ]; then
+        set -a
+        source "$PROJECT_ROOT/backend/.env"
+        set +a
+    fi
+
     # Browser service status
     if curl -s http://localhost:8888/health > /dev/null 2>&1; then
         echo -e "browser-service API:  ${GREEN}✓ Running${NC} (http://localhost:8888)"
@@ -187,10 +194,14 @@ show_status() {
     fi
 
     # noVNC status
-    if curl -s http://localhost:6080 > /dev/null 2>&1; then
-        echo -e "noVNC Live View:      ${GREEN}✓ Running${NC} (http://localhost:6080/vnc.html)"
+    if [ -n "${NOVNC_URL:-}" ]; then
+        if curl -s "$NOVNC_URL" > /dev/null 2>&1; then
+            echo -e "noVNC Live View:      ${GREEN}✓ Running${NC} (${NOVNC_URL})"
+        else
+            echo -e "noVNC Live View:      ${RED}✗ Not reachable${NC} (${NOVNC_URL})"
+        fi
     else
-        echo -e "noVNC Live View:      ${RED}✗ Not running${NC}"
+        echo -e "noVNC Live View:      ${YELLOW}○ Not configured${NC} (set NOVNC_URL)"
     fi
 
     # VNC Server status
@@ -217,7 +228,11 @@ show_status() {
     echo "=========================================="
     echo ""
     echo "Quick Links:"
-    echo "  - noVNC Live View: http://localhost:6080/vnc.html?autoconnect=true"
+    if [ -n "${NOVNC_URL:-}" ]; then
+        echo "  - noVNC Live View: ${NOVNC_URL}"
+    else
+        echo "  - noVNC Live View: set NOVNC_URL in backend/.env"
+    fi
     echo "  - Backend API:     http://localhost:${BACKEND_PORT}/docs"
     echo "  - Frontend:        http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     echo "  - Browser Service: http://localhost:8888/health"

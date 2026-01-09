@@ -16,3 +16,13 @@ from app.models.integration import (
     AlertSeverity,
     AlertStatus
 )
+from app.models.prompt import Prompt, PromptType
+from app.models.agent_trace import (
+    AgentChat,
+    AgentMessage,
+    AgentToolCall,
+    AgentDebugLog,
+    MessageRole,
+    ToolCallStatus,
+    DebugSeverity
+)

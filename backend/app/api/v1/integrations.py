@@ -698,14 +698,18 @@ async def disconnect_integration(
 @router.post("/{connection_id}/resync", status_code=status.HTTP_200_OK)
 async def trigger_resync(
     connection_id: UUID,
-    request: ResyncRequest,
     req: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(deps.get_current_user)
+    current_user: dict = Depends(deps.get_current_user),
+    request: Optional[ResyncRequest] = None,
 ):
     """
     Trigger a manual data sync for an integration.
     """
+    # Handle case where no body is sent
+    if request is None:
+        request = ResyncRequest()
+
     connection = await get_connection_for_user(db, current_user["id"], connection_id)
     
     if connection.status != ConnectionStatus.ACTIVE.value:

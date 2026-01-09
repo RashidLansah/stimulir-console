@@ -58,8 +58,8 @@ export function TaskFeed() {
 
   const fetchTasks = async () => {
     try {
-      const url = activeProfile 
-        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}` 
+      const url = activeProfile
+        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
       const mappedTasks = response.data.map((t: any) => ({
@@ -72,10 +72,16 @@ export function TaskFeed() {
         status: t.status,
         createdAt: t.created_at,
         extractedData: t.extracted_data,
-        sourceStatus: t.source_status || 'active'
+        sourceStatus: t.source_status || 'active',
+        sourceTaskId: t.source_task_id,
+        tags: t.tags || [],
       })).sort((a: any, b: any) => b.confidence - a.confidence); // Sort high to low confidence
-      // Only show pending tasks
-      const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');
+
+      // Filter out internal bank_transaction tasks - humans only see reconciliation tasks
+      // bank_transaction tasks are processed by the Research Worker and graduate to reconciliation
+      const pendingTasks = mappedTasks.filter((t: Task) =>
+        t.status === 'pending' && t.type !== 'bank_transaction'
+      );
       setTasks(pendingTasks);
     } catch (error) {
       console.error("Failed to fetch tasks:", error);

@@ -1,10 +1,8 @@
 import { useState, useEffect } from 'react';
-import { Clock, Play, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, RotateCcw } from 'lucide-react';
+import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, RotateCcw, Eye, Play } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
-import { LiveSessionModal } from './LiveSessionModal';
-import { Task } from './TaskCard';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -37,6 +35,14 @@ interface WorkerStatus {
   tasks_executing: number;
   tasks_researched: number;
   tasks_failed: number;
+  tasks_runnable?: number;
+  worker_running?: boolean;
+  worker_last_tick?: string | null;
+  worker_last_error?: string | null;
+  browser_service_url?: string | null;
+  browser_service_ok?: boolean | null;
+  live_view_enabled?: boolean;
+  novnc_url?: string | null;
   currently_executing: {
     id: string;
     task_type: string;
@@ -71,7 +77,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [watchingTask, setWatchingTask] = useState<Task | null>(null);
+  const [showLiveView, setShowLiveView] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
   const [selectedTask, setSelectedTask] = useState<ResearchedTask | null>(null);
   const [resettingTask, setResettingTask] = useState<string | null>(null);
@@ -145,13 +151,86 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     }
   };
 
+  // Use SSE for real-time streaming when popover is open
   useEffect(() => {
-    if (isOpen) {
-      fetchStatus();
-      const interval = setInterval(fetchStatus, 5000); // Poll every 5s when open
-      return () => clearInterval(interval);
+    if (!isOpen || !session?.access_token || !activeProfile?.id) {
+      return;
     }
+
+    // Initial fetch to get full data including queued_tasks and recent_research
+    fetchStatus();
+
+    // Set up SSE for real-time count updates
+    const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const eventSource = new EventSource(
+      `${API_URL}/api/v1/worker/status/stream?business_profile_id=${activeProfile.id}&token=${session.access_token}`
+    );
+    let fallbackInterval: ReturnType<typeof setInterval> | null = null;
+    let diagnosticsInterval: ReturnType<typeof setInterval> | null = setInterval(fetchStatus, 10000);
+
+    eventSource.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (!data.error) {
+          // Update counts and currently_executing from stream
+          setStatus(prev => {
+            if (!prev) return null;
+            const mergedExecuting = data.currently_executing
+              ? { ...(prev.currently_executing ?? {}), ...data.currently_executing }
+              : data.currently_executing;
+            return {
+              ...prev,
+              tasks_queued: data.tasks_queued,
+              tasks_executing: data.tasks_executing,
+              tasks_researched: data.tasks_researched,
+              tasks_failed: data.tasks_failed,
+              currently_executing: mergedExecuting,
+            };
+          });
+          setLoading(false);
+          setError(null);
+        }
+      } catch (e) {
+        console.error('SSE parse error:', e);
+      }
+    };
+
+    eventSource.onerror = () => {
+      console.warn('SSE connection error, falling back to polling');
+      eventSource.close();
+      // Fall back to polling on SSE error
+      if (diagnosticsInterval) {
+        clearInterval(diagnosticsInterval);
+        diagnosticsInterval = null;
+      }
+      if (!fallbackInterval) {
+        fallbackInterval = setInterval(fetchStatus, 5000);
+      }
+    };
+
+    return () => {
+      eventSource.close();
+      if (fallbackInterval) {
+        clearInterval(fallbackInterval);
+      }
+      if (diagnosticsInterval) {
+        clearInterval(diagnosticsInterval);
+      }
+    };
   }, [isOpen, session?.access_token, activeProfile?.id]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setShowLiveView(false);
+    }
+  }, [isOpen]);
+
+  // Auto-show noVNC when browser task starts executing
+  useEffect(() => {
+    if (status?.currently_executing?.execution_mode === 'browser' && status?.novnc_url) {
+      setShowLiveView(true);
+    }
+  }, [status?.currently_executing?.execution_mode, status?.novnc_url]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -165,10 +244,39 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     return `${Math.floor(diffMins / 60)}h ago`;
   };
 
+  const formatTimeRemaining = (dateString?: string | null) => {
+    if (!dateString) return null;
+    const target = new Date(dateString).getTime();
+    if (Number.isNaN(target)) return null;
+    const diffMs = target - Date.now();
+    if (diffMs <= 0) return 'expired';
+    const totalSeconds = Math.floor(diffMs / 1000);
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    if (mins <= 0) return `${secs}s`;
+    return `${mins}m ${secs}s`;
+  };
+
   if (!isOpen) return null;
 
   const isExecuting = !!status?.currently_executing;
   const hasQueued = (status?.tasks_queued ?? 0) > 0;
+  const leaseCountdown = formatTimeRemaining(status?.currently_executing?.lease_expires_at);
+  const runnableCount = status?.tasks_runnable ?? 0;
+  const executionStatus = isExecuting
+    ? 'Executing'
+    : runnableCount > 0
+      ? 'Idle (work pending)'
+      : 'Idle';
+  const executionTone = isExecuting
+    ? 'text-green-600'
+    : runnableCount > 0
+      ? 'text-amber-600'
+      : 'text-muted-foreground';
+  const workerRunning = status?.worker_running ?? false;
+  const workerTone = workerRunning ? 'text-green-600' : 'text-red-600';
+  const workerLastTick = status?.worker_last_tick ? formatTimeAgo(status.worker_last_tick) : 'unknown';
+  const hasLiveView = Boolean(status?.live_view_enabled && status?.novnc_url);
 
   return (
     <>
@@ -259,6 +367,91 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 <div className="text-xl font-bold text-red-600">{status.tasks_failed}</div>
                 <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
               </button>
+            </div>
+
+            {/* Diagnostics */}
+            <div className="px-4 pb-3">
+              <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Diagnostics</div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <RefreshCw className={cn("w-3.5 h-3.5", workerTone)} />
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-muted-foreground uppercase">Worker Loop</div>
+                      <div className="text-xs font-medium text-foreground truncate">
+                        Last tick {workerLastTick}
+                      </div>
+                    </div>
+                  </div>
+                  <span className={cn("text-xs font-semibold", workerTone)}>
+                    {workerRunning ? 'Running' : 'Stopped'}
+                  </span>
+                </div>
+
+                {status?.worker_last_error && (
+                  <div className="flex items-center justify-between gap-3 p-2 bg-red-50/60 dark:bg-red-950/20 rounded-lg">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                      <div className="min-w-0">
+                        <div className="text-[10px] text-red-500 uppercase">Last Worker Error</div>
+                        <div className="text-xs font-medium text-red-700 truncate">
+                          {status.worker_last_error}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-[10px] text-red-500">Check logs</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Play className={cn("w-3.5 h-3.5", executionTone)} />
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-muted-foreground uppercase">Execution</div>
+                      <div className="text-xs font-medium text-foreground truncate">
+                        {isExecuting ? status?.currently_executing?.summary : 'No active lease'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setShowLiveView((prev) => !prev)}
+                      disabled={!hasLiveView}
+                      className={cn(
+                        "p-1 rounded-md transition-colors",
+                        hasLiveView
+                          ? "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
+                          : "text-muted-foreground/40 cursor-not-allowed"
+                      )}
+                      title={hasLiveView ? (showLiveView ? 'Hide live view' : 'Show live view') : 'Live view unavailable'}
+                    >
+                      <Eye className="w-4 h-4" />
+                    </button>
+                    <div className="text-right">
+                      <div className={cn("text-xs font-semibold", executionTone)}>{executionStatus}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {isExecuting
+                          ? (leaseCountdown ? `Lease ${leaseCountdown}` : 'Lease active')
+                          : runnableCount > 0
+                            ? `${runnableCount} runnable`
+                            : 'Idle'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {showLiveView && hasLiveView && status?.novnc_url && (
+                  <div className="rounded-xl border border-border overflow-hidden bg-black">
+                    <iframe
+                      title="Live browser view"
+                      src={status.novnc_url}
+                      className="w-full h-64"
+                      loading="lazy"
+                      allow="fullscreen"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* View Mode: Researched Tasks List */}
@@ -507,70 +700,6 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
             {/* View Mode: Overview (default) */}
             {viewMode === 'overview' && (
               <>
-            {/* Currently Executing */}
-            {status.currently_executing && (
-              <div className="px-4 pb-3">
-                <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg p-3">
-                  <div className="flex items-center gap-2 mb-2">
-                    <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
-                    <span className="text-xs font-medium text-blue-700 dark:text-blue-400 uppercase">
-                      Currently Researching
-                    </span>
-                  </div>
-                  <div className="flex items-start justify-between">
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-foreground truncate">
-                        {status.currently_executing.summary}
-                      </p>
-                      <div className="flex items-center gap-2 mt-1">
-                        <span className={cn(
-                          "flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium",
-                          status.currently_executing.execution_mode === 'browser'
-                            ? "bg-violet-100 text-violet-700"
-                            : "bg-slate-100 text-slate-600"
-                        )}>
-                          {status.currently_executing.execution_mode === 'browser' ? (
-                            <Globe className="w-3 h-3" />
-                          ) : (
-                            <Cpu className="w-3 h-3" />
-                          )}
-                          {status.currently_executing.execution_mode === 'browser' ? 'Browser' : 'API'}
-                        </span>
-                        <span className="text-xs text-muted-foreground">
-                          Started {formatTimeAgo(status.currently_executing.leased_at)}
-                        </span>
-                        <span className="text-xs text-muted-foreground">
-                          Conf: {(status.currently_executing.confidence_score * 100).toFixed(0)}%
-                        </span>
-                      </div>
-                    </div>
-                    {status.currently_executing.execution_mode === 'browser' && (
-                      <button
-                        onClick={() => {
-                          // Convert currently_executing to Task format
-                          const taskToWatch: Task = {
-                            id: status.currently_executing!.id,
-                            type: status.currently_executing!.task_type as Task['type'],
-                            summary: status.currently_executing!.summary,
-                            confidence: status.currently_executing!.confidence_score,
-                            status: 'leased',
-                            createdAt: status.currently_executing!.leased_at,
-                            executionMode: status.currently_executing!.execution_mode as Task['executionMode'],
-                            isExecuting: true,
-                          };
-                          setWatchingTask(taskToWatch);
-                        }}
-                        className="flex items-center gap-1 px-2 py-1 bg-green-100 hover:bg-green-200 text-green-700 rounded-lg text-xs font-medium transition-colors"
-                      >
-                        <Play className="w-3 h-3 fill-current" />
-                        <span>Watch</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
             {/* Queued Tasks */}
             {status.queued_tasks.length > 0 && (
               <div className="px-4 pb-3">
@@ -665,15 +794,6 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
           </span>
         </div>
       </div>
-
-      {/* Live Session Modal - renders above popover with z-60 */}
-      {watchingTask && (
-        <LiveSessionModal
-          isOpen={!!watchingTask}
-          onClose={() => setWatchingTask(null)}
-          task={watchingTask}
-        />
-      )}
     </>
   );
 }

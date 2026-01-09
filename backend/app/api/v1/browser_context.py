@@ -13,7 +13,12 @@ from sqlalchemy.future import select
 from sqlalchemy import and_
 from app.core.database import get_db
 from app.api import deps, rbac
-from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus, BrowserContextAuditLog
+from app.models.browser_context import (
+    BrowserContextRequest,
+    BrowserContextRequestStatus,
+    BrowserContextAuditLog,
+    PreAuthorizedDomain
+)
 from fastapi import Request
 from app.models.task import Task, BusinessProfile
 from app.services.crypto import ContextCrypto
@@ -428,3 +433,400 @@ async def log_browser_context_audit(
     logger.info(f"Audit logged: request={audit_data.request_id}, action={audit_data.action}")
 
     return {"status": "logged", "request_id": str(audit_data.request_id)}
+
+
+# =============================================================================
+# PRE-AUTHORIZED DOMAINS (Silent Context)
+# =============================================================================
+
+class PreAuthorizedDomainOut(BaseModel):
+    """Pre-authorized domain output model."""
+    id: UUID
+    domain_pattern: str
+    reason: Optional[str]
+    integration_type: Optional[str]
+    connection_id: Optional[str]
+    is_active: bool
+    created_at: datetime
+
+
+class PreAuthorizedDomainCreate(BaseModel):
+    """Request to create a pre-authorized domain."""
+    domain_pattern: str  # e.g., ".google.com"
+    reason: Optional[str] = None
+    integration_type: Optional[str] = None
+    connection_id: Optional[str] = None
+
+
+class SilentContextRequest(BaseModel):
+    """A pending context request that can be auto-provided (matches pre-authorized domains)."""
+    id: UUID
+    task_id: UUID
+    business_profile_id: UUID
+    domains: List[str]
+    storage_types: List[str]
+    public_key: str
+    expires_at: datetime
+    # Which pre-authorized domains this matches
+    matched_domains: List[str]
+
+
+class SilentContextRequestsResponse(BaseModel):
+    """Response for silent context requests."""
+    requests: List[SilentContextRequest]
+
+
+@router.get("/pre-authorized", response_model=List[PreAuthorizedDomainOut])
+async def list_pre_authorized_domains(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    List all pre-authorized domains for a business profile.
+    """
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    result = await db.execute(
+        select(PreAuthorizedDomain)
+        .where(
+            and_(
+                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.is_active == True
+            )
+        )
+        .order_by(PreAuthorizedDomain.created_at.desc())
+    )
+    domains = result.scalars().all()
+
+    return [
+        PreAuthorizedDomainOut(
+            id=d.id,
+            domain_pattern=d.domain_pattern,
+            reason=d.reason,
+            integration_type=d.integration_type,
+            connection_id=d.connection_id,
+            is_active=d.is_active,
+            created_at=d.created_at,
+        )
+        for d in domains
+    ]
+
+
+@router.post("/pre-authorized", response_model=PreAuthorizedDomainOut)
+async def create_pre_authorized_domain(
+    business_profile_id: UUID,
+    domain_data: PreAuthorizedDomainCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Create a new pre-authorized domain for silent context provision.
+    """
+    # Verify user has access (only owners/accountants can modify)
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role or role not in ["owner", "accountant"]:
+        raise HTTPException(status_code=403, detail="Only owners and accountants can manage pre-authorized domains")
+
+    # Check if domain already exists
+    result = await db.execute(
+        select(PreAuthorizedDomain)
+        .where(
+            and_(
+                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.domain_pattern == domain_data.domain_pattern,
+                PreAuthorizedDomain.is_active == True
+            )
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=400, detail="Domain is already pre-authorized")
+
+    # Create new pre-authorized domain
+    domain = PreAuthorizedDomain(
+        business_profile_id=business_profile_id,
+        domain_pattern=domain_data.domain_pattern,
+        reason=domain_data.reason,
+        integration_type=domain_data.integration_type,
+        connection_id=domain_data.connection_id,
+    )
+    db.add(domain)
+    await db.commit()
+    await db.refresh(domain)
+
+    logger.info(f"Pre-authorized domain created: {domain_data.domain_pattern} for profile {business_profile_id}")
+
+    return PreAuthorizedDomainOut(
+        id=domain.id,
+        domain_pattern=domain.domain_pattern,
+        reason=domain.reason,
+        integration_type=domain.integration_type,
+        connection_id=domain.connection_id,
+        is_active=domain.is_active,
+        created_at=domain.created_at,
+    )
+
+
+@router.delete("/pre-authorized/{domain_id}")
+async def disable_pre_authorized_domain(
+    domain_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Disable a pre-authorized domain.
+    """
+    result = await db.execute(
+        select(PreAuthorizedDomain).where(PreAuthorizedDomain.id == domain_id)
+    )
+    domain = result.scalar_one_or_none()
+
+    if not domain:
+        raise HTTPException(status_code=404, detail="Pre-authorized domain not found")
+
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(domain.business_profile_id, current_user, db)
+    if not role or role not in ["owner", "accountant"]:
+        raise HTTPException(status_code=403, detail="Only owners and accountants can manage pre-authorized domains")
+
+    domain.is_active = False
+    domain.disabled_at = datetime.utcnow()
+    await db.commit()
+
+    logger.info(f"Pre-authorized domain disabled: {domain.domain_pattern}")
+
+    return {"status": "disabled", "domain_id": str(domain_id)}
+
+
+def domain_matches_pattern(domain: str, pattern: str) -> bool:
+    """
+    Check if a domain matches a pattern.
+    Pattern examples:
+    - ".google.com" matches "mail.google.com", "calendar.google.com", "google.com"
+    - "mail.google.com" matches only "mail.google.com"
+    """
+    domain = domain.lower().strip()
+    pattern = pattern.lower().strip()
+
+    if pattern.startswith("."):
+        # Wildcard match - domain must end with pattern or equal pattern without leading dot
+        suffix = pattern[1:]  # Remove leading dot
+        return domain == suffix or domain.endswith(pattern)
+    else:
+        # Exact match
+        return domain == pattern
+
+
+@router.get("/pending-silent", response_model=SilentContextRequestsResponse)
+async def get_pending_silent_context_requests(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get pending context requests that match pre-authorized domains.
+
+    The extension can auto-provide context for these without user prompt.
+    This enables "silent" context provision for trusted domains like Google.
+    """
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    now = datetime.utcnow()
+
+    # Get pre-authorized domains for this profile
+    auth_result = await db.execute(
+        select(PreAuthorizedDomain)
+        .where(
+            and_(
+                PreAuthorizedDomain.business_profile_id == business_profile_id,
+                PreAuthorizedDomain.is_active == True
+            )
+        )
+    )
+    pre_authorized = auth_result.scalars().all()
+
+    if not pre_authorized:
+        return SilentContextRequestsResponse(requests=[])
+
+    # Get pending context requests
+    req_result = await db.execute(
+        select(BrowserContextRequest)
+        .where(
+            and_(
+                BrowserContextRequest.business_profile_id == business_profile_id,
+                BrowserContextRequest.status == BrowserContextRequestStatus.PENDING.value,
+                BrowserContextRequest.expires_at > now
+            )
+        )
+        .order_by(BrowserContextRequest.created_at.asc())
+    )
+    pending_requests = req_result.scalars().all()
+
+    # Filter requests where ALL domains match pre-authorized patterns
+    silent_requests = []
+    for req in pending_requests:
+        matched_domains = []
+        all_domains_authorized = True
+
+        for req_domain in req.domains:
+            domain_authorized = False
+            for auth_domain in pre_authorized:
+                if domain_matches_pattern(req_domain, auth_domain.domain_pattern):
+                    matched_domains.append(req_domain)
+                    domain_authorized = True
+                    break
+            if not domain_authorized:
+                all_domains_authorized = False
+                break
+
+        if all_domains_authorized and matched_domains:
+            silent_requests.append(
+                SilentContextRequest(
+                    id=req.id,
+                    task_id=req.task_id,
+                    business_profile_id=req.business_profile_id,
+                    domains=req.domains,
+                    storage_types=req.storage_types,
+                    public_key=req.public_key,
+                    expires_at=req.expires_at,
+                    matched_domains=matched_domains,
+                )
+            )
+
+    return SilentContextRequestsResponse(requests=silent_requests)
+
+
+# =============================================================================
+# SIMPLE DIRECT PUSH (Precision-style - no complexity)
+# =============================================================================
+
+class DirectPushCookiesRequest(BaseModel):
+    """Simple request to push cookies directly - like Precision does."""
+    cookies: List[dict]  # Chrome cookie objects
+    domains: List[str]   # Which domains these cookies are for
+    user_agent: Optional[str] = None
+
+
+class DirectPushResponse(BaseModel):
+    """Response from direct cookie push."""
+    success: bool
+    cookie_count: int
+    domains: List[str]
+    message: str
+
+
+class StoredCookiesResponse(BaseModel):
+    """Response with stored cookies for a domain."""
+    cookies: List[dict]
+    stored_at: Optional[datetime]
+    domains: List[str]
+
+
+@router.post("/push", response_model=DirectPushResponse)
+async def push_cookies_direct(
+    business_profile_id: UUID,
+    push_data: DirectPushCookiesRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    SIMPLE: Push cookies directly from extension to backend.
+
+    This is the Precision-style approach - no polling, no requests, no RSA.
+    Extension just pushes cookies and backend stores them for later use.
+
+    The research worker can then retrieve these stored cookies directly.
+    """
+    from app.models.browser_context import StoredBrowserContext
+
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    user_id = UUID(current_user["id"])
+    now = datetime.utcnow()
+
+    # Upsert stored context for this business profile
+    result = await db.execute(
+        select(StoredBrowserContext).where(
+            StoredBrowserContext.business_profile_id == business_profile_id
+        )
+    )
+    stored_context = result.scalar_one_or_none()
+
+    if stored_context:
+        # Update existing
+        stored_context.cookies = push_data.cookies
+        stored_context.domains = push_data.domains
+        stored_context.user_agent = push_data.user_agent
+        stored_context.updated_at = now
+        stored_context.updated_by = user_id
+    else:
+        # Create new
+        stored_context = StoredBrowserContext(
+            business_profile_id=business_profile_id,
+            cookies=push_data.cookies,
+            domains=push_data.domains,
+            user_agent=push_data.user_agent,
+            created_by=user_id,
+            updated_by=user_id,
+        )
+        db.add(stored_context)
+
+    await db.commit()
+
+    logger.info(f"Direct push: {len(push_data.cookies)} cookies for {push_data.domains} (profile {business_profile_id})")
+
+    return DirectPushResponse(
+        success=True,
+        cookie_count=len(push_data.cookies),
+        domains=push_data.domains,
+        message=f"Stored {len(push_data.cookies)} cookies for {len(push_data.domains)} domains"
+    )
+
+
+@router.get("/stored", response_model=StoredCookiesResponse)
+async def get_stored_cookies(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Get stored cookies for a business profile.
+
+    Used by the research worker to get cookies without waiting for extension.
+    """
+    from app.models.browser_context import StoredBrowserContext
+
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    result = await db.execute(
+        select(StoredBrowserContext).where(
+            StoredBrowserContext.business_profile_id == business_profile_id
+        )
+    )
+    stored_context = result.scalar_one_or_none()
+
+    if not stored_context:
+        return StoredCookiesResponse(
+            cookies=[],
+            stored_at=None,
+            domains=[]
+        )
+
+    return StoredCookiesResponse(
+        cookies=stored_context.cookies or [],
+        stored_at=stored_context.updated_at,
+        domains=stored_context.domains or []
+    )

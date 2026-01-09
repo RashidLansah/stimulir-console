@@ -7,6 +7,7 @@ import { SessionReplayViewer, BrowserSession } from '@/components/replay/Session
 import { ContextRequestModal } from '@/components/context/ContextRequestModal';
 import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
+import { NotificationBell } from '@/components/notifications/NotificationBell';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
@@ -66,6 +67,24 @@ const MOCK_SESSION: BrowserSession = {
 
 type ViewMode = 'swipe' | 'list';
 
+const mapTask = (task: any): Task => ({
+  id: task.id,
+  type: task.task_type,
+  summary: task.summary,
+  amount: task.extracted_data?.amount,
+  currency: task.extracted_data?.currency,
+  confidence: task.confidence_score,
+  status: task.status,
+  createdAt: task.created_at,
+  extractedData: task.extracted_data,
+  sourceStatus: task.source_status || 'active',
+  executionMode: task.execution_mode,
+  sessionRecordingUrl: task.session_recording_url,
+  sessionRecordingDuration: task.session_recording_duration,
+  sourceTaskId: task.source_task_id,
+  tags: task.tags || [],
+});
+
 export function DesktopSplitView() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
@@ -79,6 +98,7 @@ export function DesktopSplitView() {
   const [contextRequestTask, setContextRequestTask] = useState<Task | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
     type: [],
@@ -180,18 +200,9 @@ export function DesktopSplitView() {
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}` 
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
-      const mappedTasks = response.data.map((t: any) => ({
-        id: t.id,
-        type: t.task_type,
-        summary: t.summary,
-        amount: t.extracted_data?.amount,
-        currency: t.extracted_data?.currency,
-        confidence: t.confidence_score,
-        status: t.status,
-        createdAt: t.created_at,
-        extractedData: t.extracted_data,
-        sourceStatus: t.source_status || 'active'
-      })).sort((a: any, b: any) => b.confidence - a.confidence); // Sort high to low confidence
+      const mappedTasks = response.data
+        .map(mapTask)
+        .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
       setAllTasks(mappedTasks);
       const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');
       setTasks(pendingTasks);
@@ -209,6 +220,42 @@ export function DesktopSplitView() {
       setLoading(false);
     }
   };
+
+  const focusTaskInFeed = useCallback((task: Task) => {
+    if (task.status === 'pending') {
+      setFocusedTaskId(task.id);
+      setFilters({ status: ['pending'], type: [], confidenceRange: [0, 100] });
+      return;
+    }
+    setFocusedTaskId(null);
+    setFilters({ status: [task.status], type: [], confidenceRange: [0, 100] });
+    setViewMode('list');
+  }, []);
+
+  const openTaskFromNotification = useCallback(async (taskId: string) => {
+    const existingTask = allTasks.find((task) => task.id === taskId);
+    if (existingTask) {
+      setSelectedTask(existingTask);
+      setIsPanelOpen(true);
+      focusTaskInFeed(existingTask);
+      return;
+    }
+
+    try {
+      const response = await apiClient.get(`/api/v1/tasks/${taskId}`);
+      const fetchedTask = mapTask(response.data);
+      setAllTasks(prev => {
+        const next = [...prev.filter(t => t.id !== fetchedTask.id), fetchedTask];
+        return next.sort((a, b) => b.confidence - a.confidence);
+      });
+      setSelectedTask(fetchedTask);
+      setIsPanelOpen(true);
+      focusTaskInFeed(fetchedTask);
+    } catch (error) {
+      console.error("Failed to open task from notification:", error);
+      addToast("Failed to open task from notification", "error");
+    }
+  }, [allTasks, addToast, focusTaskInFeed]);
 
   const handleSwipe = useCallback(async (taskId: string, direction: "left" | "right" | "up" | "down") => {
     const task = tasks.find(t => t.id === taskId);
@@ -489,7 +536,13 @@ export function DesktopSplitView() {
 
   // pendingTasks for swipe mode (only show tasks that can be actioned)
   const pendingTasks = tasks.filter(t => t.status === 'pending');
-  const currentTask = pendingTasks[0];
+  const orderedPendingTasks = focusedTaskId
+    ? [
+        ...pendingTasks.filter(task => task.id === focusedTaskId),
+        ...pendingTasks.filter(task => task.id !== focusedTaskId),
+      ]
+    : pendingTasks;
+  const currentTask = orderedPendingTasks[0];
   
   // Auto-switch to list view if filtering non-pending tasks
   const isFilteringNonPending = filters.status.length > 0 && !filters.status.includes('pending');
@@ -503,7 +556,10 @@ export function DesktopSplitView() {
               <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
               <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
             </div>
-            <UserProfile />
+            <div className="flex items-center gap-2">
+              <NotificationBell onOpenTask={openTaskFromNotification} />
+              <UserProfile />
+            </div>
           </div>
         </header>
         <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
@@ -655,7 +711,9 @@ export function DesktopSplitView() {
             </button>
 
             <div className="h-6 w-px bg-border" />
-            
+
+            <NotificationBell onOpenTask={openTaskFromNotification} />
+
             <UserProfile />
           </div>
         </div>
@@ -671,7 +729,7 @@ export function DesktopSplitView() {
           {viewMode === 'swipe' && !isFilteringNonPending ? (
             // Swipe View - only for pending tasks
             <div className="flex-1 flex items-center justify-center relative px-4 py-6">
-              {pendingTasks.length === 0 ? (
+              {orderedPendingTasks.length === 0 ? (
                 <div className="flex flex-col items-center justify-center text-muted-foreground">
                   <div className="w-24 h-24 rounded-full bg-green-100 flex items-center justify-center mb-6">
                     <Check className="w-12 h-12 text-green-600" />
@@ -688,10 +746,10 @@ export function DesktopSplitView() {
               ) : (
                 <>
                   {/* Stack effect - background cards */}
-                  {pendingTasks.length > 2 && (
+                  {orderedPendingTasks.length > 2 && (
                     <div className="absolute w-full max-w-md bg-card rounded-xl shadow-sm border border-border h-[420px] scale-90 translate-y-8 opacity-40" />
                   )}
-                  {pendingTasks.length > 1 && (
+                  {orderedPendingTasks.length > 1 && (
                     <div className="absolute w-full max-w-md bg-card rounded-xl shadow-md border border-border h-[420px] scale-95 translate-y-4 opacity-70" />
                   )}
                   
@@ -776,7 +834,7 @@ export function DesktopSplitView() {
           )}
 
           {/* Bottom Action Bar (Swipe mode only) */}
-          {viewMode === 'swipe' && pendingTasks.length > 0 && (
+          {viewMode === 'swipe' && orderedPendingTasks.length > 0 && (
             <div className="bg-card border-t border-border px-6 py-4 flex-shrink-0">
               <div className="flex justify-center gap-4 max-w-md mx-auto">
                 <ActionButton 
@@ -825,7 +883,6 @@ export function DesktopSplitView() {
               <TaskDetailPanel
                 task={selectedTask || currentTask || null}
                 onClose={() => setIsPanelOpen(false)}
-                onViewReplay={() => setShowReplay(true)}
                 onStatusChange={handleStatusChange}
                 onRequestContext={(task) => {
                   setContextRequestTask(task);
@@ -931,4 +988,3 @@ function ActionButton({
     </button>
   );
 }
-

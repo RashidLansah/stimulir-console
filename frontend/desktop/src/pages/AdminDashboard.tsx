@@ -10,8 +10,14 @@ import {
   ArrowDownRight,
   Search,
   Eye,
+  Info,
+  Copy,
+  ExternalLink,
+  Pause,
+  Play,
   Settings,
   RefreshCw,
+  Cpu,
   Link2,
   Link2Off,
   CheckCircle2,
@@ -22,13 +28,16 @@ import {
   Clock,
   Mail,
   Calendar,
-  FileText
+  FileText,
+  FlaskConical,
+  MessageSquare
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { PromptsManager, TracesViewer } from '@/components/admin';
 
 interface AdminStats {
   total_users: number;
@@ -115,6 +124,40 @@ interface AdminTask {
   source_status: string | null;
 }
 
+interface WorkerBusinessStatus {
+  business_id: string;
+  business_name: string;
+  owner_email: string | null;
+  queue_paused: boolean;
+  tasks_runnable: number;
+  tasks_queued: number;
+  tasks_executing: number;
+  tasks_failed: number;
+  tasks_researched: number;
+  context_pending: number;
+  context_needs_reauth: number;
+  last_context_request_at: string | null;
+}
+
+interface WorkerServiceStatus {
+  name: string;
+  running: boolean;
+  last_tick: string | null;
+  last_error: string | null;
+}
+
+interface WorkerOverview {
+  worker_running: boolean;
+  worker_last_tick: string | null;
+  worker_last_error: string | null;
+  worker_services?: WorkerServiceStatus[];
+  browser_service_url: string | null;
+  browser_service_ok: boolean | null;
+  live_view_enabled: boolean;
+  novnc_url: string | null;
+  businesses: WorkerBusinessStatus[];
+}
+
 export function AdminDashboard() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [businesses, setBusinesses] = useState<BusinessSummary[]>([]);
@@ -122,7 +165,7 @@ export function AdminDashboard() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBusiness, setSelectedBusiness] = useState<BusinessSummary | null>(null);
   const [syncing, setSyncing] = useState(false);
-  const [activeTab, setActiveTab] = useState<'businesses' | 'integrations'>('businesses');
+  const [activeTab, setActiveTab] = useState<'businesses' | 'integrations' | 'workers' | 'prompts' | 'traces'>('businesses');
   
   // Integration monitoring state
   const [integrationHealth, setIntegrationHealth] = useState<IntegrationHealth | null>(null);
@@ -130,6 +173,15 @@ export function AdminDashboard() {
   const [alerts, setAlerts] = useState<AdminAlert[]>([]);
   const [recentFailures, setRecentFailures] = useState<RecentFailure[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+
+  // Worker oversight state
+  const [workerOverview, setWorkerOverview] = useState<WorkerOverview | null>(null);
+  const [loadingWorkers, setLoadingWorkers] = useState(false);
+  const [workerSearchQuery, setWorkerSearchQuery] = useState('');
+  const [selectedWorkerBusiness, setSelectedWorkerBusiness] = useState<WorkerBusinessStatus | null>(null);
+  const [queuePauseLoading, setQueuePauseLoading] = useState(false);
+  const [injectingTestTasks, setInjectingTestTasks] = useState(false);
+  const [showLiveView, setShowLiveView] = useState(false);
 
   // Task management state
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
@@ -140,6 +192,8 @@ export function AdminDashboard() {
   const [showTasksList, setShowTasksList] = useState(false);
   const [taskStatusFilter, setTaskStatusFilter] = useState<string>('');
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [deletingSelected, setDeletingSelected] = useState(false);
 
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
@@ -207,9 +261,29 @@ export function AdminDashboard() {
     }
   };
 
+  const fetchWorkerOverview = async () => {
+    setLoadingWorkers(true);
+    try {
+      const res = await apiClient.get('/api/v1/admin/workers/overview');
+      setWorkerOverview(res.data);
+      setSelectedWorkerBusiness((prev) => {
+        if (!prev) return prev;
+        return res.data.businesses.find((biz: WorkerBusinessStatus) => biz.business_id === prev.business_id) || prev;
+      });
+    } catch (error) {
+      console.error('Failed to fetch worker overview:', error);
+      addToast('Failed to load worker oversight', 'error');
+    } finally {
+      setLoadingWorkers(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'integrations' && !integrationHealth) {
       fetchIntegrationData();
+    }
+    if (activeTab === 'workers' && !workerOverview) {
+      fetchWorkerOverview();
     }
   }, [activeTab]);
 
@@ -273,6 +347,59 @@ export function AdminDashboard() {
     }
   };
 
+  const handleQueuePauseToggle = async (businessId: string, pause: boolean) => {
+    setQueuePauseLoading(true);
+    try {
+      const res = await apiClient.put(`/api/v1/admin/workers/${businessId}/queue-pause`, {
+        paused: pause
+      });
+      addToast(pause ? 'Queue paused' : 'Queue resumed', 'success');
+
+      setWorkerOverview((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          businesses: prev.businesses.map((biz) =>
+            biz.business_id === businessId
+              ? { ...biz, queue_paused: res.data.queue_paused }
+              : biz
+          )
+        };
+      });
+      setSelectedWorkerBusiness((prev) => {
+        if (!prev || prev.business_id !== businessId) return prev;
+        return { ...prev, queue_paused: res.data.queue_paused };
+      });
+      await fetchWorkerOverview();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update queue state', 'error');
+    } finally {
+      setQueuePauseLoading(false);
+    }
+  };
+
+  const handleInjectTestTasks = async (businessId: string) => {
+    setInjectingTestTasks(true);
+    try {
+      const res = await apiClient.post(`/api/v1/admin/workers/${businessId}/inject-test-tasks`, {
+        count: 3
+      });
+      addToast(`Injected ${res.data.tasks_created} test transactions`, 'success');
+      // Refresh task stats and worker overview
+      await fetchTaskStats(businessId);
+      await fetchWorkerOverview();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to inject test tasks', 'error');
+    } finally {
+      setInjectingTestTasks(false);
+    }
+  };
+
+  const closeWorkerPopover = () => {
+    setSelectedWorkerBusiness(null);
+    setShowLiveView(false);
+  };
+
   // Fetch task stats for a business
   const fetchTaskStats = async (businessId: string) => {
     setLoadingTaskStats(true);
@@ -319,6 +446,7 @@ export function AdminDashboard() {
       // Refresh task stats and business list
       await fetchTaskStats(businessId);
       await fetchAdminData();
+      await fetchWorkerOverview();
 
       // Update selected business task count
       if (selectedBusiness) {
@@ -369,6 +497,7 @@ export function AdminDashboard() {
       await fetchTasksList(businessId, taskStatusFilter || undefined);
       await fetchTaskStats(businessId);
       await fetchAdminData();
+      await fetchWorkerOverview();
 
       // Update selected business task count
       if (selectedBusiness) {
@@ -384,18 +513,142 @@ export function AdminDashboard() {
     }
   };
 
+  // Delete selected tasks
+  const handleDeleteSelectedTasks = async (businessId: string, hardDelete: boolean = false) => {
+    if (selectedTaskIds.size === 0) return;
+
+    const confirmMsg = hardDelete
+      ? `PERMANENTLY delete ${selectedTaskIds.size} selected tasks? This cannot be undone!`
+      : `Delete ${selectedTaskIds.size} selected tasks? (Can be restored)`;
+
+    if (!confirm(confirmMsg)) return;
+
+    setDeletingSelected(true);
+    let deletedCount = 0;
+    const errors: string[] = [];
+
+    for (const taskId of selectedTaskIds) {
+      try {
+        await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/${taskId}`, {
+          params: { hard_delete: hardDelete }
+        });
+        deletedCount++;
+      } catch (error: any) {
+        errors.push(taskId);
+      }
+    }
+
+    if (deletedCount > 0) {
+      addToast(`Deleted ${deletedCount} tasks successfully`, 'success');
+      setSelectedTaskIds(new Set());
+      await fetchTasksList(businessId, taskStatusFilter || undefined);
+      await fetchTaskStats(businessId);
+      await fetchAdminData();
+      await fetchWorkerOverview();
+
+      if (selectedBusiness) {
+        setSelectedBusiness({
+          ...selectedBusiness,
+          task_count: selectedBusiness.task_count - deletedCount
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      addToast(`Failed to delete ${errors.length} tasks`, 'error');
+    }
+
+    setDeletingSelected(false);
+  };
+
+  // Toggle task selection
+  const toggleTaskSelection = (taskId: string) => {
+    setSelectedTaskIds(prev => {
+      const newSet = new Set(prev);
+      if (newSet.has(taskId)) {
+        newSet.delete(taskId);
+      } else {
+        newSet.add(taskId);
+      }
+      return newSet;
+    });
+  };
+
+  // Select/deselect all tasks
+  const toggleSelectAll = () => {
+    if (selectedTaskIds.size === tasksList.length) {
+      setSelectedTaskIds(new Set());
+    } else {
+      setSelectedTaskIds(new Set(tasksList.map(t => t.id)));
+    }
+  };
+
   // Fetch task stats when business is selected
   useEffect(() => {
-    if (selectedBusiness) {
-      fetchTaskStats(selectedBusiness.id);
+    if (selectedWorkerBusiness) {
+      fetchTaskStats(selectedWorkerBusiness.business_id);
+      setShowLiveView(false);
       setShowTasksList(false);
       setTasksList([]);
       setTaskStatusFilter('');
+      setSelectedTaskIds(new Set());
     } else {
+      setShowLiveView(false);
       setTaskStats(null);
       setTasksList([]);
+      setSelectedTaskIds(new Set());
     }
-  }, [selectedBusiness?.id]);
+  }, [selectedWorkerBusiness?.business_id]);
+
+  useEffect(() => {
+    if (activeTab !== 'workers') {
+      closeWorkerPopover();
+    }
+  }, [activeTab]);
+
+  const formatTimeAgo = (dateString?: string | null) => {
+    if (!dateString) return 'unknown';
+    const date = new Date(dateString);
+    if (Number.isNaN(date.getTime())) return 'unknown';
+    const now = new Date();
+    const diffMs = now.getTime() - date.getTime();
+    const diffSecs = Math.floor(diffMs / 1000);
+    const diffMins = Math.floor(diffSecs / 60);
+
+    if (diffSecs < 60) return `${diffSecs}s ago`;
+    if (diffMins < 60) return `${diffMins}m ago`;
+    return `${Math.floor(diffMins / 60)}h ago`;
+  };
+
+  const copyToClipboard = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      addToast(`${label} copied`, 'success');
+    } catch (error) {
+      addToast(`Failed to copy ${label}`, 'error');
+    }
+  };
+
+  const workerServices = workerOverview?.worker_services?.length
+    ? workerOverview.worker_services
+    : workerOverview
+      ? [{
+          name: 'research',
+          running: workerOverview.worker_running,
+          last_tick: workerOverview.worker_last_tick,
+          last_error: workerOverview.worker_last_error
+        }]
+      : [];
+
+  const runningWorkerCount = workerServices.filter((service) => service.running).length;
+  const allWorkersRunning = workerServices.length > 0 && runningWorkerCount === workerServices.length;
+  const someWorkersRunning = runningWorkerCount > 0 && runningWorkerCount < workerServices.length;
+  const mostRecentWorkerTick = workerServices.reduce<string | null>((latest, service) => {
+    if (!service.last_tick) return latest;
+    if (!latest) return service.last_tick;
+    return new Date(service.last_tick) > new Date(latest) ? service.last_tick : latest;
+  }, null);
+  const workerErrors = workerServices.filter((service) => service.last_error);
 
   const filteredBusinesses = businesses.filter(b => 
     b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -409,6 +662,19 @@ export function AdminDashboard() {
   // 4. We have a user but is_superadmin status is not yet determined
   const isSuperadmin = user ? (user as any).is_superadmin : undefined;
   const isAuthLoading = authLoading || !isSynced || (user && isSuperadmin === undefined);
+
+  const filteredWorkerBusinesses = (workerOverview?.businesses || []).filter((biz) => {
+    if (!workerSearchQuery) return true;
+    const query = workerSearchQuery.toLowerCase();
+    return (
+      biz.business_name.toLowerCase().includes(query)
+      || (biz.owner_email || '').toLowerCase().includes(query)
+      || biz.business_id.toLowerCase().includes(query)
+    );
+  });
+  const totalContextPending = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_pending, 0);
+  const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
+  const hasLiveView = Boolean(workerOverview?.live_view_enabled && workerOverview?.novnc_url);
 
   if (loading || isAuthLoading) {
     return (
@@ -443,6 +709,7 @@ export function AdminDashboard() {
                 onClick={() => {
                   fetchAdminData();
                   if (activeTab === 'integrations') fetchIntegrationData();
+                  if (activeTab === 'workers') fetchWorkerOverview();
                 }}
                 className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground"
               >
@@ -488,6 +755,42 @@ export function AdminDashboard() {
                   {alerts.length}
                 </span>
               )}
+            </button>
+            <button
+              onClick={() => setActiveTab('workers')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'workers'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Cpu className="w-4 h-4 inline-block mr-2" />
+              Workers
+            </button>
+            <button
+              onClick={() => setActiveTab('prompts')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'prompts'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <FileText className="w-4 h-4 inline-block mr-2" />
+              Prompts
+            </button>
+            <button
+              onClick={() => setActiveTab('traces')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'traces'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <MessageSquare className="w-4 h-4 inline-block mr-2" />
+              Traces
             </button>
           </div>
         </div>
@@ -850,7 +1153,723 @@ export function AdminDashboard() {
             )}
           </>
         )}
+
+        {/* Workers Tab Content */}
+        {activeTab === 'workers' && (
+          <>
+            {loadingWorkers ? (
+              <div className="flex items-center justify-center py-20">
+                <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+              </div>
+            ) : workerOverview ? (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className={cn(
+                        "p-2 rounded-lg",
+                        allWorkersRunning ? "bg-green-100 dark:bg-green-900/30" :
+                        someWorkersRunning ? "bg-amber-100 dark:bg-amber-900/30" :
+                        "bg-red-100 dark:bg-red-900/30"
+                      )}>
+                        <RefreshCw className={cn(
+                          "w-5 h-5",
+                          allWorkersRunning ? "text-green-600 dark:text-green-400" :
+                          someWorkersRunning ? "text-amber-600 dark:text-amber-400" :
+                          "text-red-600 dark:text-red-400"
+                        )} />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Worker Services</span>
+                    </div>
+                    <p className={cn(
+                      "text-lg font-bold",
+                      allWorkersRunning ? "text-green-600" :
+                      someWorkersRunning ? "text-amber-600" :
+                      "text-red-600"
+                    )}>
+                      {workerServices.length > 1
+                        ? `${runningWorkerCount}/${workerServices.length} running`
+                        : (workerServices[0]?.running ? 'Running' : 'Stopped')}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Last tick {formatTimeAgo(mostRecentWorkerTick)}
+                    </p>
+                  </div>
+
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className={cn(
+                        "p-2 rounded-lg",
+                        workerOverview.browser_service_ok === true ? "bg-green-100 dark:bg-green-900/30" :
+                        workerOverview.browser_service_ok === false ? "bg-red-100 dark:bg-red-900/30" :
+                        "bg-secondary"
+                      )}>
+                        <Cpu className={cn(
+                          "w-5 h-5",
+                          workerOverview.browser_service_ok === true ? "text-green-600 dark:text-green-400" :
+                          workerOverview.browser_service_ok === false ? "text-red-600 dark:text-red-400" :
+                          "text-muted-foreground"
+                        )} />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Browser Service</span>
+                    </div>
+                    <p className={cn(
+                      "text-lg font-bold",
+                      workerOverview.browser_service_ok === true ? "text-green-600" :
+                      workerOverview.browser_service_ok === false ? "text-red-600" :
+                      "text-muted-foreground"
+                    )}>
+                      {workerOverview.browser_service_url
+                        ? (workerOverview.browser_service_ok ? 'Online' : 'Down')
+                        : 'Local'}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-1 truncate">
+                      {workerOverview.browser_service_url || 'Local execution'}
+                    </p>
+                  </div>
+
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className={cn(
+                        "p-2 rounded-lg",
+                        workerOverview.live_view_enabled ? "bg-green-100 dark:bg-green-900/30" : "bg-secondary"
+                      )}>
+                        <Eye className={cn(
+                          "w-5 h-5",
+                          workerOverview.live_view_enabled ? "text-green-600 dark:text-green-400" : "text-muted-foreground"
+                        )} />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Live View</span>
+                    </div>
+                    <p className={cn(
+                      "text-lg font-bold",
+                      workerOverview.live_view_enabled ? "text-green-600" : "text-muted-foreground"
+                    )}>
+                      {workerOverview.live_view_enabled ? 'Enabled' : 'Disabled'}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-1 truncate">
+                      {workerOverview.novnc_url || 'noVNC URL not set'}
+                    </p>
+                  </div>
+
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
+                        <Activity className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Context Requests</span>
+                    </div>
+                    <p className="text-lg font-bold text-blue-600">{totalContextPending}</p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Needs reauth {totalContextNeedsReauth}
+                    </p>
+                  </div>
+                </div>
+
+                {workerErrors.length > 0 && (
+                  <div className="mb-6 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-2xl px-5 py-4">
+                    <div className="flex items-start gap-3">
+                      <AlertCircle className="w-5 h-5 text-red-600 mt-0.5" />
+                      <div>
+                        <p className="text-sm font-semibold text-red-700 dark:text-red-300">Worker Errors</p>
+                        <div className="space-y-2 mt-2">
+                          {workerErrors.map((service) => (
+                            <div key={service.name} className="text-xs text-red-600 dark:text-red-400">
+                              <span className="font-semibold uppercase text-[10px] tracking-wider">{service.name}</span>
+                              <span className="mx-2 text-red-300">•</span>
+                              <span>{service.last_error}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="bg-card border border-border rounded-2xl overflow-hidden shadow-sm">
+                  <div className="px-6 py-5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <h2 className="text-lg font-bold">Worker Oversight</h2>
+                    <div className="relative w-full sm:w-80">
+                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                      <input
+                        type="text"
+                        placeholder="Search by name, owner, or ID..."
+                        value={workerSearchQuery}
+                        onChange={(e) => setWorkerSearchQuery(e.target.value)}
+                        className="w-full pl-10 pr-4 py-2 bg-secondary/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="bg-secondary/30 text-left text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                          <th className="px-6 py-4">Business</th>
+                          <th className="px-6 py-4 text-center">Runnable</th>
+                          <th className="px-6 py-4 text-center">Queued</th>
+                          <th className="px-6 py-4 text-center">Executing</th>
+                          <th className="px-6 py-4 text-center">Failed</th>
+                          <th className="px-6 py-4 text-center">Context</th>
+                          <th className="px-6 py-4">Last Request</th>
+                          <th className="px-6 py-4 text-right">Oversight</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {filteredWorkerBusinesses.map((biz) => (
+                            <tr key={biz.business_id} className="hover:bg-secondary/10 transition-colors group">
+                              <td className="px-6 py-4">
+                                <div className="flex items-center gap-2">
+                                  <div className="font-semibold text-foreground">{biz.business_name}</div>
+                                  {biz.queue_paused && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-700 uppercase tracking-wide">
+                                      Paused
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-muted-foreground">{biz.owner_email || 'No owner'}</div>
+                                <div className="text-[10px] text-muted-foreground font-mono">{biz.business_id}</div>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <span className={cn(
+                                  "px-2 py-1 rounded-md text-xs font-medium",
+                                  biz.tasks_runnable > 0 ? "bg-blue-100 text-blue-700" : "bg-secondary text-muted-foreground"
+                                )}>
+                                  {biz.tasks_runnable}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <span className={cn(
+                                  "px-2 py-1 rounded-md text-xs font-medium",
+                                  biz.tasks_queued > 0 ? "bg-yellow-100 text-yellow-700" : "bg-secondary text-muted-foreground"
+                                )}>
+                                  {biz.tasks_queued}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <span className={cn(
+                                  "px-2 py-1 rounded-md text-xs font-medium",
+                                  biz.tasks_executing > 0 ? "bg-green-100 text-green-700" : "bg-secondary text-muted-foreground"
+                                )}>
+                                  {biz.tasks_executing}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <span className={cn(
+                                  "px-2 py-1 rounded-md text-xs font-medium",
+                                  biz.tasks_failed > 0 ? "bg-red-100 text-red-700" : "bg-secondary text-muted-foreground"
+                                )}>
+                                  {biz.tasks_failed}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <div className="flex items-center justify-center gap-2 text-xs">
+                                  <span className={cn(
+                                    "px-2 py-1 rounded-md font-medium",
+                                    biz.context_pending > 0 ? "bg-blue-100 text-blue-700" : "bg-secondary text-muted-foreground"
+                                  )}>
+                                    {biz.context_pending} pending
+                                  </span>
+                                  <span className={cn(
+                                    "px-2 py-1 rounded-md font-medium",
+                                    biz.context_needs_reauth > 0 ? "bg-amber-100 text-amber-700" : "bg-secondary text-muted-foreground"
+                                  )}>
+                                    {biz.context_needs_reauth} reauth
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="px-6 py-4 text-xs text-muted-foreground">
+                                {biz.last_context_request_at
+                                  ? new Date(biz.last_context_request_at).toLocaleString()
+                                  : '—'}
+                              </td>
+                              <td className="px-6 py-4 text-right">
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    onClick={() => {
+                                      setSelectedBusiness(null);
+                                      setSelectedWorkerBusiness(biz);
+                                    }}
+                                    className="flex items-center gap-1.5 px-3 py-1.5 bg-secondary text-muted-foreground hover:text-foreground rounded-lg text-xs font-medium transition-all"
+                                  >
+                                    <Info className="w-3.5 h-3.5" />
+                                    Inspect
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {filteredWorkerBusinesses.length === 0 && (
+                    <div className="py-16 text-center text-muted-foreground">
+                      <Cpu className="w-12 h-12 mx-auto mb-4 opacity-20" />
+                      <p>No worker data matches your search.</p>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="py-20 text-center text-muted-foreground">
+                <Cpu className="w-12 h-12 mx-auto mb-4 opacity-20" />
+                <p>No worker overview available.</p>
+              </div>
+            )}
+          </>
+        )}
+
+        {activeTab === 'prompts' && (
+          <PromptsManager />
+        )}
+
+        {activeTab === 'traces' && (
+          <TracesViewer />
+        )}
       </main>
+
+      {/* Worker Oversight Popover */}
+      <AnimatePresence>
+        {selectedWorkerBusiness && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center px-4"
+            onClick={closeWorkerPopover}
+          >
+            <motion.div
+              initial={{ y: 20, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 20, opacity: 0 }}
+              transition={{ type: 'spring', damping: 24, stiffness: 260 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-xl bg-card border border-border rounded-2xl shadow-2xl overflow-hidden max-h-[85vh] flex flex-col"
+            >
+              <div className="px-6 py-4 border-b border-border flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold">{selectedWorkerBusiness.business_name}</h2>
+                  <div className="flex items-center gap-1 mt-0.5">
+                    <p className="text-xs text-muted-foreground font-mono">{selectedWorkerBusiness.business_id}</p>
+                    <button
+                      onClick={() => copyToClipboard(selectedWorkerBusiness.business_id, 'Business ID')}
+                      className="p-0.5 hover:bg-secondary rounded transition-colors"
+                      title="Copy Business ID"
+                    >
+                      <Copy className="w-3 h-3 text-muted-foreground hover:text-foreground" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1 mt-0.5">
+                    <p className="text-xs text-muted-foreground">{selectedWorkerBusiness.owner_email || 'No owner email'}</p>
+                    {selectedWorkerBusiness.owner_email && (
+                      <button
+                        onClick={() => copyToClipboard(selectedWorkerBusiness.owner_email!, 'Owner email')}
+                        className="p-0.5 hover:bg-secondary rounded transition-colors"
+                        title="Copy Owner Email"
+                      >
+                        <Copy className="w-3 h-3 text-muted-foreground hover:text-foreground" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <button
+                  onClick={closeWorkerPopover}
+                  className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                >
+                  <X className="w-5 h-5 text-muted-foreground" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+                <div>
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
+                    Worker Queue
+                  </h3>
+                  <div className="flex flex-wrap gap-2">
+                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-blue-100 text-blue-700">
+                      Runnable {selectedWorkerBusiness.tasks_runnable}
+                    </span>
+                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-yellow-100 text-yellow-700">
+                      Queued {selectedWorkerBusiness.tasks_queued}
+                    </span>
+                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-green-100 text-green-700">
+                      Executing {selectedWorkerBusiness.tasks_executing}
+                    </span>
+                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-red-100 text-red-700">
+                      Failed {selectedWorkerBusiness.tasks_failed}
+                    </span>
+                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-purple-100 text-purple-700">
+                      Researched {selectedWorkerBusiness.tasks_researched}
+                    </span>
+                  </div>
+                  {selectedWorkerBusiness.queue_paused && (
+                    <p className="text-xs text-amber-700 mt-3 font-medium">
+                      Queue paused for diagnostics
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
+                    Context Requests
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3 rounded-xl bg-secondary/30">
+                      <p className="text-xs text-muted-foreground">Pending</p>
+                      <p className="text-lg font-bold text-blue-600">{selectedWorkerBusiness.context_pending}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-secondary/30">
+                      <p className="text-xs text-muted-foreground">Needs Reauth</p>
+                      <p className="text-lg font-bold text-amber-600">{selectedWorkerBusiness.context_needs_reauth}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-secondary/30 sm:col-span-2">
+                      <p className="text-xs text-muted-foreground">Last Request</p>
+                      <p className="text-sm font-medium">
+                        {selectedWorkerBusiness.last_context_request_at
+                          ? new Date(selectedWorkerBusiness.last_context_request_at).toLocaleString()
+                          : '—'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
+                    Live View
+                  </h3>
+                  {hasLiveView ? (
+                    <div className="space-y-3">
+                      {!showLiveView && (
+                        <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
+                          Live view is hidden. Use the button below to show it.
+                        </div>
+                      )}
+                      {showLiveView && workerOverview?.novnc_url && (
+                        <div className="rounded-xl border border-border overflow-hidden bg-black">
+                          <iframe
+                            title="Live browser view"
+                            src={workerOverview.novnc_url}
+                            className="w-full h-72"
+                            loading="lazy"
+                            allow="fullscreen"
+                          />
+                        </div>
+                      )}
+                      {showLiveView && (
+                        <p className="text-xs text-muted-foreground">
+                          If the stream is blank, verify the browser-service and noVNC container are running.
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
+                      Live view is disabled or no URL is configured.
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
+                    Task Management
+                  </h3>
+
+                  {loadingTaskStats ? (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <RefreshCw className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
+                      <p className="text-xs text-muted-foreground mt-2">Loading task stats...</p>
+                    </div>
+                  ) : taskStats ? (
+                    <div className="space-y-3">
+                      <div className="p-4 bg-secondary/30 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm text-muted-foreground">Total Tasks</span>
+                          <span className="font-bold text-lg">{taskStats.total_tasks}</span>
+                        </div>
+
+                        {Object.keys(taskStats.by_status).length > 0 && (
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-xs text-muted-foreground mb-2">By Status:</p>
+                            <div className="flex flex-wrap gap-2">
+                              {Object.entries(taskStats.by_status).map(([status, count]) => (
+                                <span
+                                  key={status}
+                                  className={cn(
+                                    "px-2 py-1 text-xs rounded-full font-medium",
+                                    status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                    status === 'approved' && "bg-green-100 text-green-700",
+                                    status === 'rejected' && "bg-red-100 text-red-700",
+                                    status === 'needs_context' && "bg-blue-100 text-blue-700",
+                                    status === 'leased' && "bg-purple-100 text-purple-700",
+                                    !['pending', 'approved', 'rejected', 'needs_context', 'leased'].includes(status) && "bg-gray-100 text-gray-700"
+                                  )}
+                                >
+                                  {status}: {count}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-border/50 flex items-center justify-between">
+                          <span className="text-xs text-muted-foreground">Researched</span>
+                          <span className="text-sm font-medium text-purple-600">{taskStats.researched_count}</span>
+                        </div>
+
+                        {taskStats.soft_deleted_count > 0 && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs text-muted-foreground">Soft Deleted</span>
+                            <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {taskStats.total_tasks > 0 && (
+                        <div className="space-y-2">
+                          <button
+                            onClick={() => {
+                              if (!showTasksList) {
+                                fetchTasksList(selectedWorkerBusiness.business_id, taskStatusFilter || undefined);
+                              }
+                              setShowTasksList(!showTasksList);
+                            }}
+                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium hover:bg-blue-200 dark:hover:bg-blue-900/50"
+                          >
+                            <Eye className="w-4 h-4" />
+                            {showTasksList ? 'Hide Tasks' : 'View Individual Tasks'}
+                          </button>
+
+                          {showTasksList && (
+                            <div className="border border-border rounded-lg overflow-hidden">
+                              <div className="p-2 bg-secondary/30 border-b border-border space-y-2">
+                                <select
+                                  value={taskStatusFilter}
+                                  onChange={(e) => {
+                                    setTaskStatusFilter(e.target.value);
+                                    setSelectedTaskIds(new Set());
+                                    fetchTasksList(selectedWorkerBusiness.business_id, e.target.value || undefined);
+                                  }}
+                                  className="w-full px-2 py-1 text-xs bg-background border border-border rounded"
+                                >
+                                  <option value="">All statuses</option>
+                                  <option value="pending">Pending</option>
+                                  <option value="approved">Approved</option>
+                                  <option value="rejected">Rejected</option>
+                                  <option value="leased">Leased</option>
+                                  <option value="needs_context">Needs Context</option>
+                                </select>
+
+                                {tasksList.length > 0 && (
+                                  <div className="flex items-center justify-between">
+                                    <label className="flex items-center gap-2 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={selectedTaskIds.size === tasksList.length && tasksList.length > 0}
+                                        onChange={toggleSelectAll}
+                                        className="w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary"
+                                      />
+                                      <span className="text-xs text-muted-foreground">Select all</span>
+                                    </label>
+                                    {selectedTaskIds.size > 0 && (
+                                      <span className="text-xs font-medium text-primary">
+                                        {selectedTaskIds.size} selected
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {selectedTaskIds.size > 0 && (
+                                <div className="p-2 bg-primary/5 border-b border-primary/20 flex items-center gap-2">
+                                  <button
+                                    onClick={() => handleDeleteSelectedTasks(selectedWorkerBusiness.business_id, false)}
+                                    disabled={deletingSelected}
+                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-amber-100 text-amber-700 rounded text-xs font-medium hover:bg-amber-200 disabled:opacity-50"
+                                  >
+                                    <Trash2 className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
+                                    Soft Delete
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteSelectedTasks(selectedWorkerBusiness.business_id, true)}
+                                    disabled={deletingSelected}
+                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-red-100 text-red-700 rounded text-xs font-medium hover:bg-red-200 disabled:opacity-50"
+                                  >
+                                    <XCircle className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
+                                    Delete Forever
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="max-h-64 overflow-y-auto">
+                                {loadingTasks ? (
+                                  <div className="p-4 text-center">
+                                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-muted-foreground" />
+                                  </div>
+                                ) : tasksList.length > 0 ? (
+                                  <div className="divide-y divide-border">
+                                    {tasksList.map((task) => (
+                                      <div
+                                        key={task.id}
+                                        className={cn(
+                                          "p-2 hover:bg-secondary/20 flex items-start gap-2",
+                                          selectedTaskIds.has(task.id) && "bg-primary/5"
+                                        )}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={selectedTaskIds.has(task.id)}
+                                          onChange={() => toggleTaskSelection(task.id)}
+                                          className="mt-1 w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                                        />
+                                        <div className="flex-1 min-w-0">
+                                          <p className="text-xs font-medium truncate" title={task.summary}>
+                                            {task.summary}
+                                          </p>
+                                          <div className="flex items-center gap-2 mt-1">
+                                            <span className={cn(
+                                              "px-1.5 py-0.5 text-[10px] rounded font-medium",
+                                              task.status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                              task.status === 'approved' && "bg-green-100 text-green-700",
+                                              task.status === 'rejected' && "bg-red-100 text-red-700",
+                                              task.status === 'leased' && "bg-purple-100 text-purple-700",
+                                              !['pending', 'approved', 'rejected', 'leased'].includes(task.status) && "bg-gray-100 text-gray-700"
+                                            )}>
+                                              {task.status}
+                                            </span>
+                                            <span className="text-[10px] text-muted-foreground">
+                                              {Math.round(task.confidence_score * 100)}%
+                                            </span>
+                                            {task.attempt_count > 0 && (
+                                              <span className="text-[10px] text-purple-600">
+                                                R×{task.attempt_count}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedWorkerBusiness.business_id, task.id, false)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-amber-100 rounded text-amber-600 disabled:opacity-50"
+                                            title="Soft delete"
+                                          >
+                                            <Trash2 className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedWorkerBusiness.business_id, task.id, true)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-red-100 rounded text-red-600 disabled:opacity-50"
+                                            title="Permanent delete"
+                                          >
+                                            <XCircle className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="p-4 text-center text-xs text-muted-foreground">
+                                    No tasks found
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-[10px] text-muted-foreground mb-2 text-center font-medium">Bulk Actions</p>
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedWorkerBusiness.business_id, { hardDelete: false })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded-lg font-medium hover:bg-amber-200 dark:hover:bg-amber-900/50 disabled:opacity-50"
+                            >
+                              <Trash2 className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : `Soft Delete All (${taskStats.total_tasks})`}
+                            </button>
+
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedWorkerBusiness.business_id, { hardDelete: true })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
+                            >
+                              <XCircle className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : 'PERMANENTLY Delete All'}
+                            </button>
+
+                            <p className="text-[10px] text-muted-foreground text-center mt-2">
+                              Soft delete can be restored. Permanent delete cannot be undone.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <FileText className="w-6 h-6 mx-auto mb-2 text-muted-foreground/40" />
+                      <p className="text-xs text-muted-foreground">No task data available</p>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
+                    Worker Actions
+                  </h3>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      onClick={() => handleQueuePauseToggle(
+                        selectedWorkerBusiness.business_id,
+                        !selectedWorkerBusiness.queue_paused
+                      )}
+                      disabled={queuePauseLoading}
+                      className={cn(
+                        "flex items-center justify-center gap-1.5 px-2 py-2.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
+                        selectedWorkerBusiness.queue_paused
+                          ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
+                          : "bg-amber-100 text-amber-700 hover:bg-amber-200"
+                      )}
+                    >
+                      {queuePauseLoading ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : selectedWorkerBusiness.queue_paused ? (
+                        <Play className="w-4 h-4" />
+                      ) : (
+                        <Pause className="w-4 h-4" />
+                      )}
+                      {selectedWorkerBusiness.queue_paused ? 'Resume' : 'Pause'}
+                    </button>
+                    <button
+                      onClick={() => handleInjectTestTasks(selectedWorkerBusiness.business_id)}
+                      disabled={injectingTestTasks}
+                      className="flex items-center justify-center gap-1.5 px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                    >
+                      {injectingTestTasks ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <FlaskConical className="w-4 h-4" />
+                      )}
+                      {injectingTestTasks ? 'Injecting...' : 'Inject Tests'}
+                    </button>
+                    <button
+                      onClick={() => setShowLiveView((prev) => !prev)}
+                      disabled={!hasLiveView}
+                      className={cn(
+                        "flex items-center justify-center gap-1.5 px-2 py-2.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
+                        showLiveView
+                          ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
+                          : "bg-secondary text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      <Eye className="w-4 h-4" />
+                      {showLiveView ? 'Hide View' : 'Live View'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Business Detail Panel */}
       <AnimatePresence>
@@ -1001,205 +2020,6 @@ export function AdminDashboard() {
                   )}
                 </div>
 
-                {/* Task Management */}
-                <div className="space-y-3">
-                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
-                    <FileText className="w-4 h-4" />
-                    Task Management
-                  </h3>
-
-                  {loadingTaskStats ? (
-                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
-                      <RefreshCw className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
-                      <p className="text-xs text-muted-foreground mt-2">Loading task stats...</p>
-                    </div>
-                  ) : taskStats ? (
-                    <div className="space-y-3">
-                      {/* Task Stats Summary */}
-                      <div className="p-4 bg-secondary/30 rounded-xl space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm text-muted-foreground">Total Tasks</span>
-                          <span className="font-bold text-lg">{taskStats.total_tasks}</span>
-                        </div>
-
-                        {/* By Status */}
-                        {Object.keys(taskStats.by_status).length > 0 && (
-                          <div className="pt-2 border-t border-border/50">
-                            <p className="text-xs text-muted-foreground mb-2">By Status:</p>
-                            <div className="flex flex-wrap gap-2">
-                              {Object.entries(taskStats.by_status).map(([status, count]) => (
-                                <span
-                                  key={status}
-                                  className={cn(
-                                    "px-2 py-1 text-xs rounded-full font-medium",
-                                    status === 'pending' && "bg-yellow-100 text-yellow-700",
-                                    status === 'approved' && "bg-green-100 text-green-700",
-                                    status === 'rejected' && "bg-red-100 text-red-700",
-                                    status === 'needs_context' && "bg-blue-100 text-blue-700",
-                                    status === 'leased' && "bg-purple-100 text-purple-700",
-                                    !['pending', 'approved', 'rejected', 'needs_context', 'leased'].includes(status) && "bg-gray-100 text-gray-700"
-                                  )}
-                                >
-                                  {status}: {count}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Research Stats */}
-                        <div className="pt-2 border-t border-border/50 flex items-center justify-between">
-                          <span className="text-xs text-muted-foreground">Researched</span>
-                          <span className="text-sm font-medium text-purple-600">{taskStats.researched_count}</span>
-                        </div>
-
-                        {taskStats.soft_deleted_count > 0 && (
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs text-muted-foreground">Soft Deleted</span>
-                            <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Delete Actions */}
-                      {taskStats.total_tasks > 0 && (
-                        <div className="space-y-2">
-                          {/* Toggle Task List View */}
-                          <button
-                            onClick={() => {
-                              if (!showTasksList) {
-                                fetchTasksList(selectedBusiness.id, taskStatusFilter || undefined);
-                              }
-                              setShowTasksList(!showTasksList);
-                            }}
-                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium hover:bg-blue-200 dark:hover:bg-blue-900/50"
-                          >
-                            <Eye className="w-4 h-4" />
-                            {showTasksList ? 'Hide Tasks' : 'View Individual Tasks'}
-                          </button>
-
-                          {/* Individual Tasks List */}
-                          {showTasksList && (
-                            <div className="border border-border rounded-lg overflow-hidden">
-                              {/* Filter by status */}
-                              <div className="p-2 bg-secondary/30 border-b border-border">
-                                <select
-                                  value={taskStatusFilter}
-                                  onChange={(e) => {
-                                    setTaskStatusFilter(e.target.value);
-                                    fetchTasksList(selectedBusiness.id, e.target.value || undefined);
-                                  }}
-                                  className="w-full px-2 py-1 text-xs bg-background border border-border rounded"
-                                >
-                                  <option value="">All statuses</option>
-                                  <option value="pending">Pending</option>
-                                  <option value="approved">Approved</option>
-                                  <option value="rejected">Rejected</option>
-                                  <option value="leased">Leased</option>
-                                  <option value="needs_context">Needs Context</option>
-                                </select>
-                              </div>
-
-                              {/* Tasks List */}
-                              <div className="max-h-64 overflow-y-auto">
-                                {loadingTasks ? (
-                                  <div className="p-4 text-center">
-                                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-muted-foreground" />
-                                  </div>
-                                ) : tasksList.length > 0 ? (
-                                  <div className="divide-y divide-border">
-                                    {tasksList.map((task) => (
-                                      <div key={task.id} className="p-2 hover:bg-secondary/20 flex items-start justify-between gap-2">
-                                        <div className="flex-1 min-w-0">
-                                          <p className="text-xs font-medium truncate" title={task.summary}>
-                                            {task.summary}
-                                          </p>
-                                          <div className="flex items-center gap-2 mt-1">
-                                            <span className={cn(
-                                              "px-1.5 py-0.5 text-[10px] rounded font-medium",
-                                              task.status === 'pending' && "bg-yellow-100 text-yellow-700",
-                                              task.status === 'approved' && "bg-green-100 text-green-700",
-                                              task.status === 'rejected' && "bg-red-100 text-red-700",
-                                              task.status === 'leased' && "bg-purple-100 text-purple-700",
-                                              !['pending', 'approved', 'rejected', 'leased'].includes(task.status) && "bg-gray-100 text-gray-700"
-                                            )}>
-                                              {task.status}
-                                            </span>
-                                            <span className="text-[10px] text-muted-foreground">
-                                              {Math.round(task.confidence_score * 100)}%
-                                            </span>
-                                            {task.attempt_count > 0 && (
-                                              <span className="text-[10px] text-purple-600">
-                                                R×{task.attempt_count}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-                                        <div className="flex items-center gap-1">
-                                          <button
-                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, false)}
-                                            disabled={deletingTaskId === task.id}
-                                            className="p-1 hover:bg-amber-100 rounded text-amber-600 disabled:opacity-50"
-                                            title="Soft delete"
-                                          >
-                                            <Trash2 className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
-                                          </button>
-                                          <button
-                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, true)}
-                                            disabled={deletingTaskId === task.id}
-                                            className="p-1 hover:bg-red-100 rounded text-red-600 disabled:opacity-50"
-                                            title="Permanent delete"
-                                          >
-                                            <XCircle className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
-                                          </button>
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                ) : (
-                                  <div className="p-4 text-center text-xs text-muted-foreground">
-                                    No tasks found
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="pt-2 border-t border-border/50">
-                            <p className="text-[10px] text-muted-foreground mb-2 text-center font-medium">Bulk Actions</p>
-                            <button
-                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: false })}
-                              disabled={deletingTasks}
-                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded-lg font-medium hover:bg-amber-200 dark:hover:bg-amber-900/50 disabled:opacity-50"
-                            >
-                              <Trash2 className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
-                              {deletingTasks ? 'Deleting...' : `Soft Delete All (${taskStats.total_tasks})`}
-                            </button>
-
-                            <button
-                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: true })}
-                              disabled={deletingTasks}
-                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
-                            >
-                              <XCircle className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
-                              {deletingTasks ? 'Deleting...' : 'PERMANENTLY Delete All'}
-                            </button>
-
-                            <p className="text-[10px] text-muted-foreground text-center mt-2">
-                              Soft delete can be restored. Permanent delete cannot be undone.
-                            </p>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
-                      <FileText className="w-6 h-6 mx-auto mb-2 text-muted-foreground/40" />
-                      <p className="text-xs text-muted-foreground">No task data available</p>
-                    </div>
-                  )}
-                </div>
-
                 {/* Quick Actions */}
                 <div className="space-y-3">
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
@@ -1256,4 +2076,3 @@ function AdminStatCard({ label, value, icon, trend, trendUp }: {
     </div>
   );
 }
-

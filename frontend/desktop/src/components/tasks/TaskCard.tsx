@@ -1,7 +1,19 @@
 import React, { useState } from 'react';
 import { cn } from "@/lib/utils"
-import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug, Play, Globe, Cpu } from 'lucide-react';
+import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug, Play, Globe, Cpu, Tag } from 'lucide-react';
 import { LiveSessionModal } from './LiveSessionModal';
+
+// Tag badge color mapping
+const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = {
+  auto_matched: { bg: 'bg-green-100', text: 'text-green-700', label: 'Auto-matched' },
+  invoice_found: { bg: 'bg-blue-100', text: 'text-blue-700', label: 'Invoice Found' },
+  context_found: { bg: 'bg-cyan-100', text: 'text-cyan-700', label: 'Context Found' },
+  calendar_matched: { bg: 'bg-indigo-100', text: 'text-indigo-700', label: 'Calendar Match' },
+  needs_context: { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Needs Context' },
+  high_value: { bg: 'bg-purple-100', text: 'text-purple-700', label: 'High Value' },
+  travel: { bg: 'bg-sky-100', text: 'text-sky-700', label: 'Travel' },
+  recurring: { bg: 'bg-slate-100', text: 'text-slate-700', label: 'Recurring' },
+};
 
 export interface Task {
   id: string;
@@ -16,6 +28,12 @@ export interface Task {
   sourceStatus?: 'active' | 'disconnected' | 'expired';
   executionMode?: 'api' | 'browser';
   isExecuting?: boolean;
+  // Task lineage and classification
+  sourceTaskId?: string;  // Links reconciliation to source bank_transaction
+  tags?: string[];  // Classification tags (needs_context, high_value, auto_matched, etc.)
+  // Session recording for audit/replay
+  sessionRecordingUrl?: string;  // Supabase storage URL for recorded browser session
+  sessionRecordingDuration?: number;  // Duration in seconds
 }
 
 interface TaskCardProps {
@@ -126,24 +144,11 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
 
         {/* Header */}
         <div className="px-5 pt-5 pb-3 border-b border-border/50">
-          <div className="flex items-start justify-between">
-            <div className="flex items-center gap-2">
-              <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
-                {getTypeIcon(task.type)}
-                <span className="capitalize">{task.type.replace('_', ' ')}</span>
-              </div>
-              {/* Execution Mode Badge */}
-              {task.executionMode && (
-                <div className={cn(
-                  "flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium",
-                  isBrowserMode
-                    ? "bg-violet-100 text-violet-700"
-                    : "bg-slate-100 text-slate-600"
-                )}>
-                  {isBrowserMode ? <Globe className="w-3 h-3" /> : <Cpu className="w-3 h-3" />}
-                  <span>{isBrowserMode ? 'Browser' : 'API'}</span>
-                </div>
-              )}
+          {/* Top row: Type badge + Time/Actions */}
+          <div className="flex items-center justify-between gap-2">
+            <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
+              {getTypeIcon(task.type)}
+              <span className="capitalize">{task.type.replace('_', ' ')}</span>
             </div>
             <div className="flex items-center gap-2">
               {/* Watch Live Button - Only for browser mode tasks that are executing */}
@@ -157,7 +162,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
                   <span>Live</span>
                 </button>
               )}
-              <div className="flex items-center gap-2 text-muted-foreground text-sm">
+              <div className="flex items-center gap-1.5 text-muted-foreground text-sm">
                 <Clock className="w-4 h-4" />
                 <span>{formatTimeAgo(task.createdAt)}</span>
               </div>
@@ -173,9 +178,49 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
             </div>
           </div>
 
+          {/* Execution Mode Badges - On separate row for better layout */}
+          {task.executionMode && (
+            <div className="flex items-center gap-1.5 mt-2">
+              {/* API badge */}
+              <div className="flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-slate-100 text-slate-600">
+                <Cpu className="w-3 h-3" />
+                <span>API</span>
+              </div>
+              {/* Browser badge */}
+              {isBrowserMode && (
+                <div className="flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-violet-100 text-violet-700">
+                  <Globe className="w-3 h-3" />
+                  <span>Browser</span>
+                </div>
+              )}
+            </div>
+          )}
+
           <h3 className="mt-4 text-lg font-semibold text-foreground leading-tight">
             {task.summary}
           </h3>
+
+          {/* Tags */}
+          {task.tags && task.tags.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {task.tags.map((tag) => {
+                const style = TAG_STYLES[tag] || { bg: 'bg-gray-100', text: 'text-gray-600', label: tag };
+                return (
+                  <span
+                    key={tag}
+                    className={cn(
+                      "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
+                      style.bg,
+                      style.text
+                    )}
+                  >
+                    <Tag className="w-3 h-3" />
+                    {style.label}
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
 
       {/* Body */}

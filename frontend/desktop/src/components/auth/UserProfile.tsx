@@ -14,8 +14,10 @@ import { cn } from '@/lib/utils';
 export function UserProfile() {
   const { user, signOut } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
+  const [avatarError, setAvatarError] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const avatarUrl = (user as any)?.user_metadata?.avatar_url || (user as any)?.user_metadata?.picture || null;
 
   // Close on click outside
   useEffect(() => {
@@ -27,6 +29,10 @@ export function UserProfile() {
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  useEffect(() => {
+    setAvatarError(false);
+  }, [avatarUrl]);
 
   const handleSignOut = async () => {
     await signOut();
@@ -46,11 +52,12 @@ export function UserProfile() {
         className="flex items-center gap-2 p-1.5 hover:bg-secondary rounded-lg transition-colors"
       >
         <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary font-medium text-sm">
-          {user.user_metadata?.avatar_url ? (
-            <img 
-              src={user.user_metadata.avatar_url} 
-              alt="Avatar" 
-              className="w-full h-full rounded-full object-cover" 
+          {avatarUrl && !avatarError ? (
+            <img
+              src={avatarUrl}
+              alt="Avatar"
+              className="w-full h-full rounded-full object-cover"
+              onError={() => setAvatarError(true)}
             />
           ) : (
             getInitials(user.email || 'User')
@@ -121,4 +128,3 @@ export function UserProfile() {
     </div>
   );
 }
-

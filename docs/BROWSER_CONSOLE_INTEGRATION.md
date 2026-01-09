@@ -1080,3 +1080,4 @@ VITE_HYBRIE_MEMORY_URL=http://localhost:8002
 5. **Task Execution Limits**: Implement rate limiting on browser task execution
 6. **Context Privacy**: Ensure browser-gathered context respects user privacy settings
 
+

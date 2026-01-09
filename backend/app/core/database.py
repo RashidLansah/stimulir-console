@@ -8,11 +8,27 @@ database_url = settings.DATABASE_URL
 if database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-# Create async engine
+# Create async engine with connection pool settings
+# Supabase/cloud databases need these for stability
 engine = create_async_engine(
     database_url,
     echo=settings.ENVIRONMENT == "development",
-    future=True
+    future=True,
+    # Connection pool settings
+    pool_size=5,                # Max connections in pool
+    max_overflow=10,            # Extra connections allowed
+    pool_timeout=30,            # Wait time for connection
+    pool_recycle=300,           # Recycle connections every 5 min
+    pool_pre_ping=True,         # Check connection before use
+    connect_args={
+        "timeout": 60,          # Connection timeout
+        "command_timeout": 60,  # Query timeout
+        # CRITICAL: Disable prepared statement caching for Supabase pooler compatibility
+        # Supabase uses PgBouncer/Supavisor which doesn't support prepared statements
+        # in transaction mode. This prevents "column does not exist" errors after migrations.
+        "prepared_statement_cache_size": 0,
+        "statement_cache_size": 0,
+    }
 )
 
 # Create async session factory

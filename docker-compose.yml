@@ -41,10 +41,10 @@ services:
     environment:
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - DISPLAY=:99
-      - VNC_PASSWORD=${VNC_PASSWORD:-stimulir}
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
     ports:
       - "6080:6080"  # noVNC web client
-      - "5900:5900"  # VNC server (optional, for native VNC clients)
+      - "5901:5900"  # VNC server (optional, for native VNC clients) - mapped to 5901 to avoid conflicts
       - "8888:8888"  # browser-use API
     volumes:
       - /tmp/browser-sessions:/tmp/browser-sessions

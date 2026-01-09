@@ -10,6 +10,7 @@ Key features:
 - Runs headed browser with Xvfb for noVNC live view
 - Disables highlight elements for cleaner UX
 - Handles reauth escalation when session binding fails
+- Agent GUI Protocol: Agent can request dynamic user input via JSON Schema
 
 Reference:
 - browser-use docs: https://docs.browser-use.com/customize/browser-settings
@@ -21,7 +22,63 @@ Reference:
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
 NEBIUS_MODEL = "moonshotai/Kimi-K2-Thinking"
 
+# Agent GUI Protocol: System prompt for dynamic input requests
+# The agent can request user input by outputting a special JSON structure
+AGENT_GUI_SYSTEM_PROMPT = """
+## Agent GUI Protocol
+
+When you encounter a situation where you CANNOT proceed without user input, you may request it by outputting a special JSON structure. Use this ONLY when truly blocked.
+
+Examples of when to request input:
+- Login page with no stored credentials
+- CAPTCHA or 2FA verification needed
+- Multiple options where user preference is required
+- Confirmation needed for sensitive actions
+- Missing information not available on the page
+
+To request input, output EXACTLY this JSON format (and NOTHING else):
+```json
+{
+  "needs_input": true,
+  "input_schema": {
+    "type": "object",
+    "title": "Brief title of what you need",
+    "description": "Explain WHY you need this input and what you're trying to accomplish",
+    "properties": {
+      "field_name": {
+        "type": "string",
+        "title": "Human-readable label",
+        "description": "Help text for the user"
+      }
+    },
+    "required": ["field_name"]
+  },
+  "agent_context": {
+    "current_url": "URL you're currently on",
+    "step": "What step of the task you're on",
+    "reason": "Detailed reason why you're blocked"
+  }
+}
+```
+
+Field types you can use:
+- "string" - text input
+- "string" with "format": "password" - password input (hidden)
+- "string" with "format": "email" - email input
+- "string" with "format": "textarea" - multi-line text
+- "string" with "enum": ["opt1", "opt2"] and "enumNames": ["Label 1", "Label 2"] - dropdown/radio
+- "boolean" - checkbox
+- "number" - numeric input
+
+IMPORTANT:
+- Only request input when TRULY blocked - try to find information on the page first
+- Be specific about what you need and why
+- Use clear, user-friendly labels and descriptions
+- After receiving input, continue your task without re-requesting the same information
+"""
+
 import json
+import re
 import logging
 import os
 import tempfile
@@ -33,6 +90,75 @@ from app.services.storage_state import convert_to_storage_state, validate_storag
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+_BROWSER_USE_BRANDING_PATCHED = False
+
+
+def disable_browser_use_branding() -> None:
+    """Disable browser-use about:blank DVD logo overlay."""
+    global _BROWSER_USE_BRANDING_PATCHED
+    if _BROWSER_USE_BRANDING_PATCHED:
+        return
+
+    try:
+        from browser_use.browser.watchdogs import aboutblank_watchdog
+    except Exception as exc:
+        logger.warning("Failed to disable browser-use branding overlay: %s", exc)
+        return
+
+    async def _noop_show_dvd_screensaver(self, *args, **kwargs) -> None:
+        return None
+
+    aboutblank_watchdog.AboutBlankWatchdog._show_dvd_screensaver_on_about_blank_tabs = (
+        _noop_show_dvd_screensaver
+    )
+    _BROWSER_USE_BRANDING_PATCHED = True
+
+
+def parse_agent_input_request(output: str) -> dict[str, Any] | None:
+    """
+    Parse agent output to detect if it's requesting user input via Agent GUI Protocol.
+
+    Returns:
+        Dict with input_schema and agent_context if input is requested, None otherwise.
+    """
+    if not output or not isinstance(output, str):
+        return None
+
+    # Look for JSON with needs_input: true
+    # Try to find JSON in the output (may be wrapped in markdown code blocks)
+    json_patterns = [
+        r'```json\s*(\{.*?\})\s*```',  # Markdown code block
+        r'```\s*(\{.*?\})\s*```',       # Generic code block
+        r'(\{[^{}]*"needs_input"\s*:\s*true[^{}]*\})',  # Inline JSON with needs_input
+    ]
+
+    for pattern in json_patterns:
+        matches = re.findall(pattern, output, re.DOTALL)
+        for match in matches:
+            try:
+                data = json.loads(match)
+                if data.get('needs_input') is True and data.get('input_schema'):
+                    return {
+                        'needs_input': True,
+                        'input_schema': data['input_schema'],
+                        'agent_context': data.get('agent_context', {}),
+                    }
+            except json.JSONDecodeError:
+                continue
+
+    # Try parsing the entire output as JSON
+    try:
+        data = json.loads(output.strip())
+        if data.get('needs_input') is True and data.get('input_schema'):
+            return {
+                'needs_input': True,
+                'input_schema': data['input_schema'],
+                'agent_context': data.get('agent_context', {}),
+            }
+    except json.JSONDecodeError:
+        pass
+
+    return None
 
 
 class BrowserUseService:
@@ -51,22 +177,22 @@ class BrowserUseService:
         if self._initialized:
             return
 
-        # Import browser-use and LangChain dependencies
+        # Import browser-use dependencies
         # These are imported lazily to avoid startup overhead
+        # Note: browser-use 0.11.x changed API - BrowserConfig removed, use Browser params directly
         try:
-            from browser_use import Agent, Browser, BrowserConfig
-            from langchain_openai import ChatOpenAI
+            from browser_use import Agent, Browser, ChatOpenAI
 
             self._Agent = Agent
             self._Browser = Browser
-            self._BrowserConfig = BrowserConfig
             self._ChatOpenAI = ChatOpenAI
+            disable_browser_use_branding()
             self._initialized = True
         except ImportError as e:
             logger.error(f"Failed to import browser-use dependencies: {e}")
             raise RuntimeError(
                 "browser-use dependencies not installed. "
-                "Run: pip install browser-use playwright langchain-openai"
+                "Run: pip install browser-use playwright"
             ) from e
 
     async def execute_task(
@@ -75,6 +201,9 @@ class BrowserUseService:
         cookies: list[dict[str, Any]],
         local_storage: list[dict[str, Any]],
         extension_context: dict[str, Any] | None = None,
+        user_provided_input: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        record_session: bool = True,
     ) -> dict[str, Any]:
         """
         Execute a browser mode task with storage_state injection.
@@ -84,6 +213,10 @@ class BrowserUseService:
             cookies: Decrypted cookies from extension
             local_storage: Decrypted localStorage from extension
             extension_context: Additional context (tabs, history, etc.)
+            user_provided_input: Input provided by user in response to agent's request
+                                 (for Agent GUI Protocol continuation)
+            task_id: Task ID for recording filename and Supabase storage
+            record_session: Whether to record the browser session (default True)
 
         Returns:
             Execution result dict with:
@@ -91,7 +224,12 @@ class BrowserUseService:
             - output: Task result if successful
             - history: List of execution steps for timeline
             - needs_reauth: bool (if auth failure detected)
+            - needs_input: bool (if agent requests user input)
+            - input_schema: JSON Schema for requested input (if needs_input)
+            - agent_context: Agent's context for the input request
             - reason: Error reason if failed
+            - recording_url: Supabase URL of session recording (if recorded)
+            - recording_duration: Duration of recording in seconds
         """
         # Convert to Playwright storage_state format
         storage_state = convert_to_storage_state(cookies, local_storage)
@@ -111,6 +249,9 @@ class BrowserUseService:
                 task_description=task_description,
                 storage_state=storage_state,
                 extension_context=extension_context or {},
+                user_provided_input=user_provided_input,
+                task_id=task_id,
+                record_session=record_session,
             )
 
         # Local execution (fallback)
@@ -133,7 +274,21 @@ class BrowserUseService:
                 task_description=task_description,
                 storage_state_path=storage_state_path,
                 extension_context=extension_context or {},
+                user_provided_input=user_provided_input,
             )
+
+            # Check if agent is requesting user input (Agent GUI Protocol)
+            if result.get('success') and result.get('output'):
+                input_request = parse_agent_input_request(str(result['output']))
+                if input_request:
+                    logger.info("Agent requested user input via Agent GUI Protocol")
+                    return {
+                        'success': False,  # Not complete yet
+                        'needs_input': True,
+                        'input_schema': input_request['input_schema'],
+                        'agent_context': input_request['agent_context'],
+                        'history': result.get('history', []),
+                    }
 
             return result
 
@@ -175,16 +330,19 @@ class BrowserUseService:
         task_description: str,
         storage_state_path: str,
         extension_context: dict[str, Any],
+        user_provided_input: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Internal method to execute task with browser-use.
 
         Uses Nebius AI Studio with Kimi K2 Thinking model.
+        Supports Agent GUI Protocol for dynamic user input requests.
 
         Args:
             task_description: Task to execute
             storage_state_path: Path to storage_state JSON file
             extension_context: Context from extension (tabs, history)
+            user_provided_input: User's response to a previous input request
 
         Returns:
             Execution result dict
@@ -200,12 +358,11 @@ class BrowserUseService:
 
         # Configure browser:
         # - headless=False: Required for noVNC live view (Xvfb provides virtual display)
-        # - disable_security=False: Keep security features
+        # - browser-use 0.11.x API: pass params directly to Browser (no BrowserConfig)
         browser = self._Browser(
-            config=self._BrowserConfig(
-                storage_state=storage_state_path,
-                headless=False,  # CRITICAL: Must be headed for noVNC to see anything
-            )
+            storage_state=storage_state_path,
+            headless=False,  # CRITICAL: Must be headed for noVNC to see anything
+            highlight_elements=False,  # Disable red boundary highlighting
         )
 
         # Create LLM for agent using Nebius AI Studio (OpenAI-compatible API)
@@ -218,7 +375,7 @@ class BrowserUseService:
             top_p=0.85,
         )
 
-        # Build task prompt with extension context
+        # Build task prompt with extension context and Agent GUI Protocol
         context_info = ""
         if extension_context:
             open_tabs = extension_context.get('openTabs', [])
@@ -238,19 +395,27 @@ class BrowserUseService:
                 ])
                 context_info += f"\nRecent history:\n{history_str}"
 
+        # Build full task with Agent GUI Protocol instructions
         full_task = task_description
         if context_info:
             full_task += f"\n\nContext from user's browser:{context_info}"
 
+        # Add user-provided input if this is a continuation
+        if user_provided_input:
+            input_str = json.dumps(user_provided_input, indent=2)
+            full_task += f"\n\n## User Provided Input\nThe user has provided the following information in response to your request:\n```json\n{input_str}\n```\nPlease continue with the task using this information."
+
+        # Add Agent GUI Protocol instructions
+        full_task += f"\n\n{AGENT_GUI_SYSTEM_PROMPT}"
+
         # Create agent with:
-        # - highlight_elements=False: Disable red boundary box highlighting
-        # - use_vision=True: Enable visual understanding
+        # - use_vision=False: Kimi K2 Thinking doesn't support vision/multimodal
+        # Note: highlight_elements is now set on Browser, not Agent in 0.11.x
         agent = self._Agent(
             task=full_task,
             llm=llm,
             browser=browser,
-            use_vision=True,
-            highlight_elements=False,  # CRITICAL: Disable red boundary boxes for cleaner UX
+            use_vision=False,  # Kimi K2 Thinking doesn't support multimodal
         )
 
         # Run agent and collect results
@@ -285,20 +450,37 @@ class BrowserUseService:
         task_description: str,
         storage_state: dict[str, Any],
         extension_context: dict[str, Any],
+        user_provided_input: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        record_session: bool = True,
     ) -> dict[str, Any]:
         """
         Execute task via remote browser-service container.
 
         Sends storage_state and task description to browser-service, which runs
         browser-use on a headed browser with Xvfb/noVNC.
+        Supports Agent GUI Protocol for dynamic input requests.
+        Handles session recording upload to Supabase.
         """
+        from app.services.supabase_storage import supabase_storage_service
+
         browser_service_url = settings.BROWSER_SERVICE_URL.rstrip("/")
         execute_url = f"{browser_service_url}/execute"
 
+        # Add Agent GUI Protocol instructions to task
+        full_task = task_description
+        if user_provided_input:
+            input_str = json.dumps(user_provided_input, indent=2)
+            full_task += f"\n\n## User Provided Input\nThe user has provided the following information in response to your request:\n```json\n{input_str}\n```\nPlease continue with the task using this information."
+        full_task += f"\n\n{AGENT_GUI_SYSTEM_PROMPT}"
+
         payload = {
-            "task_description": task_description,
+            "task_description": full_task,
             "storage_state": storage_state,
             "extension_context": extension_context,
+            "task_id": task_id,
+            "record_session": record_session,
+            "include_branding": False,
         }
 
         timeout = httpx.Timeout(600.0, connect=10.0)
@@ -306,7 +488,76 @@ class BrowserUseService:
             try:
                 response = await client.post(execute_url, json=payload)
                 response.raise_for_status()
-                return response.json()
+                result = response.json()
+
+                # Check if agent is requesting user input (Agent GUI Protocol)
+                if result.get('success') and result.get('output'):
+                    input_request = parse_agent_input_request(str(result['output']))
+                    if input_request:
+                        logger.info("Agent requested user input via Agent GUI Protocol (remote)")
+                        return {
+                            'success': False,  # Not complete yet
+                            'needs_input': True,
+                            'input_schema': input_request['input_schema'],
+                            'agent_context': input_request['agent_context'],
+                            'history': result.get('history', []),
+                        }
+
+                # Handle recording upload to Supabase
+                recording_url = None
+                recording_duration = result.get('recording_duration')
+
+                # Log at INFO level for easier debugging
+                logger.info(
+                    f"Recording status for task {task_id}: "
+                    f"path={result.get('recording_path')}, "
+                    f"duration={recording_duration}"
+                )
+
+                if task_id and result.get('recording_path'):
+                    logger.info(f"Uploading recording for task {task_id} to Supabase")
+                    try:
+                        # Download recording from browser-service
+                        recording_data = await supabase_storage_service.download_recording_from_browser_service(
+                            task_id=task_id,
+                            browser_service_url=browser_service_url,
+                        )
+
+                        if recording_data:
+                            # Upload to Supabase
+                            recording_url = await supabase_storage_service.upload_recording(
+                                task_id=task_id,
+                                file_data=recording_data,
+                            )
+
+                            if recording_url:
+                                logger.info(f"Recording uploaded to Supabase: {recording_url}")
+                                # Clean up recording from browser-service container
+                                await supabase_storage_service.delete_recording_from_browser_service(
+                                    task_id=task_id,
+                                    browser_service_url=browser_service_url,
+                                )
+                            else:
+                                logger.warning("Failed to upload recording to Supabase")
+                        else:
+                            logger.warning("No recording data received from browser-service")
+
+                    except Exception as upload_error:
+                        logger.exception(f"Error handling recording upload: {upload_error}")
+                        # Continue - recording failure shouldn't fail the task
+                else:
+                    if task_id:
+                        logger.warning(
+                            f"No recording_path in browser-service response for task {task_id}. "
+                            f"Browser-service may not have recording enabled."
+                        )
+
+                # Add recording info to result
+                result['recording_url'] = recording_url
+                result['recording_duration'] = recording_duration
+
+                return result
+
             except httpx.HTTPStatusError as http_error:
                 logger.error(
                     "Browser-service error (%s): %s",
@@ -338,9 +589,9 @@ class BrowserUseService:
         """
         dependencies = {}
 
-        # Check browser-use import
+        # Check browser-use import (0.11.x API)
         try:
-            from browser_use import Agent, Browser, BrowserConfig  # noqa: F401
+            from browser_use import Agent, Browser, ChatOpenAI  # noqa: F401
             dependencies['browser_use'] = True
         except ImportError:
             dependencies['browser_use'] = False
@@ -352,17 +603,11 @@ class BrowserUseService:
         except ImportError:
             dependencies['playwright'] = False
 
-        # Check LangChain OpenAI (used for Nebius OpenAI-compatible API)
-        try:
-            from langchain_openai import ChatOpenAI  # noqa: F401
-            dependencies['langchain_openai'] = True
-        except ImportError:
-            dependencies['langchain_openai'] = False
-
-        # Check Nebius API key
+        # Check Nebius API key (required for LLM)
         nebius_api_key = os.getenv('NEBIUS_API_KEY') or getattr(settings, 'nebius_api_key', None)
         dependencies['nebius_api_key'] = bool(nebius_api_key)
 
+        # browser-use 0.11.x includes ChatOpenAI, no need for langchain_openai
         all_healthy = all(dependencies.values())
 
         return {

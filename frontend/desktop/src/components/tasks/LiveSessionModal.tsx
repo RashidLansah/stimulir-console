@@ -53,8 +53,6 @@ interface LiveSessionModalProps {
   task: Task;
 }
 
-// noVNC URL - configured via environment variable
-// const NOVNC_BASE_URL = import.meta.env.VITE_NOVNC_URL || 'http://localhost:6080';
 
 export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProps) {
   const { session } = useAuth();

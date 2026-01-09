@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     # ============================================
     # Browser-Use / noVNC Configuration
     # ============================================
-    # noVNC URL for live browser view (e.g., http://localhost:6080/vnc.html?autoconnect=true)
+    # noVNC URL for live browser view (set via env)
     NOVNC_URL: str = ""
     # Enable live view feature (requires Docker container with Xvfb + noVNC)
     LIVE_VIEW_ENABLED: bool = False

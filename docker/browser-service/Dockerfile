@@ -35,6 +35,8 @@ RUN apt-get update && apt-get install -y \
     x11vnc \
     novnc \
     websockify \
+    # Recording dependencies
+    ffmpeg \
     # Utilities
     procps \
     wget \
@@ -53,20 +55,33 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright browsers
-RUN playwright install chromium
+# Install Playwright dependencies first (as root)
 RUN playwright install-deps chromium
+
+# Create directories for temporary files and playwright browsers
+RUN mkdir -p /tmp/browser-sessions /opt/playwright-browsers && \
+    chown -R browseruser:browseruser /tmp/browser-sessions /opt/playwright-browsers
+
+# Set playwright browsers path for all users
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 
 # Copy application code
 COPY . .
 
-# Create directories for temporary files
-RUN mkdir -p /tmp/browser-sessions && \
-    chown -R browseruser:browseruser /tmp/browser-sessions /app
+# Fix app permissions
+RUN chown -R browseruser:browseruser /app
+
+# Switch to browseruser to install browsers (browsers will be accessible to browseruser)
+USER browseruser
+
+# Install Playwright browsers as browseruser
+RUN playwright install chromium
+
+# Switch back to root for any remaining setup
+USER root
 
 # Copy and make entrypoint executable
-COPY docker-entrypoint.sh /docker-entrypoint.sh
-RUN chmod +x /docker-entrypoint.sh
+COPY --chmod=755 docker-entrypoint.sh /docker-entrypoint.sh
 
 # Switch to non-root user
 USER browseruser
@@ -74,7 +89,7 @@ USER browseruser
 # Environment variables
 ENV DISPLAY=:99
 ENV NEBIUS_API_KEY=""
-ENV VNC_PASSWORD="stimulir"
+ENV VNC_PASSWORD="none"
 ENV VNC_PORT=5900
 ENV NOVNC_PORT=6080
 ENV BROWSER_SERVICE_PORT=8888

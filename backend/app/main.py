@@ -53,7 +53,7 @@ app.add_middleware(
         "http://localhost:3000",
         "chrome-extension://*",  # Allow Chrome extension
     ],
-    allow_origin_regex=r"chrome-extension://.*",  # Allow any Chrome extension ID
+    allow_origin_regex=r"(^https?://(localhost|127\.0\.0\.1)(:\d+)?$)|(^chrome-extension://.*$)",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

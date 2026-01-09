@@ -66,6 +66,10 @@ class ContextRequestOut(BaseModel):
     created_at: datetime
     fulfilled_at: Optional[datetime]
     responses: List[ContextResponseOut] = []
+    # Agent GUI Protocol fields
+    input_schema: Optional[dict] = None
+    requested_by_agent: bool = False
+    agent_context: Optional[dict] = None
 
     class Config:
         from_attributes = True

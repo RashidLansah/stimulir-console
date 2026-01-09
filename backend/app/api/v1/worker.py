@@ -6,20 +6,26 @@ Provides endpoints for browser extension workers to:
 - Send heartbeats to extend leases
 - Report task completion or failure
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, func
 from sqlalchemy.dialects.postgresql import insert
 from app.core.database import get_db
+from app.core.config import settings
 from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
+from app.models.business_settings import BusinessSettings
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel
-from typing import Optional, Literal
+from typing import Optional, Literal, AsyncGenerator
 from datetime import datetime, timedelta
 from uuid import UUID
 import uuid
+import httpx
+import asyncio
+import json
 
 router = APIRouter()
 
@@ -162,6 +168,14 @@ async def lease_task(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
+    pause_result = await db.execute(
+        select(BusinessSettings.worker_queue_paused).where(
+            BusinessSettings.business_profile_id == request.business_profile_id
+        )
+    )
+    if pause_result.scalar_one_or_none():
+        return LeaseTaskResponse(task=None, lease_id=None, lease_expires_at=None)
+
     # First, reset any expired leases back to pending (cleanup on read)
     await db.execute(
         Task.__table__.update()
@@ -194,6 +208,10 @@ async def lease_task(
                 Task.business_profile_id == request.business_profile_id,
                 Task.deleted_at.is_(None),
                 Task.source_status == SourceStatus.ACTIVE.value,
+                or_(
+                    Task.source_status == SourceStatus.ACTIVE.value,
+                    Task.source_status.is_(None)
+                ),
             )
         )
         .order_by(Task.created_at.asc())
@@ -431,11 +449,19 @@ class WorkerStatusResponse(BaseModel):
     tasks_executing: int  # Currently leased tasks
     tasks_researched: int  # Total tasks that have been researched (attempt_count > 0)
     tasks_failed: int  # Tasks in needs_human status
+    tasks_runnable: int  # Pending bank_transaction tasks the worker can lease
+    worker_running: bool
+    worker_last_tick: Optional[str] = None
+    worker_last_error: Optional[str] = None
     currently_executing: Optional[dict] = None
     queued_tasks: list = []  # Next tasks in queue for research
     recent_research: list = []  # Recently researched tasks (top 5)
     all_researched: list = []  # All researched tasks with details
     failed_tasks: list = []  # Failed tasks with details
+    browser_service_url: Optional[str] = None
+    browser_service_ok: Optional[bool] = None
+    live_view_enabled: bool = False
+    novnc_url: Optional[str] = None
 
 
 @router.get("/status", response_model=WorkerStatusResponse)
@@ -490,13 +516,29 @@ async def get_worker_status(
     )
     tasks_executing = executing_result.scalar() or 0
 
-    # Count all researched tasks (attempt_count > 0 means it was researched)
+    # Count runnable tasks (pending bank_transaction tasks worker can lease)
+    runnable_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.attempt_count < Task.max_attempts,
+                Task.source_status == SourceStatus.ACTIVE.value,
+                Task.deleted_at.is_(None)
+            )
+        )
+    )
+    tasks_runnable = runnable_result.scalar() or 0
+
+    # Count successfully researched tasks (attempt_count > 0, NOT in needs_human/failed status)
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
+                Task.status != TaskStatus.NEEDS_HUMAN.value,  # Exclude failed tasks
                 Task.deleted_at.is_(None)
             )
         )
@@ -514,6 +556,25 @@ async def get_worker_status(
         )
     )
     tasks_failed = failed_result.scalar() or 0
+
+    browser_service_url = settings.BROWSER_SERVICE_URL.strip() if settings.BROWSER_SERVICE_URL else None
+    browser_service_ok = None
+    if browser_service_url:
+        health_url = f"{browser_service_url.rstrip('/')}/health"
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(health_url)
+            browser_service_ok = response.status_code == 200
+        except httpx.RequestError:
+            browser_service_ok = False
+
+    live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
+    novnc_url = settings.NOVNC_URL or None
+
+    from app.services import worker_executor
+    worker_running = worker_executor.WORKER_RUNNING
+    worker_last_tick = worker_executor.WORKER_HEARTBEAT.isoformat() if worker_executor.WORKER_HEARTBEAT else None
+    worker_last_error = worker_executor.WORKER_LAST_ERROR
 
     # Get currently executing task (leased)
     currently_executing = None
@@ -660,11 +721,19 @@ async def get_worker_status(
         tasks_executing=tasks_executing,
         tasks_researched=tasks_researched,
         tasks_failed=tasks_failed,
+        tasks_runnable=tasks_runnable,
+        worker_running=worker_running,
+        worker_last_tick=worker_last_tick,
+        worker_last_error=worker_last_error,
         currently_executing=currently_executing,
         queued_tasks=queued_tasks,
         recent_research=recent_research,
         all_researched=all_researched_list,
         failed_tasks=failed_tasks_details,
+        browser_service_url=browser_service_url,
+        browser_service_ok=browser_service_ok,
+        live_view_enabled=live_view_enabled,
+        novnc_url=novnc_url,
     )
 
 
@@ -784,7 +853,6 @@ async def get_execution_detail(
     # 1. Task is currently executing (leased)
     # 2. Execution mode is 'browser'
     # 3. Live view is enabled in settings
-    from app.core.config import settings
     vnc_url = None
     if (
         is_executing
@@ -908,4 +976,157 @@ async def reset_task(
         task_id=str(task.id),
         new_status=task.status,
         message=message,
+    )
+
+
+async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
+    """Helper function to get current worker status data."""
+    # Count queued tasks
+    queued_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                Task.attempt_count < Task.max_attempts,
+                Task.source_status == SourceStatus.ACTIVE.value,
+                Task.deleted_at.is_(None)
+            )
+        )
+    )
+    tasks_queued = queued_result.scalar() or 0
+
+    # Count executing tasks
+    executing_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.status == TaskStatus.LEASED.value,
+                Task.deleted_at.is_(None)
+            )
+        )
+    )
+    tasks_executing = executing_result.scalar() or 0
+
+    # Count researched (excluding failed)
+    researched_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.attempt_count > 0,
+                Task.status != TaskStatus.NEEDS_HUMAN.value,
+                Task.deleted_at.is_(None)
+            )
+        )
+    )
+    tasks_researched = researched_result.scalar() or 0
+
+    # Count failed
+    failed_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.status == TaskStatus.NEEDS_HUMAN.value,
+                Task.deleted_at.is_(None)
+            )
+        )
+    )
+    tasks_failed = failed_result.scalar() or 0
+
+    # Get currently executing task
+    currently_executing = None
+    leased_task_result = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.status == TaskStatus.LEASED.value,
+                Task.deleted_at.is_(None)
+            )
+        ).limit(1)
+    )
+    leased_task = leased_task_result.scalar_one_or_none()
+    if leased_task:
+        currently_executing = {
+            "id": str(leased_task.id),
+            "task_type": leased_task.task_type,
+            "summary": leased_task.summary,
+            "execution_mode": leased_task.execution_mode or "browser",
+            "confidence_score": leased_task.confidence_score,
+            "leased_at": leased_task.leased_at.isoformat() if leased_task.leased_at else None,
+        }
+
+    return {
+        "tasks_queued": tasks_queued,
+        "tasks_executing": tasks_executing,
+        "tasks_researched": tasks_researched,
+        "tasks_failed": tasks_failed,
+        "currently_executing": currently_executing,
+    }
+
+
+@router.get("/status/stream")
+async def stream_worker_status(
+    request: Request,
+    business_profile_id: UUID,
+    token: str,  # Token via query param since EventSource doesn't support headers
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    SSE endpoint for real-time worker status updates.
+    Streams status changes every 2 seconds.
+
+    Note: Uses token query param because EventSource API doesn't support custom headers.
+    """
+    # Manually verify token
+    from app.core.supabase import get_supabase
+    supabase = get_supabase()
+    try:
+        user_response = supabase.auth.get_user(token)
+        if not user_response or not user_response.user:
+            raise HTTPException(status_code=401, detail="Invalid token")
+        current_user = {"id": user_response.user.id, "email": user_response.user.email}
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    # Verify user is member of business profile
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        last_data = None
+        while True:
+            # Check if client disconnected
+            if await request.is_disconnected():
+                break
+
+            try:
+                # Get fresh db session for each iteration
+                from app.core.database import async_session_maker
+                async with async_session_maker() as session:
+                    data = await get_status_data(session, business_profile_id)
+
+                    # Only send if data changed
+                    if data != last_data:
+                        last_data = data
+                        yield f"data: {json.dumps(data)}\n\n"
+                    else:
+                        # Send keepalive
+                        yield ": keepalive\n\n"
+
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+            await asyncio.sleep(2)  # Update every 2 seconds
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable nginx buffering
+        }
     )

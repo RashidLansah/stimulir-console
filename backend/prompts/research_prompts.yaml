@@ -1,0 +1,202 @@
+# Research Prompts - Browser-use research task prompts
+# These prompts are used by the research worker to search Gmail, Calendar, etc.
+# Variables use {{variable_name}} syntax and are escaped before injection.
+
+- key: gmail_invoice_search
+  name: Gmail Invoice Search
+  prompt_type: task
+  variables:
+    vendor_name: string
+    amount: string
+    currency: string
+    transaction_date: string
+    reference: string
+    description: string
+    date_range_start: string
+    date_range_end: string
+  content: |
+    You are researching a bank transaction to find matching invoices or receipts in Gmail.
+
+    <transaction>
+      <vendor>{{vendor_name}}</vendor>
+      <amount>{{currency}} {{amount}}</amount>
+      <date>{{transaction_date}}</date>
+      <reference>{{reference}}</reference>
+      <description>{{description}}</description>
+    </transaction>
+
+    <search_parameters>
+      <date_range_start>{{date_range_start}}</date_range_start>
+      <date_range_end>{{date_range_end}}</date_range_end>
+    </search_parameters>
+
+    <instructions>
+    1. Navigate to Gmail (https://mail.google.com)
+    2. Use the search bar to search for emails related to this transaction
+    3. Try these search queries in order:
+       - from:{{vendor_name}} invoice OR receipt
+       - "{{vendor_name}}" {{amount}}
+       - subject:invoice {{vendor_name}}
+       - subject:receipt {{vendor_name}}
+    4. Filter results by date range: after:{{date_range_start}} before:{{date_range_end}}
+    5. Look for emails containing:
+       - Invoice/receipt attachments (PDF, images)
+       - Order confirmations
+       - Payment confirmations
+       - Booking confirmations
+    6. If you find a matching email, extract:
+       - Email subject and sender
+       - Invoice number if visible
+       - Amount mentioned
+       - Date of invoice/receipt
+       - Any attachment names
+    </instructions>
+
+    <output_format>
+    Return a JSON object with:
+    {
+      "found_invoice": true/false,
+      "confidence": 0.0-1.0,
+      "invoice_details": {
+        "email_subject": "...",
+        "email_from": "...",
+        "email_date": "...",
+        "invoice_number": "...",
+        "amount_found": "...",
+        "attachments": ["..."]
+      },
+      "search_queries_tried": ["..."],
+      "notes": "Any relevant observations"
+    }
+    </output_format>
+
+- key: gmail_context_search
+  name: Gmail Context Search
+  prompt_type: task
+  variables:
+    vendor_name: string
+    amount: string
+    currency: string
+    transaction_date: string
+    category: string
+    description: string
+    date_range_start: string
+    date_range_end: string
+  content: |
+    You are gathering additional context about a high-value bank transaction from Gmail.
+
+    <transaction>
+      <vendor>{{vendor_name}}</vendor>
+      <amount>{{currency}} {{amount}}</amount>
+      <date>{{transaction_date}}</date>
+      <category>{{category}}</category>
+      <description>{{description}}</description>
+    </transaction>
+
+    <search_parameters>
+      <date_range_start>{{date_range_start}}</date_range_start>
+      <date_range_end>{{date_range_end}}</date_range_end>
+    </search_parameters>
+
+    <instructions>
+    1. Navigate to Gmail (https://mail.google.com)
+    2. Search for any correspondence related to this transaction:
+       - Booking confirmations
+       - Approval emails
+       - Team discussions about this expense
+       - Travel itineraries (if travel-related)
+    3. Search queries to try:
+       - {{vendor_name}}
+       - {{category}} {{vendor_name}}
+       - "{{description}}"
+    4. Look for context that explains:
+       - Why this expense was made
+       - Who approved it
+       - What project/client it relates to
+       - Any associated meetings or events
+    </instructions>
+
+    <output_format>
+    Return a JSON object with:
+    {
+      "context_found": true/false,
+      "confidence": 0.0-1.0,
+      "context_details": {
+        "purpose": "Why this expense was made",
+        "project_or_client": "Related project/client if mentioned",
+        "approved_by": "Who approved if mentioned",
+        "related_emails": [
+          {
+            "subject": "...",
+            "from": "...",
+            "date": "...",
+            "relevance": "How this relates to the transaction"
+          }
+        ]
+      },
+      "notes": "Any relevant observations"
+    }
+    </output_format>
+
+- key: calendar_event_search
+  name: Calendar Event Search
+  prompt_type: task
+  variables:
+    vendor_name: string
+    amount: string
+    currency: string
+    transaction_date: string
+    category: string
+    description: string
+    date_range_start: string
+    date_range_end: string
+  content: |
+    You are searching Google Calendar for events related to a bank transaction.
+
+    <transaction>
+      <vendor>{{vendor_name}}</vendor>
+      <amount>{{currency}} {{amount}}</amount>
+      <date>{{transaction_date}}</date>
+      <category>{{category}}</category>
+      <description>{{description}}</description>
+    </transaction>
+
+    <search_parameters>
+      <date_range_start>{{date_range_start}}</date_range_start>
+      <date_range_end>{{date_range_end}}</date_range_end>
+    </search_parameters>
+
+    <instructions>
+    1. Navigate to Google Calendar (https://calendar.google.com)
+    2. Go to the date range around the transaction
+    3. Look for calendar events that might relate to this transaction:
+       - Meetings with the vendor
+       - Travel events (flights, hotels, conferences)
+       - Client meetings
+       - Team events
+    4. Search the calendar for:
+       - {{vendor_name}}
+       - Events on or around {{transaction_date}}
+    5. Extract relevant event details:
+       - Event title and description
+       - Attendees
+       - Location
+       - Any notes or attachments
+    </instructions>
+
+    <output_format>
+    Return a JSON object with:
+    {
+      "event_found": true/false,
+      "confidence": 0.0-1.0,
+      "event_details": {
+        "event_title": "...",
+        "event_date": "...",
+        "event_location": "...",
+        "attendees": ["..."],
+        "description": "...",
+        "relevance": "How this event relates to the transaction"
+      },
+      "notes": "Any relevant observations"
+    }
+    </output_format>

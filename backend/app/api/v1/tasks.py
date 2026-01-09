@@ -5,7 +5,7 @@ from app.core.database import get_db
 from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from app.models.task import Task, TaskStatus, BusinessProfile
+from app.models.task import Task, TaskStatus, TaskType, BusinessProfile
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
@@ -30,6 +30,8 @@ def task_to_dict(task: Task) -> dict:
         "verified_by": str(task.verified_by) if task.verified_by else None,
         "source_connection_id": str(task.source_connection_id) if task.source_connection_id else None,
         "source_status": task.source_status or "active",
+        "source_task_id": str(task.source_task_id) if task.source_task_id else None,
+        "tags": task.tags or [],
     }
 
 class TaskBase(BaseModel):
@@ -89,6 +91,11 @@ class TaskOut(TaskBase):
     verified_by: Optional[UUID]
     source_connection_id: Optional[UUID] = None
     source_status: Optional[str] = "active"
+    source_task_id: Optional[UUID] = None  # Task lineage (reconciliation -> bank_transaction)
+    tags: Optional[List[str]] = []  # Task classification tags
+    execution_mode: Optional[str] = None  # 'api' or 'browser'
+    session_recording_url: Optional[str] = None  # URL to Supabase recording
+    session_recording_duration: Optional[float] = None  # Duration in seconds
 
     class Config:
         from_attributes = True
@@ -253,12 +260,15 @@ async def patch_task(
 async def delete_task(
     task_id: UUID,
     hard_delete: bool = False,
+    cascade: bool = True,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
     Delete a task. By default, performs soft delete (sets deleted_at).
     Use hard_delete=true to permanently remove the task.
+    With cascade=true (default), deleting a reconciliation also deletes its source
+    bank_transaction, and deleting a bank_transaction also deletes its child reconciliation.
     """
     result = await db.execute(select(Task).where(Task.id == task_id))
     db_task = result.scalars().first()
@@ -279,23 +289,77 @@ async def delete_task(
             if not db_user or not db_user.is_superadmin:
                 raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
 
+    # Collect all tasks to delete (for cascade)
+    tasks_to_delete = [db_task]
+    cascade_deleted = []
+
+    if cascade:
+        # If this is a reconciliation task, also delete source bank_transaction
+        if db_task.task_type == TaskType.RECONCILIATION.value and db_task.source_task_id:
+            source_result = await db.execute(
+                select(Task).where(Task.id == db_task.source_task_id)
+            )
+            source_task = source_result.scalar_one_or_none()
+            if source_task:
+                tasks_to_delete.append(source_task)
+                cascade_deleted.append(str(source_task.id))
+
+        # If this is a bank_transaction, also delete child reconciliation tasks
+        if db_task.task_type == TaskType.BANK_TRANSACTION.value:
+            children_result = await db.execute(
+                select(Task).where(Task.source_task_id == task_id)
+            )
+            children = children_result.scalars().all()
+            for child in children:
+                tasks_to_delete.append(child)
+                cascade_deleted.append(str(child.id))
+
+    # Clean up session recordings from Supabase for all tasks
+    recordings_deleted = 0
+    for task in tasks_to_delete:
+        if task.session_recording_url:
+            try:
+                from app.services.supabase_storage import supabase_storage_service
+                deleted = await supabase_storage_service.delete_recording(str(task.id))
+                if deleted:
+                    recordings_deleted += 1
+                    import logging
+                    logging.getLogger(__name__).info(f"Deleted recording for task {task.id}")
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Failed to delete recording for task {task.id}: {e}")
+
     if hard_delete:
-        # Permanently delete
-        await db.delete(db_task)
+        # Permanently delete all tasks
+        for task in tasks_to_delete:
+            await db.delete(task)
         await db.commit()
 
-        # WebSocket deprecated - clients poll via worker loop instead
-        # if profile_id:
-        #     await broadcast_task_deleted(profile_id, str(task_id))
-
-        return {"message": "Task permanently deleted", "task_id": str(task_id)}
+        cascade_msg = f" (+ {len(cascade_deleted)} related)" if cascade_deleted else ""
+        return {
+            "message": f"Task permanently deleted{cascade_msg}",
+            "task_id": str(task_id),
+            "recording_deleted": recordings_deleted > 0,
+            "cascade_deleted": cascade_deleted,
+            "total_deleted": len(tasks_to_delete)
+        }
     else:
-        # Soft delete - set deleted_at timestamp
-        db_task.deleted_at = datetime.utcnow()
+        # Soft delete - set deleted_at timestamp for all tasks
+        now = datetime.utcnow()
+        for task in tasks_to_delete:
+            task.deleted_at = now
+            # Clear recording URL on soft delete since we deleted the file
+            if task.session_recording_url and recordings_deleted > 0:
+                task.session_recording_url = None
+                task.session_recording_duration = None
         await db.commit()
 
-        # WebSocket deprecated - clients poll via worker loop instead
-        # if profile_id:
-        #     await broadcast_task_deleted(profile_id, str(task_id))
-
-        return {"message": "Task deleted", "task_id": str(task_id), "deleted_at": db_task.deleted_at.isoformat()}
+        cascade_msg = f" (+ {len(cascade_deleted)} related)" if cascade_deleted else ""
+        return {
+            "message": f"Task deleted{cascade_msg}",
+            "task_id": str(task_id),
+            "deleted_at": db_task.deleted_at.isoformat(),
+            "recording_deleted": recordings_deleted > 0,
+            "cascade_deleted": cascade_deleted,
+            "total_deleted": len(tasks_to_delete)
+        }

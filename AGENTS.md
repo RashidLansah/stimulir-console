@@ -33,7 +33,7 @@ frontend/desktop/src/
 # Backend (port 8000)
 cd backend && source venv/bin/activate && uvicorn app.main:app --reload
 
-# Frontend (port 5173)
+# Frontend (port 5174)
 cd frontend/desktop && npm run dev
 ```
 

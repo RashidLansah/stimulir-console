@@ -8,7 +8,12 @@ from datetime import datetime, timedelta
 
 from app.core.database import get_db
 from app.models.user import User, ProfileMember, UserRole
-from app.models.task import BusinessProfile, Task
+from app.models.task import BusinessProfile, Task, TaskStatus, TaskType, SourceStatus
+from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+from app.models.business_settings import BusinessSettings, get_default_settings
+from app.core.config import settings
+from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
+import httpx
 from app.models.integration import (
     NangoConnection, 
     SyncTelemetry, 
@@ -21,7 +26,11 @@ from app.models.integration import (
 )
 from app.api import deps
 from app.services.nango import nango_service, NangoError
+from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from pydantic import BaseModel, Field
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -47,6 +56,49 @@ class BusinessSummary(BaseModel):
     task_count: int
     created_at: datetime
     integration: Optional[BusinessIntegrationSummary] = None
+
+
+class WorkerBusinessStatus(BaseModel):
+    business_id: uuid.UUID
+    business_name: str
+    owner_email: Optional[str]
+    queue_paused: bool
+    tasks_runnable: int
+    tasks_queued: int
+    tasks_executing: int
+    tasks_failed: int
+    tasks_researched: int
+    context_pending: int
+    context_needs_reauth: int
+    last_context_request_at: Optional[datetime]
+
+
+class WorkerServiceStatus(BaseModel):
+    name: str
+    running: bool
+    last_tick: Optional[datetime]
+    last_error: Optional[str]
+
+
+class WorkerOverviewResponse(BaseModel):
+    worker_running: bool
+    worker_last_tick: Optional[datetime]
+    worker_last_error: Optional[str]
+    worker_services: List[WorkerServiceStatus]
+    browser_service_url: Optional[str]
+    browser_service_ok: Optional[bool]
+    live_view_enabled: bool
+    novnc_url: Optional[str]
+    businesses: List[WorkerBusinessStatus]
+
+
+class WorkerQueuePauseRequest(BaseModel):
+    paused: bool
+
+
+class WorkerQueuePauseResponse(BaseModel):
+    business_id: uuid.UUID
+    queue_paused: bool
 
 # Dependency to check if user is superadmin
 async def superadmin_only(
@@ -76,8 +128,17 @@ async def get_global_stats(
     # Total Businesses
     biz_count = (await db.execute(select(func.count(BusinessProfile.id)))).scalar()
     
-    # Total Tasks
-    tasks_count = (await db.execute(select(func.count(Task.id)))).scalar()
+    # Total Tasks - exclude graduated bank_transactions to avoid double-counting
+    tasks_count = (await db.execute(
+        select(func.count(Task.id)).where(
+            Task.deleted_at.is_(None),
+            # Exclude completed bank_transactions (they've graduated to reconciliation)
+            ~and_(
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.COMPLETED.value
+            )
+        )
+    )).scalar()
     
     # Active Users (last 24h - placeholder logic using updated_at)
     yesterday = datetime.utcnow() - timedelta(days=1)
@@ -109,9 +170,18 @@ async def list_all_businesses(
             select(func.count(ProfileMember.id)).where(ProfileMember.profile_id == p.id)
         )).scalar()
         
-        # Get task count
+        # Get task count - exclude graduated bank_transactions (status=completed)
+        # to avoid double-counting with their reconciliation children
         t_count = (await db.execute(
-            select(func.count(Task.id)).where(Task.business_profile_id == p.id)
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == p.id,
+                Task.deleted_at.is_(None),
+                # Exclude completed bank_transactions (they've graduated to reconciliation)
+                ~and_(
+                    Task.task_type == TaskType.BANK_TRANSACTION.value,
+                    Task.status == TaskStatus.COMPLETED.value
+                )
+            )
         )).scalar()
         
         # Get owner email
@@ -571,13 +641,16 @@ async def admin_audit_logs(
 @router.post("/integrations/{connection_id}/resync")
 async def admin_force_resync(
     connection_id: uuid.UUID,
-    request: AdminResyncRequest,
     req: Request,
     db: AsyncSession = Depends(get_db),
-    admin: User = Depends(superadmin_only)
+    admin: User = Depends(superadmin_only),
+    request: Optional[AdminResyncRequest] = None,
 ):
     """Force resync as admin (with audit logging)"""
-    
+    # Handle case where no body is sent
+    if request is None:
+        request = AdminResyncRequest()
+
     result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
     connection = result.scalar_one_or_none()
     
@@ -623,12 +696,24 @@ async def admin_force_resync(
         telemetry.status = SyncStatus.SUCCESS.value
         telemetry.completed_at = datetime.utcnow()
         telemetry.duration_ms = int((telemetry.completed_at - telemetry.started_at).total_seconds() * 1000)
-        
+
+        # Create tasks from bank transactions (matching business owner sync flow)
+        tasks_created = 0
+        try:
+            tasks_created = await create_tasks_from_bank_transactions(db, connection)
+            logger.info(f"Admin resync created {tasks_created} tasks from bank transactions for connection {connection_id}")
+        except Exception as e:
+            logger.warning(f"Admin resync failed to create tasks from bank transactions: {e}")
+
         connection.last_sync_at = datetime.utcnow()
-        
+
         await db.commit()
-        
-        return {"message": "Sync triggered successfully", "sync_id": str(telemetry.id)}
+
+        return {
+            "message": "Sync triggered successfully",
+            "sync_id": str(telemetry.id),
+            "tasks_created": tasks_created
+        }
         
     except NangoError as e:
         telemetry.status = SyncStatus.FAILED.value
@@ -761,6 +846,65 @@ async def admin_bulk_delete_tasks(
 
     # Perform deletion
     if request.hard_delete:
+        from app.models.notification import Notification
+        from app.models.session import BrowserSession
+        from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
+        from app.models.context import ContextRequest
+
+        # Get task IDs for FK cleanup
+        task_ids_result = await db.execute(
+            select(Task.id).where(and_(*query_conditions))
+        )
+        task_ids = [row[0] for row in task_ids_result.all()]
+
+        if task_ids:
+            # Handle FK constraints before hard delete:
+            # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
+            await db.execute(
+                BrowserContextAuditLog.__table__.delete()
+                .where(BrowserContextAuditLog.task_id.in_(task_ids))
+            )
+            # 2. Delete BrowserContextRequest entries (nullable=False)
+            await db.execute(
+                BrowserContextRequest.__table__.delete()
+                .where(BrowserContextRequest.task_id.in_(task_ids))
+            )
+            # 3. Get context_request IDs before deleting them (for notification FK cleanup)
+            context_req_ids_result = await db.execute(
+                select(ContextRequest.id).where(ContextRequest.task_id.in_(task_ids))
+            )
+            context_req_ids = [row[0] for row in context_req_ids_result.all()]
+            # 4. Nullify notification.context_request_id for context requests we're about to delete
+            if context_req_ids:
+                await db.execute(
+                    Notification.__table__.update()
+                    .where(Notification.context_request_id.in_(context_req_ids))
+                    .values(context_request_id=None)
+                )
+            # 5. Delete ContextRequest entries (nullable=False)
+            await db.execute(
+                ContextRequest.__table__.delete()
+                .where(ContextRequest.task_id.in_(task_ids))
+            )
+            # 6. Nullify notifications.task_id referencing these tasks
+            await db.execute(
+                Notification.__table__.update()
+                .where(Notification.task_id.in_(task_ids))
+                .values(task_id=None)
+            )
+            # 7. Nullify browser sessions referencing these tasks
+            await db.execute(
+                BrowserSession.__table__.update()
+                .where(BrowserSession.task_id.in_(task_ids))
+                .values(task_id=None)
+            )
+            # 8. Nullify child tasks with source_task_id pointing to these tasks
+            await db.execute(
+                Task.__table__.update()
+                .where(Task.source_task_id.in_(task_ids))
+                .values(source_task_id=None)
+            )
+
         # Permanently delete tasks
         await db.execute(
             Task.__table__.delete().where(and_(*query_conditions))
@@ -873,6 +1017,7 @@ async def admin_delete_single_task(
     business_id: uuid.UUID,
     task_id: uuid.UUID,
     hard_delete: bool = Query(False),
+    cascade: bool = Query(True, description="Delete related tasks (source bank_transaction or child reconciliation)"),
     req: Request = None,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(superadmin_only)
@@ -881,7 +1026,14 @@ async def admin_delete_single_task(
     Delete a single task for a business profile.
 
     Admin-only endpoint for granular task deletion.
+    With cascade=True (default), deleting a reconciliation also deletes its source
+    bank_transaction, and deleting a bank_transaction also deletes its child reconciliation.
     """
+    from app.models.notification import Notification
+    from app.models.session import BrowserSession
+    from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
+    from app.models.context import ContextRequest
+
     # Verify business exists
     biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
     business = biz_result.scalar_one_or_none()
@@ -903,11 +1055,93 @@ async def admin_delete_single_task(
 
     task_summary = task.summary
 
-    # Perform deletion
+    # Collect all task IDs to delete (for cascade)
+    task_ids_to_delete = [task_id]
+    cascade_deleted = []
+
+    if cascade:
+        # If this is a reconciliation task, also delete source bank_transaction
+        if task.task_type == TaskType.RECONCILIATION.value and task.source_task_id:
+            source_result = await db.execute(
+                select(Task).where(Task.id == task.source_task_id)
+            )
+            source_task = source_result.scalar_one_or_none()
+            if source_task:
+                task_ids_to_delete.append(source_task.id)
+                cascade_deleted.append(str(source_task.id))
+
+        # If this is a bank_transaction, also delete child reconciliation tasks
+        if task.task_type == TaskType.BANK_TRANSACTION.value:
+            children_result = await db.execute(
+                select(Task).where(Task.source_task_id == task_id)
+            )
+            children = children_result.scalars().all()
+            for child in children:
+                task_ids_to_delete.append(child.id)
+                cascade_deleted.append(str(child.id))
+
+    # Perform deletion for all collected task IDs
     if hard_delete:
-        await db.delete(task)
+        for tid in task_ids_to_delete:
+            # Handle FK constraints before hard delete:
+            # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
+            await db.execute(
+                BrowserContextAuditLog.__table__.delete()
+                .where(BrowserContextAuditLog.task_id == tid)
+            )
+            # 2. Delete BrowserContextRequest entries (nullable=False)
+            await db.execute(
+                BrowserContextRequest.__table__.delete()
+                .where(BrowserContextRequest.task_id == tid)
+            )
+            # 3. Get context_request IDs before deleting them (for notification FK cleanup)
+            context_req_ids_result = await db.execute(
+                select(ContextRequest.id).where(ContextRequest.task_id == tid)
+            )
+            context_req_ids = [row[0] for row in context_req_ids_result.all()]
+            # 4. Nullify notification.context_request_id for context requests we're about to delete
+            if context_req_ids:
+                await db.execute(
+                    Notification.__table__.update()
+                    .where(Notification.context_request_id.in_(context_req_ids))
+                    .values(context_request_id=None)
+                )
+            # 5. Delete ContextRequest entries (nullable=False)
+            await db.execute(
+                ContextRequest.__table__.delete()
+                .where(ContextRequest.task_id == tid)
+            )
+            # 6. Nullify notifications referencing this task
+            await db.execute(
+                Notification.__table__.update()
+                .where(Notification.task_id == tid)
+                .values(task_id=None)
+            )
+            # 7. Nullify browser sessions referencing this task
+            await db.execute(
+                BrowserSession.__table__.update()
+                .where(BrowserSession.task_id == tid)
+                .values(task_id=None)
+            )
+
+        # Nullify source_task_id references for tasks we're deleting
+        await db.execute(
+            Task.__table__.update()
+            .where(Task.source_task_id.in_(task_ids_to_delete))
+            .values(source_task_id=None)
+        )
+
+        # Now safe to delete the tasks
+        await db.execute(
+            Task.__table__.delete().where(Task.id.in_(task_ids_to_delete))
+        )
     else:
-        task.deleted_at = datetime.utcnow()
+        # Soft delete all related tasks
+        await db.execute(
+            Task.__table__.update()
+            .where(Task.id.in_(task_ids_to_delete))
+            .values(deleted_at=datetime.utcnow())
+        )
 
     # Log admin action
     audit_log = IntegrationAuditLog(
@@ -919,7 +1153,10 @@ async def admin_delete_single_task(
         details={
             "task_id": str(task_id),
             "task_summary": task_summary,
-            "hard_delete": hard_delete
+            "hard_delete": hard_delete,
+            "cascade": cascade,
+            "cascade_deleted": cascade_deleted,
+            "total_deleted": len(task_ids_to_delete)
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -929,10 +1166,13 @@ async def admin_delete_single_task(
     await db.commit()
 
     delete_type = "permanently deleted" if hard_delete else "soft deleted"
+    cascade_msg = f" (+ {len(cascade_deleted)} related)" if cascade_deleted else ""
     return {
         "success": True,
-        "message": f"Task {delete_type}",
-        "task_id": str(task_id)
+        "message": f"Task {delete_type}{cascade_msg}",
+        "task_id": str(task_id),
+        "cascade_deleted": cascade_deleted,
+        "total_deleted": len(task_ids_to_delete)
     }
 
 
@@ -1001,13 +1241,1004 @@ async def admin_get_business_task_stats(
         )
     )).scalar() or 0
 
+    # Tasks with session recordings
+    with_recordings = (await db.execute(
+        select(func.count(Task.id)).where(
+            Task.business_profile_id == business_id,
+            Task.session_recording_url.isnot(None),
+            Task.deleted_at.is_(None)
+        )
+    )).scalar() or 0
+
+    # By execution mode
+    exec_mode_result = await db.execute(
+        select(Task.execution_mode, func.count(Task.id))
+        .where(
+            Task.business_profile_id == business_id,
+            Task.deleted_at.is_(None)
+        )
+        .group_by(Task.execution_mode)
+    )
+    by_execution_mode = {(row[0] or 'none'): row[1] for row in exec_mode_result.all()}
+
     return {
         "business_id": str(business_id),
         "business_name": business.name,
         "total_tasks": total,
         "by_status": by_status,
         "by_type": by_type,
+        "by_execution_mode": by_execution_mode,
         "researched_count": researched,
+        "with_recordings_count": with_recordings,
         "soft_deleted_count": soft_deleted
     }
 
+
+# =============================================================================
+# ADMIN WORKER OVERSIGHT
+# =============================================================================
+
+@router.get("/workers/overview", response_model=WorkerOverviewResponse)
+async def get_worker_overview(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get worker diagnostics and per-business execution status for superadmins."""
+    from app.services import worker_executor
+
+    worker_running = worker_executor.WORKER_RUNNING
+    worker_last_tick = worker_executor.WORKER_HEARTBEAT
+    worker_last_error = worker_executor.WORKER_LAST_ERROR
+    worker_services = [
+        WorkerServiceStatus(
+            name="research",
+            running=worker_running,
+            last_tick=worker_last_tick,
+            last_error=worker_last_error,
+        )
+    ]
+
+    browser_service_url = settings.BROWSER_SERVICE_URL.strip() if settings.BROWSER_SERVICE_URL else None
+    browser_service_ok = None
+    if browser_service_url:
+        health_url = f"{browser_service_url.rstrip('/')}/health"
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(health_url)
+            browser_service_ok = response.status_code == 200
+        except httpx.RequestError:
+            browser_service_ok = False
+
+    live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
+    novnc_url = settings.NOVNC_URL or None
+
+    result = await db.execute(select(BusinessProfile).order_by(BusinessProfile.created_at.desc()))
+    profiles = result.scalars().all()
+
+    now = datetime.utcnow()
+    businesses: List[WorkerBusinessStatus] = []
+    settings_result = await db.execute(
+        select(BusinessSettings.business_profile_id, BusinessSettings.worker_queue_paused)
+    )
+    settings_map = {row[0]: row[1] for row in settings_result.all()}
+
+    for profile in profiles:
+        owner_result = await db.execute(
+            select(User.email)
+            .join(ProfileMember)
+            .where(ProfileMember.profile_id == profile.id, ProfileMember.role == UserRole.OWNER.value)
+            .limit(1)
+        )
+        owner_email = owner_result.scalar_one_or_none()
+        queue_paused = settings_map.get(profile.id, False)
+
+        tasks_runnable = (await db.execute(
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == profile.id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.attempt_count < Task.max_attempts,
+                Task.source_status == SourceStatus.ACTIVE.value,
+                Task.deleted_at.is_(None)
+            )
+        )).scalar() or 0
+
+        tasks_queued = (await db.execute(
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == profile.id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                Task.attempt_count < Task.max_attempts,
+                Task.source_status == SourceStatus.ACTIVE.value,
+                Task.deleted_at.is_(None)
+            )
+        )).scalar() or 0
+
+        tasks_executing = (await db.execute(
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == profile.id,
+                Task.status == TaskStatus.LEASED.value,
+                Task.deleted_at.is_(None)
+            )
+        )).scalar() or 0
+
+        tasks_failed = (await db.execute(
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == profile.id,
+                Task.status.in_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.FAILED.value]),
+                Task.deleted_at.is_(None)
+            )
+        )).scalar() or 0
+
+        # Successfully researched tasks (attempt_count > 0, NOT in needs_human/failed status)
+        tasks_researched = (await db.execute(
+            select(func.count(Task.id)).where(
+                Task.business_profile_id == profile.id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.attempt_count > 0,
+                Task.status != TaskStatus.NEEDS_HUMAN.value,  # Exclude failed research
+                Task.status != TaskStatus.FAILED.value,
+                Task.deleted_at.is_(None)
+            )
+        )).scalar() or 0
+
+        context_pending = (await db.execute(
+            select(func.count(BrowserContextRequest.id)).where(
+                BrowserContextRequest.business_profile_id == profile.id,
+                BrowserContextRequest.status == BrowserContextRequestStatus.PENDING.value,
+                BrowserContextRequest.expires_at > now
+            )
+        )).scalar() or 0
+
+        context_needs_reauth = (await db.execute(
+            select(func.count(BrowserContextRequest.id)).where(
+                BrowserContextRequest.business_profile_id == profile.id,
+                BrowserContextRequest.status == BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                BrowserContextRequest.expires_at > now
+            )
+        )).scalar() or 0
+
+        last_context_request_at = (await db.execute(
+            select(func.max(BrowserContextRequest.created_at)).where(
+                BrowserContextRequest.business_profile_id == profile.id
+            )
+        )).scalar()
+
+        businesses.append(WorkerBusinessStatus(
+            business_id=profile.id,
+            business_name=profile.name,
+            owner_email=owner_email,
+            queue_paused=queue_paused,
+            tasks_runnable=tasks_runnable,
+            tasks_queued=tasks_queued,
+            tasks_executing=tasks_executing,
+            tasks_failed=tasks_failed,
+            tasks_researched=tasks_researched,
+            context_pending=context_pending,
+            context_needs_reauth=context_needs_reauth,
+            last_context_request_at=last_context_request_at
+        ))
+
+    return WorkerOverviewResponse(
+        worker_running=worker_running,
+        worker_last_tick=worker_last_tick,
+        worker_last_error=worker_last_error,
+        worker_services=worker_services,
+        browser_service_url=browser_service_url,
+        browser_service_ok=browser_service_ok,
+        live_view_enabled=live_view_enabled,
+        novnc_url=novnc_url,
+        businesses=businesses,
+    )
+
+
+@router.put("/workers/{business_id}/queue-pause", response_model=WorkerQueuePauseResponse)
+async def set_worker_queue_pause(
+    business_id: uuid.UUID,
+    request: WorkerQueuePauseRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Pause or resume the worker task queue for a business profile."""
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    settings_result = await db.execute(
+        select(BusinessSettings).where(BusinessSettings.business_profile_id == business_id)
+    )
+    settings = settings_result.scalar_one_or_none()
+
+    if not settings:
+        defaults = get_default_settings()
+        settings = BusinessSettings(
+            business_profile_id=business_id,
+            firewall_enabled=defaults["firewall_enabled"],
+            firewall_allow_list=defaults["firewall_allow_list"],
+            firewall_deny_list=defaults["firewall_deny_list"],
+            agent_max_steps=defaults["agent_max_steps"],
+            agent_max_actions_per_step=defaults["agent_max_actions_per_step"],
+            agent_max_failures=defaults["agent_max_failures"],
+            agent_use_vision=defaults["agent_use_vision"],
+            agent_use_vision_for_planner=defaults["agent_use_vision_for_planner"],
+            agent_planning_interval=defaults["agent_planning_interval"],
+            agent_display_highlights=defaults["agent_display_highlights"],
+            agent_min_wait_page_load=defaults["agent_min_wait_page_load"],
+            agent_replay_historical_tasks=defaults["agent_replay_historical_tasks"],
+            llm_providers=defaults["llm_providers"],
+            agent_models=defaults["agent_models"],
+            auto_approve_threshold=defaults["auto_approve_threshold"],
+            auto_reject_threshold=defaults["auto_reject_threshold"],
+            require_human_review=defaults["require_human_review"],
+            worker_queue_paused=defaults["worker_queue_paused"],
+        )
+        db.add(settings)
+
+    settings.worker_queue_paused = request.paused
+    settings.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(settings)
+
+    return WorkerQueuePauseResponse(
+        business_id=business_id,
+        queue_paused=settings.worker_queue_paused,
+    )
+
+
+# =============================================================================
+# TEST DATA INJECTION
+# =============================================================================
+
+class InjectTestTasksRequest(BaseModel):
+    count: int = Field(default=3, ge=1, le=10, description="Number of test tasks to inject")
+
+
+class InjectTestTasksResponse(BaseModel):
+    success: bool
+    tasks_created: int
+    task_ids: List[str]
+    message: str
+
+
+@router.post("/workers/{business_id}/inject-test-tasks", response_model=InjectTestTasksResponse)
+async def inject_test_bank_transactions(
+    business_id: uuid.UUID,
+    request: InjectTestTasksRequest = InjectTestTasksRequest(),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """
+    Inject test bank transactions for end-to-end worker testing.
+
+    Creates realistic-looking bank transaction tasks that can be processed
+    by the research worker. Useful for testing the worker flow in Overlord.
+    """
+    import random
+
+    # Verify business exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    # Sample test data for realistic transactions
+    test_contacts = [
+        ("Office Supplies Co", "SUP001"),
+        ("Cloud Services Inc", "SRV002"),
+        ("Marketing Agency Ltd", "MKT003"),
+        ("Professional Services", "PRO004"),
+        ("Tech Solutions", "TEC005"),
+        ("Equipment Rental", "EQP006"),
+        ("Utility Provider", "UTL007"),
+        ("Insurance Company", "INS008"),
+    ]
+
+    test_descriptions = [
+        "Monthly subscription fee",
+        "Office equipment purchase",
+        "Consulting services",
+        "Software license renewal",
+        "Marketing campaign payment",
+        "Equipment maintenance",
+        "Professional development",
+        "Travel expenses reimbursement",
+    ]
+
+    currencies = ["USD", "GBP", "EUR", "AUD"]
+    txn_types = ["SPEND", "RECEIVE"]
+
+    created_tasks = []
+
+    for i in range(request.count):
+        contact_name, contact_id = random.choice(test_contacts)
+        description = random.choice(test_descriptions)
+        amount = round(random.uniform(50, 5000), 2)
+        currency = random.choice(currencies)
+        txn_type = random.choice(txn_types)
+
+        # Generate unique test transaction ID
+        test_txn_id = f"TEST-{uuid.uuid4().hex[:8].upper()}"
+
+        summary = f"Review bank transaction: {currency} {amount:.2f} - {contact_name}"
+        if txn_type == "RECEIVE":
+            summary = f"Review bank receipt: {currency} {amount:.2f} from {contact_name}"
+
+        task = Task(
+            task_type=TaskType.BANK_TRANSACTION.value,
+            summary=summary,
+            status=TaskStatus.PENDING.value,
+            confidence_score=0.1,  # LOW - needs browser agent context
+            business_profile_id=business_id,
+            source_connection_id=None,  # No real integration
+            source_status=SourceStatus.ACTIVE.value,
+            extracted_data={
+                "xero_transaction_id": test_txn_id,
+                "transaction_type": txn_type,
+                "contact_name": contact_name,
+                "contact_id": contact_id,
+                "amount": amount,
+                "currency": currency,
+                "date": datetime.utcnow().isoformat(),
+                "reference": f"TEST-REF-{i+1}",
+                "bank_account": "Test Bank Account",
+                "line_items": [
+                    {
+                        "description": description,
+                        "amount": amount,
+                        "account_code": f"{random.randint(100, 999)}",
+                        "tax_type": "OUTPUT"
+                    }
+                ],
+                "source": "admin_test_injection",
+                "needs_context": True,
+                "is_test_data": True  # Flag as test data
+            }
+        )
+        db.add(task)
+        created_tasks.append(task)
+
+    await db.commit()
+
+    # Refresh to get IDs
+    task_ids = []
+    for task in created_tasks:
+        await db.refresh(task)
+        task_ids.append(str(task.id))
+
+    return InjectTestTasksResponse(
+        success=True,
+        tasks_created=len(created_tasks),
+        task_ids=task_ids,
+        message=f"Successfully injected {len(created_tasks)} test bank transaction(s) for {profile.name}"
+    )
+
+
+# =============================================================================
+# PROMPT MANAGEMENT (Admin)
+# =============================================================================
+
+class PromptOut(BaseModel):
+    """Prompt output model"""
+    id: str
+    key: str
+    name: str
+    content: str
+    prompt_type: Optional[str] = None
+    variables: Dict[str, Any] = {}
+    version: int
+    label: Optional[str] = None
+    active: bool
+    change_notes: Optional[str] = None
+    seed_file: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class PromptCreateRequest(BaseModel):
+    """Request to create/push a new prompt version"""
+    key: str = Field(..., min_length=1, max_length=255)
+    content: str = Field(..., min_length=1)
+    name: Optional[str] = None
+    prompt_type: Optional[str] = None
+    variables: Dict[str, Any] = {}
+    label: Optional[str] = None
+    change_notes: Optional[str] = None
+
+
+class PromptSyncResponse(BaseModel):
+    """Response from prompt sync operation"""
+    synced: int
+    skipped: int
+    failed: int
+    prompts: List[Dict[str, Any]]
+    errors: List[Dict[str, Any]]
+    synced_at: str
+
+
+class PromptLabelRequest(BaseModel):
+    """Request to apply a label to a prompt version"""
+    label: str = Field(..., min_length=1, max_length=100)
+
+
+@router.get("/prompts", response_model=List[PromptOut])
+async def admin_list_prompts(
+    active_only: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """List all prompts (latest version of each)"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+    prompts = await manager.get_all_prompts(active_only=active_only)
+
+    return [
+        PromptOut(
+            id=str(p.id),
+            key=p.key,
+            name=p.name,
+            content=p.content,
+            prompt_type=p.prompt_type if p.prompt_type else None,
+            variables=p.variables or {},
+            version=p.version,
+            label=p.label,
+            active=p.active,
+            change_notes=p.change_notes,
+            seed_file=p.seed_file,
+            created_at=p.created_at,
+            updated_at=p.updated_at
+        )
+        for p in prompts
+    ]
+
+
+@router.get("/prompts/{key}", response_model=PromptOut)
+async def admin_get_prompt(
+    key: str,
+    label: Optional[str] = Query(None),
+    version: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get a specific prompt by key, optionally by label or version"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+
+    if label or version:
+        if label and version:
+            raise HTTPException(status_code=400, detail="Cannot specify both label and version")
+        prompt = await manager.pull_prompt(key, label=label, version=version)
+    else:
+        prompt = await manager.load_prompt(key)
+
+    if not prompt:
+        raise HTTPException(status_code=404, detail=f"Prompt '{key}' not found")
+
+    return PromptOut(
+        id=str(prompt.id),
+        key=prompt.key,
+        name=prompt.name,
+        content=prompt.content,
+        prompt_type=prompt.prompt_type if prompt.prompt_type else None,
+        variables=prompt.variables or {},
+        version=prompt.version,
+        label=prompt.label,
+        active=prompt.active,
+        change_notes=prompt.change_notes,
+        seed_file=prompt.seed_file,
+        created_at=prompt.created_at,
+        updated_at=prompt.updated_at
+    )
+
+
+@router.get("/prompts/{key}/versions", response_model=List[PromptOut])
+async def admin_get_prompt_versions(
+    key: str,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get all versions of a prompt"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+    versions = await manager.get_versions(key)
+
+    if not versions:
+        raise HTTPException(status_code=404, detail=f"No versions found for prompt '{key}'")
+
+    return [
+        PromptOut(
+            id=str(p.id),
+            key=p.key,
+            name=p.name,
+            content=p.content,
+            prompt_type=p.prompt_type if p.prompt_type else None,
+            variables=p.variables or {},
+            version=p.version,
+            label=p.label,
+            active=p.active,
+            change_notes=p.change_notes,
+            seed_file=p.seed_file,
+            created_at=p.created_at,
+            updated_at=p.updated_at
+        )
+        for p in versions
+    ]
+
+
+@router.post("/prompts", response_model=PromptOut)
+async def admin_create_prompt(
+    request: PromptCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Create or push a new version of a prompt"""
+    from app.services.prompt_manager import PromptManager
+    from app.models.prompt import PromptType
+
+    manager = PromptManager(db)
+
+    prompt_type = None
+    if request.prompt_type:
+        try:
+            prompt_type = PromptType(request.prompt_type)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid prompt_type: {request.prompt_type}")
+
+    prompt = await manager.push_prompt(
+        key=request.key,
+        content=request.content,
+        name=request.name,
+        prompt_type=prompt_type,
+        variables=request.variables,
+        label=request.label,
+        change_notes=request.change_notes,
+        created_by=admin.id
+    )
+
+    return PromptOut(
+        id=str(prompt.id),
+        key=prompt.key,
+        name=prompt.name,
+        content=prompt.content,
+        prompt_type=prompt.prompt_type if prompt.prompt_type else None,
+        variables=prompt.variables or {},
+        version=prompt.version,
+        label=prompt.label,
+        active=prompt.active,
+        change_notes=prompt.change_notes,
+        seed_file=prompt.seed_file,
+        created_at=prompt.created_at,
+        updated_at=prompt.updated_at
+    )
+
+
+@router.put("/prompts/{key}/{version}/label")
+async def admin_apply_prompt_label(
+    key: str,
+    version: int,
+    request: PromptLabelRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Apply a label (e.g., 'production') to a specific prompt version"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+
+    try:
+        prompt = await manager.apply_label(key, version, request.label)
+        return {
+            "success": True,
+            "message": f"Applied label '{request.label}' to {key} v{version}",
+            "prompt_id": str(prompt.id)
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/prompts/sync", response_model=PromptSyncResponse)
+async def admin_sync_prompts(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Sync all prompts from seed files to database"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+    results = await manager.sync_all_prompts()
+
+    return PromptSyncResponse(
+        synced=results['synced'],
+        skipped=results['skipped'],
+        failed=results['failed'],
+        prompts=results['prompts'],
+        errors=results['errors'],
+        synced_at=results['synced_at']
+    )
+
+
+@router.delete("/prompts/{key}/{version}")
+async def admin_deactivate_prompt(
+    key: str,
+    version: int,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Deactivate (soft-delete) a prompt version"""
+    from app.services.prompt_manager import PromptManager
+
+    manager = PromptManager(db)
+
+    try:
+        prompt = await manager.deactivate_prompt(key, version)
+        return {
+            "success": True,
+            "message": f"Deactivated {key} v{version}",
+            "prompt_id": str(prompt.id)
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+# =============================================================================
+# CHAT TRACES (Admin)
+# =============================================================================
+
+class ChatTraceOut(BaseModel):
+    """Chat trace output model"""
+    id: str
+    task_id: Optional[str] = None
+    business_profile_id: Optional[str] = None
+    model_name: Optional[str] = None
+    model_provider: Optional[str] = None
+    title: Optional[str] = None
+    context_type: Optional[str] = None
+    prompt_key: Optional[str] = None
+    prompt_version: Optional[int] = None
+    status: str
+    error_message: Optional[str] = None
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+    duration_ms: Optional[int] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatMessageOut(BaseModel):
+    """Chat message output model"""
+    id: str
+    chat_id: str
+    role: str
+    content: Optional[str] = None
+    json_response: Optional[Dict[str, Any]] = None
+    tool_call_id: Optional[str] = None
+    sequence_number: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ToolCallOut(BaseModel):
+    """Tool call output model"""
+    id: str
+    message_id: str
+    tool_call_id: Optional[str] = None
+    name: str
+    arguments: Optional[Dict[str, Any]] = None
+    output_data: Optional[Dict[str, Any]] = None
+    status: str
+    error_message: Optional[str] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    duration_ms: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class DebugLogOut(BaseModel):
+    """Debug log output model"""
+    id: str
+    chat_id: str
+    message_id: Optional[str] = None
+    event_type: str
+    severity: str
+    message: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatTraceDetailOut(BaseModel):
+    """Detailed chat trace with messages and tool calls"""
+    trace: ChatTraceOut
+    messages: List[ChatMessageOut]
+    tool_calls: List[ToolCallOut]
+    debug_logs: List[DebugLogOut]
+
+
+@router.get("/traces", response_model=List[ChatTraceOut])
+async def admin_list_traces(
+    business_id: Optional[uuid.UUID] = Query(None),
+    task_id: Optional[uuid.UUID] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    limit: int = Query(50, le=200),
+    offset: int = Query(0),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """List chat traces with optional filters"""
+    from app.models.agent_trace import AgentChat
+
+    query = select(AgentChat).order_by(desc(AgentChat.created_at))
+
+    if business_id:
+        query = query.where(AgentChat.business_profile_id == business_id)
+    if task_id:
+        query = query.where(AgentChat.task_id == task_id)
+    if status_filter:
+        query = query.where(AgentChat.status == status_filter)
+
+    query = query.offset(offset).limit(limit)
+
+    result = await db.execute(query)
+    traces = result.scalars().all()
+
+    return [
+        ChatTraceOut(
+            id=str(t.id),
+            task_id=str(t.task_id) if t.task_id else None,
+            business_profile_id=str(t.business_profile_id) if t.business_profile_id else None,
+            model_name=t.model_name,
+            model_provider=t.model_provider,
+            title=t.title,
+            context_type=t.context_type,
+            prompt_key=t.prompt_key,
+            prompt_version=t.prompt_version,
+            status=t.status,
+            error_message=t.error_message,
+            started_at=t.started_at,
+            completed_at=t.completed_at,
+            duration_ms=t.duration_ms,
+            input_tokens=t.input_tokens,
+            output_tokens=t.output_tokens,
+            total_tokens=t.total_tokens,
+            created_at=t.created_at
+        )
+        for t in traces
+    ]
+
+
+@router.get("/traces/{chat_id}", response_model=ChatTraceDetailOut)
+async def admin_get_trace_detail(
+    chat_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get detailed chat trace with messages, tool calls, and debug logs"""
+    from app.services.trace_logger import (
+        get_chat_trace,
+        get_chat_messages,
+        get_chat_tool_calls,
+        get_chat_debug_logs
+    )
+
+    trace = await get_chat_trace(db, chat_id)
+    if not trace:
+        raise HTTPException(status_code=404, detail="Chat trace not found")
+
+    messages = await get_chat_messages(db, chat_id)
+    tool_calls = await get_chat_tool_calls(db, chat_id)
+    debug_logs = await get_chat_debug_logs(db, chat_id)
+
+    return ChatTraceDetailOut(
+        trace=ChatTraceOut(
+            id=str(trace.id),
+            task_id=str(trace.task_id) if trace.task_id else None,
+            business_profile_id=str(trace.business_profile_id) if trace.business_profile_id else None,
+            model_name=trace.model_name,
+            model_provider=trace.model_provider,
+            title=trace.title,
+            context_type=trace.context_type,
+            prompt_key=trace.prompt_key,
+            prompt_version=trace.prompt_version,
+            status=trace.status,
+            error_message=trace.error_message,
+            started_at=trace.started_at,
+            completed_at=trace.completed_at,
+            duration_ms=trace.duration_ms,
+            input_tokens=trace.input_tokens,
+            output_tokens=trace.output_tokens,
+            total_tokens=trace.total_tokens,
+            created_at=trace.created_at
+        ),
+        messages=[
+            ChatMessageOut(
+                id=str(m.id),
+                chat_id=str(m.chat_id),
+                role=m.role.value if hasattr(m.role, 'value') else m.role,
+                content=m.content,
+                json_response=m.json_response,
+                tool_call_id=m.tool_call_id,
+                sequence_number=m.sequence_number,
+                created_at=m.created_at
+            )
+            for m in messages
+        ],
+        tool_calls=[
+            ToolCallOut(
+                id=str(tc.id),
+                message_id=str(tc.message_id),
+                tool_call_id=tc.tool_call_id,
+                name=tc.name,
+                arguments=tc.arguments,
+                output_data=tc.output_data,
+                status=tc.status.value if hasattr(tc.status, 'value') else tc.status,
+                error_message=tc.error_message,
+                started_at=tc.started_at,
+                completed_at=tc.completed_at,
+                duration_ms=tc.duration_ms,
+                created_at=tc.created_at
+            )
+            for tc in tool_calls
+        ],
+        debug_logs=[
+            DebugLogOut(
+                id=str(dl.id),
+                chat_id=str(dl.chat_id),
+                message_id=str(dl.message_id) if dl.message_id else None,
+                event_type=dl.event_type,
+                severity=dl.severity.value if hasattr(dl.severity, 'value') else dl.severity,
+                message=dl.message,
+                data=dl.data,
+                created_at=dl.created_at
+            )
+            for dl in debug_logs
+        ]
+    )
+
+
+@router.get("/traces/{chat_id}/messages", response_model=List[ChatMessageOut])
+async def admin_get_trace_messages(
+    chat_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get messages for a chat trace"""
+    from app.services.trace_logger import get_chat_messages
+
+    messages = await get_chat_messages(db, chat_id)
+
+    return [
+        ChatMessageOut(
+            id=str(m.id),
+            chat_id=str(m.chat_id),
+            role=m.role.value if hasattr(m.role, 'value') else m.role,
+            content=m.content,
+            json_response=m.json_response,
+            tool_call_id=m.tool_call_id,
+            sequence_number=m.sequence_number,
+            created_at=m.created_at
+        )
+        for m in messages
+    ]
+
+
+@router.get("/traces/{chat_id}/tool_calls", response_model=List[ToolCallOut])
+async def admin_get_trace_tool_calls(
+    chat_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get tool calls for a chat trace"""
+    from app.services.trace_logger import get_chat_tool_calls
+
+    tool_calls = await get_chat_tool_calls(db, chat_id)
+
+    return [
+        ToolCallOut(
+            id=str(tc.id),
+            message_id=str(tc.message_id),
+            tool_call_id=tc.tool_call_id,
+            name=tc.name,
+            arguments=tc.arguments,
+            output_data=tc.output_data,
+            status=tc.status.value if hasattr(tc.status, 'value') else tc.status,
+            error_message=tc.error_message,
+            started_at=tc.started_at,
+            completed_at=tc.completed_at,
+            duration_ms=tc.duration_ms,
+            created_at=tc.created_at
+        )
+        for tc in tool_calls
+    ]
+
+
+@router.get("/traces/{chat_id}/debug_logs", response_model=List[DebugLogOut])
+async def admin_get_trace_debug_logs(
+    chat_id: uuid.UUID,
+    event_type: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get debug logs for a chat trace with optional filters"""
+    from app.services.trace_logger import get_chat_debug_logs
+    from app.models.agent_trace import DebugSeverity
+
+    severity_enum = None
+    if severity:
+        try:
+            severity_enum = DebugSeverity(severity)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid severity: {severity}")
+
+    debug_logs = await get_chat_debug_logs(db, chat_id, event_type=event_type, severity=severity_enum)
+
+    return [
+        DebugLogOut(
+            id=str(dl.id),
+            chat_id=str(dl.chat_id),
+            message_id=str(dl.message_id) if dl.message_id else None,
+            event_type=dl.event_type,
+            severity=dl.severity.value if hasattr(dl.severity, 'value') else dl.severity,
+            message=dl.message,
+            data=dl.data,
+            created_at=dl.created_at
+        )
+        for dl in debug_logs
+    ]
+
+
+@router.get("/traces/task/{task_id}", response_model=List[ChatTraceOut])
+async def admin_get_task_traces(
+    task_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Get all chat traces for a specific task"""
+    from app.services.trace_logger import get_task_traces
+
+    traces = await get_task_traces(db, task_id)
+
+    return [
+        ChatTraceOut(
+            id=str(t.id),
+            task_id=str(t.task_id) if t.task_id else None,
+            business_profile_id=str(t.business_profile_id) if t.business_profile_id else None,
+            model_name=t.model_name,
+            model_provider=t.model_provider,
+            title=t.title,
+            context_type=t.context_type,
+            prompt_key=t.prompt_key,
+            prompt_version=t.prompt_version,
+            status=t.status,
+            error_message=t.error_message,
+            started_at=t.started_at,
+            completed_at=t.completed_at,
+            duration_ms=t.duration_ms,
+            input_tokens=t.input_tokens,
+            output_tokens=t.output_tokens,
+            total_tokens=t.total_tokens,
+            created_at=t.created_at
+        )
+        for t in traces
+    ]

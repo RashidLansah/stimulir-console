@@ -1,5 +1,5 @@
 from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 import uuid
@@ -88,8 +88,21 @@ class Task(Base):
     verified_by = Column(UUID(as_uuid=True), nullable=True)  # User ID from Auth
     deleted_at = Column(DateTime, nullable=True)  # Soft delete timestamp
 
+    # Task lineage - for linking reconciliation tasks to source bank_transactions
+    source_task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True)
+
+    # Tags for task classification (e.g., "needs_context", "high_value", "auto_matched")
+    tags = Column(JSONB, default=[])
+
+    # Session recording for audit/replay
+    session_recording_url = Column(String, nullable=True)  # Supabase storage URL
+    session_recording_duration = Column(Float, nullable=True)  # Duration in seconds
+
     # Relationships
     business_profile = relationship("BusinessProfile", back_populates="tasks")
     source_connection = relationship("NangoConnection", back_populates="tasks")
     context_requests = relationship("ContextRequest", back_populates="task", cascade="all, delete-orphan")
     browser_context_requests = relationship("BrowserContextRequest", back_populates="task", cascade="all, delete-orphan")
+
+    # Self-referential relationship for task lineage
+    source_task = relationship("Task", remote_side=[id], foreign_keys=[source_task_id])

@@ -10,8 +10,8 @@ Flow:
 """
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Text, Enum, JSON, Float
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Column, String, DateTime, ForeignKey, Text, Enum, JSON, Float, Boolean
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 import enum
@@ -27,6 +27,7 @@ class ContextType(str, enum.Enum):
     LINK = "link"            # URLs/links to resources
     FILE = "file"            # Uploaded files
     BROWSER_SESSION = "browser_session"  # Reference to browser session
+    AGENT_INPUT = "agent_input"  # Structured input requested by agent (for Agent GUI Protocol)
 
 
 class ContextRequestStatus(str, enum.Enum):
@@ -60,7 +61,18 @@ class ContextRequest(Base):
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
     fulfilled_at = Column(DateTime, nullable=True)
-    
+
+    # Agent GUI Protocol: for dynamic form rendering when agent needs user input
+    # JSON Schema defining form fields (string, enum/select, boolean, password, etc.)
+    input_schema = Column(JSONB, nullable=True)
+
+    # Whether this request was created by an agent (vs manually by user)
+    requested_by_agent = Column(Boolean, default=False)
+
+    # Context explaining why the agent needs this input
+    # e.g., {"reason": "Gmail session expired", "step": "invoice_search", "attempts": 2}
+    agent_context = Column(JSONB, nullable=True)
+
     # Relationships
     task = relationship("Task", back_populates="context_requests")
     responses = relationship("ContextResponse", back_populates="request", cascade="all, delete-orphan")

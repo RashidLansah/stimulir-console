@@ -23,11 +23,21 @@ echo "Xvfb started (PID: $XVFB_PID)"
 
 # Start x11vnc (VNC server)
 echo "Starting x11vnc on port ${VNC_PORT:-5900}..."
+
+# Build x11vnc command - passwordless if VNC_PASSWORD is empty or "none"
+VNC_AUTH_ARGS=""
+if [ -z "$VNC_PASSWORD" ] || [ "$VNC_PASSWORD" = "none" ]; then
+    echo "Running in passwordless mode"
+    VNC_AUTH_ARGS="-nopw"
+else
+    VNC_AUTH_ARGS="-passwd $VNC_PASSWORD"
+fi
+
 x11vnc -display :99 \
     -forever \
     -shared \
     -rfbport ${VNC_PORT:-5900} \
-    -passwd "${VNC_PASSWORD:-stimulir}" \
+    $VNC_AUTH_ARGS \
     -xkb \
     -noxrecord \
     -noxfixes \

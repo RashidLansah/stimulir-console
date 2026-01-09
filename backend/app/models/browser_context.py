@@ -15,7 +15,7 @@ Flow:
 """
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, JSON, Integer
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey, JSON, Integer, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -103,4 +103,67 @@ class BrowserContextAuditLog(Base):
 
     # Relationships
     browser_context_request = relationship("BrowserContextRequest")
+    business_profile = relationship("BusinessProfile")
+
+
+class PreAuthorizedDomain(Base):
+    """
+    Pre-authorized domains for silent context provision.
+    When a context request matches a pre-authorized domain, the extension
+    can automatically provide context without prompting the user.
+
+    This is typically set up when connecting integrations (e.g., Gmail → .google.com).
+    """
+    __tablename__ = "pre_authorized_domains"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
+
+    # Domain pattern to match (e.g., ".google.com", "mail.google.com")
+    domain_pattern = Column(String, nullable=False)
+
+    # Why this domain is pre-authorized
+    reason = Column(String, nullable=True)  # e.g., "gmail_integration", "calendar_integration"
+
+    # Integration that created this authorization
+    integration_type = Column(String, nullable=True)  # e.g., "nango:google-mail", "nango:google-calendar"
+    connection_id = Column(String, nullable=True)  # Reference to Nango connection
+
+    # Active flag (can be disabled without deletion)
+    is_active = Column(Boolean, default=True)
+
+    # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow)
+    disabled_at = Column(DateTime, nullable=True)
+
+    # Relationships
+    business_profile = relationship("BusinessProfile")
+
+
+class StoredBrowserContext(Base):
+    """
+    SIMPLE: Directly stored browser cookies from extension.
+
+    This is the Precision-style approach - extension pushes cookies,
+    backend stores them, worker uses them. No request/response polling.
+
+    One row per business profile - cookies are upserted when extension pushes.
+    """
+    __tablename__ = "stored_browser_contexts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False, unique=True)
+
+    # Stored cookies (plain JSON - no encryption needed, HTTPS + DB encryption at rest)
+    cookies = Column(JSON, default=[])  # List of Chrome cookie objects
+    domains = Column(JSON, default=[])  # Which domains these cookies cover
+    user_agent = Column(String, nullable=True)
+
+    # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+
+    # Relationships
     business_profile = relationship("BusinessProfile")
