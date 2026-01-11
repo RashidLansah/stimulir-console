@@ -200,3 +200,52 @@
       "notes": "Any relevant observations"
     }
     </output_format>
+
+# Composite Research Strategy - Orchestrates multi-step research tasks
+- key: composite_research_strategy
+  name: Composite Research Strategy
+  prompt_type: utility
+  label: production
+  variables:
+    task_count: string
+    vendor_name: string
+    currency: string
+    amount: string
+    transaction_date: string
+    category: string
+    research_tasks: string
+    included_searches: string
+  content: |
+    # Multi-Step Research Task
+
+    You are researching a bank transaction. Complete the following {{task_count}} research task(s) **sequentially**.
+
+    <transaction_summary>
+      <vendor>{{vendor_name}}</vendor>
+      <amount>{{currency}} {{amount}}</amount>
+      <date>{{transaction_date}}</date>
+      <category>{{category}}</category>
+    </transaction_summary>
+
+    ---
+    {{research_tasks}}
+    ---
+
+    <execution_strategy>
+    1. **Sequential Execution:** Complete each task in order before moving to the next
+    2. **Same-Tab Optimization:** Gmail tasks should be done in the same tab (no need to navigate away)
+    3. **New Tab for Calendar:** If calendar search is needed, open a new tab
+    4. **Early Exit:** If you find a high-confidence invoice match in Task 1, note it but still complete other applicable tasks for full context
+    </execution_strategy>
+
+    <combined_output_format>
+    Return a single JSON object combining all findings:
+
+    {
+      "research_completed": true,
+      "tasks_executed": {{task_count}},
+      {{included_searches}}
+      "overall_confidence": 0.0-1.0,
+      "research_notes": "Summary of findings across all tasks"
+    }
+    </combined_output_format>
