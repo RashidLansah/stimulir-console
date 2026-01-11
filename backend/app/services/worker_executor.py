@@ -593,58 +593,53 @@ class WorkerExecutor:
 
     async def _build_task_description(self, task: Task) -> str:
         """
-        Build task description from database prompts or fall back to hardcoded.
+        Build task description from database prompts.
 
-        Tries to load prompts from database first, falls back to inline prompts
-        if database prompts aren't available yet.
+        Loads prompts from database - raises error if prompt not found.
+        Prompts must be synced via PromptManager.sync_all_prompts() on startup.
         """
         extracted_data = task.extracted_data or {}
 
-        # Try to load from database
-        try:
-            async with get_async_session() as db:
-                manager = PromptManager(db)
+        async with get_async_session() as db:
+            manager = PromptManager(db)
 
-                # For bank transactions, try the dedicated prompt
-                if task.task_type == 'bank_transaction':
-                    prompt = await manager.load_prompt('gmail_invoice_search')
-                    if prompt:
-                        # Render with variables
-                        variables = {
-                            'vendor_name': extracted_data.get('contact_name', 'Unknown'),
-                            'amount': str(extracted_data.get('amount', 0)),
-                            'currency': extracted_data.get('currency', 'USD'),
-                            'transaction_date': extracted_data.get('date', ''),
-                            'reference': extracted_data.get('reference', ''),
-                            'description': task.summary or '',
-                            'date_range_start': '',  # Could calculate from transaction_date
-                            'date_range_end': '',
-                        }
-                        return manager.render(prompt, variables)
-        except Exception as e:
-            logger.debug(f"Could not load prompt from database: {e}")
+            # For bank transactions, load the dedicated prompt
+            if task.task_type == 'bank_transaction':
+                prompt = await manager.load_prompt('gmail_invoice_search')
+                if not prompt:
+                    raise ValueError(
+                        "Required prompt 'gmail_invoice_search' not found in database. "
+                        "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
+                    )
 
-        # Fall back to hardcoded prompt
-        task_description = extracted_data.get('description') or task.summary or f"Research {task.task_type} task"
+                # Calculate date range from transaction date
+                from app.services.research_prompts import format_date_range
+                transaction_date = extracted_data.get('date', '')
+                date_range_start, date_range_end = format_date_range(transaction_date)
 
-        if task.task_type == 'bank_transaction':
-            contact_name = extracted_data.get('contact_name', 'Unknown')
-            amount = extracted_data.get('amount', 0)
-            currency = extracted_data.get('currency', 'USD')
-            task_description = f"""Research this bank transaction for categorization:
-- Contact/Vendor: {contact_name}
-- Amount: {currency} {amount}
-- Original summary: {task.summary}
+                # Render with variables
+                variables = {
+                    'vendor_name': extracted_data.get('contact_name', 'Unknown'),
+                    'amount': str(extracted_data.get('amount', 0)),
+                    'currency': extracted_data.get('currency', 'USD'),
+                    'transaction_date': transaction_date,
+                    'reference': extracted_data.get('reference', ''),
+                    'description': task.summary or '',
+                    'date_range_start': date_range_start,
+                    'date_range_end': date_range_end,
+                }
+                return manager.render(prompt, variables)
 
-Goal: Search for information about this vendor/contact to help categorize this transaction.
-Look for:
-1. What type of business/service is this vendor?
-2. What expense category would this likely be? (e.g., Office Supplies, Marketing, Software, Professional Services)
-3. Any relevant context from open tabs or recent history.
+            # For other task types, require a matching prompt
+            prompt_key = f"{task.task_type}_research"
+            prompt = await manager.load_prompt(prompt_key)
+            if not prompt:
+                raise ValueError(
+                    f"Required prompt '{prompt_key}' not found in database. "
+                    f"Add prompt to backend/prompts/ and run sync_all_prompts()."
+                )
 
-Return your findings as structured data."""
-
-        return task_description
+            return manager.render(prompt, extracted_data)
 
     async def _build_task_description_with_trace(self, task: Task, trace, db: AsyncSession = None) -> tuple:
         """
@@ -657,104 +652,95 @@ Return your findings as structured data."""
             task: The task to build description for
             trace: The trace logger instance
             db: Optional database session to reuse (avoids nested sessions)
+
+        Raises:
+            ValueError: If required prompt not found in database
         """
         extracted_data = task.extracted_data or {}
-        prompt_info = {"source": "hardcoded", "prompt_key": None, "version": None}
+        from app.services.research_prompts import format_date_range
 
-        # Try to load from database - reuse session if provided
-        async def load_prompt_from_db(session: AsyncSession):
-            """Inner helper to load prompt using given session."""
+        async def load_prompt_from_db(session: AsyncSession) -> tuple:
+            """Load prompt from database and render with variables."""
             manager = PromptManager(session)
 
-            # For bank transactions, try the dedicated prompt
+            # For bank transactions, load the dedicated prompt
             if task.task_type == 'bank_transaction':
                 prompt = await manager.load_prompt('gmail_invoice_search')
-                if prompt:
-                    # Log prompt loaded from database
-                    await trace.log_prompt_loaded(
-                        prompt_key=prompt.key,
-                        version=prompt.version,
-                        source="database"
+                if not prompt:
+                    raise ValueError(
+                        "Required prompt 'gmail_invoice_search' not found in database. "
+                        "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
                     )
 
-                    # Render with variables
-                    variables = {
-                        'vendor_name': extracted_data.get('contact_name', 'Unknown'),
-                        'amount': str(extracted_data.get('amount', 0)),
-                        'currency': extracted_data.get('currency', 'USD'),
-                        'transaction_date': extracted_data.get('date', ''),
-                        'reference': extracted_data.get('reference', ''),
-                        'description': task.summary or '',
-                        'date_range_start': '',
-                        'date_range_end': '',
-                    }
+                # Log prompt loaded from database
+                await trace.log_prompt_loaded(
+                    prompt_key=prompt.key,
+                    version=prompt.version,
+                    source="database"
+                )
 
-                    # Log prompt rendering
-                    await trace.log_prompt_rendered(
-                        prompt_key=prompt.key,
-                        variables=variables
-                    )
+                # Calculate date range from transaction date
+                transaction_date = extracted_data.get('date', '')
+                date_range_start, date_range_end = format_date_range(transaction_date)
 
-                    rendered = manager.render(prompt, variables)
-                    return rendered, {
-                        "source": "database",
-                        "prompt_key": prompt.key,
-                        "version": prompt.version
-                    }
-            return None, None
-
-        try:
-            if db:
-                # Reuse provided session (preferred - avoids nested sessions)
-                result, info = await load_prompt_from_db(db)
-                if result:
-                    return result, info
-            else:
-                # Fallback: create new session (not recommended, may cause issues)
-                async with get_async_session() as new_db:
-                    result, info = await load_prompt_from_db(new_db)
-                    if result:
-                        return result, info
-        except Exception as e:
-            logger.debug(f"Could not load prompt from database: {e}")
-            await trace.log_warning(f"Prompt load failed, using fallback: {str(e)[:100]}")
-
-        # Fall back to hardcoded prompt
-        await trace.log_prompt_loaded(
-            prompt_key="hardcoded_bank_transaction",
-            version=None,
-            source="hardcoded"
-        )
-
-        task_description = extracted_data.get('description') or task.summary or f"Research {task.task_type} task"
-
-        if task.task_type == 'bank_transaction':
-            contact_name = extracted_data.get('contact_name', 'Unknown')
-            amount = extracted_data.get('amount', 0)
-            currency = extracted_data.get('currency', 'USD')
-            task_description = f"""Research this bank transaction for categorization:
-- Contact/Vendor: {contact_name}
-- Amount: {currency} {amount}
-- Original summary: {task.summary}
-
-Goal: Search for information about this vendor/contact to help categorize this transaction.
-Look for:
-1. What type of business/service is this vendor?
-2. What expense category would this likely be? (e.g., Office Supplies, Marketing, Software, Professional Services)
-3. Any relevant context from open tabs or recent history.
-
-Return your findings as structured data."""
-
-            await trace.log_prompt_rendered(
-                prompt_key="hardcoded_bank_transaction",
-                variables={
-                    "contact_name": contact_name,
-                    "amount": amount,
-                    "currency": currency
+                # Render with variables
+                variables = {
+                    'vendor_name': extracted_data.get('contact_name', 'Unknown'),
+                    'amount': str(extracted_data.get('amount', 0)),
+                    'currency': extracted_data.get('currency', 'USD'),
+                    'transaction_date': transaction_date,
+                    'reference': extracted_data.get('reference', ''),
+                    'description': task.summary or '',
+                    'date_range_start': date_range_start,
+                    'date_range_end': date_range_end,
                 }
+
+                # Log prompt rendering
+                await trace.log_prompt_rendered(
+                    prompt_key=prompt.key,
+                    variables=variables
+                )
+
+                rendered = manager.render(prompt, variables)
+                return rendered, {
+                    "source": "database",
+                    "prompt_key": prompt.key,
+                    "version": prompt.version
+                }
+
+            # For other task types, require a matching prompt
+            prompt_key = f"{task.task_type}_research"
+            prompt = await manager.load_prompt(prompt_key)
+            if not prompt:
+                raise ValueError(
+                    f"Required prompt '{prompt_key}' not found in database. "
+                    f"Add prompt to backend/prompts/ and run sync_all_prompts()."
+                )
+
+            await trace.log_prompt_loaded(
+                prompt_key=prompt.key,
+                version=prompt.version,
+                source="database"
             )
 
-        return task_description, prompt_info
+            await trace.log_prompt_rendered(
+                prompt_key=prompt.key,
+                variables=extracted_data
+            )
+
+            rendered = manager.render(prompt, extracted_data)
+            return rendered, {
+                "source": "database",
+                "prompt_key": prompt.key,
+                "version": prompt.version
+            }
+
+        # Load from database - reuse session if provided
+        if db:
+            return await load_prompt_from_db(db)
+        else:
+            async with get_async_session() as new_db:
+                return await load_prompt_from_db(new_db)
 
     async def _execute_browser_mode(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
         """
