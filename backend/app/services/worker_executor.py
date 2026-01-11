@@ -593,44 +593,48 @@ class WorkerExecutor:
 
     async def _build_task_description(self, task: Task) -> str:
         """
-        Build task description from database prompts.
+        Build composite task description from database prompts.
 
-        Loads prompts from database - raises error if prompt not found.
+        For bank_transaction tasks, builds a multi-step research prompt that includes:
+        1. gmail_invoice_search (always)
+        2. gmail_context_search (if amount > 100)
+        3. calendar_event_search (if travel category)
+
         Prompts must be synced via PromptManager.sync_all_prompts() on startup.
         """
-        extracted_data = task.extracted_data or {}
-
         async with get_async_session() as db:
-            manager = PromptManager(db)
+            composite, _ = await self._build_composite_research_prompt(task, db)
+            return composite
 
-            # For bank transactions, load the dedicated prompt
-            if task.task_type == 'bank_transaction':
-                prompt = await manager.load_prompt('gmail_invoice_search')
-                if not prompt:
-                    raise ValueError(
-                        "Required prompt 'gmail_invoice_search' not found in database. "
-                        "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
-                    )
+    async def _build_composite_research_prompt(
+        self,
+        task: Task,
+        db: AsyncSession,
+        trace=None
+    ) -> tuple:
+        """
+        Build a composite multi-step research prompt.
 
-                # Calculate date range from transaction date
-                from app.services.research_prompts import format_date_range
-                transaction_date = extracted_data.get('date', '')
-                date_range_start, date_range_end = format_date_range(transaction_date)
+        Determines which prompts to include based on task data:
+        - gmail_invoice_search: Always for bank_transaction
+        - gmail_context_search: If amount > 100
+        - calendar_event_search: If category is travel-related
 
-                # Render with variables
-                variables = {
-                    'vendor_name': extracted_data.get('contact_name', 'Unknown'),
-                    'amount': str(extracted_data.get('amount', 0)),
-                    'currency': extracted_data.get('currency', 'USD'),
-                    'transaction_date': transaction_date,
-                    'reference': extracted_data.get('reference', ''),
-                    'description': task.summary or '',
-                    'date_range_start': date_range_start,
-                    'date_range_end': date_range_end,
-                }
-                return manager.render(prompt, variables)
+        Returns tuple of (composite_prompt, prompt_info) where prompt_info contains
+        metadata about which prompts were included.
 
-            # For other task types, require a matching prompt
+        Args:
+            task: The task to build description for
+            db: Database session
+            trace: Optional trace logger for audit trail
+        """
+        from app.services.research_prompts import format_date_range
+
+        extracted_data = task.extracted_data or {}
+        manager = PromptManager(db)
+
+        # For non-bank_transaction tasks, use single prompt
+        if task.task_type != 'bank_transaction':
             prompt_key = f"{task.task_type}_research"
             prompt = await manager.load_prompt(prompt_key)
             if not prompt:
@@ -638,15 +642,172 @@ class WorkerExecutor:
                     f"Required prompt '{prompt_key}' not found in database. "
                     f"Add prompt to backend/prompts/ and run sync_all_prompts()."
                 )
+            if trace:
+                await trace.log_prompt_loaded(prompt_key=prompt.key, version=prompt.version, source="database")
+                await trace.log_prompt_rendered(prompt_key=prompt.key, variables=extracted_data)
 
-            return manager.render(prompt, extracted_data)
+            rendered = manager.render(prompt, extracted_data)
+            return rendered, {"source": "database", "prompt_key": prompt.key, "version": prompt.version, "prompts_used": [prompt.key]}
+
+        # Build variables for bank_transaction
+        transaction_date = extracted_data.get('date', '')
+        date_range_start, date_range_end = format_date_range(transaction_date)
+
+        variables = {
+            'vendor_name': extracted_data.get('contact_name', 'Unknown'),
+            'amount': str(extracted_data.get('amount', 0)),
+            'currency': extracted_data.get('currency', 'USD'),
+            'transaction_date': transaction_date,
+            'reference': extracted_data.get('reference', ''),
+            'description': task.summary or '',
+            'category': extracted_data.get('category', 'General'),
+            'date_range_start': date_range_start,
+            'date_range_end': date_range_end,
+        }
+
+        # Determine which prompts to include
+        prompts_to_run = []
+
+        # 1. ALWAYS: Gmail invoice search (priority 10)
+        prompts_to_run.append({
+            'key': 'gmail_invoice_search',
+            'tab': 'Tab 1: Gmail',
+            'reason': 'Find invoice/receipt for transaction',
+            'priority': 10,
+        })
+
+        # 2. IF amount > 100: Gmail context search (priority 5)
+        try:
+            amount = float(str(variables['amount']).replace(',', ''))
+            if amount > 100:
+                prompts_to_run.append({
+                    'key': 'gmail_context_search',
+                    'tab': 'Tab 1: Gmail (same tab)',
+                    'reason': 'High-value transaction - gather additional context',
+                    'priority': 5,
+                })
+        except (ValueError, TypeError):
+            pass
+
+        # 3. IF travel category: Calendar event search (priority 3)
+        travel_categories = ['travel', 'flight', 'hotel', 'accommodation', 'transport', 'conference', 'airfare']
+        category = variables.get('category', '').lower()
+        if any(cat in category for cat in travel_categories):
+            prompts_to_run.append({
+                'key': 'calendar_event_search',
+                'tab': 'Tab 2: Google Calendar (new tab)',
+                'reason': 'Travel expense - find related calendar events',
+                'priority': 3,
+            })
+
+        # Sort by priority (highest first)
+        prompts_to_run.sort(key=lambda p: p['priority'], reverse=True)
+
+        # Load and render each prompt
+        rendered_sections = []
+        prompts_used = []
+
+        for i, prompt_info in enumerate(prompts_to_run, 1):
+            prompt = await manager.load_prompt(prompt_info['key'])
+            if not prompt:
+                raise ValueError(
+                    f"Required prompt '{prompt_info['key']}' not found in database. "
+                    "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
+                )
+
+            if trace:
+                await trace.log_prompt_loaded(
+                    prompt_key=prompt.key,
+                    version=prompt.version,
+                    source="database"
+                )
+
+            rendered = manager.render(prompt, variables)
+            prompts_used.append({
+                'key': prompt.key,
+                'version': prompt.version,
+                'tab': prompt_info['tab'],
+                'reason': prompt_info['reason'],
+            })
+
+            rendered_sections.append(f"""
+## Research Task {i}: {prompt_info['key'].replace('_', ' ').title()}
+**Location:** {prompt_info['tab']}
+**Purpose:** {prompt_info['reason']}
+
+{rendered}
+""")
+
+        if trace:
+            await trace.log_prompt_rendered(
+                prompt_key="composite_research",
+                variables={**variables, 'prompts_included': [p['key'] for p in prompts_used]}
+            )
+
+        # Build composite prompt with execution strategy
+        composite = f"""# Multi-Step Research Task
+
+You are researching a bank transaction. Complete the following {len(prompts_to_run)} research task(s) **sequentially**.
+
+**Transaction Summary:**
+- Vendor: {variables['vendor_name']}
+- Amount: {variables['currency']} {variables['amount']}
+- Date: {variables['transaction_date']}
+- Category: {variables['category']}
+
+---
+{"".join(rendered_sections)}
+---
+
+## Execution Strategy
+
+1. **Sequential Execution:** Complete each task in order before moving to the next
+2. **Same-Tab Optimization:** Gmail tasks should be done in the same tab (no need to navigate away)
+3. **New Tab for Calendar:** If calendar search is needed, open a new tab
+4. **Early Exit:** If you find a high-confidence invoice match in Task 1, note it but still complete other applicable tasks for full context
+
+## Combined Output Format
+
+Return a single JSON object combining all findings:
+
+```json
+{{
+  "research_completed": true,
+  "tasks_executed": {len(prompts_to_run)},
+  "gmail_invoice_search": {{
+    "found_invoice": true/false,
+    "confidence": 0.0-1.0,
+    "invoice_details": {{ ... }},
+    "search_queries_tried": ["..."]
+  }},
+  {"\"gmail_context_search\": { \"context_found\": true/false, \"confidence\": 0.0-1.0, \"context_details\": { ... } }," if any(p['key'] == 'gmail_context_search' for p in prompts_used) else ""}
+  {"\"calendar_event_search\": { \"event_found\": true/false, \"confidence\": 0.0-1.0, \"event_details\": { ... } }," if any(p['key'] == 'calendar_event_search' for p in prompts_used) else ""}
+  "overall_confidence": 0.0-1.0,
+  "research_notes": "Summary of findings across all tasks"
+}}
+```
+"""
+
+        prompt_info = {
+            "source": "database",
+            "prompt_key": "composite_research",
+            "prompts_used": prompts_used,
+            "task_count": len(prompts_to_run),
+        }
+
+        return composite, prompt_info
 
     async def _build_task_description_with_trace(self, task: Task, trace, db: AsyncSession = None) -> tuple:
         """
-        Build task description with trace logging for audit trail.
+        Build composite task description with trace logging for audit trail.
+
+        Delegates to _build_composite_research_prompt which handles:
+        - Multi-prompt selection based on task data (amount > 100, travel category)
+        - Sequential execution strategy
+        - Combined JSON output format
 
         Returns tuple of (task_description, prompt_info) where prompt_info contains
-        metadata about which prompt was used.
+        metadata about which prompts were included.
 
         Args:
             task: The task to build description for
@@ -656,91 +817,11 @@ class WorkerExecutor:
         Raises:
             ValueError: If required prompt not found in database
         """
-        extracted_data = task.extracted_data or {}
-        from app.services.research_prompts import format_date_range
-
-        async def load_prompt_from_db(session: AsyncSession) -> tuple:
-            """Load prompt from database and render with variables."""
-            manager = PromptManager(session)
-
-            # For bank transactions, load the dedicated prompt
-            if task.task_type == 'bank_transaction':
-                prompt = await manager.load_prompt('gmail_invoice_search')
-                if not prompt:
-                    raise ValueError(
-                        "Required prompt 'gmail_invoice_search' not found in database. "
-                        "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
-                    )
-
-                # Log prompt loaded from database
-                await trace.log_prompt_loaded(
-                    prompt_key=prompt.key,
-                    version=prompt.version,
-                    source="database"
-                )
-
-                # Calculate date range from transaction date
-                transaction_date = extracted_data.get('date', '')
-                date_range_start, date_range_end = format_date_range(transaction_date)
-
-                # Render with variables
-                variables = {
-                    'vendor_name': extracted_data.get('contact_name', 'Unknown'),
-                    'amount': str(extracted_data.get('amount', 0)),
-                    'currency': extracted_data.get('currency', 'USD'),
-                    'transaction_date': transaction_date,
-                    'reference': extracted_data.get('reference', ''),
-                    'description': task.summary or '',
-                    'date_range_start': date_range_start,
-                    'date_range_end': date_range_end,
-                }
-
-                # Log prompt rendering
-                await trace.log_prompt_rendered(
-                    prompt_key=prompt.key,
-                    variables=variables
-                )
-
-                rendered = manager.render(prompt, variables)
-                return rendered, {
-                    "source": "database",
-                    "prompt_key": prompt.key,
-                    "version": prompt.version
-                }
-
-            # For other task types, require a matching prompt
-            prompt_key = f"{task.task_type}_research"
-            prompt = await manager.load_prompt(prompt_key)
-            if not prompt:
-                raise ValueError(
-                    f"Required prompt '{prompt_key}' not found in database. "
-                    f"Add prompt to backend/prompts/ and run sync_all_prompts()."
-                )
-
-            await trace.log_prompt_loaded(
-                prompt_key=prompt.key,
-                version=prompt.version,
-                source="database"
-            )
-
-            await trace.log_prompt_rendered(
-                prompt_key=prompt.key,
-                variables=extracted_data
-            )
-
-            rendered = manager.render(prompt, extracted_data)
-            return rendered, {
-                "source": "database",
-                "prompt_key": prompt.key,
-                "version": prompt.version
-            }
-
-        # Load from database - reuse session if provided
         if db:
-            return await load_prompt_from_db(db)
+            return await self._build_composite_research_prompt(task, db, trace=trace)
         else:
             async with get_async_session() as new_db:
-                return await load_prompt_from_db(new_db)
+                return await self._build_composite_research_prompt(task, new_db, trace=trace)
 
     async def _execute_browser_mode(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
         """
