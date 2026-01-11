@@ -738,59 +738,55 @@ class WorkerExecutor:
 {rendered}
 """)
 
+        # Build included_searches JSON snippet for output format
+        included_searches_parts = []
+        included_searches_parts.append('"gmail_invoice_search": { "found_invoice": true/false, "confidence": 0.0-1.0, "invoice_details": { ... }, "search_queries_tried": ["..."] }')
+        if any(p['key'] == 'gmail_context_search' for p in prompts_used):
+            included_searches_parts.append('"gmail_context_search": { "context_found": true/false, "confidence": 0.0-1.0, "context_details": { ... } }')
+        if any(p['key'] == 'calendar_event_search' for p in prompts_used):
+            included_searches_parts.append('"calendar_event_search": { "event_found": true/false, "confidence": 0.0-1.0, "event_details": { ... } }')
+        included_searches = ',\n      '.join(included_searches_parts) + ','
+
+        # Load composite strategy prompt from database
+        strategy_prompt = await manager.load_prompt('composite_research_strategy')
+        if not strategy_prompt:
+            raise ValueError(
+                "Required prompt 'composite_research_strategy' not found in database. "
+                "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
+            )
+
+        if trace:
+            await trace.log_prompt_loaded(
+                prompt_key=strategy_prompt.key,
+                version=strategy_prompt.version,
+                source="database"
+            )
+
+        # Render composite strategy with variables
+        strategy_variables = {
+            'task_count': str(len(prompts_to_run)),
+            'vendor_name': variables['vendor_name'],
+            'currency': variables['currency'],
+            'amount': variables['amount'],
+            'transaction_date': variables['transaction_date'],
+            'category': variables['category'],
+            'research_tasks': ''.join(rendered_sections),
+            'included_searches': included_searches,
+        }
+
+        composite = manager.render(strategy_prompt, strategy_variables)
+
         if trace:
             await trace.log_prompt_rendered(
                 prompt_key="composite_research",
                 variables={**variables, 'prompts_included': [p['key'] for p in prompts_used]}
             )
 
-        # Build composite prompt with execution strategy
-        composite = f"""# Multi-Step Research Task
-
-You are researching a bank transaction. Complete the following {len(prompts_to_run)} research task(s) **sequentially**.
-
-**Transaction Summary:**
-- Vendor: {variables['vendor_name']}
-- Amount: {variables['currency']} {variables['amount']}
-- Date: {variables['transaction_date']}
-- Category: {variables['category']}
-
----
-{"".join(rendered_sections)}
----
-
-## Execution Strategy
-
-1. **Sequential Execution:** Complete each task in order before moving to the next
-2. **Same-Tab Optimization:** Gmail tasks should be done in the same tab (no need to navigate away)
-3. **New Tab for Calendar:** If calendar search is needed, open a new tab
-4. **Early Exit:** If you find a high-confidence invoice match in Task 1, note it but still complete other applicable tasks for full context
-
-## Combined Output Format
-
-Return a single JSON object combining all findings:
-
-```json
-{{
-  "research_completed": true,
-  "tasks_executed": {len(prompts_to_run)},
-  "gmail_invoice_search": {{
-    "found_invoice": true/false,
-    "confidence": 0.0-1.0,
-    "invoice_details": {{ ... }},
-    "search_queries_tried": ["..."]
-  }},
-  {"\"gmail_context_search\": { \"context_found\": true/false, \"confidence\": 0.0-1.0, \"context_details\": { ... } }," if any(p['key'] == 'gmail_context_search' for p in prompts_used) else ""}
-  {"\"calendar_event_search\": { \"event_found\": true/false, \"confidence\": 0.0-1.0, \"event_details\": { ... } }," if any(p['key'] == 'calendar_event_search' for p in prompts_used) else ""}
-  "overall_confidence": 0.0-1.0,
-  "research_notes": "Summary of findings across all tasks"
-}}
-```
-"""
-
         prompt_info = {
             "source": "database",
             "prompt_key": "composite_research",
+            "strategy_prompt_key": strategy_prompt.key,
+            "strategy_prompt_version": strategy_prompt.version,
             "prompts_used": prompts_used,
             "task_count": len(prompts_to_run),
         }
