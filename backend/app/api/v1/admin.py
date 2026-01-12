@@ -1645,6 +1645,7 @@ async def inject_test_bank_transactions(
             "description": "Database subscription - monthly",
             "txn_type": "SPEND",
             "category": "Software",
+            "date": "2025-12-28T10:00:00",  # 28 Dec - matches real invoice date
         },
         {
             "contact_name": "Figma",
@@ -1654,6 +1655,7 @@ async def inject_test_bank_transactions(
             "description": "Design tool subscription - monthly",
             "txn_type": "SPEND",
             "category": "Software",
+            "date": "2026-01-11T10:00:00",  # 11 Jan - matches real invoice date
         },
         {
             "contact_name": "Enterprise Solutions Ltd",
@@ -1663,6 +1665,7 @@ async def inject_test_bank_transactions(
             "description": "Consulting services - Q1 retainer",
             "txn_type": "SPEND",
             "category": "Professional Services",
+            "date": "2026-01-05T10:00:00",  # Mid-range test date
         },
     ]
 
@@ -1678,6 +1681,7 @@ async def inject_test_bank_transactions(
         description = txn_data["description"]
         txn_type = txn_data["txn_type"]
         category = txn_data["category"]
+        txn_date = txn_data.get("date", datetime.utcnow().isoformat())
 
         # Generate unique test transaction ID
         test_txn_id = f"TEST-{uuid.uuid4().hex[:8].upper()}"
@@ -1702,7 +1706,7 @@ async def inject_test_bank_transactions(
                 "amount": amount,
                 "currency": currency,
                 "category": category,
-                "date": datetime.utcnow().isoformat(),
+                "date": txn_date,
                 "reference": f"TEST-REF-{i+1}",
                 "bank_account": "Test Bank Account",
                 "line_items": [

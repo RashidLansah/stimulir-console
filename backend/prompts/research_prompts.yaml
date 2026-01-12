@@ -32,24 +32,52 @@
 
     <instructions>
     1. Navigate to Gmail (https://mail.google.com)
-    2. Use the search bar to search for emails related to this transaction
-    3. Try these search queries in order:
-       - from:{{vendor_name}} invoice OR receipt
-       - "{{vendor_name}}" {{amount}}
-       - subject:invoice {{vendor_name}}
-       - subject:receipt {{vendor_name}}
-    4. Filter results by date range: after:{{date_range_start}} before:{{date_range_end}}
-    5. Look for emails containing:
-       - Invoice/receipt attachments (PDF, images)
-       - Order confirmations
-       - Payment confirmations
-       - Booking confirmations
-    6. If you find a matching email, extract:
-       - Email subject and sender
-       - Invoice number if visible
-       - Amount mentioned
-       - Date of invoice/receipt
-       - Any attachment names
+    2. Click the search bar at the top
+
+    **SEARCH STRATEGY - Start Broad, Then Narrow:**
+
+    **Round 1 - Broadest Search (try first):**
+    Search: `{{vendor_name}} after:{{date_range_start}} before:{{date_range_end}}`
+    - This searches EVERYWHERE (subject, body, sender) for the vendor name
+    - If you find relevant results, examine them before trying other searches
+
+    **Round 2 - If Round 1 has too many results or no matches:**
+    Try ONE of these variations:
+    - `{{vendor_name}} invoice` (add "invoice" to narrow)
+    - `{{vendor_name}} receipt`
+    - `{{vendor_name}} payment`
+    - `{{vendor_name}} {{amount}}` (add amount to narrow)
+
+    **Round 3 - If still no match, try sender-based:**
+    - `from:{{vendor_name}}`
+    - `from:billing` (for billing@vendor.com addresses)
+    - `from:invoice` (for invoice@vendor.com addresses)
+
+    **IMPORTANT:**
+    - Do NOT use `subject:` prefix unless other searches fail - it's too restrictive
+    - Always include the date filter: `after:{{date_range_start}} before:{{date_range_end}}`
+    - Stop searching once you find a relevant email - don't try all variations
+    - **Currency Note:** Bank transaction is in {{currency}}, but the invoice email may show a different currency (e.g., USD $). The amounts should roughly match after conversion.
+
+    3. **When you find a relevant email in search results:**
+       - **CLICK on the email** to open it (don't just read the preview)
+       - Wait for the email to fully load
+       - Read the email body for invoice/receipt details
+       - Check for attachments (PDFs, images)
+
+    4. **Extract these details from the opened email:**
+       - Email subject and sender address
+       - Invoice/receipt number
+       - Amount and currency
+       - Date of invoice
+       - Attachment names (if any)
+       - Any order/transaction reference numbers
+
+    5. **If the email has attachments:**
+       - Note the attachment names (e.g., "Invoice_123.pdf")
+       - You don't need to open attachments - just note they exist
+
+    6. **Mark task complete** once you have extracted the details
     </instructions>
 
     <output_format>
@@ -272,18 +300,26 @@
     </browser_interaction_rules>
 
     <search_best_practices>
-    **Gmail Search Tips:**
-    - Use the search bar at the top of Gmail
-    - Click the search box, type your query, then press Enter
-    - Try multiple search variations if the first doesn't yield results
-    - Check both inbox and "All Mail" for complete results
-    - Filter by date using "after:YYYY-MM-DD before:YYYY-MM-DD"
+    **Gmail Search Strategy (IMPORTANT):**
+    1. **Start BROAD:** First search just `{{vendor_name}}` with date filters
+    2. **Don't use subject: prefix** - it's too restrictive. Gmail's default search looks everywhere.
+    3. **Add filters progressively:** Only add `invoice`, `receipt`, `payment` if the broad search has too many results
+    4. **Date filter format:** `after:YYYY/MM/DD before:YYYY/MM/DD` (use slashes, not dashes)
+    5. **Stop when found:** Don't try all variations - stop once you find a relevant email
+    6. **Currency mismatch:** Bank transaction is in {{currency}}, but invoice emails often show USD ($) or other currencies. Match by vendor name, not exact amount.
 
-    **What to Extract:**
-    - When you find a relevant email, note the subject, sender, date
-    - Look for invoice numbers, amounts, and attachment names
-    - If an email mentions an invoice but doesn't show it, note that
-    - Screenshot or describe any relevant attachments you can see
+    **Common Vendor Email Patterns:**
+    - Supabase: from `team@supabase.io` or `noreply@supabase.io`
+    - Figma: from `noreply@figma.com` or `billing@figma.com`
+    - Many SaaS: from `billing@`, `invoice@`, `noreply@`
+
+    **When You Find a Match - CLICK TO OPEN:**
+    1. **Click on the email row** in search results to open it
+    2. Wait for the email content to load
+    3. Read the full email body for invoice details
+    4. Note any attachments (PDF invoices, etc.)
+    5. Extract: subject, sender, date, amount, invoice number
+    6. You're done with this search task once you have the details
     </search_best_practices>
 
     <extraction_strategy>

@@ -283,6 +283,16 @@ class WorkerExecutor:
         # Hard failures that require human intervention - don't try to graduate
         if result.get("needs_human") or result.get("needs_reauth"):
             reason = result.get("reason", "needs_human_input")
+
+            # If auth failed, request cookie refresh from extension
+            if result.get("needs_reauth"):
+                await self._request_cookie_refresh(
+                    db=db,
+                    business_profile_id=task.business_profile_id,
+                    reason=reason,
+                    domains=self._get_required_domains(task),
+                )
+
             await self._fail_task(db, task, reason=reason, recoverable=False)
             logger.info(f"Task {task.id} needs human intervention: {reason}")
             return
@@ -468,6 +478,54 @@ class WorkerExecutor:
                 'user_agent': stored.user_agent,
             }
         return None
+
+    async def _request_cookie_refresh(
+        self,
+        db: AsyncSession,
+        business_profile_id,
+        reason: str,
+        domains: list,
+    ):
+        """
+        Request cookie refresh from the extension.
+
+        Sets refresh_requested=True on StoredBrowserContext so the extension
+        knows to push fresh cookies. The extension polls /refresh-status endpoint.
+        """
+        from app.models.browser_context import StoredBrowserContext
+
+        result = await db.execute(
+            select(StoredBrowserContext).where(
+                StoredBrowserContext.business_profile_id == business_profile_id
+            )
+        )
+        stored = result.scalar_one_or_none()
+
+        if stored:
+            stored.refresh_requested = True
+            stored.refresh_requested_at = datetime.utcnow()
+            stored.refresh_reason = reason
+            stored.refresh_domains = domains
+            await db.commit()
+            logger.info(
+                f"Requested cookie refresh for profile {business_profile_id}: {reason} (domains: {domains})"
+            )
+        else:
+            # No stored context exists - create one with refresh request
+            new_stored = StoredBrowserContext(
+                business_profile_id=business_profile_id,
+                cookies=[],
+                domains=[],
+                refresh_requested=True,
+                refresh_requested_at=datetime.utcnow(),
+                refresh_reason=reason,
+                refresh_domains=domains,
+            )
+            db.add(new_stored)
+            await db.commit()
+            logger.info(
+                f"Created StoredBrowserContext with refresh request for profile {business_profile_id}"
+            )
 
     async def _get_vendor_context(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
         """

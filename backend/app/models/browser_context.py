@@ -159,6 +159,12 @@ class StoredBrowserContext(Base):
     domains = Column(JSON, default=[])  # Which domains these cookies cover
     user_agent = Column(String, nullable=True)
 
+    # Cookie refresh mechanism - set by worker when auth fails
+    refresh_requested = Column(Boolean, default=False)
+    refresh_requested_at = Column(DateTime, nullable=True)
+    refresh_reason = Column(String, nullable=True)  # e.g., "session_expired", "auth_challenge", "2fa_required"
+    refresh_domains = Column(JSON, default=[])  # Which domains need refresh (e.g., [".google.com"])
+
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

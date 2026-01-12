@@ -729,6 +729,14 @@ class StoredCookiesResponse(BaseModel):
     domains: List[str]
 
 
+class RefreshStatusResponse(BaseModel):
+    """Response indicating if cookies need to be refreshed."""
+    refresh_requested: bool
+    refresh_reason: Optional[str] = None
+    refresh_domains: List[str] = []
+    refresh_requested_at: Optional[datetime] = None
+
+
 @router.post("/push", response_model=DirectPushResponse)
 async def push_cookies_direct(
     business_profile_id: UUID,
@@ -769,6 +777,11 @@ async def push_cookies_direct(
         stored_context.user_agent = push_data.user_agent
         stored_context.updated_at = now
         stored_context.updated_by = user_id
+        # Clear refresh flag - fresh cookies provided
+        stored_context.refresh_requested = False
+        stored_context.refresh_requested_at = None
+        stored_context.refresh_reason = None
+        stored_context.refresh_domains = []
     else:
         # Create new
         stored_context = StoredBrowserContext(
@@ -829,4 +842,46 @@ async def get_stored_cookies(
         cookies=stored_context.cookies or [],
         stored_at=stored_context.updated_at,
         domains=stored_context.domains or []
+    )
+
+
+@router.get("/refresh-status", response_model=RefreshStatusResponse)
+async def get_cookie_refresh_status(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """
+    Check if the backend is requesting a cookie refresh.
+
+    Called by extension to see if cookies have expired and need to be refreshed.
+    The worker sets refresh_requested=True when it detects auth failures.
+    """
+    from app.models.browser_context import StoredBrowserContext
+
+    # Verify user has access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    result = await db.execute(
+        select(StoredBrowserContext).where(
+            StoredBrowserContext.business_profile_id == business_profile_id
+        )
+    )
+    stored_context = result.scalar_one_or_none()
+
+    if not stored_context:
+        return RefreshStatusResponse(
+            refresh_requested=False,
+            refresh_reason=None,
+            refresh_domains=[],
+            refresh_requested_at=None
+        )
+
+    return RefreshStatusResponse(
+        refresh_requested=stored_context.refresh_requested or False,
+        refresh_reason=stored_context.refresh_reason,
+        refresh_domains=stored_context.refresh_domains or [],
+        refresh_requested_at=stored_context.refresh_requested_at
     )
