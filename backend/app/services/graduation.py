@@ -44,8 +44,8 @@ HIGH_CONFIDENCE_THRESHOLD = 0.85
 MEDIUM_CONFIDENCE_THRESHOLD = 0.6
 LOW_CONFIDENCE_THRESHOLD = 0.3
 
-# Amount threshold for high_value tag
-HIGH_VALUE_THRESHOLD = 500.0
+# Amount threshold for high_value tag (matches context search threshold)
+HIGH_VALUE_THRESHOLD = 100.0
 
 
 def calculate_confidence_and_tags(

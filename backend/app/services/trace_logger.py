@@ -136,6 +136,30 @@ class ChatTraceLogger:
 
         await self.db.commit()
 
+    async def checkpoint(self):
+        """
+        Commit current trace state to database.
+
+        Call this before long-running operations (like browser execution)
+        to ensure traces are persisted even if the operation times out.
+        This prevents connection timeout from rolling back all traces.
+        """
+        if not self.chat:
+            return
+
+        try:
+            await self.db.commit()
+            await self._log_event(
+                AgentDebugLog.EVENT_INFO,
+                "Trace checkpoint saved",
+                {"sequence_at_checkpoint": self._sequence_number}
+            )
+            await self.db.commit()
+        except Exception as e:
+            # Log but don't fail - checkpoint is best-effort
+            import logging
+            logging.getLogger(__name__).warning(f"Checkpoint commit failed: {e}")
+
     def set_model(self, model_name: str, provider: str = None):
         """Set the model information for this chat."""
         if self.chat:

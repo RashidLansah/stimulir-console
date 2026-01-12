@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -97,19 +97,20 @@ export function UserProfile() {
                   Overlord Dashboard
                 </button>
               )}
-              <button 
-                onClick={() => { setIsOpen(false); /* Navigate to settings */ }}
+              <button
+                onClick={() => { setIsOpen(false); navigate('/profiles'); }}
                 className="w-full flex items-center gap-2 px-3 py-2 text-sm text-foreground hover:bg-secondary rounded-lg transition-colors"
               >
                 <Settings className="w-4 h-4 text-muted-foreground" />
-                Settings
+                Business Settings
               </button>
-              <button 
-                onClick={() => { setIsOpen(false); /* Navigate to profile */ }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-sm text-foreground hover:bg-secondary rounded-lg transition-colors"
+              <button
+                onClick={() => { setIsOpen(false); /* TODO: Navigate to user profile */ }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-sm text-muted-foreground hover:bg-secondary rounded-lg transition-colors cursor-not-allowed opacity-50"
+                disabled
               >
-                <UserIcon className="w-4 h-4 text-muted-foreground" />
-                Profile
+                <UserIcon className="w-4 h-4" />
+                Profile (Coming Soon)
               </button>
             </div>
 

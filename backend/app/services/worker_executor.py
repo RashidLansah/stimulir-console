@@ -259,9 +259,19 @@ class WorkerExecutor:
 
     async def _process_result(self, db: AsyncSession, task: Task, result: Dict[str, Any]):
         """Process execution result and update task status."""
+        # Save recording info early - regardless of other outcomes
+        # This ensures recordings are captured even when agent requests input
+        if result.get('recording_url'):
+            task.session_recording_url = result['recording_url']
+            logger.info(f"Stored recording URL for task {task.id}: {result['recording_url']}")
+        if result.get('recording_duration'):
+            task.session_recording_duration = result['recording_duration']
+
         # Check if agent requested user input via Agent GUI Protocol
         if result.get("needs_input"):
             logger.info(f"Task {task.id}: Agent requested user input via Agent GUI Protocol")
+            # Commit recording info before creating input request
+            await db.commit()
             await self._create_agent_input_request(
                 db=db,
                 task=task,
@@ -270,11 +280,26 @@ class WorkerExecutor:
             )
             return
 
+        # Hard failures that require human intervention - don't try to graduate
         if result.get("needs_human") or result.get("needs_reauth"):
             reason = result.get("reason", "needs_human_input")
             await self._fail_task(db, task, reason=reason, recoverable=False)
             logger.info(f"Task {task.id} needs human intervention: {reason}")
-        elif result.get("success") is False:
+            return
+
+        # For bank_transaction tasks, always try to graduate (even on soft failures)
+        # This allows research to be captured and task to move to reconciliation
+        # with a "needs_context" tag if browser didn't find much
+        if task.task_type == 'bank_transaction':
+            await self._finish_research(db, task, result)
+            if result.get("success") is False:
+                logger.info(f"Task {task.id}: Browser execution returned failure, graduated with limited findings")
+            else:
+                logger.info(f"Task {task.id}: Research complete, graduated to reconciliation")
+            return
+
+        # For other task types: standard success/failure handling
+        if result.get("success") is False:
             reason = result.get("reason", "execution_failed")
             await self._fail_task(db, task, reason=reason, recoverable=True)
             logger.info(f"Task {task.id} failed: {reason}")
@@ -444,6 +469,125 @@ class WorkerExecutor:
             }
         return None
 
+    async def _get_vendor_context(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
+        """
+        Get vendor/supplier context from historical data.
+
+        Queries:
+        - vendor_patterns from BusinessProfile for category hints
+        - Past completed tasks for same vendor to get pricing history
+
+        Returns dict with vendor context to inject into prompts.
+        """
+        from app.models.task import BusinessProfile
+        from sqlalchemy import func
+
+        extracted_data = task.extracted_data or {}
+        contact_name = extracted_data.get('contact_name', '')
+        contact_id = extracted_data.get('contact_id')
+
+        context = {
+            'vendor_known': False,
+            'vendor_category': None,
+            'vendor_account_code': None,
+            'vendor_notes': None,
+            'historical_transactions': [],
+            'avg_amount': None,
+            'total_transactions': 0,
+            'last_transaction_date': None,
+        }
+
+        if not contact_name:
+            return context
+
+        # Get vendor patterns from BusinessProfile
+        if task.business_profile_id:
+            result = await db.execute(
+                select(BusinessProfile).where(
+                    BusinessProfile.id == task.business_profile_id
+                )
+            )
+            profile = result.scalar_one_or_none()
+
+            if profile and profile.vendor_patterns:
+                # Look for matching vendor pattern
+                vendor_patterns = profile.vendor_patterns or {}
+                for vendor_key, pattern_data in vendor_patterns.items():
+                    # Case-insensitive match on vendor name
+                    if vendor_key.lower() in contact_name.lower() or contact_name.lower() in vendor_key.lower():
+                        context['vendor_known'] = True
+                        if isinstance(pattern_data, dict):
+                            context['vendor_category'] = pattern_data.get('category')
+                            context['vendor_account_code'] = pattern_data.get('default_account_code')
+                            context['vendor_notes'] = pattern_data.get('notes')
+                        else:
+                            # Legacy format - just category string
+                            context['vendor_category'] = pattern_data
+                        break
+
+        # Query past transactions for this vendor (by contact_id or contact_name)
+        try:
+            from sqlalchemy.dialects.postgresql import JSONB
+            from sqlalchemy import cast, String
+
+            # Build query for past completed/approved tasks from same vendor
+            conditions = [
+                Task.business_profile_id == task.business_profile_id,
+                Task.status.in_([TaskStatus.COMPLETED.value, TaskStatus.APPROVED.value]),
+                Task.id != task.id,  # Exclude current task
+            ]
+
+            if contact_id:
+                # Prefer matching by contact_id if available
+                conditions.append(
+                    cast(Task.extracted_data['contact_id'], String) == contact_id
+                )
+            else:
+                # Fall back to contact_name match
+                conditions.append(
+                    cast(Task.extracted_data['contact_name'], String) == contact_name
+                )
+
+            result = await db.execute(
+                select(Task)
+                .where(and_(*conditions))
+                .order_by(Task.created_at.desc())
+                .limit(10)  # Last 10 transactions
+            )
+            past_tasks = result.scalars().all()
+
+            if past_tasks:
+                amounts = []
+                for past_task in past_tasks:
+                    past_data = past_task.extracted_data or {}
+                    amount = past_data.get('amount')
+                    if amount is not None:
+                        try:
+                            amounts.append(float(amount))
+                        except (ValueError, TypeError):
+                            pass
+
+                    context['historical_transactions'].append({
+                        'date': past_data.get('date'),
+                        'amount': amount,
+                        'currency': past_data.get('currency'),
+                        'category': past_data.get('category'),
+                        'status': past_task.status,
+                    })
+
+                context['total_transactions'] = len(past_tasks)
+                if amounts:
+                    context['avg_amount'] = round(sum(amounts) / len(amounts), 2)
+                if past_tasks:
+                    last_task = past_tasks[0]
+                    last_data = last_task.extracted_data or {}
+                    context['last_transaction_date'] = last_data.get('date')
+
+        except Exception as e:
+            logger.warning(f"Failed to fetch vendor history: {e}")
+
+        return context
+
     async def _execute_with_stored_cookies(self, task: Task, stored_cookies: dict) -> Dict[str, Any]:
         """Execute task using stored cookies via browser-use service with comprehensive trace logging."""
         from app.services.browser_use import browser_use_service
@@ -501,6 +645,11 @@ class WorkerExecutor:
                     )
                     await trace.start_tool_call(tool_call)
 
+                    # CHECKPOINT: Commit traces before long-running browser execution
+                    # This ensures traces are persisted even if DB connection times out
+                    await trace.checkpoint()
+                    logger.info(f"Task {task.id}: Checkpoint saved before browser execution")
+
                     # Call browser-use service with stored cookies
                     result = await browser_use_service.execute_task(
                         task_description=task_description,
@@ -513,66 +662,82 @@ class WorkerExecutor:
 
                     browser_duration_ms = int((datetime.utcnow() - browser_start_time).total_seconds() * 1000)
 
-                    # Complete tool call
-                    await trace.complete_tool_call(
-                        tool_call,
-                        output={
-                            "success": result.get("success"),
-                            "has_output": bool(result.get("output")),
-                            "history_count": len(result.get("history", [])),
-                        }
-                    )
-
-                    # Step 6: Log browser completion
-                    await trace.log_browser_completed(
-                        success=result.get("success", False),
-                        history_count=len(result.get("history", [])),
-                        duration_ms=browser_duration_ms
-                    )
-
-                    # Add context source to result
+                    # Add context source to result first (before any DB operations)
                     result['context_source'] = 'stored_cookies'
-
-                    # Step 7: Process result and log confidence changes
                     old_confidence = task.confidence_score or 0.0
+
                     if result.get('success'):
                         result['confidence'] = result.get('confidence', 0.75)
                         result['research_completed'] = True
-
-                        # Log result processing
-                        await trace.log_result_processed("browser_research", {
-                            "success": True,
-                            "output_length": len(str(result.get("output", "")))
-                        })
-
-                        # Log confidence update
-                        await trace.log_confidence_updated(
-                            old_confidence=old_confidence,
-                            new_confidence=result['confidence'],
-                            reason="Research completed successfully"
-                        )
                     else:
-                        # Check for reauth needed
-                        if result.get('needs_reauth'):
-                            logger.warning(f"Task {task.id} needs re-authentication")
-                            await trace.log_reauth_needed(domains=domains, reason="Session expired or invalid")
                         result['confidence'] = 0.3
                         result['research_completed'] = False
 
-                        # Log result processing
-                        await trace.log_result_processed("browser_research", {
-                            "success": False,
-                            "needs_reauth": result.get("needs_reauth", False)
-                        })
+                    # Try to log post-execution traces (may fail if DB connection timed out)
+                    try:
+                        # Complete tool call
+                        await trace.complete_tool_call(
+                            tool_call,
+                            output={
+                                "success": result.get("success"),
+                                "has_output": bool(result.get("output")),
+                                "history_count": len(result.get("history", [])),
+                            }
+                        )
 
-                    # Log assistant response with result summary
-                    await trace.log_assistant_message(
-                        json_response={
-                            "success": result.get("success"),
-                            "confidence": result.get("confidence"),
-                            "research_completed": result.get("research_completed"),
-                        }
-                    )
+                        # Step 6: Log browser completion
+                        await trace.log_browser_completed(
+                            success=result.get("success", False),
+                            history_count=len(result.get("history", [])),
+                            duration_ms=browser_duration_ms
+                        )
+
+                        # Step 7: Process result and log confidence changes
+                        if result.get('success'):
+                            # Log result processing
+                            await trace.log_result_processed("browser_research", {
+                                "success": True,
+                                "output_length": len(str(result.get("output", "")))
+                            })
+
+                            # Log confidence update
+                            await trace.log_confidence_updated(
+                                old_confidence=old_confidence,
+                                new_confidence=result['confidence'],
+                                reason="Research completed successfully"
+                            )
+                        else:
+                            # Check for reauth needed
+                            if result.get('needs_reauth'):
+                                logger.warning(f"Task {task.id} needs re-authentication")
+                                await trace.log_reauth_needed(domains=domains, reason="Session expired or invalid")
+
+                            # Log result processing
+                            await trace.log_result_processed("browser_research", {
+                                "success": False,
+                                "needs_reauth": result.get("needs_reauth", False)
+                            })
+
+                        # Log assistant response with result summary
+                        await trace.log_assistant_message(
+                            json_response={
+                                "success": result.get("success"),
+                                "confidence": result.get("confidence"),
+                                "research_completed": result.get("research_completed"),
+                            }
+                        )
+
+                        # Final checkpoint to persist post-execution traces
+                        await trace.checkpoint()
+                        logger.info(f"Task {task.id}: Post-execution traces committed")
+
+                    except Exception as trace_error:
+                        # DB connection may have timed out during long browser execution
+                        # Log the error but still return the result (pre-execution traces were already checkpointed)
+                        logger.warning(
+                            f"Task {task.id}: Post-execution trace logging failed (connection may have timed out): {trace_error}. "
+                            f"Pre-execution traces were checkpointed successfully."
+                        )
 
                     return result
 
@@ -653,6 +818,12 @@ class WorkerExecutor:
         transaction_date = extracted_data.get('date', '')
         date_range_start, date_range_end = format_date_range(transaction_date)
 
+        # Get vendor context (pricing history, known patterns)
+        vendor_context = await self._get_vendor_context(db, task)
+
+        # Use vendor category if known, otherwise fall back to extracted category
+        effective_category = vendor_context.get('vendor_category') or extracted_data.get('category', 'General')
+
         variables = {
             'vendor_name': extracted_data.get('contact_name', 'Unknown'),
             'amount': str(extracted_data.get('amount', 0)),
@@ -660,10 +831,25 @@ class WorkerExecutor:
             'transaction_date': transaction_date,
             'reference': extracted_data.get('reference', ''),
             'description': task.summary or '',
-            'category': extracted_data.get('category', 'General'),
+            'category': effective_category,
             'date_range_start': date_range_start,
             'date_range_end': date_range_end,
+            # Vendor context
+            'vendor_known': 'Yes' if vendor_context.get('vendor_known') else 'No',
+            'vendor_avg_amount': str(vendor_context.get('avg_amount', 'N/A')),
+            'vendor_total_transactions': str(vendor_context.get('total_transactions', 0)),
+            'vendor_last_transaction': vendor_context.get('last_transaction_date', 'N/A'),
+            'vendor_account_code': vendor_context.get('vendor_account_code', 'N/A'),
+            'vendor_notes': vendor_context.get('vendor_notes', ''),
         }
+
+        # Log vendor context if trace available
+        if trace and vendor_context.get('vendor_known'):
+            await trace.log_context_loaded("vendor_history", {
+                "vendor_known": vendor_context.get('vendor_known'),
+                "avg_amount": vendor_context.get('avg_amount'),
+                "total_transactions": vendor_context.get('total_transactions'),
+            })
 
         # Determine which prompts to include
         prompts_to_run = []
@@ -762,7 +948,7 @@ class WorkerExecutor:
                 source="database"
             )
 
-        # Render composite strategy with variables
+        # Render composite strategy with variables (including vendor context)
         strategy_variables = {
             'task_count': str(len(prompts_to_run)),
             'vendor_name': variables['vendor_name'],
@@ -772,6 +958,13 @@ class WorkerExecutor:
             'category': variables['category'],
             'research_tasks': ''.join(rendered_sections),
             'included_searches': included_searches,
+            # Vendor context
+            'vendor_known': variables['vendor_known'],
+            'vendor_avg_amount': variables['vendor_avg_amount'],
+            'vendor_total_transactions': variables['vendor_total_transactions'],
+            'vendor_last_transaction': variables['vendor_last_transaction'],
+            'vendor_account_code': variables['vendor_account_code'],
+            'vendor_notes': variables.get('vendor_notes', ''),
         }
 
         composite = manager.render(strategy_prompt, strategy_variables)
@@ -1122,12 +1315,7 @@ class WorkerExecutor:
         """
         now = datetime.utcnow()
 
-        # Store session recording info if available
-        if result.get('recording_url'):
-            task.session_recording_url = result['recording_url']
-            logger.info(f"Stored recording URL for task {task.id}: {result['recording_url']}")
-        if result.get('recording_duration'):
-            task.session_recording_duration = result['recording_duration']
+        # Note: Recording info is already saved in _process_result() before this call
 
         # Store research artifacts
         existing_data = task.extracted_data or {}

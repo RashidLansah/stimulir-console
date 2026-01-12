@@ -116,7 +116,20 @@ export function TracesViewer() {
     start: '',
     end: ''
   });
+  const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set());
   const { addToast } = useToast();
+
+  const toggleMessageExpansion = (messageId: string) => {
+    setExpandedMessages(prev => {
+      const next = new Set(prev);
+      if (next.has(messageId)) {
+        next.delete(messageId);
+      } else {
+        next.add(messageId);
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     fetchTraces();
@@ -520,16 +533,50 @@ export function TracesViewer() {
                                   )}
                                 </div>
                                 {msg.content && (
-                                  <pre className="text-sm whitespace-pre-wrap break-words mt-1">
-                                    {msg.content.substring(0, 500)}
-                                    {msg.content.length > 500 && '...'}
-                                  </pre>
+                                  <div className="relative">
+                                    <pre className="text-sm whitespace-pre-wrap break-words mt-1">
+                                      {expandedMessages.has(msg.id)
+                                        ? msg.content
+                                        : msg.content.substring(0, 500)}
+                                      {!expandedMessages.has(msg.id) && msg.content.length > 500 && (
+                                        <span className="text-muted-foreground">...</span>
+                                      )}
+                                    </pre>
+                                    {msg.content.length > 500 && (
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          toggleMessageExpansion(msg.id);
+                                        }}
+                                        className="mt-1 text-xs text-primary hover:text-primary/80 font-medium"
+                                      >
+                                        {expandedMessages.has(msg.id) ? '← Collapse' : 'Expand full message →'}
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                                 {msg.json_response && (
-                                  <pre className="text-xs mt-1 bg-black/20 p-2 rounded overflow-x-auto">
-                                    {JSON.stringify(msg.json_response, null, 2).substring(0, 300)}
-                                    {JSON.stringify(msg.json_response).length > 300 && '...'}
-                                  </pre>
+                                  <div className="relative">
+                                    <pre className="text-xs mt-1 bg-black/20 p-2 rounded overflow-x-auto">
+                                      {expandedMessages.has(`${msg.id}-json`)
+                                        ? JSON.stringify(msg.json_response, null, 2)
+                                        : JSON.stringify(msg.json_response, null, 2).substring(0, 300)}
+                                      {!expandedMessages.has(`${msg.id}-json`) && JSON.stringify(msg.json_response).length > 300 && (
+                                        <span className="text-muted-foreground">...</span>
+                                      )}
+                                    </pre>
+                                    {JSON.stringify(msg.json_response).length > 300 && (
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          toggleMessageExpansion(`${msg.id}-json`);
+                                        }}
+                                        className="mt-1 text-xs text-primary hover:text-primary/80 font-medium"
+                                      >
+                                        {expandedMessages.has(`${msg.id}-json`) ? '← Collapse JSON' : 'Expand JSON →'}
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
                             ))}

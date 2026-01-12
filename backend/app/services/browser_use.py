@@ -373,6 +373,7 @@ class BrowserUseService:
             base_url=NEBIUS_BASE_URL,
             temperature=0.3,  # Lower temperature for more deterministic browser actions
             top_p=0.85,
+            max_tokens=8192,  # Ensure response isn't truncated
         )
 
         # Build task prompt with extension context and Agent GUI Protocol
@@ -490,20 +491,8 @@ class BrowserUseService:
                 response.raise_for_status()
                 result = response.json()
 
-                # Check if agent is requesting user input (Agent GUI Protocol)
-                if result.get('success') and result.get('output'):
-                    input_request = parse_agent_input_request(str(result['output']))
-                    if input_request:
-                        logger.info("Agent requested user input via Agent GUI Protocol (remote)")
-                        return {
-                            'success': False,  # Not complete yet
-                            'needs_input': True,
-                            'input_schema': input_request['input_schema'],
-                            'agent_context': input_request['agent_context'],
-                            'history': result.get('history', []),
-                        }
-
-                # Handle recording upload to Supabase
+                # Handle recording upload to Supabase FIRST (before any early returns)
+                # This ensures recordings are captured even when agent requests user input
                 recording_url = None
                 recording_duration = result.get('recording_duration')
 
@@ -551,6 +540,21 @@ class BrowserUseService:
                             f"No recording_path in browser-service response for task {task_id}. "
                             f"Browser-service may not have recording enabled."
                         )
+
+                # Check if agent is requesting user input (Agent GUI Protocol)
+                if result.get('success') and result.get('output'):
+                    input_request = parse_agent_input_request(str(result['output']))
+                    if input_request:
+                        logger.info("Agent requested user input via Agent GUI Protocol (remote)")
+                        return {
+                            'success': False,  # Not complete yet
+                            'needs_input': True,
+                            'input_schema': input_request['input_schema'],
+                            'agent_context': input_request['agent_context'],
+                            'history': result.get('history', []),
+                            'recording_url': recording_url,  # Include recording even for input requests
+                            'recording_duration': recording_duration,
+                        }
 
                 # Add recording info to result
                 result['recording_url'] = recording_url

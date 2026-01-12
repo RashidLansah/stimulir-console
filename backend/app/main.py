@@ -15,8 +15,21 @@ worker_task: asyncio.Task | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage application lifespan - start/stop background worker."""
+    """Manage application lifespan - start/stop background worker and sync prompts."""
     global worker_task
+
+    # Sync prompts from seed files to database
+    logger.info("Syncing prompts from seed files...")
+    try:
+        from app.core.database import get_async_session
+        from app.services.prompt_manager import PromptManager
+
+        async with get_async_session() as db:
+            manager = PromptManager(db)
+            results = await manager.sync_all_prompts()
+            logger.info(f"Prompts synced: {results['synced']} synced, {results['skipped']} skipped, {results['failed']} failed")
+    except Exception as e:
+        logger.error(f"Failed to sync prompts on startup: {e}")
 
     # Start the background worker
     logger.info("Starting background worker...")

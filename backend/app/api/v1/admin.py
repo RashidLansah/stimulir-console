@@ -27,6 +27,8 @@ from app.models.integration import (
 from app.api import deps
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
+from app.models.agent_trace import AgentChat
+from app.services.supabase_storage import supabase_storage_service
 from pydantic import BaseModel, Field
 import logging
 
@@ -845,6 +847,10 @@ async def admin_bulk_delete_tasks(
         )
 
     # Perform deletion
+    recordings_deleted = 0
+    traces_deleted = 0
+    notifications_deleted = 0
+
     if request.hard_delete:
         from app.models.notification import Notification
         from app.models.session import BrowserSession
@@ -859,6 +865,30 @@ async def admin_bulk_delete_tasks(
 
         if task_ids:
             # Handle FK constraints before hard delete:
+            # 0. Delete session recordings from Supabase storage
+            tasks_with_recordings = await db.execute(
+                select(Task.id, Task.session_recording_url)
+                .where(and_(Task.id.in_(task_ids), Task.session_recording_url.isnot(None)))
+            )
+            for task_id_val, recording_url in tasks_with_recordings.all():
+                try:
+                    if await supabase_storage_service.delete_recording(str(task_id_val)):
+                        recordings_deleted += 1
+                except Exception as e:
+                    logger.warning(f"Failed to delete recording for task {task_id_val}: {e}")
+
+            if recordings_deleted > 0:
+                logger.info(f"Deleted {recordings_deleted} session recordings from storage")
+
+            # 0b. Delete AgentChat traces (cascades to messages, tool calls, debug logs)
+            trace_result = await db.execute(
+                AgentChat.__table__.delete()
+                .where(AgentChat.task_id.in_(task_ids))
+            )
+            traces_deleted = trace_result.rowcount or 0
+            if traces_deleted > 0:
+                logger.info(f"Deleted {traces_deleted} agent chat traces")
+
             # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
             await db.execute(
                 BrowserContextAuditLog.__table__.delete()
@@ -874,24 +904,26 @@ async def admin_bulk_delete_tasks(
                 select(ContextRequest.id).where(ContextRequest.task_id.in_(task_ids))
             )
             context_req_ids = [row[0] for row in context_req_ids_result.all()]
-            # 4. Nullify notification.context_request_id for context requests we're about to delete
+            # 4. Delete notifications referencing context requests we're about to delete
             if context_req_ids:
-                await db.execute(
-                    Notification.__table__.update()
+                ctx_notif_result = await db.execute(
+                    Notification.__table__.delete()
                     .where(Notification.context_request_id.in_(context_req_ids))
-                    .values(context_request_id=None)
                 )
+                notifications_deleted += ctx_notif_result.rowcount or 0
             # 5. Delete ContextRequest entries (nullable=False)
             await db.execute(
                 ContextRequest.__table__.delete()
                 .where(ContextRequest.task_id.in_(task_ids))
             )
-            # 6. Nullify notifications.task_id referencing these tasks
-            await db.execute(
-                Notification.__table__.update()
+            # 6. Delete notifications referencing these tasks (they're meaningless without the task)
+            task_notif_result = await db.execute(
+                Notification.__table__.delete()
                 .where(Notification.task_id.in_(task_ids))
-                .values(task_id=None)
             )
+            notifications_deleted += task_notif_result.rowcount or 0
+            if notifications_deleted > 0:
+                logger.info(f"Deleted {notifications_deleted} task notifications")
             # 7. Nullify browser sessions referencing these tasks
             await db.execute(
                 BrowserSession.__table__.update()
@@ -929,7 +961,10 @@ async def admin_bulk_delete_tasks(
             "status_filter": request.status_filter,
             "hard_delete": request.hard_delete,
             "include_researched": request.include_researched,
-            "deleted_count": task_count
+            "deleted_count": task_count,
+            "recordings_deleted": recordings_deleted,
+            "traces_deleted": traces_deleted,
+            "notifications_deleted": notifications_deleted,
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -939,12 +974,15 @@ async def admin_bulk_delete_tasks(
     await db.commit()
 
     delete_type = "permanently deleted" if request.hard_delete else "soft deleted"
+    cleanup_msg = ""
+    if recordings_deleted > 0 or traces_deleted > 0 or notifications_deleted > 0:
+        cleanup_msg = f" (cleaned up {recordings_deleted} recordings, {traces_deleted} traces, {notifications_deleted} notifications)"
 
     return BulkDeleteTasksResponse(
         success=True,
         deleted_count=task_count,
         hard_deleted=request.hard_delete,
-        message=f"Successfully {delete_type} {task_count} tasks",
+        message=f"Successfully {delete_type} {task_count} tasks{cleanup_msg}",
         business_id=str(business_id),
         business_name=business.name
     )
@@ -1081,7 +1119,35 @@ async def admin_delete_single_task(
                 cascade_deleted.append(str(child.id))
 
     # Perform deletion for all collected task IDs
+    recordings_deleted = 0
+    traces_deleted = 0
+    notifications_deleted = 0
+
     if hard_delete:
+        # First: Delete session recordings from Supabase storage
+        tasks_with_recordings = await db.execute(
+            select(Task.id, Task.session_recording_url)
+            .where(and_(Task.id.in_(task_ids_to_delete), Task.session_recording_url.isnot(None)))
+        )
+        for task_id_val, recording_url in tasks_with_recordings.all():
+            try:
+                if await supabase_storage_service.delete_recording(str(task_id_val)):
+                    recordings_deleted += 1
+            except Exception as e:
+                logger.warning(f"Failed to delete recording for task {task_id_val}: {e}")
+
+        if recordings_deleted > 0:
+            logger.info(f"Deleted {recordings_deleted} session recordings from storage")
+
+        # Second: Delete AgentChat traces (cascades to messages, tool calls, debug logs)
+        trace_result = await db.execute(
+            AgentChat.__table__.delete()
+            .where(AgentChat.task_id.in_(task_ids_to_delete))
+        )
+        traces_deleted = trace_result.rowcount or 0
+        if traces_deleted > 0:
+            logger.info(f"Deleted {traces_deleted} agent chat traces")
+
         for tid in task_ids_to_delete:
             # Handle FK constraints before hard delete:
             # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
@@ -1099,30 +1165,33 @@ async def admin_delete_single_task(
                 select(ContextRequest.id).where(ContextRequest.task_id == tid)
             )
             context_req_ids = [row[0] for row in context_req_ids_result.all()]
-            # 4. Nullify notification.context_request_id for context requests we're about to delete
+            # 4. Delete notifications referencing context requests we're about to delete
             if context_req_ids:
-                await db.execute(
-                    Notification.__table__.update()
+                ctx_notif_result = await db.execute(
+                    Notification.__table__.delete()
                     .where(Notification.context_request_id.in_(context_req_ids))
-                    .values(context_request_id=None)
                 )
+                notifications_deleted += ctx_notif_result.rowcount or 0
             # 5. Delete ContextRequest entries (nullable=False)
             await db.execute(
                 ContextRequest.__table__.delete()
                 .where(ContextRequest.task_id == tid)
             )
-            # 6. Nullify notifications referencing this task
-            await db.execute(
-                Notification.__table__.update()
+            # 6. Delete notifications referencing this task (they're meaningless without the task)
+            task_notif_result = await db.execute(
+                Notification.__table__.delete()
                 .where(Notification.task_id == tid)
-                .values(task_id=None)
             )
+            notifications_deleted += task_notif_result.rowcount or 0
             # 7. Nullify browser sessions referencing this task
             await db.execute(
                 BrowserSession.__table__.update()
                 .where(BrowserSession.task_id == tid)
                 .values(task_id=None)
             )
+
+        if notifications_deleted > 0:
+            logger.info(f"Deleted {notifications_deleted} task notifications")
 
         # Nullify source_task_id references for tasks we're deleting
         await db.execute(
@@ -1156,7 +1225,10 @@ async def admin_delete_single_task(
             "hard_delete": hard_delete,
             "cascade": cascade,
             "cascade_deleted": cascade_deleted,
-            "total_deleted": len(task_ids_to_delete)
+            "total_deleted": len(task_ids_to_delete),
+            "recordings_deleted": recordings_deleted,
+            "traces_deleted": traces_deleted,
+            "notifications_deleted": notifications_deleted,
         },
         ip_address=req.client.host if req and req.client else None,
         is_admin_action=True
@@ -1167,12 +1239,18 @@ async def admin_delete_single_task(
 
     delete_type = "permanently deleted" if hard_delete else "soft deleted"
     cascade_msg = f" (+ {len(cascade_deleted)} related)" if cascade_deleted else ""
+    cleanup_msg = ""
+    if recordings_deleted > 0 or traces_deleted > 0 or notifications_deleted > 0:
+        cleanup_msg = f", cleaned up {recordings_deleted} recordings, {traces_deleted} traces, {notifications_deleted} notifications"
     return {
         "success": True,
-        "message": f"Task {delete_type}{cascade_msg}",
+        "message": f"Task {delete_type}{cascade_msg}{cleanup_msg}",
         "task_id": str(task_id),
         "cascade_deleted": cascade_deleted,
-        "total_deleted": len(task_ids_to_delete)
+        "total_deleted": len(task_ids_to_delete),
+        "recordings_deleted": recordings_deleted,
+        "traces_deleted": traces_deleted,
+        "notifications_deleted": notifications_deleted,
     }
 
 
@@ -1512,11 +1590,11 @@ async def inject_test_bank_transactions(
     """
     Inject test bank transactions for end-to-end worker testing.
 
-    Creates realistic-looking bank transaction tasks that can be processed
+    Creates deterministic bank transaction tasks that can be processed
     by the research worker. Useful for testing the worker flow in Overlord.
-    """
-    import random
 
+    Transactions cycle through: Supabase (£18.56), Figma (£21.60), Enterprise Solutions (£2450).
+    """
     # Verify business exists
     profile_result = await db.execute(
         select(BusinessProfile).where(BusinessProfile.id == business_id)
@@ -1525,40 +1603,81 @@ async def inject_test_bank_transactions(
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
 
-    # Sample test data for realistic transactions
-    test_contacts = [
-        ("Office Supplies Co", "SUP001"),
-        ("Cloud Services Inc", "SRV002"),
-        ("Marketing Agency Ltd", "MKT003"),
-        ("Professional Services", "PRO004"),
-        ("Tech Solutions", "TEC005"),
-        ("Equipment Rental", "EQP006"),
-        ("Utility Provider", "UTL007"),
-        ("Insurance Company", "INS008"),
-    ]
+    # Ensure test vendors exist in vendor_patterns for fuzzy matching
+    test_vendors = {
+        "Supabase": {
+            "category": "Software",
+            "default_account_code": "6001",
+            "notes": "Database & backend services - monthly subscription"
+        },
+        "Figma": {
+            "category": "Software",
+            "default_account_code": "6001",
+            "notes": "Design collaboration tool - monthly subscription"
+        },
+        "Enterprise Solutions Ltd": {
+            "category": "Professional Services",
+            "default_account_code": "6010",
+            "notes": "Consulting services"
+        }
+    }
 
-    test_descriptions = [
-        "Monthly subscription fee",
-        "Office equipment purchase",
-        "Consulting services",
-        "Software license renewal",
-        "Marketing campaign payment",
-        "Equipment maintenance",
-        "Professional development",
-        "Travel expenses reimbursement",
-    ]
+    # Merge test vendors into existing vendor_patterns (don't overwrite existing)
+    current_patterns = profile.vendor_patterns or {}
+    updated = False
+    for vendor_name, vendor_data in test_vendors.items():
+        if vendor_name not in current_patterns:
+            current_patterns[vendor_name] = vendor_data
+            updated = True
 
-    currencies = ["USD", "GBP", "EUR", "AUD"]
-    txn_types = ["SPEND", "RECEIVE"]
+    if updated:
+        profile.vendor_patterns = current_patterns
+        await db.flush()  # Persist vendor_patterns update
+
+    # Deterministic test transactions - 3 fixed entries that cycle
+    # 2 real vendors (low value) + 1 high-value placeholder
+    test_transactions = [
+        {
+            "contact_name": "Supabase",
+            "contact_id": "SUPA001",
+            "amount": 18.56,
+            "currency": "GBP",
+            "description": "Database subscription - monthly",
+            "txn_type": "SPEND",
+            "category": "Software",
+        },
+        {
+            "contact_name": "Figma",
+            "contact_id": "FIGM001",
+            "amount": 21.60,
+            "currency": "GBP",
+            "description": "Design tool subscription - monthly",
+            "txn_type": "SPEND",
+            "category": "Software",
+        },
+        {
+            "contact_name": "Enterprise Solutions Ltd",
+            "contact_id": "ENT001",
+            "amount": 2450.00,
+            "currency": "GBP",
+            "description": "Consulting services - Q1 retainer",
+            "txn_type": "SPEND",
+            "category": "Professional Services",
+        },
+    ]
 
     created_tasks = []
 
     for i in range(request.count):
-        contact_name, contact_id = random.choice(test_contacts)
-        description = random.choice(test_descriptions)
-        amount = round(random.uniform(50, 5000), 2)
-        currency = random.choice(currencies)
-        txn_type = random.choice(txn_types)
+        # Cycle through test transactions deterministically
+        txn_data = test_transactions[i % len(test_transactions)]
+        contact_name = txn_data["contact_name"]
+        contact_id = txn_data["contact_id"]
+        amount = txn_data["amount"]
+        currency = txn_data["currency"]
+        description = txn_data["description"]
+        txn_type = txn_data["txn_type"]
+        category = txn_data["category"]
 
         # Generate unique test transaction ID
         test_txn_id = f"TEST-{uuid.uuid4().hex[:8].upper()}"
@@ -1582,6 +1701,7 @@ async def inject_test_bank_transactions(
                 "contact_id": contact_id,
                 "amount": amount,
                 "currency": currency,
+                "category": category,
                 "date": datetime.utcnow().isoformat(),
                 "reference": f"TEST-REF-{i+1}",
                 "bank_account": "Test Bank Account",
@@ -1589,7 +1709,7 @@ async def inject_test_bank_transactions(
                     {
                         "description": description,
                         "amount": amount,
-                        "account_code": f"{random.randint(100, 999)}",
+                        "account_code": "6001",  # Software/Services default
                         "tax_type": "OUTPUT"
                     }
                 ],

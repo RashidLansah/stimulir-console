@@ -521,7 +521,7 @@ export function AdminDashboard() {
       ? `PERMANENTLY delete ${selectedTaskIds.size} selected tasks? This cannot be undone!`
       : `Delete ${selectedTaskIds.size} selected tasks? (Can be restored)`;
 
-    if (!confirm(confirmMsg)) return;
+    if (!window.confirm(confirmMsg)) return;
 
     setDeletingSelected(true);
     let deletedCount = 0;
@@ -534,6 +534,7 @@ export function AdminDashboard() {
         });
         deletedCount++;
       } catch (error: any) {
+        console.error(`Failed to delete task ${taskId}:`, error);
         errors.push(taskId);
       }
     }
@@ -1679,7 +1680,7 @@ export function AdminDashboard() {
                                 )}
                               </div>
 
-                              {selectedTaskIds.size > 0 && (
+                              {selectedTaskIds.size > 0 && selectedWorkerBusiness && (
                                 <div className="p-2 bg-primary/5 border-b border-primary/20 flex items-center gap-2">
                                   <button
                                     onClick={() => handleDeleteSelectedTasks(selectedWorkerBusiness.business_id, false)}

@@ -105,6 +105,7 @@ export function DesktopSplitView() {
     confidenceRange: [0, 100],
   });
   const [isResettingTask, setIsResettingTask] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
@@ -194,10 +195,11 @@ export function DesktopSplitView() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [tasks, viewMode]);
 
-  const fetchTasks = async () => {
+  const fetchTasks = async (isManualRefresh = false) => {
+    if (isManualRefresh) setIsRefreshing(true);
     try {
-      const url = activeProfile 
-        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}` 
+      const url = activeProfile
+        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
       const mappedTasks = response.data
@@ -206,7 +208,7 @@ export function DesktopSplitView() {
       setAllTasks(mappedTasks);
       const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');
       setTasks(pendingTasks);
-      
+
       // Update stats from database
       setStats({
         approved: mappedTasks.filter((t: Task) => t.status === 'approved').length,
@@ -218,6 +220,7 @@ export function DesktopSplitView() {
       addToast("Failed to fetch tasks", "error");
     } finally {
       setLoading(false);
+      setIsRefreshing(false);
     }
   };
 
@@ -687,12 +690,13 @@ export function DesktopSplitView() {
               onToggle={() => setIsFiltersOpen(!isFiltersOpen)}
             />
 
-            <button 
-              onClick={fetchTasks}
-              className="p-2 hover:bg-secondary rounded-lg transition-colors"
+            <button
+              onClick={() => fetchTasks(true)}
+              disabled={isRefreshing}
+              className="p-2 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
               title="Refresh tasks"
             >
-              <RefreshCw className="w-5 h-5 text-muted-foreground" />
+              <RefreshCw className={cn("w-5 h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
             </button>
 
             <button 
@@ -736,10 +740,12 @@ export function DesktopSplitView() {
                   </div>
                   <p className="text-2xl font-semibold text-foreground">All caught up!</p>
                   <p className="text-sm mt-2">No pending tasks to verify.</p>
-                  <button 
-                    onClick={fetchTasks}
-                    className="mt-6 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition-opacity"
+                  <button
+                    onClick={() => fetchTasks(true)}
+                    disabled={isRefreshing}
+                    className="mt-6 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center gap-2"
                   >
+                    {isRefreshing && <RefreshCw className="w-4 h-4 animate-spin" />}
                     Refresh Tasks
                   </button>
                 </div>

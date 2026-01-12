@@ -76,6 +76,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const { activeProfile } = useBusiness();
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showLiveView, setShowLiveView] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
@@ -119,12 +120,13 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     }
   };
 
-  const fetchStatus = async () => {
+  const fetchStatus = async (isManualRefresh = false) => {
     if (!session?.access_token || !activeProfile?.id) {
       setLoading(false);
       return;
     }
 
+    if (isManualRefresh) setRefreshing(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
       const response = await fetch(
@@ -148,6 +150,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
       setError(err instanceof Error ? err.message : 'Unknown error');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -309,11 +312,12 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
           </div>
           <div className="flex items-center gap-1">
             <button
-              onClick={fetchStatus}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
+              onClick={() => fetchStatus(true)}
+              disabled={refreshing}
+              className="p-1.5 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
               title="Refresh status"
             >
-              <RefreshCw className="w-4 h-4 text-muted-foreground" />
+              <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
             </button>
             <button
               onClick={onClose}

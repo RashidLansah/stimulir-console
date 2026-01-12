@@ -159,6 +159,14 @@ class PromptManager:
         # Determine new version number
         new_version = (existing.version + 1) if existing else 1
 
+        # Deactivate old label if we're creating a new version with same label
+        # This avoids unique constraint violation on (key, label)
+        new_label = prompt_def.get('label')
+        if existing and new_label and existing.label == new_label:
+            existing.label = None  # Clear old label
+            existing.active = False  # Deactivate old version
+            await self.db.flush()
+
         # Parse prompt type - convert to string value for database
         prompt_type_value = None
         if 'prompt_type' in prompt_def:

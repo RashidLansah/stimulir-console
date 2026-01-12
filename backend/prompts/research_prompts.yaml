@@ -215,6 +215,12 @@
     category: string
     research_tasks: string
     included_searches: string
+    vendor_known: string
+    vendor_avg_amount: string
+    vendor_total_transactions: string
+    vendor_last_transaction: string
+    vendor_account_code: string
+    vendor_notes: string
   content: |
     # Multi-Step Research Task
 
@@ -227,6 +233,15 @@
       <category>{{category}}</category>
     </transaction_summary>
 
+    <vendor_context>
+      <known_vendor>{{vendor_known}}</known_vendor>
+      <average_transaction_amount>{{vendor_avg_amount}}</average_transaction_amount>
+      <total_past_transactions>{{vendor_total_transactions}}</total_past_transactions>
+      <last_transaction_date>{{vendor_last_transaction}}</last_transaction_date>
+      <default_account_code>{{vendor_account_code}}</default_account_code>
+      <notes>{{vendor_notes}}</notes>
+    </vendor_context>
+
     ---
     {{research_tasks}}
     ---
@@ -237,6 +252,71 @@
     3. **New Tab for Calendar:** If calendar search is needed, open a new tab
     4. **Early Exit:** If you find a high-confidence invoice match in Task 1, note it but still complete other applicable tasks for full context
     </execution_strategy>
+
+    <browser_interaction_rules>
+    **CRITICAL: Follow these rules for reliable browser automation**
+
+    1. **Wait for Pages:** After any navigation or click, wait for the page to fully load before taking the next action
+    2. **Scroll Before Click:** If an element is not visible in the viewport, scroll to make it visible before clicking
+    3. **Use Visible Elements:** Only interact with elements that are currently visible and not covered by other elements
+    4. **Input Fields:** Click on an input field first to focus it, then type your text
+    5. **Search Execution:** After typing in a search box, press Enter or click the search button to execute
+    6. **Verify Actions:** After performing an action, verify it succeeded before moving on
+    7. **Handle Popups:** If a popup or dialog appears, handle it before continuing with the main task
+
+    **Error Recovery:**
+    - If an element is not found, try scrolling the page to find it
+    - If a click doesn't work, try clicking again or using a different selector
+    - If Gmail shows a loading spinner, wait for it to complete
+    - If you get stuck, note the issue and try an alternative approach
+    </browser_interaction_rules>
+
+    <search_best_practices>
+    **Gmail Search Tips:**
+    - Use the search bar at the top of Gmail
+    - Click the search box, type your query, then press Enter
+    - Try multiple search variations if the first doesn't yield results
+    - Check both inbox and "All Mail" for complete results
+    - Filter by date using "after:YYYY-MM-DD before:YYYY-MM-DD"
+
+    **What to Extract:**
+    - When you find a relevant email, note the subject, sender, date
+    - Look for invoice numbers, amounts, and attachment names
+    - If an email mentions an invoice but doesn't show it, note that
+    - Screenshot or describe any relevant attachments you can see
+    </search_best_practices>
+
+    <extraction_strategy>
+    **IMPORTANT: Save findings as you go**
+
+    After completing each search task, immediately record your findings:
+    1. **Note Results Immediately:** As soon as you find a relevant email or document, write down the key details
+    2. **Don't Rely on Memory:** Don't assume you'll remember details from earlier - record everything
+    3. **Track Search Queries:** Keep a list of search queries you've tried and their results
+    4. **Record Negative Results:** If a search found nothing, record that too - it's valuable information
+
+    **Per-Task Recording Format:**
+    After each search task, mentally note:
+    - Search queries attempted: [list]
+    - Results found: [yes/no]
+    - If yes, key details: [subject, sender, date, amount]
+    - Confidence in this finding: [low/medium/high]
+    </extraction_strategy>
+
+    <memory_management>
+    **For Long Research Sessions:**
+
+    This task may involve multiple searches and navigation. To avoid losing track:
+    1. **Keep Focus:** Remember the vendor "{{vendor_name}}" and amount "{{currency}} {{amount}}" throughout
+    2. **Task Tracking:** You are on task X of {{task_count}} - complete each before moving on
+    3. **Cumulative Findings:** Build up your findings as you go - each task adds to the overall picture
+    4. **Final Summary:** At the end, combine all findings into the output JSON
+
+    **If You Get Confused:**
+    - Re-read the transaction details at the top of this prompt
+    - Focus on the current task only
+    - Move to the next task once current is complete
+    </memory_management>
 
     <combined_output_format>
     Return a single JSON object combining all findings:
