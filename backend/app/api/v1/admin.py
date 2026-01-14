@@ -794,6 +794,111 @@ class BulkDeleteTasksResponse(BaseModel):
     business_name: str
 
 
+class PurgeSoftDeletedTasksResponse(BaseModel):
+    """Response from purging soft-deleted tasks"""
+    success: bool
+    deleted_count: int
+    recordings_deleted: int
+    traces_deleted: int
+    notifications_deleted: int
+    message: str
+    business_id: str
+    business_name: str
+
+
+async def _hard_delete_tasks_with_cleanup(
+    db: AsyncSession,
+    task_ids: List[uuid.UUID]
+) -> Dict[str, int]:
+    from app.models.notification import Notification
+    from app.models.session import BrowserSession
+    from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
+    from app.models.context import ContextRequest
+
+    recordings_deleted = 0
+    traces_deleted = 0
+    notifications_deleted = 0
+
+    if not task_ids:
+        return {
+            "recordings_deleted": 0,
+            "traces_deleted": 0,
+            "notifications_deleted": 0
+        }
+
+    tasks_with_recordings = await db.execute(
+        select(Task.id, Task.session_recording_url)
+        .where(and_(Task.id.in_(task_ids), Task.session_recording_url.isnot(None)))
+    )
+    for task_id_val, _recording_url in tasks_with_recordings.all():
+        try:
+            if await supabase_storage_service.delete_recording(str(task_id_val)):
+                recordings_deleted += 1
+        except Exception as e:
+            logger.warning(f"Failed to delete recording for task {task_id_val}: {e}")
+
+    if recordings_deleted > 0:
+        logger.info(f"Deleted {recordings_deleted} session recordings from storage")
+
+    trace_result = await db.execute(
+        AgentChat.__table__.delete()
+        .where(AgentChat.task_id.in_(task_ids))
+    )
+    traces_deleted = trace_result.rowcount or 0
+    if traces_deleted > 0:
+        logger.info(f"Deleted {traces_deleted} agent chat traces")
+
+    await db.execute(
+        BrowserContextAuditLog.__table__.delete()
+        .where(BrowserContextAuditLog.task_id.in_(task_ids))
+    )
+    await db.execute(
+        BrowserContextRequest.__table__.delete()
+        .where(BrowserContextRequest.task_id.in_(task_ids))
+    )
+    context_req_ids_result = await db.execute(
+        select(ContextRequest.id).where(ContextRequest.task_id.in_(task_ids))
+    )
+    context_req_ids = [row[0] for row in context_req_ids_result.all()]
+    if context_req_ids:
+        ctx_notif_result = await db.execute(
+            Notification.__table__.delete()
+            .where(Notification.context_request_id.in_(context_req_ids))
+        )
+        notifications_deleted += ctx_notif_result.rowcount or 0
+    await db.execute(
+        ContextRequest.__table__.delete()
+        .where(ContextRequest.task_id.in_(task_ids))
+    )
+    task_notif_result = await db.execute(
+        Notification.__table__.delete()
+        .where(Notification.task_id.in_(task_ids))
+    )
+    notifications_deleted += task_notif_result.rowcount or 0
+    if notifications_deleted > 0:
+        logger.info(f"Deleted {notifications_deleted} task notifications")
+
+    await db.execute(
+        BrowserSession.__table__.update()
+        .where(BrowserSession.task_id.in_(task_ids))
+        .values(task_id=None)
+    )
+    await db.execute(
+        Task.__table__.update()
+        .where(Task.source_task_id.in_(task_ids))
+        .values(source_task_id=None)
+    )
+    await db.execute(
+        Task.__table__.delete().where(Task.id.in_(task_ids))
+    )
+
+    return {
+        "recordings_deleted": recordings_deleted,
+        "traces_deleted": traces_deleted,
+        "notifications_deleted": notifications_deleted
+    }
+
+
 @router.delete("/businesses/{business_id}/tasks", response_model=BulkDeleteTasksResponse)
 async def admin_bulk_delete_tasks(
     business_id: uuid.UUID,
@@ -852,95 +957,14 @@ async def admin_bulk_delete_tasks(
     notifications_deleted = 0
 
     if request.hard_delete:
-        from app.models.notification import Notification
-        from app.models.session import BrowserSession
-        from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
-        from app.models.context import ContextRequest
-
-        # Get task IDs for FK cleanup
         task_ids_result = await db.execute(
             select(Task.id).where(and_(*query_conditions))
         )
         task_ids = [row[0] for row in task_ids_result.all()]
-
-        if task_ids:
-            # Handle FK constraints before hard delete:
-            # 0. Delete session recordings from Supabase storage
-            tasks_with_recordings = await db.execute(
-                select(Task.id, Task.session_recording_url)
-                .where(and_(Task.id.in_(task_ids), Task.session_recording_url.isnot(None)))
-            )
-            for task_id_val, recording_url in tasks_with_recordings.all():
-                try:
-                    if await supabase_storage_service.delete_recording(str(task_id_val)):
-                        recordings_deleted += 1
-                except Exception as e:
-                    logger.warning(f"Failed to delete recording for task {task_id_val}: {e}")
-
-            if recordings_deleted > 0:
-                logger.info(f"Deleted {recordings_deleted} session recordings from storage")
-
-            # 0b. Delete AgentChat traces (cascades to messages, tool calls, debug logs)
-            trace_result = await db.execute(
-                AgentChat.__table__.delete()
-                .where(AgentChat.task_id.in_(task_ids))
-            )
-            traces_deleted = trace_result.rowcount or 0
-            if traces_deleted > 0:
-                logger.info(f"Deleted {traces_deleted} agent chat traces")
-
-            # 1. Delete BrowserContextAuditLog entries (nullable=False, no cascade)
-            await db.execute(
-                BrowserContextAuditLog.__table__.delete()
-                .where(BrowserContextAuditLog.task_id.in_(task_ids))
-            )
-            # 2. Delete BrowserContextRequest entries (nullable=False)
-            await db.execute(
-                BrowserContextRequest.__table__.delete()
-                .where(BrowserContextRequest.task_id.in_(task_ids))
-            )
-            # 3. Get context_request IDs before deleting them (for notification FK cleanup)
-            context_req_ids_result = await db.execute(
-                select(ContextRequest.id).where(ContextRequest.task_id.in_(task_ids))
-            )
-            context_req_ids = [row[0] for row in context_req_ids_result.all()]
-            # 4. Delete notifications referencing context requests we're about to delete
-            if context_req_ids:
-                ctx_notif_result = await db.execute(
-                    Notification.__table__.delete()
-                    .where(Notification.context_request_id.in_(context_req_ids))
-                )
-                notifications_deleted += ctx_notif_result.rowcount or 0
-            # 5. Delete ContextRequest entries (nullable=False)
-            await db.execute(
-                ContextRequest.__table__.delete()
-                .where(ContextRequest.task_id.in_(task_ids))
-            )
-            # 6. Delete notifications referencing these tasks (they're meaningless without the task)
-            task_notif_result = await db.execute(
-                Notification.__table__.delete()
-                .where(Notification.task_id.in_(task_ids))
-            )
-            notifications_deleted += task_notif_result.rowcount or 0
-            if notifications_deleted > 0:
-                logger.info(f"Deleted {notifications_deleted} task notifications")
-            # 7. Nullify browser sessions referencing these tasks
-            await db.execute(
-                BrowserSession.__table__.update()
-                .where(BrowserSession.task_id.in_(task_ids))
-                .values(task_id=None)
-            )
-            # 8. Nullify child tasks with source_task_id pointing to these tasks
-            await db.execute(
-                Task.__table__.update()
-                .where(Task.source_task_id.in_(task_ids))
-                .values(source_task_id=None)
-            )
-
-        # Permanently delete tasks
-        await db.execute(
-            Task.__table__.delete().where(and_(*query_conditions))
-        )
+        cleanup_counts = await _hard_delete_tasks_with_cleanup(db, task_ids)
+        recordings_deleted = cleanup_counts["recordings_deleted"]
+        traces_deleted = cleanup_counts["traces_deleted"]
+        notifications_deleted = cleanup_counts["notifications_deleted"]
     else:
         # Soft delete - set deleted_at
         await db.execute(
@@ -983,6 +1007,86 @@ async def admin_bulk_delete_tasks(
         deleted_count=task_count,
         hard_deleted=request.hard_delete,
         message=f"Successfully {delete_type} {task_count} tasks{cleanup_msg}",
+        business_id=str(business_id),
+        business_name=business.name
+    )
+
+
+@router.delete("/businesses/{business_id}/tasks/purge-soft-deleted", response_model=PurgeSoftDeletedTasksResponse)
+async def admin_purge_soft_deleted_tasks(
+    business_id: uuid.UUID,
+    req: Request = None,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only)
+):
+    """Permanently purge soft-deleted tasks for a business profile."""
+    biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    business = biz_result.scalar_one_or_none()
+
+    if not business:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    query_conditions = [
+        Task.business_profile_id == business_id,
+        Task.deleted_at.isnot(None)
+    ]
+
+    count_result = await db.execute(
+        select(func.count(Task.id)).where(and_(*query_conditions))
+    )
+    task_count = count_result.scalar() or 0
+
+    if task_count == 0:
+        return PurgeSoftDeletedTasksResponse(
+            success=True,
+            deleted_count=0,
+            recordings_deleted=0,
+            traces_deleted=0,
+            notifications_deleted=0,
+            message="No soft-deleted tasks to purge",
+            business_id=str(business_id),
+            business_name=business.name
+        )
+
+    task_ids_result = await db.execute(
+        select(Task.id).where(and_(*query_conditions))
+    )
+    task_ids = [row[0] for row in task_ids_result.all()]
+    cleanup_counts = await _hard_delete_tasks_with_cleanup(db, task_ids)
+    recordings_deleted = cleanup_counts["recordings_deleted"]
+    traces_deleted = cleanup_counts["traces_deleted"]
+    notifications_deleted = cleanup_counts["notifications_deleted"]
+
+    audit_log = IntegrationAuditLog(
+        business_profile_id=business_id,
+        user_id=admin.id,
+        action="admin_purge_soft_deleted_tasks",
+        provider=None,
+        connection_id=None,
+        details={
+            "deleted_count": task_count,
+            "recordings_deleted": recordings_deleted,
+            "traces_deleted": traces_deleted,
+            "notifications_deleted": notifications_deleted
+        },
+        ip_address=req.client.host if req and req.client else None,
+        is_admin_action=True
+    )
+    db.add(audit_log)
+
+    await db.commit()
+
+    cleanup_msg = ""
+    if recordings_deleted > 0 or traces_deleted > 0 or notifications_deleted > 0:
+        cleanup_msg = f" (cleaned up {recordings_deleted} recordings, {traces_deleted} traces, {notifications_deleted} notifications)"
+
+    return PurgeSoftDeletedTasksResponse(
+        success=True,
+        deleted_count=task_count,
+        recordings_deleted=recordings_deleted,
+        traces_deleted=traces_deleted,
+        notifications_deleted=notifications_deleted,
+        message=f"Successfully purged {task_count} soft-deleted tasks{cleanup_msg}",
         business_id=str(business_id),
         business_name=business.name
     )
@@ -1449,12 +1553,13 @@ async def get_worker_overview(
             )
         )).scalar() or 0
 
-        # Successfully researched tasks (attempt_count > 0, NOT in needs_human/failed status)
+        # Successfully researched tasks (attempt_count > 0, completed - NOT executing/failed)
         tasks_researched = (await db.execute(
             select(func.count(Task.id)).where(
                 Task.business_profile_id == profile.id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
+                Task.status != TaskStatus.LEASED.value,  # Exclude currently executing
                 Task.status != TaskStatus.NEEDS_HUMAN.value,  # Exclude failed research
                 Task.status != TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)

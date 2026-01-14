@@ -20,7 +20,8 @@ from app.models.browser_context import (
     PreAuthorizedDomain
 )
 from fastapi import Request
-from app.models.task import Task, BusinessProfile
+from app.models.task import Task, BusinessProfile, TaskStatus
+from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
 from pydantic import BaseModel
 from typing import List, Optional
@@ -270,6 +271,28 @@ async def provide_context(
     context_request.context_metadata = context_data.context_metadata
     context_request.status = BrowserContextRequestStatus.PROVIDED.value
     context_request.provided_at = datetime.utcnow()
+
+    # If this context request was triggered by an agent input flow, resume the task
+    agent_request_result = await db.execute(
+        select(ContextRequest).where(
+            and_(
+                ContextRequest.browser_context_request_id == context_request.id,
+                ContextRequest.request_type == ContextType.AGENT_INPUT.value
+            )
+        )
+    )
+    agent_input_request = agent_request_result.scalar_one_or_none()
+    if agent_input_request:
+        task = await db.get(Task, context_request.task_id)
+        if task:
+            existing_data = task.extracted_data or {}
+            existing_data["resume_context_request_id"] = str(context_request.id)
+            task.extracted_data = existing_data
+            task.status = TaskStatus.PENDING.value
+            task.lease_id = None
+            task.leased_by = None
+            task.leased_at = None
+            task.lease_expires_at = None
 
     await db.commit()
 

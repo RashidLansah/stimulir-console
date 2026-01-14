@@ -8,7 +8,6 @@ DOES:
 - Gather context via browser-use or API
 - Update confidence_score based on research
 - Return task to PENDING for human review
-- Log all agent activity via chat traces
 
 DOES NOT:
 - Approve or complete tasks (humans do that)
@@ -25,21 +24,21 @@ import httpx
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_
 from sqlalchemy import and_, or_
 
 from app.core.database import get_async_session
 from app.core.config import settings
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
-from app.models.business_settings import BusinessSettings
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.notification import NotificationType, NotificationPriority
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
-from app.services.research_prompts import get_research_prompts, aggregate_research_results
+from app.services.research_prompts import (
+    get_research_prompts,
+    aggregate_research_results,
+    get_all_required_domains,
+)
 from app.services.graduation import graduate_to_reconciliation
 from app.api.v1.notifications import notify_profile_members
-from app.services.trace_logger import trace_chat
-from app.services.prompt_manager import PromptManager
 
 logger = logging.getLogger(__name__)
 
@@ -148,32 +147,26 @@ class WorkerExecutor:
             )
 
     async def _process_next_task(self):
-        """
-        Attempt to lease and process the next available task.
-
-        IMPORTANT: We don't hold database connections during long browser operations.
-        This prevents connection pool exhaustion and timeout issues with Supabase/PgBouncer.
-        """
-        task_id = None
-        effective_mode = None
-
-        # Phase 1: Lease task (quick DB operation)
+        """Attempt to lease and process the next available task."""
         async with get_async_session() as db:
+            # Try to lease a task
             task = await self._lease_task(db)
             if not task:
                 logger.debug(f"No tasks available for profile {self.business_profile_id}")
                 return
 
-            task_id = task.id
             self._current_task = task
 
-            # Determine effective execution mode
+            # Determine effective execution mode:
+            # - Use browser mode if explicitly set OR if confidence is low and domains are available
             effective_mode = task.execution_mode
             confidence_score = task.confidence_score if task.confidence_score is not None else 0.0
             if confidence_score < LOW_CONFIDENCE_THRESHOLD:
+                # Low confidence - check if browser mode could help
                 domains = self._get_required_domains(task)
                 if domains:
                     effective_mode = "browser"
+                    # Update the task's execution_mode in DB for visibility
                     task.execution_mode = "browser"
                     await db.commit()
                     logger.info(
@@ -183,139 +176,47 @@ class WorkerExecutor:
             logger.info(
                 f"Leased task {task.id} (type: {task.task_type}, mode: {effective_mode}, confidence: {confidence_score:.2f})"
             )
-            # Commit and close this session before long-running operations
 
-        # Phase 2: Execute (potentially long-running, NO database connection held)
-        try:
-            if effective_mode == "browser":
-                # Browser mode needs fresh session for context request, but releases it before execution
-                result = await self._execute_browser_mode_safe(task_id)
-            else:
-                # API mode is quick, can use single session
-                async with get_async_session() as db:
-                    task = await db.get(Task, task_id)
-                    if not task:
-                        logger.error(f"Task {task_id} not found after lease")
-                        return
-                    result = await self._execute_api_mode(db, task)
-                    await self._process_result(db, task, result)
-                    return
-
-            # Phase 3: Process result with fresh connection
-            async with get_async_session() as db:
-                # Re-fetch task with fresh session
-                task = await db.get(Task, task_id)
-                if not task:
-                    logger.error(f"Task {task_id} not found after browser execution")
-                    return
-                await self._process_result(db, task, result)
-
-        except Exception as e:
-            logger.exception(f"Error executing task {task_id}: {e}")
-            # Try to mark failed with fresh connection
             try:
-                async with get_async_session() as db:
-                    task = await db.get(Task, task_id)
-                    if task:
-                        await self._fail_task(db, task, reason=str(e), recoverable=True)
-            except Exception as fail_err:
-                logger.exception(f"Failed to mark task {task_id} as failed: {fail_err}")
+                # Execute based on effective mode
+                if effective_mode == "browser":
+                    result = await self._execute_browser_mode(db, task)
+                else:
+                    result = await self._execute_api_mode(db, task)
 
-        finally:
-            self._current_task = None
+                # Check if execution needs human intervention
+                # Check if agent requested user input via Agent GUI Protocol
+                if result.get("needs_input"):
+                    logger.info(f"Task {task.id}: Agent requested user input via Agent GUI Protocol")
+                    await self._create_agent_input_request(
+                        db=db,
+                        task=task,
+                        input_schema=result.get("input_schema", {}),
+                        agent_context=result.get("agent_context", {}),
+                    )
+                    return  # Wait for user input
 
-    async def _execute_browser_mode_safe(self, task_id: UUID) -> Dict[str, Any]:
-        """
-        Execute browser mode without holding database connections during long operations.
+                if result.get("needs_human") or result.get("needs_reauth"):
+                    reason = result.get("reason", "needs_human_input")
+                    # This is a final failure needing human - not recoverable by retry
+                    await self._fail_task(db, task, reason=reason, recoverable=False)
+                    logger.info(f"Task {task.id} needs human intervention: {reason}")
+                elif result.get("success") is False:
+                    # Generic failure that might be recoverable
+                    reason = result.get("reason", "execution_failed")
+                    await self._fail_task(db, task, reason=reason, recoverable=True)
+                    logger.info(f"Task {task.id} failed: {reason}")
+                else:
+                    # Finish research and return to pending for human review
+                    await self._finish_research(db, task, result)
+                    logger.info(f"Research complete for task {task.id}, returned to pending for human review")
 
-        This method:
-        1. Gets task data and creates context request (quick DB)
-        2. Releases DB connection
-        3. Executes browser task (long-running, no DB)
-        4. Returns result for processing with fresh connection
-        """
-        # Get task data and check for stored cookies
-        async with get_async_session() as db:
-            task = await db.get(Task, task_id)
-            if not task:
-                return {"success": False, "reason": "task_not_found"}
+            except Exception as e:
+                logger.exception(f"Error executing task {task.id}: {e}")
+                await self._fail_task(db, task, reason=str(e), recoverable=True)
 
-            # Check for stored cookies first (simple push approach)
-            stored_cookies = await self._get_stored_cookies(db, task.business_profile_id)
-
-        # Execute with stored cookies (no DB connection held)
-        if stored_cookies and stored_cookies.get('cookies'):
-            async with get_async_session() as db:
-                task = await db.get(Task, task_id)
-            logger.info(f"Using stored cookies for task {task_id}")
-            return await self._execute_with_stored_cookies(task, stored_cookies)
-
-        # Fall back to context request flow
-        async with get_async_session() as db:
-            task = await db.get(Task, task_id)
-            if not task:
-                return {"success": False, "reason": "task_not_found"}
-            return await self._execute_browser_mode(db, task)
-
-    async def _process_result(self, db: AsyncSession, task: Task, result: Dict[str, Any]):
-        """Process execution result and update task status."""
-        # Save recording info early - regardless of other outcomes
-        # This ensures recordings are captured even when agent requests input
-        if result.get('recording_url'):
-            task.session_recording_url = result['recording_url']
-            logger.info(f"Stored recording URL for task {task.id}: {result['recording_url']}")
-        if result.get('recording_duration'):
-            task.session_recording_duration = result['recording_duration']
-
-        # Check if agent requested user input via Agent GUI Protocol
-        if result.get("needs_input"):
-            logger.info(f"Task {task.id}: Agent requested user input via Agent GUI Protocol")
-            # Commit recording info before creating input request
-            await db.commit()
-            await self._create_agent_input_request(
-                db=db,
-                task=task,
-                input_schema=result.get("input_schema", {}),
-                agent_context=result.get("agent_context", {}),
-            )
-            return
-
-        # Hard failures that require human intervention - don't try to graduate
-        if result.get("needs_human") or result.get("needs_reauth"):
-            reason = result.get("reason", "needs_human_input")
-
-            # If auth failed, request cookie refresh from extension
-            if result.get("needs_reauth"):
-                await self._request_cookie_refresh(
-                    db=db,
-                    business_profile_id=task.business_profile_id,
-                    reason=reason,
-                    domains=self._get_required_domains(task),
-                )
-
-            await self._fail_task(db, task, reason=reason, recoverable=False)
-            logger.info(f"Task {task.id} needs human intervention: {reason}")
-            return
-
-        # For bank_transaction tasks, always try to graduate (even on soft failures)
-        # This allows research to be captured and task to move to reconciliation
-        # with a "needs_context" tag if browser didn't find much
-        if task.task_type == 'bank_transaction':
-            await self._finish_research(db, task, result)
-            if result.get("success") is False:
-                logger.info(f"Task {task.id}: Browser execution returned failure, graduated with limited findings")
-            else:
-                logger.info(f"Task {task.id}: Research complete, graduated to reconciliation")
-            return
-
-        # For other task types: standard success/failure handling
-        if result.get("success") is False:
-            reason = result.get("reason", "execution_failed")
-            await self._fail_task(db, task, reason=reason, recoverable=True)
-            logger.info(f"Task {task.id} failed: {reason}")
-        else:
-            await self._finish_research(db, task, result)
-            logger.info(f"Research complete for task {task.id}, returned to pending for human review")
+            finally:
+                self._current_task = None
 
     async def _lease_task(self, db: AsyncSession) -> Optional[Task]:
         """
@@ -324,24 +225,6 @@ class WorkerExecutor:
         Uses SELECT FOR UPDATE with SKIP LOCKED to prevent race conditions.
         """
         now = datetime.utcnow()
-        paused_business_ids = []
-        if self.business_profile_id:
-            pause_result = await db.execute(
-                select(BusinessSettings.worker_queue_paused).where(
-                    BusinessSettings.business_profile_id == self.business_profile_id
-                )
-            )
-            queue_paused = pause_result.scalar_one_or_none()
-            if queue_paused:
-                logger.info(f"Worker queue paused for business {self.business_profile_id}")
-                return None
-        else:
-            paused_result = await db.execute(
-                select(BusinessSettings.business_profile_id).where(
-                    BusinessSettings.worker_queue_paused.is_(True)
-                )
-            )
-            paused_business_ids = [row[0] for row in paused_result.all()]
 
         # First, reset any expired leases back to pending
         await db.execute(
@@ -370,7 +253,6 @@ class WorkerExecutor:
                     Task.status == TaskStatus.PENDING.value,
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
-                    Task.source_status == SourceStatus.ACTIVE.value,
                     or_(
                         Task.source_status == SourceStatus.ACTIVE.value,
                         Task.source_status.is_(None)
@@ -382,11 +264,6 @@ class WorkerExecutor:
         # Filter by business profile if specified
         if self.business_profile_id:
             query = query.where(Task.business_profile_id == self.business_profile_id)
-        elif paused_business_ids:
-            query = query.where(
-                Task.business_profile_id.is_(None)
-                | Task.business_profile_id.notin_(paused_business_ids)
-            )
 
         query = query.order_by(Task.created_at.asc()).limit(1).with_for_update(skip_locked=True)
 
@@ -462,624 +339,13 @@ class WorkerExecutor:
             "confidence": 0.75,
         }
 
-    async def _get_stored_cookies(self, db: AsyncSession, business_profile_id) -> dict:
-        """Get stored cookies for the business profile (simple direct approach)."""
-        from app.models.browser_context import StoredBrowserContext
-        result = await db.execute(
-            select(StoredBrowserContext).where(
-                StoredBrowserContext.business_profile_id == business_profile_id
-            )
-        )
-        stored = result.scalar_one_or_none()
-        if stored:
-            return {
-                'cookies': stored.cookies or [],
-                'domains': stored.domains or [],
-                'user_agent': stored.user_agent,
-            }
-        return None
-
-    async def _request_cookie_refresh(
-        self,
-        db: AsyncSession,
-        business_profile_id,
-        reason: str,
-        domains: list,
-    ):
-        """
-        Request cookie refresh from the extension.
-
-        Sets refresh_requested=True on StoredBrowserContext so the extension
-        knows to push fresh cookies. The extension polls /refresh-status endpoint.
-        """
-        from app.models.browser_context import StoredBrowserContext
-
-        result = await db.execute(
-            select(StoredBrowserContext).where(
-                StoredBrowserContext.business_profile_id == business_profile_id
-            )
-        )
-        stored = result.scalar_one_or_none()
-
-        if stored:
-            stored.refresh_requested = True
-            stored.refresh_requested_at = datetime.utcnow()
-            stored.refresh_reason = reason
-            stored.refresh_domains = domains
-            await db.commit()
-            logger.info(
-                f"Requested cookie refresh for profile {business_profile_id}: {reason} (domains: {domains})"
-            )
-        else:
-            # No stored context exists - create one with refresh request
-            new_stored = StoredBrowserContext(
-                business_profile_id=business_profile_id,
-                cookies=[],
-                domains=[],
-                refresh_requested=True,
-                refresh_requested_at=datetime.utcnow(),
-                refresh_reason=reason,
-                refresh_domains=domains,
-            )
-            db.add(new_stored)
-            await db.commit()
-            logger.info(
-                f"Created StoredBrowserContext with refresh request for profile {business_profile_id}"
-            )
-
-    async def _get_vendor_context(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
-        """
-        Get vendor/supplier context from historical data.
-
-        Queries:
-        - vendor_patterns from BusinessProfile for category hints
-        - Past completed tasks for same vendor to get pricing history
-
-        Returns dict with vendor context to inject into prompts.
-        """
-        from app.models.task import BusinessProfile
-        from sqlalchemy import func
-
-        extracted_data = task.extracted_data or {}
-        contact_name = extracted_data.get('contact_name', '')
-        contact_id = extracted_data.get('contact_id')
-
-        context = {
-            'vendor_known': False,
-            'vendor_category': None,
-            'vendor_account_code': None,
-            'vendor_notes': None,
-            'historical_transactions': [],
-            'avg_amount': None,
-            'total_transactions': 0,
-            'last_transaction_date': None,
-        }
-
-        if not contact_name:
-            return context
-
-        # Get vendor patterns from BusinessProfile
-        if task.business_profile_id:
-            result = await db.execute(
-                select(BusinessProfile).where(
-                    BusinessProfile.id == task.business_profile_id
-                )
-            )
-            profile = result.scalar_one_or_none()
-
-            if profile and profile.vendor_patterns:
-                # Look for matching vendor pattern
-                vendor_patterns = profile.vendor_patterns or {}
-                for vendor_key, pattern_data in vendor_patterns.items():
-                    # Case-insensitive match on vendor name
-                    if vendor_key.lower() in contact_name.lower() or contact_name.lower() in vendor_key.lower():
-                        context['vendor_known'] = True
-                        if isinstance(pattern_data, dict):
-                            context['vendor_category'] = pattern_data.get('category')
-                            context['vendor_account_code'] = pattern_data.get('default_account_code')
-                            context['vendor_notes'] = pattern_data.get('notes')
-                        else:
-                            # Legacy format - just category string
-                            context['vendor_category'] = pattern_data
-                        break
-
-        # Query past transactions for this vendor (by contact_id or contact_name)
-        try:
-            from sqlalchemy.dialects.postgresql import JSONB
-            from sqlalchemy import cast, String
-
-            # Build query for past completed/approved tasks from same vendor
-            conditions = [
-                Task.business_profile_id == task.business_profile_id,
-                Task.status.in_([TaskStatus.COMPLETED.value, TaskStatus.APPROVED.value]),
-                Task.id != task.id,  # Exclude current task
-            ]
-
-            if contact_id:
-                # Prefer matching by contact_id if available
-                conditions.append(
-                    cast(Task.extracted_data['contact_id'], String) == contact_id
-                )
-            else:
-                # Fall back to contact_name match
-                conditions.append(
-                    cast(Task.extracted_data['contact_name'], String) == contact_name
-                )
-
-            result = await db.execute(
-                select(Task)
-                .where(and_(*conditions))
-                .order_by(Task.created_at.desc())
-                .limit(10)  # Last 10 transactions
-            )
-            past_tasks = result.scalars().all()
-
-            if past_tasks:
-                amounts = []
-                for past_task in past_tasks:
-                    past_data = past_task.extracted_data or {}
-                    amount = past_data.get('amount')
-                    if amount is not None:
-                        try:
-                            amounts.append(float(amount))
-                        except (ValueError, TypeError):
-                            pass
-
-                    context['historical_transactions'].append({
-                        'date': past_data.get('date'),
-                        'amount': amount,
-                        'currency': past_data.get('currency'),
-                        'category': past_data.get('category'),
-                        'status': past_task.status,
-                    })
-
-                context['total_transactions'] = len(past_tasks)
-                if amounts:
-                    context['avg_amount'] = round(sum(amounts) / len(amounts), 2)
-                if past_tasks:
-                    last_task = past_tasks[0]
-                    last_data = last_task.extracted_data or {}
-                    context['last_transaction_date'] = last_data.get('date')
-
-        except Exception as e:
-            logger.warning(f"Failed to fetch vendor history: {e}")
-
-        return context
-
-    async def _execute_with_stored_cookies(self, task: Task, stored_cookies: dict) -> Dict[str, Any]:
-        """Execute task using stored cookies via browser-use service with comprehensive trace logging."""
-        from app.services.browser_use import browser_use_service
-        from datetime import datetime
-
-        cookies = stored_cookies.get('cookies', [])
-        domains = stored_cookies.get('domains', [])
-        logger.info(f"Executing task {task.id} with {len(cookies)} stored cookies via browser-use")
-
-        # Create trace logger for this execution
-        async with get_async_session() as trace_db:
-            async with trace_chat(
-                trace_db,
-                task_id=task.id,
-                business_profile_id=task.business_profile_id,
-                context_type="browser_research",
-                prompt_key="gmail_invoice_search" if task.task_type == 'bank_transaction' else None,
-            ) as trace:
-                trace.set_model("kimi-k2-thinking", "nebius")
-                trace.set_title(f"Research: {task.summary[:100]}")
-
-                # Step 1: Log task leased
-                await trace.log_task_leased(
-                    task_id=str(task.id),
-                    task_type=task.task_type,
-                    confidence=task.confidence_score
-                )
-
-                # Step 2: Log cookies loaded from database
-                await trace.log_cookies_loaded(
-                    cookie_count=len(cookies),
-                    domains=domains
-                )
-
-                # Step 3: Build task description with prompt tracing (pass db to avoid nested sessions)
-                task_description, prompt_info = await self._build_task_description_with_trace(task, trace, db=trace_db)
-
-                # Step 4: Log the task description as system message
-                await trace.log_system_message(task_description[:2000])
-
-                browser_start_time = datetime.utcnow()
-
-                try:
-                    # Step 5: Log browser container starting
-                    await trace.log_browser_started(task_description_preview=task_description[:200])
-
-                    # Log browser-use tool call
-                    tool_call = await trace.log_tool_call(
-                        "browser_use_execute",
-                        arguments={
-                            "task_description_preview": task_description[:500],
-                            "cookie_count": len(cookies),
-                            "record_session": True,
-                        }
-                    )
-                    await trace.start_tool_call(tool_call)
-
-                    # CHECKPOINT: Commit traces before long-running browser execution
-                    # This ensures traces are persisted even if DB connection times out
-                    await trace.checkpoint()
-                    logger.info(f"Task {task.id}: Checkpoint saved before browser execution")
-
-                    # Call browser-use service with stored cookies
-                    result = await browser_use_service.execute_task(
-                        task_description=task_description,
-                        cookies=cookies,
-                        local_storage=[],
-                        extension_context=None,
-                        task_id=str(task.id),
-                        record_session=True,
-                    )
-
-                    browser_duration_ms = int((datetime.utcnow() - browser_start_time).total_seconds() * 1000)
-
-                    # Add context source to result first (before any DB operations)
-                    result['context_source'] = 'stored_cookies'
-                    old_confidence = task.confidence_score or 0.0
-
-                    if result.get('success'):
-                        result['confidence'] = result.get('confidence', 0.75)
-                        result['research_completed'] = True
-                    else:
-                        result['confidence'] = 0.3
-                        result['research_completed'] = False
-
-                    # Try to log post-execution traces (may fail if DB connection timed out)
-                    try:
-                        # Complete tool call
-                        await trace.complete_tool_call(
-                            tool_call,
-                            output={
-                                "success": result.get("success"),
-                                "has_output": bool(result.get("output")),
-                                "history_count": len(result.get("history", [])),
-                            }
-                        )
-
-                        # Step 6: Log browser completion
-                        await trace.log_browser_completed(
-                            success=result.get("success", False),
-                            history_count=len(result.get("history", [])),
-                            duration_ms=browser_duration_ms
-                        )
-
-                        # Step 7: Process result and log confidence changes
-                        if result.get('success'):
-                            # Log result processing
-                            await trace.log_result_processed("browser_research", {
-                                "success": True,
-                                "output_length": len(str(result.get("output", "")))
-                            })
-
-                            # Log confidence update
-                            await trace.log_confidence_updated(
-                                old_confidence=old_confidence,
-                                new_confidence=result['confidence'],
-                                reason="Research completed successfully"
-                            )
-                        else:
-                            # Check for reauth needed
-                            if result.get('needs_reauth'):
-                                logger.warning(f"Task {task.id} needs re-authentication")
-                                await trace.log_reauth_needed(domains=domains, reason="Session expired or invalid")
-
-                            # Log result processing
-                            await trace.log_result_processed("browser_research", {
-                                "success": False,
-                                "needs_reauth": result.get("needs_reauth", False)
-                            })
-
-                        # Log assistant response with result summary
-                        await trace.log_assistant_message(
-                            json_response={
-                                "success": result.get("success"),
-                                "confidence": result.get("confidence"),
-                                "research_completed": result.get("research_completed"),
-                            }
-                        )
-
-                        # Final checkpoint to persist post-execution traces
-                        await trace.checkpoint()
-                        logger.info(f"Task {task.id}: Post-execution traces committed")
-
-                    except Exception as trace_error:
-                        # DB connection may have timed out during long browser execution
-                        # Log the error but still return the result (pre-execution traces were already checkpointed)
-                        logger.warning(
-                            f"Task {task.id}: Post-execution trace logging failed (connection may have timed out): {trace_error}. "
-                            f"Pre-execution traces were checkpointed successfully."
-                        )
-
-                    return result
-
-                except Exception as e:
-                    logger.error(f"Browser-use execution failed for task {task.id}: {e}")
-                    await trace.log_task_failed(
-                        task_id=str(task.id),
-                        error=str(e),
-                        stage="browser_execution"
-                    )
-                    return {
-                        "success": False,
-                        "confidence": 0.3,
-                        "research_completed": False,
-                        "context_source": "stored_cookies",
-                        "reason": str(e),
-                    }
-
-    async def _build_task_description(self, task: Task) -> str:
-        """
-        Build composite task description from database prompts.
-
-        For bank_transaction tasks, builds a multi-step research prompt that includes:
-        1. gmail_invoice_search (always)
-        2. gmail_context_search (if amount > 100)
-        3. calendar_event_search (if travel category)
-
-        Prompts must be synced via PromptManager.sync_all_prompts() on startup.
-        """
-        async with get_async_session() as db:
-            composite, _ = await self._build_composite_research_prompt(task, db)
-            return composite
-
-    async def _build_composite_research_prompt(
-        self,
-        task: Task,
-        db: AsyncSession,
-        trace=None
-    ) -> tuple:
-        """
-        Build a composite multi-step research prompt.
-
-        Determines which prompts to include based on task data:
-        - gmail_invoice_search: Always for bank_transaction
-        - gmail_context_search: If amount > 100
-        - calendar_event_search: If category is travel-related
-
-        Returns tuple of (composite_prompt, prompt_info) where prompt_info contains
-        metadata about which prompts were included.
-
-        Args:
-            task: The task to build description for
-            db: Database session
-            trace: Optional trace logger for audit trail
-        """
-        from app.services.research_prompts import format_date_range
-
-        extracted_data = task.extracted_data or {}
-        manager = PromptManager(db)
-
-        # For non-bank_transaction tasks, use single prompt
-        if task.task_type != 'bank_transaction':
-            prompt_key = f"{task.task_type}_research"
-            prompt = await manager.load_prompt(prompt_key)
-            if not prompt:
-                raise ValueError(
-                    f"Required prompt '{prompt_key}' not found in database. "
-                    f"Add prompt to backend/prompts/ and run sync_all_prompts()."
-                )
-            if trace:
-                await trace.log_prompt_loaded(prompt_key=prompt.key, version=prompt.version, source="database")
-                await trace.log_prompt_rendered(prompt_key=prompt.key, variables=extracted_data)
-
-            rendered = manager.render(prompt, extracted_data)
-            return rendered, {"source": "database", "prompt_key": prompt.key, "version": prompt.version, "prompts_used": [prompt.key]}
-
-        # Build variables for bank_transaction
-        transaction_date = extracted_data.get('date', '')
-        date_range_start, date_range_end = format_date_range(transaction_date)
-
-        # Get vendor context (pricing history, known patterns)
-        vendor_context = await self._get_vendor_context(db, task)
-
-        # Use vendor category if known, otherwise fall back to extracted category
-        effective_category = vendor_context.get('vendor_category') or extracted_data.get('category', 'General')
-
-        variables = {
-            'vendor_name': extracted_data.get('contact_name', 'Unknown'),
-            'amount': str(extracted_data.get('amount', 0)),
-            'currency': extracted_data.get('currency', 'USD'),
-            'transaction_date': transaction_date,
-            'reference': extracted_data.get('reference', ''),
-            'description': task.summary or '',
-            'category': effective_category,
-            'date_range_start': date_range_start,
-            'date_range_end': date_range_end,
-            # Vendor context
-            'vendor_known': 'Yes' if vendor_context.get('vendor_known') else 'No',
-            'vendor_avg_amount': str(vendor_context.get('avg_amount', 'N/A')),
-            'vendor_total_transactions': str(vendor_context.get('total_transactions', 0)),
-            'vendor_last_transaction': vendor_context.get('last_transaction_date', 'N/A'),
-            'vendor_account_code': vendor_context.get('vendor_account_code', 'N/A'),
-            'vendor_notes': vendor_context.get('vendor_notes', ''),
-        }
-
-        # Log vendor context if trace available
-        if trace and vendor_context.get('vendor_known'):
-            await trace.log_context_loaded("vendor_history", {
-                "vendor_known": vendor_context.get('vendor_known'),
-                "avg_amount": vendor_context.get('avg_amount'),
-                "total_transactions": vendor_context.get('total_transactions'),
-            })
-
-        # Determine which prompts to include
-        prompts_to_run = []
-
-        # 1. ALWAYS: Gmail invoice search (priority 10)
-        prompts_to_run.append({
-            'key': 'gmail_invoice_search',
-            'tab': 'Tab 1: Gmail',
-            'reason': 'Find invoice/receipt for transaction',
-            'priority': 10,
-        })
-
-        # 2. IF amount > 100: Gmail context search (priority 5)
-        try:
-            amount = float(str(variables['amount']).replace(',', ''))
-            if amount > 100:
-                prompts_to_run.append({
-                    'key': 'gmail_context_search',
-                    'tab': 'Tab 1: Gmail (same tab)',
-                    'reason': 'High-value transaction - gather additional context',
-                    'priority': 5,
-                })
-        except (ValueError, TypeError):
-            pass
-
-        # 3. IF travel category: Calendar event search (priority 3)
-        travel_categories = ['travel', 'flight', 'hotel', 'accommodation', 'transport', 'conference', 'airfare']
-        category = variables.get('category', '').lower()
-        if any(cat in category for cat in travel_categories):
-            prompts_to_run.append({
-                'key': 'calendar_event_search',
-                'tab': 'Tab 2: Google Calendar (new tab)',
-                'reason': 'Travel expense - find related calendar events',
-                'priority': 3,
-            })
-
-        # Sort by priority (highest first)
-        prompts_to_run.sort(key=lambda p: p['priority'], reverse=True)
-
-        # Load and render each prompt
-        rendered_sections = []
-        prompts_used = []
-
-        for i, prompt_info in enumerate(prompts_to_run, 1):
-            prompt = await manager.load_prompt(prompt_info['key'])
-            if not prompt:
-                raise ValueError(
-                    f"Required prompt '{prompt_info['key']}' not found in database. "
-                    "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
-                )
-
-            if trace:
-                await trace.log_prompt_loaded(
-                    prompt_key=prompt.key,
-                    version=prompt.version,
-                    source="database"
-                )
-
-            rendered = manager.render(prompt, variables)
-            prompts_used.append({
-                'key': prompt.key,
-                'version': prompt.version,
-                'tab': prompt_info['tab'],
-                'reason': prompt_info['reason'],
-            })
-
-            rendered_sections.append(f"""
-## Research Task {i}: {prompt_info['key'].replace('_', ' ').title()}
-**Location:** {prompt_info['tab']}
-**Purpose:** {prompt_info['reason']}
-
-{rendered}
-""")
-
-        # Build included_searches JSON snippet for output format
-        included_searches_parts = []
-        included_searches_parts.append('"gmail_invoice_search": { "found_invoice": true/false, "confidence": 0.0-1.0, "invoice_details": { ... }, "search_queries_tried": ["..."] }')
-        if any(p['key'] == 'gmail_context_search' for p in prompts_used):
-            included_searches_parts.append('"gmail_context_search": { "context_found": true/false, "confidence": 0.0-1.0, "context_details": { ... } }')
-        if any(p['key'] == 'calendar_event_search' for p in prompts_used):
-            included_searches_parts.append('"calendar_event_search": { "event_found": true/false, "confidence": 0.0-1.0, "event_details": { ... } }')
-        included_searches = ',\n      '.join(included_searches_parts) + ','
-
-        # Load composite strategy prompt from database
-        strategy_prompt = await manager.load_prompt('composite_research_strategy')
-        if not strategy_prompt:
-            raise ValueError(
-                "Required prompt 'composite_research_strategy' not found in database. "
-                "Run PromptManager.sync_all_prompts() to sync prompts from YAML files."
-            )
-
-        if trace:
-            await trace.log_prompt_loaded(
-                prompt_key=strategy_prompt.key,
-                version=strategy_prompt.version,
-                source="database"
-            )
-
-        # Render composite strategy with variables (including vendor context)
-        strategy_variables = {
-            'task_count': str(len(prompts_to_run)),
-            'vendor_name': variables['vendor_name'],
-            'currency': variables['currency'],
-            'amount': variables['amount'],
-            'transaction_date': variables['transaction_date'],
-            'category': variables['category'],
-            'research_tasks': ''.join(rendered_sections),
-            'included_searches': included_searches,
-            # Vendor context
-            'vendor_known': variables['vendor_known'],
-            'vendor_avg_amount': variables['vendor_avg_amount'],
-            'vendor_total_transactions': variables['vendor_total_transactions'],
-            'vendor_last_transaction': variables['vendor_last_transaction'],
-            'vendor_account_code': variables['vendor_account_code'],
-            'vendor_notes': variables.get('vendor_notes', ''),
-        }
-
-        composite = manager.render(strategy_prompt, strategy_variables)
-
-        if trace:
-            await trace.log_prompt_rendered(
-                prompt_key="composite_research",
-                variables={**variables, 'prompts_included': [p['key'] for p in prompts_used]}
-            )
-
-        prompt_info = {
-            "source": "database",
-            "prompt_key": "composite_research",
-            "strategy_prompt_key": strategy_prompt.key,
-            "strategy_prompt_version": strategy_prompt.version,
-            "prompts_used": prompts_used,
-            "task_count": len(prompts_to_run),
-        }
-
-        return composite, prompt_info
-
-    async def _build_task_description_with_trace(self, task: Task, trace, db: AsyncSession = None) -> tuple:
-        """
-        Build composite task description with trace logging for audit trail.
-
-        Delegates to _build_composite_research_prompt which handles:
-        - Multi-prompt selection based on task data (amount > 100, travel category)
-        - Sequential execution strategy
-        - Combined JSON output format
-
-        Returns tuple of (task_description, prompt_info) where prompt_info contains
-        metadata about which prompts were included.
-
-        Args:
-            task: The task to build description for
-            trace: The trace logger instance
-            db: Optional database session to reuse (avoids nested sessions)
-
-        Raises:
-            ValueError: If required prompt not found in database
-        """
-        if db:
-            return await self._build_composite_research_prompt(task, db, trace=trace)
-        else:
-            async with get_async_session() as new_db:
-                return await self._build_composite_research_prompt(task, new_db, trace=trace)
-
     async def _execute_browser_mode(self, db: AsyncSession, task: Task) -> Dict[str, Any]:
         """
         Execute a task in browser mode using browser-use with storage_state.
 
-        NOTE: This method DOES hold a DB session during context request polling.
-        For stored cookies path (most common), use _execute_browser_mode_safe instead.
-
         Flow:
-        1. Try to use stored cookies (pushed directly by extension)
-        2. If no stored cookies, fall back to context request polling
+        1. Create a BrowserContextRequest
+        2. Wait for extension to provide context
         3. Execute with browser-use
         """
         logger.info(f"Executing task {task.id} in browser mode")
@@ -1088,27 +354,17 @@ class WorkerExecutor:
         domains = self._get_required_domains(task)
         storage_types = self._get_required_storage_types(task)
 
-        # SIMPLE APPROACH: Try stored cookies first (Precision-style)
-        stored_cookies = await self._get_stored_cookies(db, task.business_profile_id)
-        if stored_cookies and len(stored_cookies.get('cookies', [])) > 0:
-            logger.info(f"Using {len(stored_cookies['cookies'])} stored cookies for task {task.id}")
-            try:
-                result = await self._execute_with_stored_cookies(task, stored_cookies)
-                return result
-            except Exception as e:
-                logger.warning(f"Stored cookies execution failed: {e}, falling back to context request")
-
-        # FALLBACK: Use complex context request polling
         # Create context request
         context_request = await self._create_context_request(db, task, domains, storage_types)
-        context_request_id = context_request.id
-        logger.info(f"Created context request {context_request_id} for domains {domains}")
+        logger.info(f"Created context request {context_request.id} for domains {domains}")
 
-        # Wait for context to be provided (uses short-lived refreshes)
+        # Wait for context to be provided
         context = await self._wait_for_context(db, context_request)
 
         if context is None:
             logger.warning(f"Context not provided for task {task.id} (attempt {task.attempt_count}/{task.max_attempts})")
+            # Context timeout is recoverable - worker can retry and user can provide context next time
+            # Only goes to NEEDS_HUMAN after max_attempts exceeded (handled by _fail_task)
             return {
                 "success": False,
                 "reason": "context_timeout",
@@ -1117,28 +373,23 @@ class WorkerExecutor:
 
         if context.status == BrowserContextRequestStatus.DECLINED.value:
             logger.warning(f"Context declined for task {task.id}: {context.decline_reason}")
+            # Context declined is recoverable - user may change their mind on retry
             return {
                 "success": False,
                 "reason": f"context_declined: {context.decline_reason}",
                 "confidence": 0.3,
             }
 
-        # Execute with browser-use (long-running - don't hold DB during this!)
-        # The DB session will be released and a fresh one obtained by the caller
+        # Execute with browser-use
         try:
             result = await self._execute_with_browser_use(task, context)
             return result
         except Exception as e:
+            # Check if it's an auth failure
             error_str = str(e).lower()
             if any(kw in error_str for kw in ['authentication', 'login', 'sign in', '2fa', 'verify', 'captcha']):
-                # Mark for reauth with fresh connection
-                try:
-                    async with get_async_session() as fresh_db:
-                        fresh_context = await fresh_db.get(BrowserContextRequest, context_request_id)
-                        if fresh_context:
-                            await self._mark_needs_reauth(fresh_db, fresh_context, str(e))
-                except Exception as reauth_err:
-                    logger.warning(f"Failed to mark context for reauth: {reauth_err}")
+                # Mark for reauth
+                await self._mark_needs_reauth(db, context_request, str(e))
                 return {
                     "success": False,
                     "needs_reauth": True,
@@ -1155,8 +406,53 @@ class WorkerExecutor:
         if extracted_data.get("requires_domains"):
             return extracted_data["requires_domains"]
 
+        # For bank_transaction research, derive domains from research prompts.
+        # This prevents over-requesting unrelated domains and makes context requests easier to fulfill.
+        if task.task_type == TaskType.BANK_TRANSACTION.value:
+            try:
+                prompts = get_research_prompts(extracted_data)
+                domains = get_all_required_domains(prompts)
+                if domains:
+                    return domains
+            except Exception as e:
+                logger.warning(f"Failed to compute required domains from research prompts: {e}")
+
         # Fall back to task type mapping
         return TASK_DOMAIN_MAP.get(task.task_type, [])
+
+    def _build_bank_transaction_research_task_description(self, task: Task) -> str:
+        """
+        Build a single browser-use task description that runs the bank-transaction
+        research prompts and returns a structured JSON result.
+
+        Graduation relies on `aggregate_research_results()` signals
+        (found_invoice/context_found/event_found/confidence). If the agent returns
+        unstructured prose, graduation will default to ~30% confidence.
+        """
+        extracted_data = task.extracted_data or {}
+        prompts = get_research_prompts(extracted_data)
+
+        prompt_sections: list[str] = []
+        for p in prompts:
+            prompt_sections.append(f"## Research Task: {p.name}\n{p.prompt.strip()}")
+
+        sections_blob = "\n\n---\n\n".join(prompt_sections) if prompt_sections else ""
+
+        return (
+            "You are a research agent helping a human reviewer classify a bank transaction.\n\n"
+            "Execute EACH of the research tasks below. Follow their instructions carefully.\n"
+            "IMPORTANT: After completing all tasks, return ONE JSON object ONLY (no prose, no markdown).\n\n"
+            "Your final JSON MUST have this shape:\n"
+            "{\n"
+            '  "gmail_invoice_search": { ... },\n'
+            '  "gmail_context_search": { ... } | null,\n'
+            '  "calendar_event_search": { ... } | null,\n'
+            '  "overall_confidence": 0.0-1.0,\n'
+            '  "notes": "optional short notes"\n'
+            "}\n\n"
+            "Set missing optional tasks to null. Set overall_confidence to the average of the included task confidences.\n\n"
+            f"{sections_blob}"
+        )
 
     def _get_required_storage_types(self, task: Task) -> list:
         """
@@ -1169,10 +465,14 @@ class WorkerExecutor:
         storage_types = ["cookies", "localStorage"]
 
         # Check if task benefits from additional browser context
+        source_data = task.source_data or {}
         extracted_data = task.extracted_data or {}
 
         # Add tabs/history if explicitly requested or task type benefits from it
-        use_browser_context = extracted_data.get("use_browser_context", False)
+        use_browser_context = (
+            source_data.get("use_browser_context", False)
+            or extracted_data.get("use_browser_context", False)
+        )
 
         # Task types that benefit from browser context (tabs/history)
         BROWSER_CONTEXT_TASK_TYPES = [
@@ -1319,7 +619,10 @@ class WorkerExecutor:
 
         # Build task description
         extracted_data = task.extracted_data or {}
-        task_description = extracted_data.get('description', task.summary or f"Execute {task.task_type} task")
+        if task.task_type == TaskType.BANK_TRANSACTION.value:
+            task_description = self._build_bank_transaction_research_task_description(task)
+        else:
+            task_description = extracted_data.get('description', task.summary or f"Execute {task.task_type} task")
 
         # Execute with browser-use service
         result = await browser_use_service.execute_task(
@@ -1330,16 +633,45 @@ class WorkerExecutor:
                 'openTabs': context_metadata.get('openTabs', []),
                 'recentHistory': context_metadata.get('recentHistory', []),
             },
-            task_id=str(task.id),  # Pass task ID for recording
+            task_id=str(task.id),
             record_session=True,
+            attempt_count=task.attempt_count,
         )
 
-        # Map result to expected format
+        # Map result to expected format (including recording info).
+        # For bank transactions, derive structured research_results so graduation can compute confidence/tags.
+        success = bool(result.get("success", False))
+        output = result.get("output")
+
+        research_results = None
+        derived_confidence = None
+
+        if task.task_type == TaskType.BANK_TRANSACTION.value and output is not None:
+            try:
+                parsed_output: Any = output
+                if isinstance(output, str):
+                    try:
+                        parsed_output = json.loads(output)
+                    except Exception:
+                        parsed_output = output  # aggregation will try JSON extraction
+
+                research_results = aggregate_research_results([parsed_output])
+                overall = research_results.get("overall_confidence") if isinstance(research_results, dict) else None
+                if isinstance(overall, (int, float)) and overall > 0:
+                    derived_confidence = float(overall)
+            except Exception as e:
+                logger.warning(f"Failed to aggregate research results for task {task.id}: {e}")
+
+        # Confidence is driven by the agent's JSON output (aggregated overall_confidence).
+        # If we can't derive a confidence value, we return 0.0 (unknown/none) rather than a hardcoded fallback.
+        confidence = derived_confidence if derived_confidence is not None else 0.0
+
         return {
-            "success": result.get("success", False),
-            "output": result.get("output"),
+            "success": success,
+            "output": output,
             "history": result.get("history", []),
-            "confidence": 0.75 if result.get("success") else 0.3,
+            "confidence": confidence,
+            "research_results": research_results,
             "needs_reauth": result.get("needs_reauth", False),
             "reason": result.get("reason"),
             "recording_url": result.get("recording_url"),
@@ -1373,7 +705,13 @@ class WorkerExecutor:
         """
         now = datetime.utcnow()
 
-        # Note: Recording info is already saved in _process_result() before this call
+        # Save recording URL to task (for audit/replay)
+        recording_url = result.get("recording_url")
+        recording_duration = result.get("recording_duration")
+        if recording_url:
+            task.session_recording_url = recording_url
+            task.session_recording_duration = recording_duration
+            logger.info(f"Saved recording URL for task {task.id}: {recording_url}")
 
         # Store research artifacts
         existing_data = task.extracted_data or {}

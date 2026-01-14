@@ -35,6 +35,7 @@ class ContextRequestStatus(str, enum.Enum):
     PENDING = "pending"       # Awaiting response
     FULFILLED = "fulfilled"   # Context has been provided
     CANCELLED = "cancelled"   # Request was cancelled
+    EXPIRED = "expired"       # Request timed out without response
 
 
 class ContextRequest(Base):
@@ -61,6 +62,7 @@ class ContextRequest(Base):
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
     fulfilled_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)  # Auto-timeout for pending requests
 
     # Agent GUI Protocol: for dynamic form rendering when agent needs user input
     # JSON Schema defining form fields (string, enum/select, boolean, password, etc.)
@@ -72,6 +74,11 @@ class ContextRequest(Base):
     # Context explaining why the agent needs this input
     # e.g., {"reason": "Gmail session expired", "step": "invoice_search", "attempts": 2}
     agent_context = Column(JSONB, nullable=True)
+
+    # Agent GUI Protocol: store user responses for resume
+    input_response = Column(JSONB, nullable=True)
+    input_response_at = Column(DateTime, nullable=True)
+    browser_context_request_id = Column(UUID(as_uuid=True), nullable=True)
 
     # Relationships
     task = relationship("Task", back_populates="context_requests")
@@ -112,4 +119,3 @@ class ContextResponse(Base):
     
     # Relationships
     request = relationship("ContextRequest", back_populates="responses")
-

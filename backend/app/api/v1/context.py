@@ -8,11 +8,18 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.api import deps
 from app.models.context import ContextRequest, ContextResponse, ContextRequestStatus, ContextType
-from app.models.task import Task
+from app.models.task import Task, TaskStatus, TaskType
+from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+from app.services.browser_context_rules import get_required_domains, get_required_storage_types
+from app.services.crypto import ContextCrypto
+from app.services.graduation import graduate_to_reconciliation
 from pydantic import BaseModel
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
+import json
+
+CONTEXT_WAIT_TIMEOUT_SECONDS = 300
 
 router = APIRouter()
 
@@ -70,6 +77,9 @@ class ContextRequestOut(BaseModel):
     input_schema: Optional[dict] = None
     requested_by_agent: bool = False
     agent_context: Optional[dict] = None
+    input_response: Optional[dict] = None
+    input_response_at: Optional[datetime] = None
+    browser_context_request_id: Optional[UUID] = None
 
     class Config:
         from_attributes = True
@@ -183,11 +193,123 @@ async def create_context_response(
     # Update request status to fulfilled
     context_request.status = ContextRequestStatus.FULFILLED.value
     context_request.fulfilled_at = datetime.utcnow()
+
+    # Agent input handling: store response + trigger resume or context fetch
+    if context_request.request_type == ContextType.AGENT_INPUT.value:
+        input_response = _parse_agent_input_response(response_data)
+        if input_response is not None:
+            context_request.input_response = input_response
+            context_request.input_response_at = datetime.utcnow()
+
+        task = await db.get(Task, context_request.task_id)
+        if task:
+            action = input_response.get("action") if isinstance(input_response, dict) else None
+            _record_agent_input_on_task(task, input_response, action)
+
+            if action in {"skip_research", "skip"}:
+                await db.flush()
+                await _skip_research_and_graduate(db, task, input_response)
+                await db.refresh(context_response)
+                return context_response
+
+            if action == "provide_context":
+                context_request.browser_context_request_id = await _create_browser_context_request(db, task)
+                _reset_task_pause(task)
+            else:
+                _reset_task_resume(task)
     
     await db.commit()
     await db.refresh(context_response)
     
     return context_response
+
+
+def _parse_agent_input_response(response_data: ContextResponseCreate) -> Optional[dict]:
+    if response_data.metadata:
+        form_values = response_data.metadata.get("form_values")
+        if isinstance(form_values, dict):
+            return form_values
+
+    if response_data.content:
+        try:
+            parsed = json.loads(response_data.content)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+
+    return None
+
+
+def _record_agent_input_on_task(task: Task, input_response: Optional[dict], action: Optional[str]) -> None:
+    existing_data = task.extracted_data or {}
+    if input_response is not None:
+        existing_data["last_agent_input"] = input_response
+    if action:
+        existing_data["last_agent_input_action"] = action
+    existing_data["last_agent_input_at"] = datetime.utcnow().isoformat()
+    task.extracted_data = existing_data
+
+
+def _reset_task_pause(task: Task) -> None:
+    task.status = TaskStatus.NEEDS_HUMAN.value
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+
+def _reset_task_resume(task: Task) -> None:
+    task.status = TaskStatus.PENDING.value
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+
+async def _create_browser_context_request(db: AsyncSession, task: Task) -> UUID:
+    domains = get_required_domains(task)
+    storage_types = get_required_storage_types(task)
+
+    crypto = ContextCrypto()
+    now = datetime.utcnow()
+
+    context_request = BrowserContextRequest(
+        task_id=task.id,
+        business_profile_id=task.business_profile_id,
+        domains=domains,
+        storage_types=storage_types,
+        public_key=crypto.public_key,
+        private_key_encrypted=crypto.encrypted_private_key,
+        status=BrowserContextRequestStatus.PENDING.value,
+        expires_at=now + timedelta(seconds=CONTEXT_WAIT_TIMEOUT_SECONDS),
+    )
+    db.add(context_request)
+    await db.flush()
+
+    return context_request.id
+
+
+async def _skip_research_and_graduate(db: AsyncSession, task: Task, input_response: Optional[dict]) -> None:
+    if task.task_type == TaskType.BANK_TRANSACTION.value:
+        research_results = {
+            "overall_confidence": 0.2,
+            "invoice_found": False,
+            "context_found": False,
+            "calendar_event_found": False,
+            "suggested_tags": ["needs_context"],
+            "skipped_by_user": True,
+            "skip_reason": "user_requested",
+            "agent_input": input_response or {},
+        }
+        await graduate_to_reconciliation(db, task, research_results)
+        return
+
+    existing_data = task.extracted_data or {}
+    existing_data["research_skipped"] = True
+    existing_data["agent_input"] = input_response or {}
+    task.extracted_data = existing_data
+    task.status = TaskStatus.NEEDS_HUMAN.value
 
 
 @router.delete("/requests/{request_id}")
@@ -232,4 +354,3 @@ async def get_context_types():
             {"value": "browser_session", "label": "Browser Session", "icon": "globe"},
         ]
     }
-

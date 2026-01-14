@@ -114,6 +114,55 @@ def disable_browser_use_branding() -> None:
     _BROWSER_USE_BRANDING_PATCHED = True
 
 
+# Auth failure keywords - shared between exception handler and output detection
+AUTH_FAILURE_KEYWORDS = [
+    'authentication', 'login', 'sign in', 'signin', 'log in',
+    '2fa', 'two-factor', 'verify', 'verification', 'captcha', 'unauthorized',
+    'session expired', 'please log in', 'please sign in',
+    'password required', 'password needed', 'credentials',
+    'access denied', 'permission denied', 'not authenticated',
+    'account chooser', 'choose an account', 'google account',
+]
+
+
+def detect_auth_failure_in_result(result: dict[str, Any]) -> bool:
+    """
+    Detect if a browser-use result indicates an auth failure.
+
+    Checks both the output text and reason field for auth-related keywords.
+    This catches cases where the agent hits a login wall but doesn't raise an exception.
+
+    Args:
+        result: The result dict from browser-use execution
+
+    Returns:
+        True if auth failure is detected, False otherwise
+    """
+    if result.get('success'):
+        return False
+
+    # Check the reason field
+    reason = str(result.get('reason', '')).lower()
+    if any(kw in reason for kw in AUTH_FAILURE_KEYWORDS):
+        return True
+
+    # Check the output field (agent's final output may describe the auth wall)
+    output = result.get('output')
+    if output:
+        output_str = str(output).lower()
+        if any(kw in output_str for kw in AUTH_FAILURE_KEYWORDS):
+            return True
+
+    # Check history for auth-related steps
+    history = result.get('history', [])
+    for step in history:
+        description = str(step.get('description', '')).lower()
+        if any(kw in description for kw in AUTH_FAILURE_KEYWORDS):
+            return True
+
+    return False
+
+
 def parse_agent_input_request(output: str) -> dict[str, Any] | None:
     """
     Parse agent output to detect if it's requesting user input via Agent GUI Protocol.
@@ -204,6 +253,7 @@ class BrowserUseService:
         user_provided_input: dict[str, Any] | None = None,
         task_id: str | None = None,
         record_session: bool = True,
+        attempt_count: int | None = None,
     ) -> dict[str, Any]:
         """
         Execute a browser mode task with storage_state injection.
@@ -217,6 +267,7 @@ class BrowserUseService:
                                  (for Agent GUI Protocol continuation)
             task_id: Task ID for recording filename and Supabase storage
             record_session: Whether to record the browser session (default True)
+            attempt_count: Task attempt number for unique recording filenames
 
         Returns:
             Execution result dict with:
@@ -252,6 +303,7 @@ class BrowserUseService:
                 user_provided_input=user_provided_input,
                 task_id=task_id,
                 record_session=record_session,
+                attempt_count=attempt_count,
             )
 
         # Local execution (fallback)
@@ -290,19 +342,22 @@ class BrowserUseService:
                         'history': result.get('history', []),
                     }
 
+            # Check for auth failure in output (catches login walls that don't raise exceptions)
+            if detect_auth_failure_in_result(result):
+                logger.warning("Auth failure detected in browser-use result (local)")
+                result['needs_reauth'] = True
+                result['reason'] = result.get('reason', 'auth_failure_detected')
+                result['message'] = 'Authentication required - detected login wall or session expiry in output.'
+                result['suggested_action'] = 'reauth'
+
             return result
 
         except Exception as e:
             error_str = str(e).lower()
             logger.exception(f"Browser-use execution failed: {e}")
 
-            # Detect auth failures for reauth escalation
-            auth_keywords = [
-                'authentication', 'login', 'sign in', 'signin',
-                '2fa', 'verify', 'captcha', 'unauthorized',
-                'session expired', 'please log in',
-            ]
-            if any(kw in error_str for kw in auth_keywords):
+            # Detect auth failures for reauth escalation (using shared keywords)
+            if any(kw in error_str for kw in AUTH_FAILURE_KEYWORDS):
                 return {
                     'success': False,
                     'needs_reauth': True,
@@ -454,6 +509,7 @@ class BrowserUseService:
         user_provided_input: dict[str, Any] | None = None,
         task_id: str | None = None,
         record_session: bool = True,
+        attempt_count: int | None = None,
     ) -> dict[str, Any]:
         """
         Execute task via remote browser-service container.
@@ -506,17 +562,18 @@ class BrowserUseService:
                 if task_id and result.get('recording_path'):
                     logger.info(f"Uploading recording for task {task_id} to Supabase")
                     try:
-                        # Download recording from browser-service
+                        # Download recording from browser-service (has internal retry)
                         recording_data = await supabase_storage_service.download_recording_from_browser_service(
                             task_id=task_id,
                             browser_service_url=browser_service_url,
                         )
 
                         if recording_data:
-                            # Upload to Supabase
+                            # Upload to Supabase (has internal retry)
                             recording_url = await supabase_storage_service.upload_recording(
                                 task_id=task_id,
                                 file_data=recording_data,
+                                attempt_count=attempt_count,
                             )
 
                             if recording_url:
@@ -527,19 +584,27 @@ class BrowserUseService:
                                     browser_service_url=browser_service_url,
                                 )
                             else:
-                                logger.warning("Failed to upload recording to Supabase")
+                                logger.error(f"CRITICAL: Failed to upload recording for task {task_id} after all retries")
                         else:
-                            logger.warning("No recording data received from browser-service")
+                            logger.error(f"CRITICAL: No recording data received for task {task_id} after all retries")
 
                     except Exception as upload_error:
-                        logger.exception(f"Error handling recording upload: {upload_error}")
+                        logger.exception(f"CRITICAL: Unhandled error in recording upload for task {task_id}: {upload_error}")
                         # Continue - recording failure shouldn't fail the task
                 else:
                     if task_id:
-                        logger.warning(
-                            f"No recording_path in browser-service response for task {task_id}. "
-                            f"Browser-service may not have recording enabled."
+                        logger.error(
+                            f"CRITICAL: No recording_path in browser-service response for task {task_id}. "
+                            f"Recording was NOT created by browser-service. "
+                            f"Check browser-service logs for ffmpeg errors."
                         )
+
+                # Log final recording status for debugging
+                logger.info(
+                    f"Recording status for task {task_id}: "
+                    f"url={'set' if recording_url else 'NOT_SET'}, "
+                    f"duration={recording_duration or 'None'}"
+                )
 
                 # Check if agent is requesting user input (Agent GUI Protocol)
                 if result.get('success') and result.get('output'):
@@ -555,6 +620,16 @@ class BrowserUseService:
                             'recording_url': recording_url,  # Include recording even for input requests
                             'recording_duration': recording_duration,
                         }
+
+                # Check for auth failure in output (catches login walls that don't raise exceptions)
+                # This is critical for cases like Figma where agent hits Gmail login and returns
+                # success: False with "authentication credentials" in the output
+                if detect_auth_failure_in_result(result):
+                    logger.warning("Auth failure detected in browser-use result (remote)")
+                    result['needs_reauth'] = True
+                    result['reason'] = result.get('reason', 'auth_failure_detected')
+                    result['message'] = 'Authentication required - detected login wall or session expiry in output.'
+                    result['suggested_action'] = 'reauth'
 
                 # Add recording info to result
                 result['recording_url'] = recording_url

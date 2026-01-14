@@ -10,15 +10,17 @@ if database_url.startswith("postgresql://"):
 
 # Create async engine with connection pool settings
 # Supabase/cloud databases need these for stability
+# Note: If using Supabase pooler (pgbouncer), use port 6543 for transaction mode
+# Port 5432 is session mode which holds connections longer
 engine = create_async_engine(
     database_url,
     echo=settings.ENVIRONMENT == "development",
     future=True,
-    # Connection pool settings
-    pool_size=5,                # Max connections in pool
-    max_overflow=10,            # Extra connections allowed
+    # Connection pool settings - increased for worker concurrency
+    pool_size=10,               # Max connections in pool (was 5)
+    max_overflow=5,             # Extra connections allowed (reduced from 10)
     pool_timeout=30,            # Wait time for connection
-    pool_recycle=300,           # Recycle connections every 5 min
+    pool_recycle=180,           # Recycle connections every 3 min (was 5)
     pool_pre_ping=True,         # Check connection before use
     connect_args={
         "timeout": 60,          # Connection timeout

@@ -18,9 +18,11 @@ class User(Base):
     id = Column(UUID(as_uuid=True), primary_key=True)  # Matches Supabase Auth ID
     email = Column(String, nullable=False, unique=True)
     full_name = Column(String, nullable=True)
-    avatar_url = Column(String, nullable=True)
+    avatar_url = Column(String, nullable=True)  # Cached avatar URL (Supabase Storage)
+    original_avatar_url = Column(String, nullable=True)  # Original URL from OAuth provider
+    avatar_synced_at = Column(DateTime, nullable=True)  # When avatar was last cached
     is_superadmin = Column(Boolean, default=False)  # Global Stimulir admin
-    
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

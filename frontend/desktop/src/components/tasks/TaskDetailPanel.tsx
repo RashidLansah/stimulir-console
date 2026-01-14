@@ -36,6 +36,19 @@ import { AgentInputForm } from '../context/AgentInputForm';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import apiClient from '@/lib/api/client';
 
+const formatExtractedValue = (value: any) => {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    const json = JSON.stringify(value);
+    if (!json) return String(value);
+    return json.length > 160 ? `${json.slice(0, 157)}…` : json;
+  } catch {
+    return String(value);
+  }
+};
+
 interface ContextResponse {
   id: string;
   context_type: string;
@@ -270,7 +283,21 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                         {getFieldIcon(key)}
                         <span className="text-sm text-muted-foreground capitalize">{key.replace('_', ' ')}</span>
                       </div>
-                      <span className="text-sm font-medium text-foreground">{String(value)}</span>
+                      <span
+                        className={cn(
+                          "text-sm font-medium text-foreground text-right max-w-[60%] truncate",
+                          typeof value === 'object' && value !== null && "font-mono text-xs"
+                        )}
+                        title={(() => {
+                          try {
+                            return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+                          } catch {
+                            return String(value);
+                          }
+                        })()}
+                      >
+                        {formatExtractedValue(value)}
+                      </span>
                     </div>
                   ))}
                 </div>

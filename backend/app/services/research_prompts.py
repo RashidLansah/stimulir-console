@@ -10,6 +10,8 @@ Key principles:
 This prevents prompt injection attacks when researching bank transactions.
 """
 import html
+import json as json_module
+import re
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
 from dataclasses import dataclass
@@ -317,6 +319,80 @@ def get_all_required_domains(prompts: List[ResearchPrompt]) -> List[str]:
     return list(domains)
 
 
+def _try_parse_json(value: Any) -> Any:
+    """
+    Try to parse a value as JSON if it's a string.
+    Returns the parsed dict/list or the original value if parsing fails.
+    """
+    if not isinstance(value, str):
+        return value
+
+    # Try to find JSON in the string (agent output might have surrounding text)
+    try:
+        # First try direct parsing
+        return json_module.loads(value)
+    except json_module.JSONDecodeError:
+        pass
+
+    # Try to extract JSON object with nested braces from the string
+    # Agent output often has explanatory text before/after the JSON
+    extracted = _extract_json_from_text(value)
+    if extracted is not None:
+        return extracted
+
+    return value
+
+
+def _extract_json_from_text(text: str) -> Any:
+    """
+    Extract a JSON object from text that may contain surrounding prose.
+    Handles nested braces properly using bracket counting.
+    """
+    # Find the first opening brace
+    start_idx = text.find('{')
+    if start_idx == -1:
+        return None
+
+    # Use bracket counting to find the matching closing brace
+    brace_count = 0
+    in_string = False
+    escape_next = False
+    end_idx = -1
+
+    for i, char in enumerate(text[start_idx:], start=start_idx):
+        if escape_next:
+            escape_next = False
+            continue
+
+        if char == '\\' and in_string:
+            escape_next = True
+            continue
+
+        if char == '"' and not escape_next:
+            in_string = not in_string
+            continue
+
+        if in_string:
+            continue
+
+        if char == '{':
+            brace_count += 1
+        elif char == '}':
+            brace_count -= 1
+            if brace_count == 0:
+                end_idx = i
+                break
+
+    if end_idx == -1:
+        return None
+
+    json_str = text[start_idx:end_idx + 1]
+    try:
+        return json_module.loads(json_str)
+    except json_module.JSONDecodeError:
+        return None
+
+
 def aggregate_research_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Aggregate results from multiple research prompts.
@@ -339,36 +415,63 @@ def aggregate_research_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
     confidence_scores = []
+    fallback_overall_confidences = []
+
+    def _extract_entries(result_dict: Dict[str, Any]) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        nested_keys = ["gmail_invoice_search", "gmail_context_search", "calendar_event_search"]
+        if any(key in result_dict for key in nested_keys):
+            for key in nested_keys:
+                entry = result_dict.get(key)
+                if isinstance(entry, dict):
+                    entries.append(entry)
+
+        if any(
+            key in result_dict
+            for key in ("found_invoice", "context_found", "event_found", "confidence")
+        ):
+            entries.append(result_dict)
+
+        return entries
 
     for result in results:
+        # Try to parse string results as JSON
+        if isinstance(result, str):
+            result = _try_parse_json(result)
+
         if not isinstance(result, dict):
             continue
 
-        # Track confidence
-        conf = result.get('confidence', 0)
-        if conf:
-            confidence_scores.append(float(conf))
+        outer_overall_confidence = result.get('overall_confidence')
+        if isinstance(outer_overall_confidence, (int, float)):
+            fallback_overall_confidences.append(float(outer_overall_confidence))
 
-        # Invoice results
-        if result.get('found_invoice'):
-            aggregated['invoice_found'] = True
-            aggregated['invoice_details'] = result.get('invoice_details')
-            aggregated['suggested_tags'].append('invoice_found')
+        for entry in _extract_entries(result):
+            conf = entry.get('confidence', 0)
+            if conf:
+                confidence_scores.append(float(conf))
 
-        # Context results
-        if result.get('context_found'):
-            aggregated['context_found'] = True
-            aggregated['context_details'] = result.get('context_details')
+            if entry.get('found_invoice'):
+                aggregated['invoice_found'] = True
+                aggregated['invoice_details'] = entry.get('invoice_details')
+                aggregated['suggested_tags'].append('invoice_found')
 
-        # Calendar results
-        if result.get('event_found'):
-            aggregated['calendar_event_found'] = True
-            aggregated['event_details'] = result.get('event_details')
-            aggregated['suggested_tags'].append('calendar_matched')
+            if entry.get('context_found'):
+                aggregated['context_found'] = True
+                aggregated['context_details'] = entry.get('context_details')
+
+            if entry.get('event_found'):
+                aggregated['calendar_event_found'] = True
+                aggregated['event_details'] = entry.get('event_details')
+                aggregated['suggested_tags'].append('calendar_matched')
 
     # Calculate overall confidence
     if confidence_scores:
         aggregated['overall_confidence'] = sum(confidence_scores) / len(confidence_scores)
+    elif fallback_overall_confidences:
+        aggregated['overall_confidence'] = (
+            sum(fallback_overall_confidences) / len(fallback_overall_confidences)
+        )
 
     # Add tags based on findings
     if aggregated['invoice_found'] and aggregated['overall_confidence'] > 0.8:

@@ -8,6 +8,7 @@ import {
   Activity, 
   ArrowUpRight, 
   ArrowDownRight,
+  ChevronDown,
   Search,
   Eye,
   Info,
@@ -181,12 +182,15 @@ export function AdminDashboard() {
   const [selectedWorkerBusiness, setSelectedWorkerBusiness] = useState<WorkerBusinessStatus | null>(null);
   const [queuePauseLoading, setQueuePauseLoading] = useState(false);
   const [injectingTestTasks, setInjectingTestTasks] = useState(false);
+  const [injectTestCount, setInjectTestCount] = useState<number>(3);
+  const [showInjectCountPicker, setShowInjectCountPicker] = useState(false);
   const [showLiveView, setShowLiveView] = useState(false);
 
   // Task management state
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
   const [loadingTaskStats, setLoadingTaskStats] = useState(false);
   const [deletingTasks, setDeletingTasks] = useState(false);
+  const [purgingSoftDeleted, setPurgingSoftDeleted] = useState(false);
   const [tasksList, setTasksList] = useState<AdminTask[]>([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [showTasksList, setShowTasksList] = useState(false);
@@ -378,11 +382,11 @@ export function AdminDashboard() {
     }
   };
 
-  const handleInjectTestTasks = async (businessId: string) => {
+  const handleInjectTestTasks = async (businessId: string, count: number = injectTestCount) => {
     setInjectingTestTasks(true);
     try {
       const res = await apiClient.post(`/api/v1/admin/workers/${businessId}/inject-test-tasks`, {
-        count: 3
+        count
       });
       addToast(`Injected ${res.data.tasks_created} test transactions`, 'success');
       // Refresh task stats and worker overview
@@ -392,6 +396,7 @@ export function AdminDashboard() {
       addToast(error.response?.data?.detail || 'Failed to inject test tasks', 'error');
     } finally {
       setInjectingTestTasks(false);
+      setShowInjectCountPicker(false);
     }
   };
 
@@ -459,6 +464,27 @@ export function AdminDashboard() {
       addToast(error.response?.data?.detail || 'Failed to delete tasks', 'error');
     } finally {
       setDeletingTasks(false);
+    }
+  };
+
+  const handlePurgeSoftDeletedTasks = async (businessId: string) => {
+    const softDeletedCount = taskStats?.soft_deleted_count || 0;
+    if (softDeletedCount === 0) return;
+
+    const confirmMsg = `PERMANENTLY purge ${softDeletedCount} soft-deleted tasks? This cannot be undone!`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setPurgingSoftDeleted(true);
+    try {
+      const res = await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/purge-soft-deleted`);
+      addToast(res.data.message || 'Soft-deleted tasks purged', 'success');
+      await fetchTaskStats(businessId);
+      await fetchAdminData();
+      await fetchWorkerOverview();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to purge soft-deleted tasks', 'error');
+    } finally {
+      setPurgingSoftDeleted(false);
     }
   };
 
@@ -696,13 +722,9 @@ export function AdminDashboard() {
       <header className="bg-card border-b border-border px-8 py-4 sticky top-0 z-10">
         <div className="max-w-7xl mx-auto">
           <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-4">
-              <div className="p-3 bg-primary text-primary-foreground rounded-xl shadow-lg shadow-primary/20">
-                <ShieldAlert className="w-6 h-6" />
-              </div>
-            <div>
-              <h1 className="text-2xl font-bold tracking-tight">Stimulir Overlord</h1>
-            </div>
+            <div className="flex items-center gap-3">
+              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
+              <h1 className="text-xl font-bold text-foreground">Stimulir Overlord</h1>
             </div>
             
             <div className="flex items-center gap-4">
@@ -1618,9 +1640,22 @@ export function AdminDashboard() {
                         </div>
 
                         {taskStats.soft_deleted_count > 0 && (
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs text-muted-foreground">Soft Deleted</span>
-                            <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
+                          <div className="pt-2 border-t border-border/50 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-muted-foreground">Soft Deleted</span>
+                              <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
+                            </div>
+                            <button
+                              onClick={() => handlePurgeSoftDeletedTasks(selectedWorkerBusiness.business_id)}
+                              disabled={purgingSoftDeleted}
+                              className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg text-xs font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
+                            >
+                              <XCircle className={cn("w-3.5 h-3.5", purgingSoftDeleted && "animate-spin")} />
+                              {purgingSoftDeleted ? 'Purging...' : `Purge Soft Deleted (${taskStats.soft_deleted_count})`}
+                            </button>
+                            <p className="text-[10px] text-muted-foreground text-center">
+                              Purge permanently removes soft-deleted tasks and related logs.
+                            </p>
                           </div>
                         )}
                       </div>
@@ -1839,10 +1874,13 @@ export function AdminDashboard() {
                       )}
                       {selectedWorkerBusiness.queue_paused ? 'Resume' : 'Pause'}
                     </button>
+                    <div className="relative">
+                      <div className="flex">
                     <button
                       onClick={() => handleInjectTestTasks(selectedWorkerBusiness.business_id)}
                       disabled={injectingTestTasks}
-                      className="flex items-center justify-center gap-1.5 px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                          title={`Inject ${injectTestCount} test task${injectTestCount === 1 ? '' : 's'}`}
+                          className="flex-1 flex items-center justify-center gap-1.5 px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-l-lg text-xs font-semibold transition-colors disabled:opacity-50"
                     >
                       {injectingTestTasks ? (
                         <RefreshCw className="w-4 h-4 animate-spin" />
@@ -1851,6 +1889,65 @@ export function AdminDashboard() {
                       )}
                       {injectingTestTasks ? 'Injecting...' : 'Inject Tests'}
                     </button>
+                        <button
+                          onClick={() => setShowInjectCountPicker((v) => !v)}
+                          disabled={injectingTestTasks}
+                          aria-label="Choose inject count"
+                          className="w-9 flex items-center justify-center px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-r-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                        >
+                          <div className="flex items-center gap-1">
+                            <span className="tabular-nums text-[11px]">{injectTestCount}</span>
+                            <ChevronDown className="w-4 h-4" />
+                          </div>
+                        </button>
+                      </div>
+
+                      {showInjectCountPicker && (
+                        <div
+                          className="absolute z-50 bottom-full mb-2 w-44 right-0 rounded-xl border border-border bg-card shadow-xl p-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex flex-col">
+                            {[1, 2, 3, 5].map((n) => (
+                              <button
+                                key={n}
+                                onClick={() => {
+                                  setInjectTestCount(n);
+                                  handleInjectTestTasks(selectedWorkerBusiness.business_id, n);
+                                }}
+                                disabled={injectingTestTasks}
+                                className={cn(
+                                  "w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
+                                  injectTestCount === n
+                                    ? "bg-violet-100 text-violet-700"
+                                    : "hover:bg-secondary text-muted-foreground hover:text-foreground"
+                                )}
+                              >
+                                Inject {n}
+                              </button>
+                            ))}
+
+                            <div className="h-px bg-border my-1" />
+
+                            <button
+                              onClick={() => {
+                                const raw = window.prompt("How many test tasks to inject? (1-10)", String(injectTestCount));
+                                if (raw == null) return; // cancelled
+                                const next = Number(raw);
+                                if (!Number.isFinite(next)) return;
+                                const clamped = Math.max(1, Math.min(10, Math.floor(next)));
+                                setInjectTestCount(clamped);
+                                handleInjectTestTasks(selectedWorkerBusiness.business_id, clamped);
+                              }}
+                              disabled={injectingTestTasks}
+                              className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 hover:bg-secondary text-muted-foreground hover:text-foreground"
+                            >
+                              Custom…
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     <button
                       onClick={() => setShowLiveView((prev) => !prev)}
                       disabled={!hasLiveView}

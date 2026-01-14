@@ -16,7 +16,6 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
-from app.models.business_settings import BusinessSettings
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
@@ -168,14 +167,6 @@ async def lease_task(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
-    pause_result = await db.execute(
-        select(BusinessSettings.worker_queue_paused).where(
-            BusinessSettings.business_profile_id == request.business_profile_id
-        )
-    )
-    if pause_result.scalar_one_or_none():
-        return LeaseTaskResponse(task=None, lease_id=None, lease_expires_at=None)
-
     # First, reset any expired leases back to pending (cleanup on read)
     await db.execute(
         Task.__table__.update()
@@ -207,7 +198,6 @@ async def lease_task(
                 Task.attempt_count < Task.max_attempts,
                 Task.business_profile_id == request.business_profile_id,
                 Task.deleted_at.is_(None),
-                Task.source_status == SourceStatus.ACTIVE.value,
                 or_(
                     Task.source_status == SourceStatus.ACTIVE.value,
                     Task.source_status.is_(None)
@@ -531,14 +521,14 @@ async def get_worker_status(
     )
     tasks_runnable = runnable_result.scalar() or 0
 
-    # Count successfully researched tasks (attempt_count > 0, NOT in needs_human/failed status)
+    # Count successfully researched tasks (attempt_count > 0, NOT in needs_human/failed AND NOT currently executing)
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
-                Task.status != TaskStatus.NEEDS_HUMAN.value,  # Exclude failed tasks
+                Task.status.notin_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.LEASED.value]),  # Exclude failed and executing
                 Task.deleted_at.is_(None)
             )
         )
@@ -1009,14 +999,14 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
     )
     tasks_executing = executing_result.scalar() or 0
 
-    # Count researched (excluding failed)
+    # Count researched (excluding failed AND executing)
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
-                Task.status != TaskStatus.NEEDS_HUMAN.value,
+                Task.status.notin_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.LEASED.value]),
                 Task.deleted_at.is_(None)
             )
         )

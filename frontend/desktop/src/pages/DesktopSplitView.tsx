@@ -557,7 +557,7 @@ export function DesktopSplitView() {
           <div className="flex justify-between items-center">
             <div className="flex items-center gap-3">
               <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
-              <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
+              <h1 className="text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
             </div>
             <div className="flex items-center gap-2">
               <NotificationBell onOpenTask={openTaskFromNotification} />
@@ -586,43 +586,45 @@ export function DesktopSplitView() {
   return (
     <div className="h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
-      <header className="bg-card border-b border-border px-6 py-4 flex-shrink-0">
-        <div className="flex justify-between items-center">
-          <div className="flex items-center gap-3">
-            <img 
-              src="/icon-48.png" 
-              alt="Stimulir" 
-              className="w-10 h-10"
+      <header className="bg-card border-b border-border px-4 lg:px-6 py-3 lg:py-4 flex-shrink-0">
+        <div className="flex justify-between items-center gap-2">
+          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0">
+            <img
+              src="/icon-48.png"
+              alt="Stimulir"
+              className="w-8 h-8 lg:w-10 lg:h-10"
             />
-            <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
+            <h1 className="text-lg lg:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
           </div>
-          
-          <div className="flex items-center gap-3">
+
+          <div className="flex items-center gap-2 lg:gap-3 min-w-0">
             <BusinessSwitcher />
-            
-            <div className="h-6 w-px bg-border mx-2" />
+
+            <div className="h-6 w-px bg-border hidden lg:block" />
 
             {/* View Mode Toggle */}
             <div className="flex items-center bg-secondary rounded-lg p-1">
               <button
                 onClick={() => setViewMode('swipe')}
                 className={cn(
-                  "flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
                   viewMode === 'swipe' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
+                title="Swipe view"
               >
                 <Layers className="w-4 h-4" />
-                Swipe
+                <span className="hidden xl:inline">Swipe</span>
               </button>
               <button
                 onClick={() => setViewMode('list')}
                 className={cn(
-                  "flex items-center gap-2 px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
                   viewMode === 'list' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
+                title="List view"
               >
                 <LayoutGrid className="w-4 h-4" />
-                List
+                <span className="hidden xl:inline">List</span>
               </button>
             </div>
 
@@ -632,57 +634,57 @@ export function DesktopSplitView() {
               isActive={showLivePopover}
             />
 
-            <div className="h-6 w-px bg-border" />
+            <div className="h-6 w-px bg-border hidden lg:block" />
 
-            <div className="flex items-center gap-2 text-sm">
-              <button 
+            <div className="hidden lg:flex items-center gap-2 text-sm">
+              <button
                 onClick={() => setQuickFilter('pending')}
                 className={cn(
-                  "px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('pending') 
-                    ? "bg-yellow-500 text-white ring-2 ring-yellow-300" 
+                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  filters.status.includes('pending')
+                    ? "bg-yellow-500 text-white ring-2 ring-yellow-300"
                     : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
                 )}
               >
-                {allTasks.filter(t => t.status === 'pending').length} pending
+                {allTasks.filter(t => t.status === 'pending').length} <span className="hidden xl:inline">pending</span>
               </button>
-              <button 
+              <button
                 onClick={() => setQuickFilter('approved')}
                 className={cn(
-                  "px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('approved') 
-                    ? "bg-green-500 text-white ring-2 ring-green-300" 
+                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  filters.status.includes('approved')
+                    ? "bg-green-500 text-white ring-2 ring-green-300"
                     : "bg-green-100 text-green-800 hover:bg-green-200"
                 )}
               >
-                {stats.approved} approved
+                {stats.approved} <span className="hidden xl:inline">approved</span>
               </button>
-              <button 
+              <button
                 onClick={() => setQuickFilter('rejected')}
                 className={cn(
-                  "px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('rejected') 
-                    ? "bg-red-500 text-white ring-2 ring-red-300" 
+                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  filters.status.includes('rejected')
+                    ? "bg-red-500 text-white ring-2 ring-red-300"
                     : "bg-red-100 text-red-800 hover:bg-red-200"
                 )}
               >
-                {stats.rejected} rejected
+                {stats.rejected} <span className="hidden xl:inline">rejected</span>
               </button>
               {stats.needsContext > 0 && (
-                <button 
+                <button
                   onClick={() => setQuickFilter('needs_context')}
                   className={cn(
-                    "px-3 py-1 rounded-full font-medium transition-all",
-                    filters.status.includes('needs_context') 
-                      ? "bg-blue-500 text-white ring-2 ring-blue-300" 
+                    "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                    filters.status.includes('needs_context')
+                      ? "bg-blue-500 text-white ring-2 ring-blue-300"
                       : "bg-blue-100 text-blue-800 hover:bg-blue-200"
                   )}
                 >
-                  {stats.needsContext} needs context
+                  {stats.needsContext} <span className="hidden xl:inline">needs context</span>
                 </button>
               )}
             </div>
-            
+
             <TaskFilters
               filters={filters}
               onChange={setFilters}
@@ -699,10 +701,10 @@ export function DesktopSplitView() {
               <RefreshCw className={cn("w-5 h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
             </button>
 
-            <button 
+            <button
               onClick={() => setIsPanelOpen(!isPanelOpen)}
               className={cn(
-                "p-2 rounded-lg transition-colors",
+                "p-2 rounded-lg transition-colors hidden lg:block",
                 isPanelOpen ? "bg-primary text-primary-foreground" : "hover:bg-secondary"
               )}
               title="Toggle detail panel"
@@ -714,7 +716,7 @@ export function DesktopSplitView() {
               )}
             </button>
 
-            <div className="h-6 w-px bg-border" />
+            <div className="h-6 w-px bg-border hidden lg:block" />
 
             <NotificationBell onOpenTask={openTaskFromNotification} />
 

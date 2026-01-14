@@ -59,18 +59,18 @@ def calculate_confidence_and_tags(
         tuple of (confidence_score, tags_list)
     """
     tags = []
-    confidence = 0.3  # Base confidence
+    # Confidence should come from research JSON output (overall_confidence), not a hardcoded base.
+    overall_confidence = research_results.get('overall_confidence', 0)
+    confidence = float(overall_confidence) if isinstance(overall_confidence, (int, float)) else 0.0
 
     # Extract research findings
     invoice_found = research_results.get('invoice_found', False)
     context_found = research_results.get('context_found', False)
     calendar_event_found = research_results.get('calendar_event_found', False)
-    overall_confidence = research_results.get('overall_confidence', 0)
 
     # Invoice matching
     if invoice_found:
         tags.append(TaskTags.INVOICE_FOUND)
-        confidence += 0.3
 
         # Check if amounts match (would need invoice_details.amount_found)
         invoice_details = research_results.get('invoice_details', {})
@@ -78,22 +78,18 @@ def calculate_confidence_and_tags(
             # If we have high confidence from research, likely amounts matched
             if overall_confidence > 0.8:
                 tags.append(TaskTags.AUTO_MATCHED)
-                confidence += 0.2
 
     # Context found
     if context_found:
         tags.append(TaskTags.CONTEXT_FOUND)
-        confidence += 0.15
 
     # Calendar match
     if calendar_event_found:
         tags.append(TaskTags.CALENDAR_MATCHED)
-        confidence += 0.1
 
     # No matches found
     if not invoice_found and not context_found and not calendar_event_found:
         tags.append(TaskTags.NEEDS_CONTEXT)
-        confidence = max(confidence, 0.2)  # Low confidence
 
     # High value check
     try:
@@ -113,10 +109,6 @@ def calculate_confidence_and_tags(
     for tag in suggested_tags:
         if tag not in tags:
             tags.append(tag)
-
-    # Factor in research overall confidence
-    if overall_confidence > 0:
-        confidence = (confidence + overall_confidence) / 2
 
     # Clamp confidence to 0-1
     confidence = max(0.0, min(1.0, confidence))
@@ -139,7 +131,91 @@ async def graduate_to_reconciliation(
 
     Returns:
         The newly created reconciliation task
+
+    Raises:
+        ValueError: If a reconciliation task already exists for this bank_transaction
     """
+    # GUARD: Check if reconciliation task already exists for this bank_transaction
+    # This prevents duplicate tasks when lease expires during long browser executions
+    existing_result = await db.execute(
+        select(Task).where(
+            Task.source_task_id == bank_transaction_task.id,
+            Task.task_type == 'reconciliation'
+        )
+    )
+    existing_reconciliation = existing_result.scalar_one_or_none()
+    if existing_reconciliation:
+        logger.warning(
+            f"Reconciliation task {existing_reconciliation.id} already exists for "
+            f"bank_transaction {bank_transaction_task.id} - skipping duplicate graduation"
+        )
+        # Instead of leaving the existing reconciliation stale, update it with the latest
+        # research results + recalculated confidence/tags. This enables "re-research" flows.
+        task_data = bank_transaction_task.extracted_data or {}
+        confidence, tags = calculate_confidence_and_tags(research_results, task_data)
+
+        merged_data = {
+            **(existing_reconciliation.extracted_data or {}),
+            **task_data,
+            'research_results': research_results,
+            'research_completed_at': datetime.utcnow().isoformat(),
+        }
+
+        # Add specific findings to extracted_data for display
+        if research_results.get('invoice_details'):
+            merged_data['matched_invoice'] = research_results['invoice_details']
+        if research_results.get('context_details'):
+            merged_data['additional_context'] = research_results['context_details']
+        if research_results.get('event_details'):
+            merged_data['related_event'] = research_results['event_details']
+
+        vendor = task_data.get('vendor_name', task_data.get('vendor', 'Unknown'))
+        amount = task_data.get('amount', '0.00')
+        currency = task_data.get('currency', 'GBP')
+        summary = f"Review: {vendor} - {currency} {amount}"
+        if TaskTags.AUTO_MATCHED in tags:
+            summary = f"[Auto-matched] {summary}"
+        elif TaskTags.NEEDS_CONTEXT in tags:
+            summary = f"[Needs Context] {summary}"
+
+        existing_reconciliation.summary = summary
+        existing_reconciliation.confidence_score = confidence * 100  # Stored as percentage
+        existing_reconciliation.tags = tags
+        existing_reconciliation.extracted_data = merged_data
+
+        # Inherit latest recording/execution metadata from source task
+        existing_reconciliation.execution_mode = bank_transaction_task.execution_mode
+        existing_reconciliation.session_recording_url = bank_transaction_task.session_recording_url
+        existing_reconciliation.session_recording_duration = bank_transaction_task.session_recording_duration
+
+        # Mark original as completed if not already
+        if bank_transaction_task.status != TaskStatus.COMPLETED.value:
+            bank_transaction_task.status = TaskStatus.COMPLETED.value
+            bank_transaction_task.verified_at = datetime.utcnow()
+
+            await db.commit()
+        await db.refresh(existing_reconciliation)
+        return existing_reconciliation
+
+    # GUARD: Check if bank_transaction is already completed
+    if bank_transaction_task.status == TaskStatus.COMPLETED.value:
+        logger.warning(
+            f"Bank transaction {bank_transaction_task.id} already completed - "
+            f"checking for existing reconciliation"
+        )
+        # Try to find existing reconciliation
+        existing_result = await db.execute(
+            select(Task).where(
+                Task.source_task_id == bank_transaction_task.id,
+                Task.task_type == 'reconciliation'
+            )
+        )
+        existing = existing_result.scalar_one_or_none()
+        if existing:
+            return existing
+        # If no reconciliation exists but task is completed, something is wrong
+        # Continue to create one anyway
+
     # Calculate confidence and tags
     task_data = bank_transaction_task.extracted_data or {}
     confidence, tags = calculate_confidence_and_tags(research_results, task_data)

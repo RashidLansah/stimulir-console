@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     LIVE_VIEW_ENABLED: bool = False
     # Optional browser-service URL for remote browser-use execution (e.g., http://browser-service:8001)
     BROWSER_SERVICE_URL: str = ""
+
+    # ============================================
+    # Worker Concurrency
+    # ============================================
+    WORKER_MAX_CONCURRENT: int = 1
+    WORKER_LEASE_LOCK_KEY: int = 438721
     
     # Environment
     ENVIRONMENT: str = "development"
