@@ -173,13 +173,11 @@ async def list_all_businesses(
             select(func.count(ProfileMember.id)).where(ProfileMember.profile_id == p.id)
         )).scalar()
         
-        # Get task count - exclude graduated bank_transactions (status=completed)
-        # to avoid double-counting with their reconciliation children
+        # Get task count - all verification tasks, excluding completed sources.
         t_count = (await db.execute(
             select(func.count(Task.id)).where(
                 Task.business_profile_id == p.id,
                 Task.deleted_at.is_(None),
-                # Exclude completed bank_transactions (they've graduated to reconciliation)
                 ~and_(
                     Task.task_type == TaskType.BANK_TRANSACTION.value,
                     Task.status == TaskStatus.COMPLETED.value
@@ -925,10 +923,15 @@ async def admin_bulk_delete_tasks(
     if not business:
         raise HTTPException(status_code=404, detail="Business profile not found")
 
-    # Build query for tasks to delete
+    # Build query for tasks to delete (worker scope)
     query_conditions = [
         Task.business_profile_id == business_id,
-        Task.deleted_at.is_(None)  # Only non-deleted tasks
+        Task.deleted_at.is_(None),
+        Task.status != TaskStatus.COMPLETED.value,
+        ~and_(
+            Task.task_type == TaskType.BANK_TRANSACTION.value,
+            Task.status == TaskStatus.COMPLETED.value
+        )
     ]
 
     if request.task_type:
@@ -1130,10 +1133,15 @@ async def admin_list_business_tasks(
     if not business:
         raise HTTPException(status_code=404, detail="Business profile not found")
 
-    # Build query
+    # Build query (worker scope)
     query = select(Task).where(
         Task.business_profile_id == business_id,
-        Task.deleted_at.is_(None)
+        Task.deleted_at.is_(None),
+        Task.status != TaskStatus.COMPLETED.value,
+        ~and_(
+            Task.task_type == TaskType.BANK_TRANSACTION.value,
+            Task.status == TaskStatus.COMPLETED.value
+        )
     )
 
     if status_filter:
@@ -1188,11 +1196,16 @@ async def admin_delete_single_task(
     if not business:
         raise HTTPException(status_code=404, detail="Business profile not found")
 
-    # Find the task
+    # Find the task (worker scope)
     task_result = await db.execute(
         select(Task).where(
             Task.id == task_id,
-            Task.business_profile_id == business_id
+            Task.business_profile_id == business_id,
+            Task.status != TaskStatus.COMPLETED.value,
+            ~and_(
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.COMPLETED.value
+            )
         )
     )
     task = task_result.scalar_one_or_none()
@@ -1386,11 +1399,19 @@ async def admin_get_business_task_stats(
     if not business:
         raise HTTPException(status_code=404, detail="Business profile not found")
 
-    # Total tasks (excluding soft-deleted)
+    completed_source_filter = ~and_(
+        Task.task_type == TaskType.BANK_TRANSACTION.value,
+        Task.status == TaskStatus.COMPLETED.value
+    )
+
+    # Total tasks (excluding soft-deleted and completed bank_transaction sources)
+    # Note: We keep completed invoices/expenses (approved) but exclude completed
+    # bank_transactions which are source tasks that graduated to reconciliation
     total = (await db.execute(
         select(func.count(Task.id)).where(
             Task.business_profile_id == business_id,
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
     )).scalar() or 0
 
@@ -1399,7 +1420,8 @@ async def admin_get_business_task_stats(
         select(Task.status, func.count(Task.id))
         .where(
             Task.business_profile_id == business_id,
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
         .group_by(Task.status)
     )
@@ -1410,7 +1432,8 @@ async def admin_get_business_task_stats(
         select(Task.task_type, func.count(Task.id))
         .where(
             Task.business_profile_id == business_id,
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
         .group_by(Task.task_type)
     )
@@ -1421,7 +1444,8 @@ async def admin_get_business_task_stats(
         select(func.count(Task.id)).where(
             Task.business_profile_id == business_id,
             Task.attempt_count > 0,
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
     )).scalar() or 0
 
@@ -1429,7 +1453,8 @@ async def admin_get_business_task_stats(
     soft_deleted = (await db.execute(
         select(func.count(Task.id)).where(
             Task.business_profile_id == business_id,
-            Task.deleted_at.isnot(None)
+            Task.deleted_at.isnot(None),
+            completed_source_filter
         )
     )).scalar() or 0
 
@@ -1438,7 +1463,8 @@ async def admin_get_business_task_stats(
         select(func.count(Task.id)).where(
             Task.business_profile_id == business_id,
             Task.session_recording_url.isnot(None),
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
     )).scalar() or 0
 
@@ -1447,7 +1473,8 @@ async def admin_get_business_task_stats(
         select(Task.execution_mode, func.count(Task.id))
         .where(
             Task.business_profile_id == business_id,
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            completed_source_filter
         )
         .group_by(Task.execution_mode)
     )
@@ -1558,7 +1585,7 @@ async def get_worker_overview(
         tasks_failed = (await db.execute(
             select(func.count(Task.id)).where(
                 Task.business_profile_id == profile.id,
-                Task.status.in_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.FAILED.value]),
+                Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
         )).scalar() or 0
@@ -1570,8 +1597,7 @@ async def get_worker_overview(
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
                 Task.status != TaskStatus.LEASED.value,  # Exclude currently executing
-                Task.status != TaskStatus.NEEDS_HUMAN.value,  # Exclude failed research
-                Task.status != TaskStatus.FAILED.value,
+                Task.status != TaskStatus.FAILED.value,  # Exclude failed research
                 Task.deleted_at.is_(None)
             )
         )).scalar() or 0

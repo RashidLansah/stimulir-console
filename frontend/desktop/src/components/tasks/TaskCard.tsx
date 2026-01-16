@@ -10,6 +10,7 @@ const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = 
   context_found: { bg: 'bg-cyan-100', text: 'text-cyan-700', label: 'Context Found' },
   calendar_matched: { bg: 'bg-indigo-100', text: 'text-indigo-700', label: 'Calendar Match' },
   needs_context: { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Needs Context' },
+  failed: { bg: 'bg-rose-100', text: 'text-rose-700', label: 'Failed' },
   high_value: { bg: 'bg-purple-100', text: 'text-purple-700', label: 'High Value' },
   travel: { bg: 'bg-sky-100', text: 'text-sky-700', label: 'Travel' },
   recurring: { bg: 'bg-slate-100', text: 'text-slate-700', label: 'Recurring' },
@@ -22,7 +23,7 @@ export interface Task {
   amount?: number;
   currency?: string;
   confidence: number;
-  status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'leased';
+  status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'leased' | 'failed' | 'completed';
   createdAt: string;
   extractedData?: Record<string, any>;
   sourceStatus?: 'active' | 'disconnected' | 'expired';
@@ -132,27 +133,28 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           </div>
         )}
 
-        {/* Executing Indicator */}
-        {isExecuting && !isSourceDisconnected && (
-          <div className="absolute top-2 right-2 z-10">
-            <div className="flex items-center gap-1 px-2 py-1 bg-blue-100 text-blue-700 rounded-full text-xs font-medium animate-pulse">
-              <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
-              <span>Executing</span>
-            </div>
-          </div>
-        )}
-
         {/* Header */}
-        <div className="px-5 pt-5 pb-3 border-b border-border/50">
-          {/* Top row: Type badge + Time/Actions */}
+        <div className="px-4 pt-4 pb-3 border-b border-border/50">
+          {/* Row 1: Type badge + Time (consistent across all cards) */}
           <div className="flex items-center justify-between gap-2">
-            <div className={cn("flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium", typeColor)}>
+            <div className={cn("flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-sm font-medium", typeColor)}>
               {getTypeIcon(task.type)}
               <span className="capitalize">{task.type.replace('_', ' ')}</span>
             </div>
-            <div className="flex items-center gap-2">
-              {/* Watch Live Button - Only for browser mode tasks that are executing */}
-              {isBrowserMode && isExecuting && (
+            <div className="flex items-center gap-1 text-muted-foreground text-xs">
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span className="whitespace-nowrap">{formatTimeAgo(task.createdAt)}</span>
+            </div>
+          </div>
+          
+          {/* Row 2: Executing status + Live button (only when executing) */}
+          {isExecuting && !isSourceDisconnected && (
+            <div className="flex items-center justify-between gap-2 mt-2">
+              <div className="flex items-center gap-1 px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-medium animate-pulse">
+                <div className="w-1.5 h-1.5 bg-blue-500 rounded-full" />
+                <span>Executing</span>
+              </div>
+              {isBrowserMode && (
                 <button
                   onClick={handleWatchLive}
                   className="flex items-center gap-1 px-2 py-1 bg-green-100 hover:bg-green-200 text-green-700 rounded-lg text-xs font-medium transition-colors"
@@ -162,21 +164,21 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
                   <span>Live</span>
                 </button>
               )}
-              <div className="flex items-center gap-1.5 text-muted-foreground text-sm">
-                <Clock className="w-4 h-4" />
-                <span>{formatTimeAgo(task.createdAt)}</span>
-              </div>
-              {showDeleteButton && onDelete && (
-                <button
-                  onClick={handleDelete}
-                  className="p-1.5 rounded-lg text-muted-foreground hover:text-red-600 hover:bg-red-50 transition-colors"
-                  title="Delete task"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              )}
             </div>
-          </div>
+          )}
+          
+          {/* Delete button (when not executing but delete is available) */}
+          {showDeleteButton && onDelete && !isExecuting && (
+            <div className="flex items-center justify-end mt-2">
+              <button
+                onClick={handleDelete}
+                className="p-1.5 rounded-lg text-muted-foreground hover:text-red-600 hover:bg-red-50 transition-colors"
+                title="Delete task"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Execution Mode Badges - On separate row for better layout */}
           {task.executionMode && (

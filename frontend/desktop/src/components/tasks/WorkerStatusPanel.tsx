@@ -556,7 +556,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       )}
 
                       {/* Reset & Retry Actions - only show for resettable statuses */}
-                      {['pending', 'leased', 'needs_human'].includes(selectedTask.status) ? (
+                      {['pending', 'leased', 'failed'].includes(selectedTask.status) ? (
                         <div className="pt-2 border-t border-border/50 space-y-2">
                           <button
                             onClick={() => resetTask(selectedTask.id, { resetAttempts: true, resetConfidence: true })}
@@ -874,4 +874,196 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
 // Legacy panel export for backwards compatibility
 export function WorkerStatusPanel() {
   return null; // No longer used inline, use popover instead
+}
+
+// Fullscreen Live Session Modal for Swimlane mode
+interface FullscreenLiveModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProps) {
+  const { session } = useAuth();
+  const { activeProfile } = useBusiness();
+  const [status, setStatus] = useState<WorkerStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const modalRef = useRef<HTMLDivElement>(null);
+
+  const fetchStatus = async () => {
+    if (!session?.access_token || !activeProfile?.id) {
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (response.ok) {
+        const data = await response.json();
+        setStatus(data);
+      }
+    } catch (err) {
+      console.error('Failed to fetch worker status:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      setStatus(null);
+      setLoading(true);
+      return;
+    }
+
+    fetchStatus();
+    const interval = setInterval(fetchStatus, 5000);
+
+    return () => clearInterval(interval);
+  }, [isOpen, session?.access_token, activeProfile?.id]);
+
+  // Handle escape key and click outside
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+
+    const handleClickOutside = (e: MouseEvent) => {
+      if (modalRef.current && !modalRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handleClickOutside);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const hasLiveView = status?.novnc_url && status?.live_view_enabled;
+  const currentTask = status?.currently_executing;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm bg-black/60">
+      <div
+        ref={modalRef}
+        className="relative w-full max-w-5xl mx-4 bg-card rounded-2xl shadow-2xl border border-border overflow-hidden"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-border bg-gradient-to-r from-green-500/10 to-transparent">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <div className="w-3 h-3 rounded-full bg-red-500 animate-pulse" />
+              <span className="text-sm font-semibold text-red-500 uppercase tracking-wide">Live</span>
+            </div>
+            <span className="text-sm font-medium px-2 py-0.5 rounded-full bg-violet-100 text-violet-700">
+              <Globe className="w-3 h-3 inline mr-1" />
+              Browser Research
+            </span>
+            {currentTask && (
+              <span className="text-xs text-muted-foreground">
+                Attempt #{currentTask.attempt_count}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={fetchStatus}
+              className="p-2 rounded-lg hover:bg-secondary/60 text-muted-foreground hover:text-foreground transition-colors"
+              title="Refresh"
+            >
+              <RefreshCw className={cn("w-4 h-4", loading && "animate-spin")} />
+            </button>
+            <button
+              onClick={onClose}
+              className="p-2 rounded-lg hover:bg-secondary/60 text-muted-foreground hover:text-foreground transition-colors"
+              title="Close (Esc)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Task Info */}
+        {currentTask && (
+          <div className="px-6 py-3 bg-secondary/30 border-b border-border">
+            <p className="text-sm font-medium text-foreground">
+              <span className="text-muted-foreground">Task:</span> {currentTask.summary}
+            </p>
+            <div className="flex items-center gap-4 mt-1 text-xs text-muted-foreground">
+              <span className="flex items-center gap-1">
+                <Clock className="w-3 h-3" />
+                Started {new Date(currentTask.leased_at).toLocaleTimeString()}
+              </span>
+              <span>Confidence: {currentTask.confidence_score}%</span>
+            </div>
+          </div>
+        )}
+
+        {/* Live View */}
+        <div className="p-6">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center h-96 text-muted-foreground">
+              <RefreshCw className="w-8 h-8 animate-spin mb-3" />
+              <p className="text-sm">Connecting to live session...</p>
+            </div>
+          ) : hasLiveView && status?.novnc_url ? (
+            <div className="rounded-xl border border-border overflow-hidden bg-black">
+              <iframe
+                title="Live browser view"
+                src={status.novnc_url}
+                className="w-full h-[500px]"
+                loading="lazy"
+                allow="fullscreen"
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center h-96 text-muted-foreground bg-secondary/20 rounded-xl">
+              <Eye className="w-12 h-12 mb-4 opacity-40" />
+              <p className="text-lg font-medium">No live session available</p>
+              <p className="text-sm mt-1">
+                {status?.tasks_executing === 0 
+                  ? 'No research is currently running'
+                  : 'Live view is not enabled for this session'}
+              </p>
+              {status?.currently_executing && (
+                <div className="mt-4 p-3 bg-secondary/40 rounded-lg text-center">
+                  <p className="text-sm text-foreground">{status.currently_executing.summary}</p>
+                  <p className="text-xs text-muted-foreground mt-1">Research in progress...</p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-3 border-t border-border bg-secondary/20 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span>Status: {currentTask ? 'Executing' : 'Idle'}</span>
+          </div>
+          <div className="text-xs text-muted-foreground">
+            Press <kbd className="px-1.5 py-0.5 bg-secondary rounded text-foreground font-mono">Esc</kbd> or click outside to close
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }

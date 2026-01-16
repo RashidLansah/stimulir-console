@@ -1769,7 +1769,7 @@ class WorkerExecutor:
         if will_retry:
             task.status = TaskStatus.PENDING.value
         else:
-            task.status = TaskStatus.NEEDS_HUMAN.value
+            task.status = TaskStatus.FAILED.value
 
         # Clear lease fields
         task.lease_id = None
@@ -1799,7 +1799,7 @@ class WorkerExecutor:
 
         await db.commit()
 
-        # Create context request and notification when task needs human input
+        # Create context request and notification when task fails
         if not will_retry and task.business_profile_id:
             try:
                 # Build input_schema for Agent GUI Protocol based on failure reason
@@ -1878,7 +1878,7 @@ class WorkerExecutor:
         The agent itself defines what input it needs via JSON Schema.
         """
         # Mark task as waiting for input (but keep lease so it doesn't get picked up)
-        task.status = TaskStatus.NEEDS_HUMAN.value
+        task.status = TaskStatus.NEEDS_CONTEXT.value
 
         # Create context request with agent-provided schema
         title = input_schema.get("title", "Agent needs input")

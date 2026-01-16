@@ -2,6 +2,7 @@ import React from 'react';
 import { cn } from '@/lib/utils';
 import { Filter, X, TrendingUp, TrendingDown, Minus, FileText, Receipt, RefreshCw, Banknote } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { useEffect, useRef } from 'react';
 
 export interface TaskFiltersState {
   status: string[];
@@ -42,6 +43,34 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
     filters.status.length + 
     filters.type.length + 
     (filters.confidenceRange[0] > 0 || filters.confidenceRange[1] < 100 ? 1 : 0);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      const panel = panelRef.current;
+      const toggle = toggleRef.current;
+      if (panel?.contains(target) || toggle?.contains(target)) return;
+      onToggle();
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onToggle();
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, onToggle]);
 
   const toggleStatus = (status: string) => {
     const newStatus = filters.status.includes(status)
@@ -74,6 +103,7 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
     <div className="relative">
       {/* Filter Toggle Button */}
       <button
+        ref={toggleRef}
         onClick={onToggle}
         className={cn(
           "flex items-center gap-2 px-3 py-2 rounded-lg border transition-all",
@@ -92,13 +122,15 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
       {/* Filter Panel */}
       <AnimatePresence>
         {isOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -10, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -10, scale: 0.95 }}
-            transition={{ duration: 0.15 }}
-            className="absolute right-0 top-12 w-80 bg-card border border-border rounded-xl shadow-xl z-50 overflow-hidden"
-          >
+            <motion.div
+              ref={panelRef}
+              initial={{ opacity: 0, y: -10, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.95 }}
+              transition={{ duration: 0.15 }}
+              className="absolute right-0 top-12 w-80 bg-card border border-border rounded-xl shadow-xl z-50 overflow-hidden"
+            >
+
             <div className="p-4 border-b border-border flex items-center justify-between">
               <h3 className="font-semibold text-foreground">Filter Tasks</h3>
               {activeFiltersCount > 0 && (
@@ -119,6 +151,17 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
                   Status
                 </label>
                 <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => onChange({ ...filters, status: [] })}
+                    className={cn(
+                      "px-3 py-1.5 text-sm rounded-full border transition-all",
+                      filters.status.length === 0
+                        ? "bg-gray-100 text-gray-800 border-gray-300 font-medium"
+                        : "bg-secondary text-muted-foreground border-transparent hover:border-border"
+                    )}
+                  >
+                    All
+                  </button>
                   {STATUS_OPTIONS.map(option => (
                     <button
                       key={option.value}

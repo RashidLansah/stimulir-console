@@ -393,6 +393,10 @@ async def graduate_to_reconciliation(
         existing_reconciliation.confidence_score = confidence * 100  # Stored as percentage
         existing_reconciliation.tags = tags
         existing_reconciliation.extracted_data = merged_data
+        if TaskTags.NEEDS_CONTEXT in tags:
+            existing_reconciliation.status = TaskStatus.NEEDS_CONTEXT.value
+        else:
+            existing_reconciliation.status = TaskStatus.PENDING.value
 
         # Inherit latest recording/execution metadata from source task
         existing_reconciliation.execution_mode = bank_transaction_task.execution_mode
@@ -499,7 +503,11 @@ async def graduate_to_reconciliation(
     reconciliation_task = Task(
         task_type='reconciliation',
         summary=summary,
-        status=TaskStatus.PENDING.value,
+        status=(
+            TaskStatus.NEEDS_CONTEXT.value
+            if TaskTags.NEEDS_CONTEXT in tags
+            else TaskStatus.PENDING.value
+        ),
         confidence_score=confidence * 100,  # Store as percentage
         extracted_data=merged_data,
         business_profile_id=bank_transaction_task.business_profile_id,

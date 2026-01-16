@@ -629,7 +629,7 @@ async def fail_task(
 
     Called when the worker fails to execute a task.
     If recoverable and attempts < max, task returns to pending for retry.
-    Otherwise, task is marked as needs_human.
+    Otherwise, task is marked as failed.
     """
     now = datetime.utcnow()
 
@@ -653,7 +653,7 @@ async def fail_task(
         task.status = TaskStatus.PENDING.value
     else:
         # Exceeded max attempts or not recoverable
-        task.status = TaskStatus.NEEDS_HUMAN.value
+        task.status = TaskStatus.FAILED.value
 
     # Clear lease fields
     task.lease_id = None
@@ -755,7 +755,7 @@ class WorkerStatusResponse(BaseModel):
     tasks_queued: int  # Low-confidence bank_transaction tasks waiting for research
     tasks_executing: int  # Currently leased tasks
     tasks_researched: int  # Total tasks that have been researched (attempt_count > 0)
-    tasks_failed: int  # Tasks in needs_human status
+    tasks_failed: int  # Failed tasks
     tasks_runnable: int  # Pending bank_transaction tasks the worker can lease
     worker_running: bool
     worker_last_tick: Optional[str] = None
@@ -838,26 +838,26 @@ async def get_worker_status(
     )
     tasks_runnable = runnable_result.scalar() or 0
 
-    # Count successfully researched tasks (attempt_count > 0, NOT in needs_human/failed AND NOT currently executing)
+    # Count successfully researched tasks (attempt_count > 0, NOT failed AND NOT currently executing)
     researched_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
-                Task.status.notin_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.LEASED.value]),  # Exclude failed and executing
+                Task.status.notin_([TaskStatus.FAILED.value, TaskStatus.LEASED.value]),  # Exclude failed and executing
                 Task.deleted_at.is_(None)
             )
         )
     )
     tasks_researched = researched_result.scalar() or 0
 
-    # Count failed tasks (needs_human status)
+    # Count failed tasks (failed status)
     failed_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
-                Task.status == TaskStatus.NEEDS_HUMAN.value,
+                Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
         )
@@ -1010,12 +1010,12 @@ async def get_worker_status(
     all_researched_tasks = all_researched_result.scalars().all()
     all_researched_list = [extract_research_details(t) for t in all_researched_tasks]
 
-    # Get failed tasks (needs_human status)
+    # Get failed tasks (failed status)
     failed_result_list = await db.execute(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
-                Task.status == TaskStatus.NEEDS_HUMAN.value,
+                Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
         ).order_by(Task.last_attempt_at.desc()).limit(50)
@@ -1201,7 +1201,7 @@ async def reset_task(
 
     Use cases:
     - Task stuck in LEASED state (worker crashed)
-    - Task in NEEDS_HUMAN but want to retry research
+    - Task in FAILED but want to retry research
     - Task researched but want to retry with fresh context
     """
     # Find the task
@@ -1222,7 +1222,7 @@ async def reset_task(
     # Can reset from these statuses
     resettable_statuses = [
         TaskStatus.LEASED.value,
-        TaskStatus.NEEDS_HUMAN.value,
+        TaskStatus.FAILED.value,
         TaskStatus.PENDING.value,  # Re-research even if already pending
     ]
 
@@ -1402,7 +1402,7 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
                 Task.business_profile_id == business_profile_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.attempt_count > 0,
-                Task.status.notin_([TaskStatus.NEEDS_HUMAN.value, TaskStatus.LEASED.value]),
+                Task.status.notin_([TaskStatus.FAILED.value, TaskStatus.LEASED.value]),
                 Task.deleted_at.is_(None)
             )
         )
@@ -1414,7 +1414,7 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
-                Task.status == TaskStatus.NEEDS_HUMAN.value,
+                Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
         )

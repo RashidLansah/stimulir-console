@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
@@ -65,9 +65,70 @@ const MOCK_SESSION: BrowserSession = {
   ],
 };
 
-type ViewMode = 'swipe' | 'list';
+type ViewMode = 'swipe' | 'list' | 'swimlane';
+type SwimlaneStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
 
-const mapTask = (task: any): Task => ({
+const SWIMLANES: Array<{
+  id: SwimlaneStatus;
+  label: string;
+  description: string;
+  empty: string;
+  dot: string;
+  dropHint: string;
+}> = [
+  {
+    id: 'leased',
+    label: 'Leased',
+    description: 'Agent executing (manual add only)',
+    empty: 'No agents running tasks',
+    dot: 'bg-indigo-500',
+    dropHint: 'Drop to assign an agent',
+  },
+  {
+    id: 'pending',
+    label: 'Pending',
+    description: 'Human review needed',
+    empty: 'No tasks waiting for review',
+    dot: 'bg-yellow-500',
+    dropHint: 'Drop to queue for review',
+  },
+  {
+    id: 'needs_context',
+    label: 'Needs Context',
+    description: 'Waiting on missing info',
+    empty: 'No context requests right now',
+    dot: 'bg-blue-500',
+    dropHint: 'Drop to flag missing context',
+  },
+  {
+    id: 'failed',
+    label: 'Failed',
+    description: 'Agent failed or gave up',
+    empty: 'No failed tasks',
+    dot: 'bg-rose-500',
+    dropHint: 'Agent-only status',
+  },
+  {
+    id: 'approved',
+    label: 'Approved',
+    description: 'Ready to be filed',
+    empty: 'No approvals yet',
+    dot: 'bg-green-500',
+    dropHint: 'Drop to approve',
+  },
+  {
+    id: 'rejected',
+    label: 'Rejected',
+    description: 'Marked as not valid',
+    empty: 'No rejections yet',
+    dot: 'bg-red-500',
+    dropHint: 'Drop to reject',
+  },
+];
+
+const mapTask = (task: any): Task => {
+  const tags = Array.isArray(task.tags) ? [...task.tags] : [];
+  return ({
   id: task.id,
   type: task.task_type,
   summary: task.summary,
@@ -82,14 +143,48 @@ const mapTask = (task: any): Task => ({
   sessionRecordingUrl: task.session_recording_url,
   sessionRecordingDuration: task.session_recording_duration,
   sourceTaskId: task.source_task_id,
-  tags: task.tags || [],
-});
+  tags,
+  });
+};
+
+const getSwimlaneStatus = (task: Task): SwimlaneStatus | null => {
+  if (task.status === 'failed') return 'failed';
+  if (task.status === 'leased') return 'leased';
+
+  const needsContextTag = task.tags?.includes('needs_context');
+  if (task.status === 'needs_context' || needsContextTag) return 'needs_context';
+
+  if (task.status === 'approved') return 'approved';
+  if (task.status === 'rejected') return 'rejected';
+
+  if (task.status === 'pending') {
+    if (task.type === 'bank_transaction' && task.confidence < 50) return 'leased';
+    return 'pending';
+  }
+
+  return null;
+};
+
+const getFilterStatus = (task: Task): string => {
+  const lane = getSwimlaneStatus(task);
+  if (lane === 'pending' || lane === 'needs_context' || lane === 'approved' || lane === 'rejected') {
+    return lane;
+  }
+  return task.status;
+};
+
+const SwimlaneIcon = ({ className }: { className?: string }) => (
+  <span className={cn("inline-grid grid-cols-3 items-end gap-0.5", className)}>
+    <span className="h-3 w-1 rounded-sm bg-current" />
+    <span className="h-3 w-1 rounded-sm bg-current" />
+    <span className="h-3 w-1 rounded-sm bg-current" />
+  </span>
+);
 
 export function DesktopSplitView() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState({ approved: 0, rejected: 0, needsContext: 0 });
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
@@ -99,6 +194,9 @@ export function DesktopSplitView() {
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [dragOverLane, setDragOverLane] = useState<SwimlaneStatus | null>(null);
+  const [isSwimlanePanning, setIsSwimlanePanning] = useState(false);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
     type: [],
@@ -106,10 +204,28 @@ export function DesktopSplitView() {
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
   const lastVisibleFetchAtRef = useRef(0);
+  const swimlaneScrollRef = useRef<HTMLDivElement | null>(null);
+  const swimlanePanRef = useRef({ startX: 0, startScrollLeft: 0 });
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+
+  const laneCounts = useMemo(() => {
+    const counts: Record<SwimlaneStatus, number> = {
+      pending: 0,
+      needs_context: 0,
+      approved: 0,
+      rejected: 0,
+      leased: 0,
+      failed: 0,
+    };
+    for (const task of allTasks) {
+      const lane = getSwimlaneStatus(task);
+      if (lane) counts[lane] += 1;
+    }
+    return counts;
+  }, [allTasks]);
 
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
@@ -122,13 +238,6 @@ export function DesktopSplitView() {
         .map(mapTask)
         .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
       setAllTasks(mappedTasks);
-
-      // Update stats from database
-      setStats({
-        approved: mappedTasks.filter((t: Task) => t.status === 'approved').length,
-        rejected: mappedTasks.filter((t: Task) => t.status === 'rejected').length,
-        needsContext: mappedTasks.filter((t: Task) => t.status === 'needs_context').length,
-      });
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
       addToast("Failed to fetch tasks", "error");
@@ -143,26 +252,63 @@ export function DesktopSplitView() {
   // Apply filters
   useEffect(() => {
     let filtered = [...allTasks];
-    
-    // If no status filter is set, default to showing only pending tasks (for swipe mode)
+
     if (filters.status.length > 0) {
-      filtered = filtered.filter(t => filters.status.includes(t.status));
-    } else {
-      // Default: only show pending tasks when no filter is active
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+    } else if (viewMode === 'swipe') {
+      // Default: only show pending tasks when no filter is active (swipe mode)
       filtered = filtered.filter(t => t.status === 'pending');
     }
-    
+    // List view with no status filter shows all tasks
+
     if (filters.type.length > 0) {
       filtered = filtered.filter(t => filters.type.includes(t.type));
     }
-    
+
     filtered = filtered.filter(t => 
       t.confidence >= filters.confidenceRange[0] && 
       t.confidence <= filters.confidenceRange[1]
     );
-    
+
     setTasks(filtered);
-  }, [filters, allTasks]);
+  }, [filters, allTasks, viewMode]);
+
+  const swimlaneTasks = useMemo(() => {
+    let filtered = [...allTasks];
+
+    if (filters.status.length > 0) {
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+    }
+
+    if (filters.type.length > 0) {
+      filtered = filtered.filter(t => filters.type.includes(t.type));
+    }
+
+    filtered = filtered.filter(t => 
+      t.confidence >= filters.confidenceRange[0] && 
+      t.confidence <= filters.confidenceRange[1]
+    );
+
+    return filtered;
+  }, [allTasks, filters]);
+
+  const swimlaneGroups = useMemo(() => {
+    const groups: Record<SwimlaneStatus, Task[]> = {
+      pending: [],
+      needs_context: [],
+      approved: [],
+      rejected: [],
+      leased: [],
+      failed: [],
+    };
+
+    for (const task of swimlaneTasks) {
+      const lane = getSwimlaneStatus(task);
+      if (lane) groups[lane].push(task);
+    }
+
+    return groups;
+  }, [swimlaneTasks]);
 
   // Quick filter function for clicking stat badges
   const setQuickFilter = (status: string) => {
@@ -258,13 +404,18 @@ export function DesktopSplitView() {
   }, [session, activeProfile?.id, fetchTasks]);
 
   const focusTaskInFeed = useCallback((task: Task) => {
-    if (task.status === 'pending') {
+    const lane = getSwimlaneStatus(task);
+    if (lane === 'pending') {
       setFocusedTaskId(task.id);
       setFilters({ status: ['pending'], type: [], confidenceRange: [0, 100] });
       return;
     }
     setFocusedTaskId(null);
-    setFilters({ status: [task.status], type: [], confidenceRange: [0, 100] });
+    if (lane) {
+      setFilters({ status: [lane], type: [], confidenceRange: [0, 100] });
+    } else {
+      setFilters({ status: [], type: [], confidenceRange: [0, 100] });
+    }
     setViewMode('list');
   }, []);
 
@@ -326,13 +477,6 @@ export function DesktopSplitView() {
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
       
-      // Revert stats
-      if (direction === "right") {
-        setStats(prev => ({ ...prev, approved: Math.max(0, prev.approved - 1) }));
-      } else if (direction === "left") {
-        setStats(prev => ({ ...prev, rejected: Math.max(0, prev.rejected - 1) }));
-      }
-
       // Revert in database
       try {
         await apiClient.put(`/api/v1/tasks/${taskId}`, { status: originalStatus, verified_at: null });
@@ -351,13 +495,11 @@ export function DesktopSplitView() {
       t.id === taskId ? { ...t, status: newStatus } : t
     ));
 
-    // Show toast with undo option and update stats
+    // Show toast with undo option
     if (direction === "right") {
       addToast(`Approved: ${task.summary.slice(0, 40)}...`, "approve", 5000, handleUndo);
-      setStats(prev => ({ ...prev, approved: prev.approved + 1 }));
     } else if (direction === "left") {
       addToast(`Rejected: ${task.summary.slice(0, 40)}...`, "reject", 5000, handleUndo);
-      setStats(prev => ({ ...prev, rejected: prev.rejected + 1 }));
     }
 
     // API call to persist status change
@@ -374,8 +516,6 @@ export function DesktopSplitView() {
       setAllTasks(prev => prev.map(t => 
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
-      if (direction === "right") setStats(prev => ({ ...prev, approved: prev.approved - 1 }));
-      if (direction === "left") setStats(prev => ({ ...prev, rejected: prev.rejected - 1 }));
     }
   }, [tasks, addToast]);
 
@@ -404,32 +544,20 @@ export function DesktopSplitView() {
       setSelectedTask(prev => prev ? { ...prev, status: newStatus as Task['status'] } : null);
     }
 
-    // Update stats
-    const updateStats = (oldStat: string, newStat: string) => {
-      setStats(prev => {
-        const updated = { ...prev };
-        if (oldStat === 'approved') updated.approved = Math.max(0, updated.approved - 1);
-        if (oldStat === 'rejected') updated.rejected = Math.max(0, updated.rejected - 1);
-        if (oldStat === 'needs_context') updated.needsContext = Math.max(0, updated.needsContext - 1);
-        if (newStat === 'approved') updated.approved += 1;
-        if (newStat === 'rejected') updated.rejected += 1;
-        if (newStat === 'needs_context') updated.needsContext += 1;
-        return updated;
-      });
-    };
-    updateStats(oldStatus, newStatus);
-
     // Show toast
     const statusLabels: Record<string, string> = {
       approved: 'Approved',
       rejected: 'Rejected',
       pending: 'Re-queued',
-      needs_context: 'Marked for context'
+      needs_context: 'Marked for context',
+      leased: 'Assigned to agent',
+      failed: 'Marked failed'
     };
     addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
       newStatus === 'approved' ? 'approve' : 
       newStatus === 'rejected' ? 'reject' : 
-      newStatus === 'needs_context' ? 'context' : 'info', 
+      newStatus === 'needs_context' ? 'context' :
+      newStatus === 'failed' ? 'error' : 'info', 
       3000
     );
 
@@ -455,9 +583,87 @@ export function DesktopSplitView() {
       if (selectedTask?.id === taskId) {
         setSelectedTask(prev => prev ? { ...prev, status: oldStatus as Task['status'] } : null);
       }
-      updateStats(newStatus, oldStatus);
     }
   }, [allTasks, selectedTask, addToast]);
+
+  const canDropInLane = useCallback((task: Task, targetLane: SwimlaneStatus) => {
+    const currentLane = getSwimlaneStatus(task);
+    if (!currentLane || currentLane === targetLane) return false;
+    if (currentLane === 'leased' || currentLane === 'failed') return false;
+    if (targetLane === 'failed') return false;
+    if (targetLane === 'pending') return false;
+
+    if (targetLane === 'leased') {
+      return currentLane === 'pending' || currentLane === 'needs_context';
+    }
+
+    if (targetLane === 'needs_context') {
+      return currentLane === 'pending';
+    }
+
+    if (targetLane === 'approved' || targetLane === 'rejected') {
+      return currentLane === 'pending' || currentLane === 'needs_context';
+    }
+
+    return false;
+  }, []);
+
+  const handleLaneDrop = useCallback((task: Task, targetLane: SwimlaneStatus) => {
+    if (!canDropInLane(task, targetLane)) return;
+    handleStatusChange(task.id, targetLane);
+  }, [canDropInLane, handleStatusChange]);
+
+  const handleSwimlaneWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    const container = swimlaneScrollRef.current;
+    if (!container) return;
+
+    const target = event.target as HTMLElement;
+    const isVerticalScrollArea = Boolean(target.closest('[data-swimlane-scroll]'));
+
+    if (isVerticalScrollArea && !event.shiftKey) {
+      return;
+    }
+
+    if (event.deltaX !== 0) {
+      return;
+    }
+
+    if (event.deltaY === 0) {
+      return;
+    }
+
+    event.preventDefault();
+    container.scrollLeft += event.deltaY;
+  }, []);
+
+  const handleSwimlanePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement;
+    if (target.closest('[data-swimlane-card]')) return;
+    const container = swimlaneScrollRef.current;
+    if (!container) return;
+
+    swimlanePanRef.current = {
+      startX: event.clientX,
+      startScrollLeft: container.scrollLeft,
+    };
+    setIsSwimlanePanning(true);
+    container.setPointerCapture(event.pointerId);
+  }, []);
+
+  const handleSwimlanePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSwimlanePanning) return;
+    const container = swimlaneScrollRef.current;
+    if (!container) return;
+    const deltaX = event.clientX - swimlanePanRef.current.startX;
+    container.scrollLeft = swimlanePanRef.current.startScrollLeft - deltaX;
+  }, [isSwimlanePanning]);
+
+  const handleSwimlanePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSwimlanePanning) return;
+    setIsSwimlanePanning(false);
+    swimlaneScrollRef.current?.releasePointerCapture(event.pointerId);
+  }, [isSwimlanePanning]);
 
   // Handle task deletion
   const handleDeleteTask = useCallback(async (taskId: string) => {
@@ -473,11 +679,6 @@ export function DesktopSplitView() {
       setSelectedTask(null);
     }
 
-    // Update stats
-    if (task.status === 'approved') setStats(prev => ({ ...prev, approved: Math.max(0, prev.approved - 1) }));
-    if (task.status === 'rejected') setStats(prev => ({ ...prev, rejected: Math.max(0, prev.rejected - 1) }));
-    if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: Math.max(0, prev.needsContext - 1) }));
-
     addToast(`Deleted: ${task.summary.slice(0, 40)}...`, "info", 3000);
 
     // API call
@@ -489,9 +690,6 @@ export function DesktopSplitView() {
       // Revert on error
       setAllTasks(prev => [...prev, task]);
       setTasks(prev => [...prev, task]);
-      if (task.status === 'approved') setStats(prev => ({ ...prev, approved: prev.approved + 1 }));
-      if (task.status === 'rejected') setStats(prev => ({ ...prev, rejected: prev.rejected + 1 }));
-      if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: prev.needsContext + 1 }));
     }
   }, [allTasks, selectedTask, addToast]);
 
@@ -518,6 +716,7 @@ export function DesktopSplitView() {
   
   // Auto-switch to list view if filtering non-pending tasks
   const isFilteringNonPending = filters.status.length > 0 && !filters.status.includes('pending');
+  const shouldShowSwipe = viewMode === 'swipe' && !isFilteringNonPending;
 
   if (!activeProfile && !loading) {
     return (
@@ -595,6 +794,17 @@ export function DesktopSplitView() {
                 <LayoutGrid className="w-4 h-4" />
                 <span className="hidden xl:inline">List</span>
               </button>
+              <button
+                onClick={() => setViewMode('swimlane')}
+                className={cn(
+                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  viewMode === 'swimlane' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                )}
+                title="Swimlane view"
+              >
+                <SwimlaneIcon className="h-4 w-4" />
+                <span className="hidden xl:inline">Swimlane</span>
+              </button>
             </div>
 
             {/* Live Button */}
@@ -615,7 +825,7 @@ export function DesktopSplitView() {
                     : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
                 )}
               >
-                {allTasks.filter(t => t.status === 'pending').length} <span className="hidden xl:inline">pending</span>
+                {laneCounts.pending} <span className="hidden xl:inline">pending</span>
               </button>
               <button
                 onClick={() => setQuickFilter('approved')}
@@ -626,7 +836,7 @@ export function DesktopSplitView() {
                     : "bg-green-100 text-green-800 hover:bg-green-200"
                 )}
               >
-                {stats.approved} <span className="hidden xl:inline">approved</span>
+                {laneCounts.approved} <span className="hidden xl:inline">approved</span>
               </button>
               <button
                 onClick={() => setQuickFilter('rejected')}
@@ -637,9 +847,9 @@ export function DesktopSplitView() {
                     : "bg-red-100 text-red-800 hover:bg-red-200"
                 )}
               >
-                {stats.rejected} <span className="hidden xl:inline">rejected</span>
+                {laneCounts.rejected} <span className="hidden xl:inline">rejected</span>
               </button>
-              {stats.needsContext > 0 && (
+              {laneCounts.needs_context > 0 && (
                 <button
                   onClick={() => setQuickFilter('needs_context')}
                   className={cn(
@@ -649,7 +859,7 @@ export function DesktopSplitView() {
                       : "bg-blue-100 text-blue-800 hover:bg-blue-200"
                   )}
                 >
-                  {stats.needsContext} <span className="hidden xl:inline">needs context</span>
+                  {laneCounts.needs_context} <span className="hidden xl:inline">needs context</span>
                 </button>
               )}
             </div>
@@ -698,10 +908,10 @@ export function DesktopSplitView() {
       <div className="flex-1 flex overflow-hidden">
         {/* Left Panel - Task Feed */}
         <div className={cn(
-          "flex-1 flex flex-col transition-all duration-300",
+          "flex-1 min-w-0 flex flex-col transition-all duration-300",
           isPanelOpen ? "mr-0" : "mr-0"
         )}>
-          {viewMode === 'swipe' && !isFilteringNonPending ? (
+          {shouldShowSwipe ? (
             // Swipe View - only for pending tasks
             <div className="flex-1 flex items-center justify-center relative px-4 py-6">
               {orderedPendingTasks.length === 0 ? (
@@ -738,6 +948,120 @@ export function DesktopSplitView() {
                   />
                 </>
               )}
+            </div>
+          ) : viewMode === 'swimlane' ? (
+            // Swimlane View
+            <div className="flex-1 overflow-hidden">
+              <div
+                ref={swimlaneScrollRef}
+                onWheel={handleSwimlaneWheel}
+                onPointerDown={handleSwimlanePointerDown}
+                onPointerMove={handleSwimlanePointerMove}
+                onPointerUp={handleSwimlanePointerUp}
+                onPointerLeave={handleSwimlanePointerUp}
+                className={cn(
+                  "h-full overflow-x-auto overflow-y-hidden",
+                  isSwimlanePanning ? "cursor-grabbing" : "cursor-grab"
+                )}
+              >
+                <div className="inline-flex h-full w-max gap-4 px-4 py-6">
+                  {SWIMLANES.map((lane) => {
+                    const laneTasks = swimlaneGroups[lane.id];
+                    const isDragTarget = dragOverLane === lane.id;
+                    const draggedTask = draggedTaskId
+                      ? allTasks.find(task => task.id === draggedTaskId) || null
+                      : null;
+                    const canDrop =
+                      draggedTask && canDropInLane(draggedTask, lane.id);
+
+                    return (
+                      <div
+                        key={lane.id}
+                        onDragOver={(event) => {
+                          if (!draggedTask) return;
+                          if (!canDropInLane(draggedTask, lane.id)) return;
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = 'move';
+                          setDragOverLane(lane.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverLane === lane.id) setDragOverLane(null);
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          setDragOverLane(null);
+                          const droppedTaskId = event.dataTransfer.getData('text/plain');
+                          if (!droppedTaskId) return;
+                          const task = allTasks.find(t => t.id === droppedTaskId);
+                          if (!task) return;
+                          if (!canDropInLane(task, lane.id)) return;
+                          handleLaneDrop(task, lane.id);
+                        }}
+                        className={cn(
+                          "flex h-full w-72 min-w-[18rem] shrink-0 flex-col rounded-xl border border-border/70 bg-secondary/30 p-3",
+                          isDragTarget && canDrop && "ring-2 ring-primary/40 bg-primary/5"
+                        )}
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <span className={cn("h-2 w-2 rounded-full", lane.dot)} />
+                            <h3 className="text-sm font-semibold text-foreground">{lane.label}</h3>
+                            <span className="rounded-full bg-secondary px-2 py-0.5 text-xs text-muted-foreground">
+                              {laneTasks.length}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">{lane.description}</p>
+                        {isDragTarget && canDrop && (
+                          <div className="mt-2 rounded-lg border border-dashed border-primary/40 bg-primary/10 px-2 py-1 text-xs text-primary">
+                            {lane.dropHint}
+                          </div>
+                        )}
+                        <div
+                          className="mt-3 flex-1 space-y-3 overflow-y-auto pb-2 pr-1"
+                          data-swimlane-scroll
+                        >
+                          {laneTasks.length === 0 ? (
+                            <div className="rounded-lg border border-dashed border-border/80 bg-background/60 px-3 py-4 text-center text-xs text-muted-foreground">
+                              {lane.empty}
+                            </div>
+                          ) : (
+                            laneTasks.map((task) => {
+                              const taskLane = getSwimlaneStatus(task);
+                              const isLocked = taskLane === 'leased' || taskLane === 'failed';
+                              return (
+                                <div
+                                  key={task.id}
+                                  draggable={!isLocked}
+                                  onDragStart={(event) => {
+                                    if (isLocked) return;
+                                    event.dataTransfer.setData('text/plain', task.id);
+                                    event.dataTransfer.effectAllowed = 'move';
+                                    setDraggedTaskId(task.id);
+                                  }}
+                                  onDragEnd={() => {
+                                    setDraggedTaskId(null);
+                                    setDragOverLane(null);
+                                  }}
+                                  onClick={() => handleTaskSelect(task)}
+                                  data-swimlane-card
+                                  className={cn(
+                                    "cursor-pointer transition-all",
+                                    selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2",
+                                    isLocked && "cursor-not-allowed opacity-80"
+                                  )}
+                                >
+                                  <TaskCard task={task} showDeleteButton={false} className="max-w-none" />
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           ) : (
             // List View (or when filtering non-pending tasks)
@@ -811,7 +1135,7 @@ export function DesktopSplitView() {
           )}
 
           {/* Bottom Action Bar (Swipe mode only) */}
-          {viewMode === 'swipe' && orderedPendingTasks.length > 0 && (
+          {shouldShowSwipe && orderedPendingTasks.length > 0 && (
             <div className="bg-card border-t border-border px-6 py-4 flex-shrink-0">
               <div className="flex justify-center gap-4 max-w-md mx-auto">
                 <ActionButton 
@@ -874,8 +1198,8 @@ export function DesktopSplitView() {
 
       {/* Bottom Stats Bar */}
       <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">{stats.approved}</span> approved today · 
-        <span className="text-red-600 font-medium ml-1">{stats.rejected}</span> rejected · 
+        <span className="text-green-600 font-medium">{laneCounts.approved}</span> approved today · 
+        <span className="text-red-600 font-medium ml-1">{laneCounts.rejected}</span> rejected · 
         <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails)</span>
       </div>
 
@@ -910,9 +1234,6 @@ export function DesktopSplitView() {
               t.id === taskId ? { ...t, status: 'needs_context' as const } : t
             ));
             
-            // Update stats
-            setStats(prev => ({ ...prev, needsContext: prev.needsContext + 1 }));
-            
             // Show toast
             addToast(`Context requested: ${taskSummary.slice(0, 40)}...`, "context", 3000);
             
@@ -928,6 +1249,8 @@ export function DesktopSplitView() {
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
       />
+
+
     </div>
   );
 }
@@ -955,7 +1278,7 @@ function ActionButton({
   return (
     <button 
       onClick={onClick}
-      className={`flex flex-col items-center gap-1 p-3 rounded-xl border transition-all hover:scale-105 ${colors[color]}`}
+      className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all hover:scale-105 ${colors[color]}`}
       title={`${label} (${shortcut})`}
     >
       {icon}

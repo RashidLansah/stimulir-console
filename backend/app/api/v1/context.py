@@ -252,7 +252,7 @@ def _record_agent_input_on_task(task: Task, input_response: Optional[dict], acti
 
 
 def _reset_task_pause(task: Task) -> None:
-    task.status = TaskStatus.NEEDS_HUMAN.value
+    task.status = TaskStatus.NEEDS_CONTEXT.value
     task.lease_id = None
     task.leased_by = None
     task.leased_at = None
@@ -309,7 +309,7 @@ async def _skip_research_and_graduate(db: AsyncSession, task: Task, input_respon
     existing_data["research_skipped"] = True
     existing_data["agent_input"] = input_response or {}
     task.extracted_data = existing_data
-    task.status = TaskStatus.NEEDS_HUMAN.value
+    task.status = TaskStatus.NEEDS_CONTEXT.value
 
 
 @router.delete("/requests/{request_id}")

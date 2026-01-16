@@ -204,7 +204,7 @@ export function AdminDashboard() {
   const [showInjectCountPicker, setShowInjectCountPicker] = useState(false);
   const [showLiveView, setShowLiveView] = useState(false);
 
-  // Task management state
+  // Business task management state
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
   const [loadingTaskStats, setLoadingTaskStats] = useState(false);
   const [deletingTasks, setDeletingTasks] = useState(false);
@@ -453,6 +453,14 @@ export function AdminDashboard() {
     }
   };
 
+  const toggleBusinessTasks = async () => {
+    if (!selectedBusiness) return;
+    if (!showTasksList) {
+      await fetchTasksList(selectedBusiness.id, taskStatusFilter || undefined);
+    }
+    setShowTasksList(!showTasksList);
+  };
+
   // Bulk delete tasks for a business
   const handleBulkDeleteTasks = async (
     businessId: string,
@@ -536,6 +544,17 @@ export function AdminDashboard() {
     } finally {
       setLoadingTasks(false);
     }
+  };
+
+  const openBusinessTasks = async (businessId: string) => {
+    if (!showTasksList) {
+      await fetchTasksList(businessId, taskStatusFilter || undefined);
+    }
+    setShowTasksList(true);
+  };
+
+  const closeBusinessTasks = () => {
+    setShowTasksList(false);
   };
 
   // Delete a single task
@@ -646,22 +665,30 @@ export function AdminDashboard() {
     }
   };
 
-  // Fetch task stats when business is selected
+  // Reset worker popover state when business changes
   useEffect(() => {
     if (selectedWorkerBusiness) {
-      fetchTaskStats(selectedWorkerBusiness.business_id);
       setShowLiveView(false);
+    } else {
+      setShowLiveView(false);
+    }
+  }, [selectedWorkerBusiness?.business_id]);
+
+  // Fetch task stats when business detail opens
+  useEffect(() => {
+    if (selectedBusiness) {
+      fetchTaskStats(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
       setTaskStatusFilter('');
       setSelectedTaskIds(new Set());
     } else {
-      setShowLiveView(false);
       setTaskStats(null);
+      setShowTasksList(false);
       setTasksList([]);
       setSelectedTaskIds(new Set());
     }
-  }, [selectedWorkerBusiness?.business_id]);
+  }, [selectedBusiness?.id]);
 
   useEffect(() => {
     if (activeTab !== 'workers') {
@@ -1371,6 +1398,7 @@ export function AdminDashboard() {
                           <th className="px-6 py-4 text-center">Queued</th>
                           <th className="px-6 py-4 text-center">Executing</th>
                           <th className="px-6 py-4 text-center">Failed</th>
+                          <th className="px-6 py-4 text-center">Researched</th>
                           <th className="px-6 py-4 text-center">Context</th>
                           <th className="px-6 py-4">Last Request</th>
                           <th className="px-6 py-4 text-right">Oversight</th>
@@ -1421,6 +1449,14 @@ export function AdminDashboard() {
                                   biz.tasks_failed > 0 ? "bg-red-100 text-red-700" : "bg-secondary text-muted-foreground"
                                 )}>
                                   {biz.tasks_failed}
+                                </span>
+                              </td>
+                              <td className="px-6 py-4 text-center">
+                                <span className={cn(
+                                  "px-2 py-1 rounded-md text-xs font-medium",
+                                  biz.tasks_researched > 0 ? "bg-purple-100 text-purple-700" : "bg-secondary text-muted-foreground"
+                                )}>
+                                  {biz.tasks_researched}
                                 </span>
                               </td>
                               <td className="px-6 py-4 text-center">
@@ -1545,58 +1581,6 @@ export function AdminDashboard() {
               <div className="flex-1 overflow-y-auto p-6 space-y-6">
                 <div>
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
-                    Worker Queue
-                  </h3>
-                  <div className="flex flex-wrap gap-2">
-                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-blue-100 text-blue-700">
-                      Runnable {selectedWorkerBusiness.tasks_runnable}
-                    </span>
-                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-yellow-100 text-yellow-700">
-                      Queued {selectedWorkerBusiness.tasks_queued}
-                    </span>
-                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-green-100 text-green-700">
-                      Executing {selectedWorkerBusiness.tasks_executing}
-                    </span>
-                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-red-100 text-red-700">
-                      Failed {selectedWorkerBusiness.tasks_failed}
-                    </span>
-                    <span className="px-2 py-1 rounded-md text-xs font-medium bg-purple-100 text-purple-700">
-                      Researched {selectedWorkerBusiness.tasks_researched}
-                    </span>
-                  </div>
-                  {selectedWorkerBusiness.queue_paused && (
-                    <p className="text-xs text-amber-700 mt-3 font-medium">
-                      Queue paused for diagnostics
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
-                    Context Requests
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="p-3 rounded-xl bg-secondary/30">
-                      <p className="text-xs text-muted-foreground">Pending</p>
-                      <p className="text-lg font-bold text-blue-600">{selectedWorkerBusiness.context_pending}</p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-secondary/30">
-                      <p className="text-xs text-muted-foreground">Needs Reauth</p>
-                      <p className="text-lg font-bold text-amber-600">{selectedWorkerBusiness.context_needs_reauth}</p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-secondary/30 sm:col-span-2">
-                      <p className="text-xs text-muted-foreground">Last Request</p>
-                      <p className="text-sm font-medium">
-                        {selectedWorkerBusiness.last_context_request_at
-                          ? new Date(selectedWorkerBusiness.last_context_request_at).toLocaleString()
-                          : '—'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
                     Live View
                   </h3>
                   {hasLiveView ? (
@@ -1626,261 +1610,6 @@ export function AdminDashboard() {
                   ) : (
                     <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
                       Live view is disabled or no URL is configured.
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
-                    Task Management
-                  </h3>
-
-                  {loadingTaskStats ? (
-                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
-                      <RefreshCw className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
-                      <p className="text-xs text-muted-foreground mt-2">Loading task stats...</p>
-                    </div>
-                  ) : taskStats ? (
-                    <div className="space-y-3">
-                      <div className="p-4 bg-secondary/30 rounded-xl space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm text-muted-foreground">Total Tasks</span>
-                          <span className="font-bold text-lg">{taskStats.total_tasks}</span>
-                        </div>
-
-                        {Object.keys(taskStats.by_status).length > 0 && (
-                          <div className="pt-2 border-t border-border/50">
-                            <p className="text-xs text-muted-foreground mb-2">By Status:</p>
-                            <div className="flex flex-wrap gap-2">
-                              {Object.entries(taskStats.by_status).map(([status, count]) => (
-                                <span
-                                  key={status}
-                                  className={cn(
-                                    "px-2 py-1 text-xs rounded-full font-medium",
-                                    status === 'pending' && "bg-yellow-100 text-yellow-700",
-                                    status === 'approved' && "bg-green-100 text-green-700",
-                                    status === 'rejected' && "bg-red-100 text-red-700",
-                                    status === 'needs_context' && "bg-blue-100 text-blue-700",
-                                    status === 'leased' && "bg-purple-100 text-purple-700",
-                                    !['pending', 'approved', 'rejected', 'needs_context', 'leased'].includes(status) && "bg-gray-100 text-gray-700"
-                                  )}
-                                >
-                                  {status}: {count}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="pt-2 border-t border-border/50 flex items-center justify-between">
-                          <span className="text-xs text-muted-foreground">Researched</span>
-                          <span className="text-sm font-medium text-purple-600">{taskStats.researched_count}</span>
-                        </div>
-
-                        {taskStats.soft_deleted_count > 0 && (
-                          <div className="pt-2 border-t border-border/50 space-y-2">
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs text-muted-foreground">Soft Deleted</span>
-                              <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
-                            </div>
-                            <button
-                              onClick={() => handlePurgeSoftDeletedTasks(selectedWorkerBusiness.business_id)}
-                              disabled={purgingSoftDeleted}
-                              className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg text-xs font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
-                            >
-                              <XCircle className={cn("w-3.5 h-3.5", purgingSoftDeleted && "animate-spin")} />
-                              {purgingSoftDeleted ? 'Purging...' : `Purge Soft Deleted (${taskStats.soft_deleted_count})`}
-                            </button>
-                            <p className="text-[10px] text-muted-foreground text-center">
-                              Purge permanently removes soft-deleted tasks and related logs.
-                            </p>
-                          </div>
-                        )}
-                      </div>
-
-                      {taskStats.total_tasks > 0 && (
-                        <div className="space-y-2">
-                          <button
-                            onClick={() => {
-                              if (!showTasksList) {
-                                fetchTasksList(selectedWorkerBusiness.business_id, taskStatusFilter || undefined);
-                              }
-                              setShowTasksList(!showTasksList);
-                            }}
-                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium hover:bg-blue-200 dark:hover:bg-blue-900/50"
-                          >
-                            <Eye className="w-4 h-4" />
-                            {showTasksList ? 'Hide Tasks' : 'View Individual Tasks'}
-                          </button>
-
-                          {showTasksList && (
-                            <div className="border border-border rounded-lg overflow-hidden">
-                              <div className="p-2 bg-secondary/30 border-b border-border space-y-2">
-                                <select
-                                  value={taskStatusFilter}
-                                  onChange={(e) => {
-                                    setTaskStatusFilter(e.target.value);
-                                    setSelectedTaskIds(new Set());
-                                    fetchTasksList(selectedWorkerBusiness.business_id, e.target.value || undefined);
-                                  }}
-                                  className="w-full px-2 py-1 text-xs bg-background border border-border rounded"
-                                >
-                                  <option value="">All statuses</option>
-                                  <option value="pending">Pending</option>
-                                  <option value="approved">Approved</option>
-                                  <option value="rejected">Rejected</option>
-                                  <option value="leased">Leased</option>
-                                  <option value="needs_context">Needs Context</option>
-                                </select>
-
-                                {tasksList.length > 0 && (
-                                  <div className="flex items-center justify-between">
-                                    <label className="flex items-center gap-2 cursor-pointer">
-                                      <input
-                                        type="checkbox"
-                                        checked={selectedTaskIds.size === tasksList.length && tasksList.length > 0}
-                                        onChange={toggleSelectAll}
-                                        className="w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary"
-                                      />
-                                      <span className="text-xs text-muted-foreground">Select all</span>
-                                    </label>
-                                    {selectedTaskIds.size > 0 && (
-                                      <span className="text-xs font-medium text-primary">
-                                        {selectedTaskIds.size} selected
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </div>
-
-                              {selectedTaskIds.size > 0 && selectedWorkerBusiness && (
-                                <div className="p-2 bg-primary/5 border-b border-primary/20 flex items-center gap-2">
-                                  <button
-                                    onClick={() => handleDeleteSelectedTasks(selectedWorkerBusiness.business_id, false)}
-                                    disabled={deletingSelected}
-                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-amber-100 text-amber-700 rounded text-xs font-medium hover:bg-amber-200 disabled:opacity-50"
-                                  >
-                                    <Trash2 className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
-                                    Soft Delete
-                                  </button>
-                                  <button
-                                    onClick={() => handleDeleteSelectedTasks(selectedWorkerBusiness.business_id, true)}
-                                    disabled={deletingSelected}
-                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-red-100 text-red-700 rounded text-xs font-medium hover:bg-red-200 disabled:opacity-50"
-                                  >
-                                    <XCircle className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
-                                    Delete Forever
-                                  </button>
-                                </div>
-                              )}
-
-                              <div className="max-h-64 overflow-y-auto">
-                                {loadingTasks ? (
-                                  <div className="p-4 text-center">
-                                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-muted-foreground" />
-                                  </div>
-                                ) : tasksList.length > 0 ? (
-                                  <div className="divide-y divide-border">
-                                    {tasksList.map((task) => (
-                                      <div
-                                        key={task.id}
-                                        className={cn(
-                                          "p-2 hover:bg-secondary/20 flex items-start gap-2",
-                                          selectedTaskIds.has(task.id) && "bg-primary/5"
-                                        )}
-                                      >
-                                        <input
-                                          type="checkbox"
-                                          checked={selectedTaskIds.has(task.id)}
-                                          onChange={() => toggleTaskSelection(task.id)}
-                                          className="mt-1 w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary cursor-pointer"
-                                        />
-                                        <div className="flex-1 min-w-0">
-                                          <p className="text-xs font-medium truncate" title={task.summary}>
-                                            {task.summary}
-                                          </p>
-                                          <div className="flex items-center gap-2 mt-1">
-                                            <span className={cn(
-                                              "px-1.5 py-0.5 text-[10px] rounded font-medium",
-                                              task.status === 'pending' && "bg-yellow-100 text-yellow-700",
-                                              task.status === 'approved' && "bg-green-100 text-green-700",
-                                              task.status === 'rejected' && "bg-red-100 text-red-700",
-                                              task.status === 'leased' && "bg-purple-100 text-purple-700",
-                                              !['pending', 'approved', 'rejected', 'leased'].includes(task.status) && "bg-gray-100 text-gray-700"
-                                            )}>
-                                              {task.status}
-                                            </span>
-                                            <span className="text-[10px] text-muted-foreground">
-                                              {Math.round(task.confidence_score * 100)}%
-                                            </span>
-                                            {task.attempt_count > 0 && (
-                                              <span className="text-[10px] text-purple-600">
-                                                R×{task.attempt_count}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-                                        <div className="flex items-center gap-1">
-                                          <button
-                                            onClick={() => handleDeleteTask(selectedWorkerBusiness.business_id, task.id, false)}
-                                            disabled={deletingTaskId === task.id}
-                                            className="p-1 hover:bg-amber-100 rounded text-amber-600 disabled:opacity-50"
-                                            title="Soft delete"
-                                          >
-                                            <Trash2 className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
-                                          </button>
-                                          <button
-                                            onClick={() => handleDeleteTask(selectedWorkerBusiness.business_id, task.id, true)}
-                                            disabled={deletingTaskId === task.id}
-                                            className="p-1 hover:bg-red-100 rounded text-red-600 disabled:opacity-50"
-                                            title="Permanent delete"
-                                          >
-                                            <XCircle className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
-                                          </button>
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                ) : (
-                                  <div className="p-4 text-center text-xs text-muted-foreground">
-                                    No tasks found
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="pt-2 border-t border-border/50">
-                            <p className="text-[10px] text-muted-foreground mb-2 text-center font-medium">Bulk Actions</p>
-                            <button
-                              onClick={() => handleBulkDeleteTasks(selectedWorkerBusiness.business_id, { hardDelete: false })}
-                              disabled={deletingTasks}
-                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded-lg font-medium hover:bg-amber-200 dark:hover:bg-amber-900/50 disabled:opacity-50"
-                            >
-                              <Trash2 className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
-                              {deletingTasks ? 'Deleting...' : `Soft Delete All (${taskStats.total_tasks})`}
-                            </button>
-
-                            <button
-                              onClick={() => handleBulkDeleteTasks(selectedWorkerBusiness.business_id, { hardDelete: true })}
-                              disabled={deletingTasks}
-                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
-                            >
-                              <XCircle className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
-                              {deletingTasks ? 'Deleting...' : 'PERMANENTLY Delete All'}
-                            </button>
-
-                            <p className="text-[10px] text-muted-foreground text-center mt-2">
-                              Soft delete can be restored. Permanent delete cannot be undone.
-                            </p>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
-                      <FileText className="w-6 h-6 mx-auto mb-2 text-muted-foreground/40" />
-                      <p className="text-xs text-muted-foreground">No task data available</p>
                     </div>
                   )}
                 </div>
@@ -2052,6 +1781,12 @@ export function AdminDashboard() {
                         <p className="text-xs text-muted-foreground">Owner</p>
                         <p className="text-sm font-medium">{selectedBusiness.owner_email || 'N/A'}</p>
                       </div>
+                      <button
+                        onClick={() => handleImpersonate(selectedBusiness)}
+                        className="ml-auto px-3 py-1 text-xs font-semibold rounded-full bg-primary/10 text-primary hover:bg-primary/20"
+                      >
+                        Impersonate
+                      </button>
                     </div>
                     <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
                       <Users className="w-4 h-4 text-muted-foreground" />
@@ -2067,6 +1802,7 @@ export function AdminDashboard() {
                         <p className="text-sm font-medium">{selectedBusiness.task_count}</p>
                       </div>
                     </div>
+
                     <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg">
                       <Calendar className="w-4 h-4 text-muted-foreground" />
                       <div>
@@ -2156,26 +1892,258 @@ export function AdminDashboard() {
                   )}
                 </div>
 
-                {/* Quick Actions */}
+                {/* Task Management */}
                 <div className="space-y-3">
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
-                    Quick Actions
+                    Task Management
                   </h3>
-                  <div className="space-y-2">
-                    <button
-                      onClick={() => {
-                        handleImpersonate(selectedBusiness);
-                        setSelectedBusiness(null);
-                      }}
-                      className="w-full flex items-center gap-3 px-4 py-3 bg-primary/10 hover:bg-primary/20 text-primary rounded-lg transition-colors"
-                    >
-                      <Eye className="w-5 h-5" />
-                      <div className="text-left">
-                        <p className="font-medium">Impersonate Business</p>
-                        <p className="text-xs opacity-70">View app as this business</p>
+                  {loadingTaskStats ? (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <RefreshCw className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
+                      <p className="text-xs text-muted-foreground mt-2">Loading task stats...</p>
+                    </div>
+                  ) : taskStats ? (
+                    <div className="space-y-3">
+                      <div className="p-4 bg-secondary/30 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm text-muted-foreground">Total Tasks</span>
+                          <span className="font-bold text-lg">{taskStats.total_tasks}</span>
+                        </div>
+
+                        {Object.keys(taskStats.by_status).length > 0 && (
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-xs text-muted-foreground mb-2">By Status:</p>
+                            <div className="flex flex-wrap gap-2">
+                              {Object.entries(taskStats.by_status).map(([status, count]) => (
+                                <span
+                                  key={status}
+                                  className={cn(
+                                    "px-2 py-1 text-xs rounded-full font-medium",
+                                    status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                    status === 'approved' && "bg-green-100 text-green-700",
+                                    status === 'rejected' && "bg-red-100 text-red-700",
+                                    status === 'needs_context' && "bg-blue-100 text-blue-700",
+                                    status === 'leased' && "bg-purple-100 text-purple-700",
+                                    status === 'failed' && "bg-rose-100 text-rose-700",
+                                    !['pending', 'approved', 'rejected', 'needs_context', 'leased', 'failed'].includes(status) && "bg-gray-100 text-gray-700"
+                                  )}
+                                >
+                                  {status}: {count}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-border/50 flex items-center justify-between">
+                          <span className="text-xs text-muted-foreground">Researched</span>
+                          <span className="text-sm font-medium text-purple-600">{taskStats.researched_count}</span>
+                        </div>
+
+                        {taskStats.soft_deleted_count > 0 && (
+                          <div className="pt-2 border-t border-border/50 space-y-2">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs text-muted-foreground">Soft Deleted</span>
+                              <span className="text-sm font-medium text-gray-500">{taskStats.soft_deleted_count}</span>
+                            </div>
+                            <button
+                              onClick={() => handlePurgeSoftDeletedTasks(selectedBusiness.id)}
+                              disabled={purgingSoftDeleted}
+                              className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg text-xs font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
+                            >
+                              <XCircle className={cn("w-3.5 h-3.5", purgingSoftDeleted && "animate-spin")} />
+                              {purgingSoftDeleted ? 'Purging...' : `Purge Soft Deleted (${taskStats.soft_deleted_count})`}
+                            </button>
+                            <p className="text-[10px] text-muted-foreground text-center">
+                              Purge permanently removes soft-deleted tasks and related logs.
+                            </p>
+                          </div>
+                        )}
                       </div>
-                    </button>
-                  </div>
+
+                      {taskStats.total_tasks > 0 && (
+                        <div className="space-y-2">
+                          <button
+                            onClick={toggleBusinessTasks}
+                            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium hover:bg-blue-200 dark:hover:bg-blue-900/50"
+                          >
+                            <Eye className="w-4 h-4" />
+                            {showTasksList ? 'Hide Tasks' : 'View Individual Tasks'}
+                          </button>
+
+                          {showTasksList && (
+                            <div className="border border-border rounded-lg overflow-hidden">
+                              <div className="p-2 bg-secondary/30 border-b border-border space-y-2">
+                                <select
+                                  value={taskStatusFilter}
+                                  onChange={(e) => {
+                                    setTaskStatusFilter(e.target.value);
+                                    setSelectedTaskIds(new Set());
+                                    fetchTasksList(selectedBusiness.id, e.target.value || undefined);
+                                  }}
+                                  className="w-full px-2 py-1 text-xs bg-background border border-border rounded"
+                                >
+                                  <option value="">All statuses</option>
+                                  <option value="pending">Pending</option>
+                                  <option value="approved">Approved</option>
+                                  <option value="rejected">Rejected</option>
+                                  <option value="leased">Leased</option>
+                                  <option value="needs_context">Needs Context</option>
+                                  <option value="failed">Failed</option>
+                                </select>
+
+                                {tasksList.length > 0 && (
+                                  <div className="flex items-center justify-between">
+                                    <label className="flex items-center gap-2 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={selectedTaskIds.size === tasksList.length && tasksList.length > 0}
+                                        onChange={toggleSelectAll}
+                                        className="w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary"
+                                      />
+                                      <span className="text-xs text-muted-foreground">Select all</span>
+                                    </label>
+                                    {selectedTaskIds.size > 0 && (
+                                      <span className="text-xs font-medium text-primary">
+                                        {selectedTaskIds.size} selected
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {selectedTaskIds.size > 0 && selectedBusiness && (
+                                <div className="p-2 bg-primary/5 border-b border-primary/20 flex items-center gap-2">
+                                  <button
+                                    onClick={() => handleDeleteSelectedTasks(selectedBusiness.id, false)}
+                                    disabled={deletingSelected}
+                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-amber-100 text-amber-700 rounded text-xs font-medium hover:bg-amber-200 disabled:opacity-50"
+                                  >
+                                    <Trash2 className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
+                                    Soft Delete
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteSelectedTasks(selectedBusiness.id, true)}
+                                    disabled={deletingSelected}
+                                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-red-100 text-red-700 rounded text-xs font-medium hover:bg-red-200 disabled:opacity-50"
+                                  >
+                                    <XCircle className={cn("w-3 h-3", deletingSelected && "animate-spin")} />
+                                    Delete Forever
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="max-h-64 overflow-y-auto">
+                                {loadingTasks ? (
+                                  <div className="p-4 text-center">
+                                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-muted-foreground" />
+                                  </div>
+                                ) : tasksList.length > 0 ? (
+                                  <div className="divide-y divide-border">
+                                    {tasksList.map((task) => (
+                                      <div
+                                        key={task.id}
+                                        className={cn(
+                                          "p-2 hover:bg-secondary/20 flex items-start gap-2",
+                                          selectedTaskIds.has(task.id) && "bg-primary/5"
+                                        )}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={selectedTaskIds.has(task.id)}
+                                          onChange={() => toggleTaskSelection(task.id)}
+                                          className="mt-1 w-3.5 h-3.5 rounded border-border text-primary focus:ring-primary cursor-pointer"
+                                        />
+                                        <div className="flex-1 min-w-0">
+                                          <p className="text-xs font-medium truncate" title={task.summary}>
+                                            {task.summary}
+                                          </p>
+                                          <div className="flex items-center gap-2 mt-1">
+                                            <span className={cn(
+                                              "px-1.5 py-0.5 text-[10px] rounded font-medium",
+                                              task.status === 'pending' && "bg-yellow-100 text-yellow-700",
+                                              task.status === 'approved' && "bg-green-100 text-green-700",
+                                              task.status === 'rejected' && "bg-red-100 text-red-700",
+                                              task.status === 'leased' && "bg-purple-100 text-purple-700",
+                                              task.status === 'needs_context' && "bg-blue-100 text-blue-700",
+                                              task.status === 'failed' && "bg-rose-100 text-rose-700",
+                                              !['pending', 'approved', 'rejected', 'leased', 'needs_context', 'failed'].includes(task.status) && "bg-gray-100 text-gray-700"
+                                            )}>
+                                              {task.status}
+                                            </span>
+                                            <span className="text-[10px] text-muted-foreground">
+                                              {Math.round(task.confidence_score * 100)}%
+                                            </span>
+                                            {task.attempt_count > 0 && (
+                                              <span className="text-[10px] text-purple-600">
+                                                R×{task.attempt_count}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, false)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-amber-100 rounded text-amber-600 disabled:opacity-50"
+                                            title="Soft delete"
+                                          >
+                                            <Trash2 className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                          <button
+                                            onClick={() => handleDeleteTask(selectedBusiness.id, task.id, true)}
+                                            disabled={deletingTaskId === task.id}
+                                            className="p-1 hover:bg-red-100 rounded text-red-600 disabled:opacity-50"
+                                            title="Permanent delete"
+                                          >
+                                            <XCircle className={cn("w-3 h-3", deletingTaskId === task.id && "animate-spin")} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="p-4 text-center text-xs text-muted-foreground">
+                                    No tasks found
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="pt-2 border-t border-border/50">
+                            <p className="text-[10px] text-muted-foreground mb-2 text-center font-medium">Bulk Actions</p>
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: false })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded-lg font-medium hover:bg-amber-200 dark:hover:bg-amber-900/50 disabled:opacity-50"
+                            >
+                              <Trash2 className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : `Soft Delete All (${taskStats.total_tasks})`}
+                            </button>
+
+                            <button
+                              onClick={() => handleBulkDeleteTasks(selectedBusiness.id, { hardDelete: true })}
+                              disabled={deletingTasks}
+                              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 mt-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 disabled:opacity-50"
+                            >
+                              <XCircle className={cn("w-4 h-4", deletingTasks && "animate-spin")} />
+                              {deletingTasks ? 'Deleting...' : 'PERMANENTLY Delete All'}
+                            </button>
+
+                            <p className="text-[10px] text-muted-foreground text-center mt-2">
+                              Soft delete can be restored. Permanent delete cannot be undone.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-4 bg-secondary/30 rounded-xl text-center">
+                      <FileText className="w-6 h-6 mx-auto mb-2 text-muted-foreground/40" />
+                      <p className="text-xs text-muted-foreground">No task data available</p>
+                    </div>
+                  )}
                 </div>
               </div>
             </motion.div>

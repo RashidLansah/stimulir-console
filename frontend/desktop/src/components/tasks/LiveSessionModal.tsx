@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   X,
@@ -99,6 +100,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setElapsedTime(0);
       setExecutionDetail(null);
       setLoading(true);
+      setShowVnc(false);
       return;
     }
 
@@ -112,6 +114,27 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
     return () => clearInterval(interval);
   }, [isOpen, task?.id, session?.access_token]);
+
+  // Auto-show browser when VNC is available and task is executing
+  useEffect(() => {
+    if (executionDetail?.vnc_url && executionDetail?.is_executing && !showVnc) {
+      setShowVnc(true);
+    }
+  }, [executionDetail?.vnc_url, executionDetail?.is_executing]);
+
+  // Handle Escape key to close modal
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   // Format elapsed time
   const formatTime = (seconds: number) => {
@@ -155,17 +178,21 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const isExecuting = executionDetail?.is_executing ?? false;
   const hasVnc = !!executionDetail?.vnc_url;
 
-  return (
+  // Use portal to render modal at document.body level, escaping any stacking context
+  const modalContent = (
     <AnimatePresence>
       {isOpen && (
-        <>
+        <div 
+          className="fixed inset-0 z-[9999]" 
+          style={{ isolation: 'isolate' }}
+          onClick={onClose}
+        >
           {/* Backdrop */}
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
-            className="fixed inset-0 bg-black/70 backdrop-blur-sm z-[60]"
+            className="absolute inset-0 bg-black/80 backdrop-blur-md"
           />
 
           {/* Modal */}
@@ -174,16 +201,21 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
             className={cn(
-              "fixed z-[60] flex items-center justify-center",
-              isFullscreen ? "inset-0 p-0" : "inset-0 p-4"
+              "absolute inset-0 flex items-center justify-center",
+              isFullscreen ? "p-0" : "p-4"
             )}
           >
-            <div className={cn(
-              "bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col",
-              isFullscreen ? "w-full h-full rounded-none" : "w-full max-w-4xl h-[80vh]"
-            )}>
-              {/* Header */}
-              <div className="px-4 py-3 border-b border-border flex items-center justify-between bg-secondary/30">
+            <div 
+              onClick={(e) => e.stopPropagation()}
+              className={cn(
+                "bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col",
+                isFullscreen ? "w-full h-full rounded-none" : "w-full max-w-4xl h-[80vh]"
+              )}>
+              {/* Header - isolated stacking context above iframe */}
+              <div 
+                className="px-4 py-3 border-b border-border flex items-center justify-between bg-secondary/30 shrink-0"
+                style={{ position: 'relative', zIndex: 9999, isolation: 'isolate' }}
+              >
                 <div className="flex items-center gap-3">
                   {/* Live/Status indicator */}
                   <div className="flex items-center gap-2">
@@ -238,9 +270,10 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                   {/* Toggle VNC view */}
                   {hasVnc && (
                     <button
-                      onClick={() => setShowVnc(!showVnc)}
+                      onClick={(e) => { e.stopPropagation(); setShowVnc(!showVnc); }}
+                      type="button"
                       className={cn(
-                        "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors",
+                        "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer",
                         showVnc ? "bg-green-100 text-green-700" : "bg-secondary text-muted-foreground hover:text-foreground"
                       )}
                     >
@@ -251,8 +284,9 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
                   {/* Refresh button */}
                   <button
-                    onClick={fetchExecutionDetail}
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                    onClick={(e) => { e.stopPropagation(); fetchExecutionDetail(); }}
+                    type="button"
+                    className="p-2 hover:bg-secondary rounded-lg transition-colors cursor-pointer"
                     title="Refresh"
                   >
                     <RefreshCw className={cn("w-4 h-4 text-muted-foreground", loading && "animate-spin")} />
@@ -260,8 +294,9 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
                   {/* Fullscreen toggle */}
                   <button
-                    onClick={toggleFullscreen}
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                    onClick={(e) => { e.stopPropagation(); toggleFullscreen(); }}
+                    type="button"
+                    className="p-2 hover:bg-secondary rounded-lg transition-colors cursor-pointer"
                   >
                     {isFullscreen ? (
                       <Minimize2 className="w-4 h-4 text-muted-foreground" />
@@ -272,16 +307,21 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
                   {/* Close button */}
                   <button
-                    onClick={onClose}
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      onClose();
+                    }}
+                    className="p-2 hover:bg-secondary hover:bg-red-100 rounded-lg transition-colors cursor-pointer"
+                    type="button"
                   >
-                    <X className="w-4 h-4 text-muted-foreground" />
+                    <X className="w-4 h-4 text-muted-foreground hover:text-red-600" />
                   </button>
                 </div>
               </div>
 
               {/* Task Summary Bar */}
-              <div className="px-4 py-2 bg-secondary/20 border-b border-border">
+              <div className="px-4 py-2 bg-secondary/20 border-b border-border shrink-0" style={{ position: 'relative', zIndex: 9999 }}>
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-muted-foreground uppercase tracking-wider">Task:</span>
                   <span className="text-sm font-medium text-foreground truncate flex-1">
@@ -325,8 +365,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     </div>
                   </div>
                 ) : showVnc && hasVnc ? (
-                  /* noVNC View */
-                  <div className="flex-1 bg-black relative">
+                  /* noVNC View - iframe in lower stacking context */
+                  <div className="flex-1 bg-black relative overflow-hidden" style={{ zIndex: 1 }}>
                     <iframe
                       src={executionDetail?.vnc_url || ''}
                       className="w-full h-full border-0"
@@ -414,7 +454,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
               </div>
 
               {/* Footer */}
-              <div className="px-4 py-2 border-t border-border bg-secondary/30 flex items-center justify-between">
+              <div className="px-4 py-2 border-t border-border bg-secondary/30 flex items-center justify-between shrink-0" style={{ position: 'relative', zIndex: 9999 }}>
                 <div className="flex items-center gap-4 text-xs text-muted-foreground">
                   <span>Status: {executionDetail?.status || task.status}</span>
                   {executionDetail?.last_research_at && (
@@ -432,8 +472,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
               </div>
             </div>
           </motion.div>
-        </>
+        </div>
       )}
     </AnimatePresence>
   );
+
+  // Render via portal to escape any stacking context from parent components
+  return createPortal(modalContent, document.body);
 }

@@ -478,7 +478,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
             )}
 
             {/* Action Buttons - for changing task status */}
-            {onStatusChange && task.status !== 'pending' && (
+            {onStatusChange && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Actions
@@ -586,6 +586,10 @@ function getStatusColor(status: string) {
     case 'approved': return 'bg-green-100 text-green-800';
     case 'rejected': return 'bg-red-100 text-red-800';
     case 'needs_context': return 'bg-blue-100 text-blue-800';
+    case 'failed': return 'bg-rose-100 text-rose-700';
+    case 'leased': return 'bg-indigo-100 text-indigo-700';
+    case 'failed': return 'bg-rose-100 text-rose-700';
+    case 'completed': return 'bg-emerald-100 text-emerald-700';
     default: return 'bg-gray-100 text-gray-800';
   }
 }
