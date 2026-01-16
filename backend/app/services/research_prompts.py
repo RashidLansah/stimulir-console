@@ -8,13 +8,142 @@ Key principles:
 - Agent instructions are separate from data
 
 This prevents prompt injection attacks when researching bank transactions.
+
+Prompts are loaded from the database via PromptManager.
+Edit prompts in Overlord UI or update YAML and click Sync.
 """
 import html
 import json as json_module
+import logging
 import re
-from typing import List, Dict, Any, Optional
+from pathlib import Path
+from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from datetime import datetime, timedelta
 from dataclasses import dataclass
+
+import yaml
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
+
+# Path to the YAML prompts file (fallback only)
+PROMPTS_YAML_PATH = Path(__file__).parent.parent.parent / "prompts" / "research_prompts.yaml"
+
+# In-memory cache for prompts loaded from database
+_DB_PROMPTS_CACHE: Dict[str, str] = {}
+_DB_CACHE_LOADED = False
+
+# Fallback YAML cache (used when database is unavailable)
+_YAML_PROMPTS_CACHE: Dict[str, str] = {}
+_YAML_CACHE_LOADED = False
+
+
+async def load_prompts_from_db(db: "AsyncSession") -> Dict[str, str]:
+    """
+    Load prompts from database via PromptManager.
+    Returns a dict mapping prompt key -> content.
+    """
+    global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED
+    
+    try:
+        from app.services.prompt_manager import PromptManager
+        
+        manager = PromptManager(db)
+        all_prompts = await manager.get_all_prompts(active_only=True)
+        
+        _DB_PROMPTS_CACHE = {p.key: p.content for p in all_prompts}
+        _DB_CACHE_LOADED = True
+        
+        logger.info(f"Loaded {len(_DB_PROMPTS_CACHE)} prompts from database")
+        return _DB_PROMPTS_CACHE
+        
+    except Exception as e:
+        logger.error(f"Error loading prompts from database: {e}")
+        return {}
+
+
+def _load_prompts_from_yaml() -> Dict[str, str]:
+    """
+    Fallback: Load prompts from the YAML file.
+    Used when database is unavailable.
+    """
+    global _YAML_PROMPTS_CACHE, _YAML_CACHE_LOADED
+    
+    if _YAML_CACHE_LOADED:
+        return _YAML_PROMPTS_CACHE
+    
+    if not PROMPTS_YAML_PATH.exists():
+        logger.warning(f"Prompts YAML file not found: {PROMPTS_YAML_PATH}")
+        return {}
+    
+    try:
+        with open(PROMPTS_YAML_PATH, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f)
+        
+        if isinstance(data, list):
+            for prompt_def in data:
+                if 'key' in prompt_def and 'content' in prompt_def:
+                    _YAML_PROMPTS_CACHE[prompt_def['key']] = prompt_def['content']
+        
+        _YAML_CACHE_LOADED = True
+        logger.info(f"Loaded {len(_YAML_PROMPTS_CACHE)} prompts from YAML (fallback)")
+        
+    except Exception as e:
+        logger.error(f"Error loading prompts from YAML: {e}")
+    
+    return _YAML_PROMPTS_CACHE
+
+
+async def get_prompt_content_async(db: "AsyncSession", key: str) -> Optional[str]:
+    """
+    Get prompt content by key from database.
+    
+    Args:
+        db: Async database session
+        key: Prompt key (e.g., 'gmail_invoice_search')
+        
+    Returns:
+        Prompt content string or None if not found
+    """
+    global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED
+    
+    # Try database first
+    if not _DB_CACHE_LOADED:
+        await load_prompts_from_db(db)
+    
+    content = _DB_PROMPTS_CACHE.get(key)
+    if content:
+        return content
+    
+    # Fallback to YAML if not in database
+    yaml_prompts = _load_prompts_from_yaml()
+    return yaml_prompts.get(key)
+
+
+def get_prompt_content(key: str) -> Optional[str]:
+    """
+    Synchronous fallback: Get prompt content from YAML cache.
+    Use get_prompt_content_async when database session is available.
+    """
+    # Check DB cache first (if loaded)
+    if _DB_CACHE_LOADED and key in _DB_PROMPTS_CACHE:
+        return _DB_PROMPTS_CACHE.get(key)
+    
+    # Fallback to YAML
+    prompts = _load_prompts_from_yaml()
+    return prompts.get(key)
+
+
+def reload_prompts():
+    """Clear prompt caches to force reload on next access."""
+    global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED, _YAML_PROMPTS_CACHE, _YAML_CACHE_LOADED
+    _DB_PROMPTS_CACHE = {}
+    _DB_CACHE_LOADED = False
+    _YAML_PROMPTS_CACHE = {}
+    _YAML_CACHE_LOADED = False
+    logger.info("Prompt caches cleared")
 
 
 @dataclass
@@ -34,6 +163,27 @@ def escape_xml(value: Any) -> str:
     return html.escape(str(value))
 
 
+def _render_prompt_template(template: str, variables: Dict[str, Any]) -> str:
+    """
+    Render a prompt template with variable substitution.
+    
+    Supports {{variable_name}} syntax from YAML files.
+    Preserves literal braces in JSON examples.
+    
+    Args:
+        template: The prompt template string
+        variables: Dictionary of variable values
+        
+    Returns:
+        Rendered prompt string
+    """
+    result = template
+    for var_name, value in variables.items():
+        placeholder = f"{{{{{var_name}}}}}"  # {{variable_name}}
+        result = result.replace(placeholder, str(value))
+    return result
+
+
 def format_date_range(transaction_date: str, days_before: int = 14, days_after: int = 3) -> tuple:
     """Calculate date range for searching around a transaction date."""
     try:
@@ -47,190 +197,175 @@ def format_date_range(transaction_date: str, days_before: int = 14, days_after: 
 
 
 # =============================================================================
-# GMAIL RESEARCH PROMPTS
+# PROMPT LOADING FROM DATABASE
 # =============================================================================
+# Prompts are loaded from database via PromptManager.
+# Edit in Overlord UI or update YAML and click Sync.
 
-GMAIL_INVOICE_SEARCH = """
-You are researching a bank transaction to find matching invoices or receipts in Gmail.
-
-<transaction>
-  <vendor>{vendor_name}</vendor>
-  <amount>{currency} {amount}</amount>
-  <date>{transaction_date}</date>
-  <reference>{reference}</reference>
-  <description>{description}</description>
-</transaction>
-
-<search_parameters>
-  <date_range_start>{date_range_start}</date_range_start>
-  <date_range_end>{date_range_end}</date_range_end>
-</search_parameters>
-
-<instructions>
-1. Navigate to Gmail (https://mail.google.com)
-
-2. Click the search box, type this query, then PRESS ENTER:
-   {vendor_name} invoice {transaction_day}
-
-   DO NOT click any filter buttons or icons - just type and press Enter.
-
-3. If no results, type this backup query and PRESS ENTER:
-   {vendor_name} receipt {transaction_day}
-
-4. When you find a matching email in the list:
-   a. CLICK on the email to open it
-   b. Read the email body for invoice details
-   c. Check for any attachments (PDF invoice, etc.)
-
-5. Extract from the opened email:
-   - Email subject and sender
-   - Invoice number (from body or attachment)
-   - Amount (any currency is OK)
-
-6. STOP after extracting details from one matching email.
-
-IMPORTANT:
-- Press ENTER to search, do NOT click filter/search buttons
-- CLICK on email to open it before extracting details
-- Mark found_invoice=true for ANY invoice from this vendor
-- Currency may differ (USD invoice for GBP transaction) - normal
-</instructions>
-
-<output_format>
-Return a JSON object with:
-{{
-  "found_invoice": true/false,
-  "invoice_details": {{
-    "email_subject": "...",
-    "email_from": "...",
-    "email_date": "...",
-    "invoice_number": "...",
-    "amount_found": "...",
-    "attachments": ["..."]
-  }},
-  "search_queries_tried": ["..."],
-  "notes": "Any relevant observations"
-}}
-</output_format>
-"""
+async def _get_gmail_invoice_search_async(db: "AsyncSession") -> str:
+    """Get Gmail invoice search prompt from database."""
+    content = await get_prompt_content_async(db, 'gmail_invoice_search')
+    if content:
+        return content
+    logger.warning("gmail_invoice_search prompt not found in database")
+    return "ERROR: Prompt 'gmail_invoice_search' not found. Please sync prompts in Overlord."
 
 
-GMAIL_CONTEXT_SEARCH = """
-You are gathering additional context about a high-value bank transaction from Gmail.
-
-<transaction>
-  <vendor>{vendor_name}</vendor>
-  <amount>{currency} {amount}</amount>
-  <date>{transaction_date}</date>
-  <category>{category}</category>
-  <description>{description}</description>
-</transaction>
-
-<search_parameters>
-  <date_range_start>{date_range_start}</date_range_start>
-  <date_range_end>{date_range_end}</date_range_end>
-</search_parameters>
-
-<instructions>
-1. Navigate to Gmail (https://mail.google.com)
-2. Search for any correspondence related to this transaction:
-   - Booking confirmations
-   - Approval emails
-   - Team discussions about this expense
-   - Travel itineraries (if travel-related)
-3. Search queries to try:
-   - {vendor_name}
-   - {category} {vendor_name}
-   - "{description}"
-4. Look for context that explains:
-   - Why this expense was made
-   - Who approved it
-   - What project/client it relates to
-   - Any associated meetings or events
-</instructions>
-
-<output_format>
-Return a JSON object with:
-{{
-  "context_found": true/false,
-  "context_details": {{
-    "purpose": "Why this expense was made",
-    "project_or_client": "Related project/client if mentioned",
-    "approved_by": "Who approved if mentioned",
-    "related_emails": [
-      {{
-        "subject": "...",
-        "from": "...",
-        "date": "...",
-        "relevance": "How this relates to the transaction"
-      }}
-    ]
-  }},
-  "notes": "Any relevant observations"
-}}
-</output_format>
-"""
+async def _get_gmail_context_search_async(db: "AsyncSession") -> str:
+    """Get Gmail context search prompt from database."""
+    content = await get_prompt_content_async(db, 'gmail_context_search')
+    if content:
+        return content
+    logger.warning("gmail_context_search prompt not found in database")
+    return "ERROR: Prompt 'gmail_context_search' not found. Please sync prompts in Overlord."
 
 
-# =============================================================================
-# CALENDAR RESEARCH PROMPTS
-# =============================================================================
+async def _get_calendar_event_search_async(db: "AsyncSession") -> str:
+    """Get Calendar event search prompt from database."""
+    content = await get_prompt_content_async(db, 'calendar_event_search')
+    if content:
+        return content
+    logger.warning("calendar_event_search prompt not found in database")
+    return "ERROR: Prompt 'calendar_event_search' not found. Please sync prompts in Overlord."
 
-CALENDAR_EVENT_SEARCH = """
-You are searching Google Calendar for events related to a bank transaction.
 
-<transaction>
-  <vendor>{vendor_name}</vendor>
-  <amount>{currency} {amount}</amount>
-  <date>{transaction_date}</date>
-  <category>{category}</category>
-  <description>{description}</description>
-</transaction>
+# Synchronous fallbacks (use YAML cache)
+def _get_gmail_invoice_search() -> str:
+    """Get Gmail invoice search prompt (sync fallback)."""
+    content = get_prompt_content('gmail_invoice_search')
+    if content:
+        return content
+    logger.warning("gmail_invoice_search prompt not found")
+    return "ERROR: Prompt not found"
 
-<search_parameters>
-  <date_range_start>{date_range_start}</date_range_start>
-  <date_range_end>{date_range_end}</date_range_end>
-</search_parameters>
 
-<instructions>
-1. Navigate to Google Calendar (https://calendar.google.com)
-2. Go to the date range around the transaction
-3. Look for calendar events that might relate to this transaction:
-   - Meetings with the vendor
-   - Travel events (flights, hotels, conferences)
-   - Client meetings
-   - Team events
-4. Search the calendar for:
-   - {vendor_name}
-   - Events on or around {transaction_date}
-5. Extract relevant event details:
-   - Event title and description
-   - Attendees
-   - Location
-   - Any notes or attachments
-</instructions>
+def _get_gmail_context_search() -> str:
+    """Get Gmail context search prompt (sync fallback)."""
+    content = get_prompt_content('gmail_context_search')
+    if content:
+        return content
+    logger.warning("gmail_context_search prompt not found")
+    return "ERROR: Prompt not found"
 
-<output_format>
-Return a JSON object with:
-{{
-  "event_found": true/false,
-  "event_details": {{
-    "event_title": "...",
-    "event_date": "...",
-    "event_location": "...",
-    "attendees": ["..."],
-    "description": "...",
-    "relevance": "How this event relates to the transaction"
-  }},
-  "notes": "Any relevant observations"
-}}
-</output_format>
-"""
+
+def _get_calendar_event_search() -> str:
+    """Get Calendar event search prompt (sync fallback)."""
+    content = get_prompt_content('calendar_event_search')
+    if content:
+        return content
+    logger.warning("calendar_event_search prompt not found")
+    return "ERROR: Prompt not found"
 
 
 # =============================================================================
 # PROMPT GENERATION
 # =============================================================================
+
+async def get_research_prompts_async(
+    db: "AsyncSession",
+    task_data: Dict[str, Any]
+) -> List[ResearchPrompt]:
+    """
+    Generate research prompts based on task data (async version).
+    
+    Loads prompts from database via PromptManager.
+    
+    Args:
+        db: Async database session
+        task_data: Dictionary containing transaction data
+        
+    Returns:
+        List of ResearchPrompt objects to execute
+    """
+    prompts = []
+    
+    # Extract and escape data
+    vendor_name = escape_xml(
+        task_data.get('vendor_name') or
+        task_data.get('contact_name') or
+        task_data.get('vendor') or
+        'Unknown'
+    )
+    amount = escape_xml(task_data.get('amount', '0.00'))
+    currency = escape_xml(task_data.get('currency', 'GBP'))
+    transaction_date = task_data.get('transaction_date', task_data.get('date', ''))
+    reference = escape_xml(task_data.get('reference', ''))
+    description = escape_xml(task_data.get('description', ''))
+    category = escape_xml(task_data.get('category', 'General'))
+    
+    # Calculate date range
+    date_range_start, date_range_end = format_date_range(transaction_date)
+    
+    # Extract day of month
+    transaction_day = ''
+    if transaction_date:
+        try:
+            date_str = str(transaction_date).split('T')[0]
+            parts = date_str.split('-')
+            if len(parts) >= 3:
+                transaction_day = parts[2].lstrip('0')
+        except Exception:
+            pass
+    
+    # Format common substitutions
+    substitutions = {
+        'vendor_name': vendor_name,
+        'amount': amount,
+        'currency': currency,
+        'transaction_date': escape_xml(transaction_date),
+        'transaction_day': transaction_day,
+        'reference': reference,
+        'description': description,
+        'category': category,
+        'date_range_start': date_range_start,
+        'date_range_end': date_range_end,
+    }
+    
+    # 1. Always search Gmail for invoices
+    gmail_invoice_prompt = await _get_gmail_invoice_search_async(db)
+    gmail_invoice_prompt = _render_prompt_template(gmail_invoice_prompt, substitutions)
+    prompts.append(ResearchPrompt(
+        name="gmail_invoice_search",
+        description=f"Search Gmail for invoice/receipt from {vendor_name}",
+        prompt=gmail_invoice_prompt,
+        required_domains=[".google.com", "mail.google.com"],
+        priority=10,
+    ))
+    
+    # 2. For amounts > 100, also search for context
+    try:
+        amount_float = float(str(amount).replace(',', ''))
+        if amount_float > 100:
+            gmail_context_prompt = await _get_gmail_context_search_async(db)
+            gmail_context_prompt = _render_prompt_template(gmail_context_prompt, substitutions)
+            prompts.append(ResearchPrompt(
+                name="gmail_context_search",
+                description=f"Search Gmail for context about {vendor_name} expense",
+                prompt=gmail_context_prompt,
+                required_domains=[".google.com", "mail.google.com"],
+                priority=5,
+            ))
+    except (ValueError, TypeError):
+        pass
+    
+    # 3. For travel category, search calendar
+    travel_categories = ['travel', 'flight', 'hotel', 'accommodation', 'transport', 'conference']
+    if any(cat in category.lower() for cat in travel_categories):
+        calendar_prompt = await _get_calendar_event_search_async(db)
+        calendar_prompt = _render_prompt_template(calendar_prompt, substitutions)
+        prompts.append(ResearchPrompt(
+            name="calendar_event_search",
+            description=f"Search Calendar for events related to {vendor_name}",
+            prompt=calendar_prompt,
+            required_domains=[".google.com", "calendar.google.com"],
+            priority=3,
+        ))
+    
+    # Sort by priority (highest first)
+    prompts.sort(key=lambda p: p.priority, reverse=True)
+    
+    return prompts
+
 
 def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     """
@@ -296,10 +431,12 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     }
 
     # 1. Always search Gmail for invoices
+    gmail_invoice_prompt = _get_gmail_invoice_search()
+    gmail_invoice_prompt = _render_prompt_template(gmail_invoice_prompt, substitutions)
     prompts.append(ResearchPrompt(
         name="gmail_invoice_search",
         description=f"Search Gmail for invoice/receipt from {vendor_name}",
-        prompt=GMAIL_INVOICE_SEARCH.format(**substitutions),
+        prompt=gmail_invoice_prompt,
         required_domains=[".google.com", "mail.google.com"],
         priority=10,
     ))
@@ -308,10 +445,12 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     try:
         amount_float = float(str(amount).replace(',', ''))
         if amount_float > 100:
+            gmail_context_prompt = _get_gmail_context_search()
+            gmail_context_prompt = _render_prompt_template(gmail_context_prompt, substitutions)
             prompts.append(ResearchPrompt(
                 name="gmail_context_search",
                 description=f"Search Gmail for context about {vendor_name} expense",
-                prompt=GMAIL_CONTEXT_SEARCH.format(**substitutions),
+                prompt=gmail_context_prompt,
                 required_domains=[".google.com", "mail.google.com"],
                 priority=5,
             ))
@@ -321,10 +460,12 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     # 3. For travel category, search calendar
     travel_categories = ['travel', 'flight', 'hotel', 'accommodation', 'transport', 'conference']
     if any(cat in category.lower() for cat in travel_categories):
+        calendar_prompt = _get_calendar_event_search()
+        calendar_prompt = _render_prompt_template(calendar_prompt, substitutions)
         prompts.append(ResearchPrompt(
             name="calendar_event_search",
             description=f"Search Calendar for events related to {vendor_name}",
-            prompt=CALENDAR_EVENT_SEARCH.format(**substitutions),
+            prompt=calendar_prompt,
             required_domains=[".google.com", "calendar.google.com"],
             priority=3,
         ))

@@ -28,7 +28,7 @@ import json
 import logging
 
 from app.services import durable_sessions as ds
-from app.services.research_prompts import get_research_prompts, aggregate_research_results
+from app.services.research_prompts import get_research_prompts, get_research_prompts_async, aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 
 router = APIRouter()
@@ -266,7 +266,7 @@ async def lease_task(
         # Persist an executor plan skeleton on the task for visibility/resume.
         # (Execution fills in statuses/outputs as it runs.)
         if task.task_type == TaskType.BANK_TRANSACTION.value and task.execution_mode == "browser":
-            prompts = get_research_prompts(task.extracted_data or {})
+            prompts = await get_research_prompts_async(db, task.extracted_data or {})
             step_names = [p.name for p in prompts] if prompts else []
             extracted["executor_plan"] = {
                 "version": 1,
@@ -317,7 +317,7 @@ async def lease_task(
 
         # Emit a plan for bank_transaction research (browser mode).
         if task.task_type == TaskType.BANK_TRANSACTION.value and task.execution_mode == "browser":
-            prompts = get_research_prompts(task.extracted_data or {})
+            prompts = await get_research_prompts_async(db, task.extracted_data or {})
             steps = [
                 {
                     "step_name": p.name,

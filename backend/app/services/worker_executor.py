@@ -34,6 +34,7 @@ from app.models.notification import NotificationType, NotificationPriority
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.services.research_prompts import (
     get_research_prompts,
+    get_research_prompts_async,
     aggregate_research_results,
     get_all_required_domains,
 )
@@ -164,7 +165,7 @@ class WorkerExecutor:
             confidence_score = task.confidence_score if task.confidence_score is not None else 0.0
             if confidence_score < LOW_CONFIDENCE_THRESHOLD:
                 # Low confidence - check if browser mode could help
-                domains = self._get_required_domains(task)
+                domains = await self._get_required_domains(db, task)
                 if domains:
                     effective_mode = "browser"
                     # Update the task's execution_mode in DB for visibility
@@ -244,14 +245,14 @@ class WorkerExecutor:
                     idempotency_key=f"mode:{task.lease_id}",
                     payload={
                         "effective_mode": effective_mode,
-                        "domains": self._get_required_domains(task),
+                        "domains": await self._get_required_domains(db, task),
                         "storage_types": self._get_required_storage_types(task),
                     },
                 )
 
                 # Durable session: emit a plan for bank_transaction research (browser mode).
                 if task.task_type == TaskType.BANK_TRANSACTION.value and effective_mode == "browser":
-                    prompts = get_research_prompts(task.extracted_data or {})
+                    prompts = await get_research_prompts_async(db, task.extracted_data or {})
                     steps = [
                         {
                             "step_name": p.name,
@@ -454,7 +455,7 @@ class WorkerExecutor:
         logger.info(f"Executing task {task.id} in browser mode")
 
         # Determine required domains and storage types
-        domains = self._get_required_domains(task)
+        domains = await self._get_required_domains(db, task)
         storage_types = self._get_required_storage_types(task)
 
         # Create context request
@@ -678,7 +679,7 @@ class WorkerExecutor:
                 }
             raise
 
-    def _get_required_domains(self, task: Task) -> list:
+    async def _get_required_domains(self, db: AsyncSession, task: Task) -> list:
         """Determine which domains are needed for this task."""
         # Check task metadata first
         extracted_data = task.extracted_data or {}
@@ -689,7 +690,7 @@ class WorkerExecutor:
         # This prevents over-requesting unrelated domains and makes context requests easier to fulfill.
         if task.task_type == TaskType.BANK_TRANSACTION.value:
             try:
-                prompts = get_research_prompts(extracted_data)
+                prompts = await get_research_prompts_async(db, extracted_data)
                 domains = get_all_required_domains(prompts)
                 if domains:
                     return domains
@@ -699,7 +700,7 @@ class WorkerExecutor:
         # Fall back to task type mapping
         return TASK_DOMAIN_MAP.get(task.task_type, [])
 
-    def _build_bank_transaction_research_task_description(self, task: Task) -> str:
+    async def _build_bank_transaction_research_task_description(self, db: AsyncSession, task: Task) -> str:
         """
         Build a single browser-use task description that runs the bank-transaction
         research prompts and returns a structured JSON result.
@@ -709,7 +710,7 @@ class WorkerExecutor:
         unstructured prose, graduation will default to ~se  confidence.
         """
         extracted_data = task.extracted_data or {}
-        prompts = get_research_prompts(extracted_data)
+        prompts = await get_research_prompts_async(db, extracted_data)
 
         prompt_sections: list[str] = []
         for p in prompts:
@@ -896,7 +897,7 @@ class WorkerExecutor:
         # Build task description
         extracted_data = task.extracted_data or {}
         if task.task_type == TaskType.BANK_TRANSACTION.value:
-            task_description = self._build_bank_transaction_research_task_description(task)
+            task_description = await self._build_bank_transaction_research_task_description(db, task)
         else:
             task_description = extracted_data.get('description', task.summary or f"Execute {task.task_type} task")
 
@@ -922,7 +923,7 @@ class WorkerExecutor:
         derived_confidence = None
 
         if task.task_type == TaskType.BANK_TRANSACTION.value:
-            prompts = get_research_prompts(task.extracted_data or {})
+            prompts = await get_research_prompts_async(db, task.extracted_data or {})
             if not prompts:
                 return {
                     "success": False,

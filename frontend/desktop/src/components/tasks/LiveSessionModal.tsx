@@ -2,10 +2,6 @@ import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  X,
-  Maximize2,
-  Minimize2,
-  RefreshCw,
   Clock,
   Globe,
   Cpu,
@@ -57,7 +53,6 @@ interface LiveSessionModalProps {
 
 export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProps) {
   const { session } = useAuth();
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [executionDetail, setExecutionDetail] = useState<ExecutionDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -171,10 +166,6 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
         return <Zap className="w-3.5 h-3.5 text-yellow-500" />;
     }
   };
-
-  // Toggle fullscreen
-  const toggleFullscreen = () => setIsFullscreen(!isFullscreen);
-
   const isExecuting = executionDetail?.is_executing ?? false;
   const hasVnc = !!executionDetail?.vnc_url;
 
@@ -200,17 +191,12 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             initial={{ opacity: 0, scale: 0.95, y: 20 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
-            className={cn(
-              "absolute inset-0 flex items-center justify-center",
-              isFullscreen ? "p-0" : "p-4"
-            )}
+            className="absolute inset-0 flex items-center justify-center p-4"
           >
             <div 
               onClick={(e) => e.stopPropagation()}
-              className={cn(
-                "bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col",
-                isFullscreen ? "w-full h-full rounded-none" : "w-full max-w-4xl h-[80vh]"
-              )}>
+              className="bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col w-full max-w-4xl h-[80vh]"
+            >
               {/* Header - isolated stacking context above iframe */}
               <div 
                 className="px-4 py-3 border-b border-border flex items-center justify-between bg-secondary/30 shrink-0"
@@ -282,41 +268,10 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     </button>
                   )}
 
-                  {/* Refresh button */}
-                  <button
-                    onClick={(e) => { e.stopPropagation(); fetchExecutionDetail(); }}
-                    type="button"
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors cursor-pointer"
-                    title="Refresh"
-                  >
-                    <RefreshCw className={cn("w-4 h-4 text-muted-foreground", loading && "animate-spin")} />
-                  </button>
-
-                  {/* Fullscreen toggle */}
-                  <button
-                    onClick={(e) => { e.stopPropagation(); toggleFullscreen(); }}
-                    type="button"
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors cursor-pointer"
-                  >
-                    {isFullscreen ? (
-                      <Minimize2 className="w-4 h-4 text-muted-foreground" />
-                    ) : (
-                      <Maximize2 className="w-4 h-4 text-muted-foreground" />
-                    )}
-                  </button>
-
-                  {/* Close button */}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      onClose();
-                    }}
-                    className="p-2 hover:bg-secondary hover:bg-red-100 rounded-lg transition-colors cursor-pointer"
-                    type="button"
-                  >
-                    <X className="w-4 h-4 text-muted-foreground hover:text-red-600" />
-                  </button>
+                  {/* Escape hint */}
+                  <div className="px-2 py-1 bg-secondary/50 rounded text-[10px] text-muted-foreground font-medium tracking-wide">
+                    ESC to close
+                  </div>
                 </div>
               </div>
 

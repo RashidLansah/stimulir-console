@@ -201,7 +201,6 @@ export function AdminDashboard() {
   const [queuePauseLoading, setQueuePauseLoading] = useState(false);
   const [injectingTestTasks, setInjectingTestTasks] = useState(false);
   const [injectTestCount, setInjectTestCount] = useState<number>(3);
-  const [showInjectCountPicker, setShowInjectCountPicker] = useState(false);
   const [showLiveView, setShowLiveView] = useState(false);
 
   // Business task management state
@@ -430,7 +429,6 @@ export function AdminDashboard() {
       addToast(error.response?.data?.detail || 'Failed to inject test tasks', 'error');
     } finally {
       setInjectingTestTasks(false);
-      setShowInjectCountPicker(false);
     }
   };
 
@@ -1618,7 +1616,7 @@ export function AdminDashboard() {
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
                     Worker Actions
                   </h3>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleQueuePauseToggle(
                         selectedWorkerBusiness.business_id,
@@ -1626,7 +1624,7 @@ export function AdminDashboard() {
                       )}
                       disabled={queuePauseLoading}
                       className={cn(
-                        "flex items-center justify-center gap-1.5 px-2 py-2.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
+                        "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
                         selectedWorkerBusiness.queue_paused
                           ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
                           : "bg-amber-100 text-amber-700 hover:bg-amber-200"
@@ -1641,92 +1639,45 @@ export function AdminDashboard() {
                       )}
                       {selectedWorkerBusiness.queue_paused ? 'Resume' : 'Pause'}
                     </button>
-                    <div className="relative">
-                      <div className="flex">
-                    <button
-                      onClick={() => handleInjectTestTasks(selectedWorkerBusiness.business_id)}
-                      disabled={injectingTestTasks}
-                          title={`Inject ${injectTestCount} test task${injectTestCount === 1 ? '' : 's'}`}
-                          className="flex-1 flex items-center justify-center gap-1.5 px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-l-lg text-xs font-semibold transition-colors disabled:opacity-50"
-                    >
-                      {injectingTestTasks ? (
-                        <RefreshCw className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <FlaskConical className="w-4 h-4" />
-                      )}
-                      {injectingTestTasks ? 'Injecting...' : 'Inject Tests'}
-                    </button>
-                        <button
-                          onClick={() => setShowInjectCountPicker((v) => !v)}
-                          disabled={injectingTestTasks}
-                          aria-label="Choose inject count"
-                          className="w-9 flex items-center justify-center px-2 py-2.5 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-r-lg text-xs font-semibold transition-colors disabled:opacity-50"
-                        >
-                          <div className="flex items-center gap-1">
-                            <span className="tabular-nums text-[11px]">{injectTestCount}</span>
-                            <ChevronDown className="w-4 h-4" />
-                          </div>
-                        </button>
-                      </div>
-
-                      {showInjectCountPicker && (
-                        <div
-                          className="absolute z-50 bottom-full mb-2 w-44 right-0 rounded-xl border border-border bg-card shadow-xl p-2"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div className="flex flex-col">
-                            {[1, 2, 3, 5].map((n) => (
-                              <button
-                                key={n}
-                                onClick={() => {
-                                  setInjectTestCount(n);
-                                  handleInjectTestTasks(selectedWorkerBusiness.business_id, n);
-                                }}
-                                disabled={injectingTestTasks}
-                                className={cn(
-                                  "w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
-                                  injectTestCount === n
-                                    ? "bg-violet-100 text-violet-700"
-                                    : "hover:bg-secondary text-muted-foreground hover:text-foreground"
-                                )}
-                              >
-                                Inject {n}
-                              </button>
-                            ))}
-
-                            <div className="h-px bg-border my-1" />
-
-                            <button
-                              onClick={() => {
-                                const raw = window.prompt("How many test tasks to inject? (1-10)", String(injectTestCount));
-                                if (raw == null) return; // cancelled
-                                const next = Number(raw);
-                                if (!Number.isFinite(next)) return;
-                                const clamped = Math.max(1, Math.min(10, Math.floor(next)));
-                                setInjectTestCount(clamped);
-                                handleInjectTestTasks(selectedWorkerBusiness.business_id, clamped);
-                              }}
-                              disabled={injectingTestTasks}
-                              className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 hover:bg-secondary text-muted-foreground hover:text-foreground"
-                            >
-                              Custom…
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => handleInjectTestTasks(selectedWorkerBusiness.business_id)}
+                        disabled={injectingTestTasks}
+                        title={`Inject ${injectTestCount} test task${injectTestCount === 1 ? '' : 's'}`}
+                        className="flex items-center justify-center gap-1.5 px-3 py-2 bg-violet-100 text-violet-700 hover:bg-violet-200 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50"
+                      >
+                        {injectingTestTasks ? (
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <FlaskConical className="w-4 h-4" />
+                        )}
+                        {injectingTestTasks ? 'Injecting...' : 'Inject'}
+                      </button>
+                      <select
+                        value={injectTestCount}
+                        onChange={(e) => setInjectTestCount(Number(e.target.value))}
+                        disabled={injectingTestTasks}
+                        className="h-8 px-2 bg-violet-100 text-violet-700 rounded-lg text-xs font-semibold border-0 focus:ring-2 focus:ring-violet-300 disabled:opacity-50 cursor-pointer"
+                      >
+                        {[1, 2, 3, 5, 10].map((n) => (
+                          <option key={n} value={n}>
+                            {n}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <button
                       onClick={() => setShowLiveView((prev) => !prev)}
                       disabled={!hasLiveView}
                       className={cn(
-                        "flex items-center justify-center gap-1.5 px-2 py-2.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
+                        "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
                         showLiveView
                           ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
                           : "bg-secondary text-muted-foreground hover:text-foreground"
                       )}
                     >
                       <Eye className="w-4 h-4" />
-                      {showLiveView ? 'Hide View' : 'Live View'}
+                      {showLiveView ? 'Hide' : 'Live View'}
                     </button>
                   </div>
                 </div>
