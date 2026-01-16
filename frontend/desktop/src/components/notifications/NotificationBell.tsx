@@ -95,6 +95,7 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const [unreadCount, setUnreadCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const lastVisibleFetchAtRef = useRef(0);
   const { activeProfile } = useBusiness();
 
   // Agent Input Modal state
@@ -115,9 +116,30 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
 
   // Fetch unread count periodically
   useEffect(() => {
-    fetchUnreadCount();
-    const interval = setInterval(fetchUnreadCount, 30000); // Every 30 seconds
-    return () => clearInterval(interval);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibleFetchAtRef.current > 5000) {
+          lastVisibleFetchAtRef.current = now;
+          fetchUnreadCount();
+        }
+      }
+    };
+
+    if (document.visibilityState === 'visible') {
+      fetchUnreadCount();
+    }
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchUnreadCount();
+      }
+    }, 30000);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [activeProfile?.id]);
 
   // Fetch notifications when dropdown opens

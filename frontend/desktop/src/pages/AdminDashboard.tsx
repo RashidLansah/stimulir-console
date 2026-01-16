@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { 
@@ -35,7 +35,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
@@ -159,14 +159,32 @@ interface WorkerOverview {
   businesses: WorkerBusinessStatus[];
 }
 
+// Cache keys for sessionStorage
+const CACHE_KEY_STATS = 'overlord_stats_cache';
+const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
+const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces'] as const;
+type AdminTab = typeof ADMIN_TABS[number];
+
 export function AdminDashboard() {
-  const [stats, setStats] = useState<AdminStats | null>(null);
-  const [businesses, setBusinesses] = useState<BusinessSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  // Initialize from cache for instant display
+  const [stats, setStats] = useState<AdminStats | null>(() => {
+    try {
+      const cached = sessionStorage.getItem(CACHE_KEY_STATS);
+      return cached ? JSON.parse(cached) : null;
+    } catch { return null; }
+  });
+  const [businesses, setBusinesses] = useState<BusinessSummary[]>(() => {
+    try {
+      const cached = sessionStorage.getItem(CACHE_KEY_BUSINESSES);
+      return cached ? JSON.parse(cached) : [];
+    } catch { return []; }
+  });
+  const [loading, setLoading] = useState(!sessionStorage.getItem(CACHE_KEY_STATS));
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBusiness, setSelectedBusiness] = useState<BusinessSummary | null>(null);
   const [syncing, setSyncing] = useState(false);
-  const [activeTab, setActiveTab] = useState<'businesses' | 'integrations' | 'workers' | 'prompts' | 'traces'>('businesses');
+  const { tab } = useParams();
+  const activeTab = ADMIN_TABS.includes(tab as AdminTab) ? (tab as AdminTab) : 'businesses';
   
   // Integration monitoring state
   const [integrationHealth, setIntegrationHealth] = useState<IntegrationHealth | null>(null);
@@ -202,6 +220,13 @@ export function AdminDashboard() {
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
+  const hasFetchedData = useRef(false);
+
+  useEffect(() => {
+    if (tab !== activeTab) {
+      navigate(`/admin/${activeTab}`, { replace: true });
+    }
+  }, [tab, activeTab, navigate]);
 
   useEffect(() => {
     // Don't do anything while auth is still loading or syncing
@@ -221,15 +246,19 @@ export function AdminDashboard() {
       return;
     }
 
-    // If is_superadmin is true OR undefined (still being set), fetch data
-    // This prevents redirect during the brief moment when user is set but is_superadmin isn't yet
-    if (isSuperadmin === true) {
+    // If is_superadmin is true, fetch data only once
+    // This prevents duplicate fetches during auth state changes
+    if (isSuperadmin === true && !hasFetchedData.current) {
+      hasFetchedData.current = true;
       fetchAdminData();
     }
   }, [user, authLoading, isSynced]);
 
-  const fetchAdminData = async () => {
-    setLoading(true);
+  const fetchAdminData = async (showLoading = false) => {
+    // Only show loading spinner if no cached data or explicitly requested
+    if (showLoading || !stats) {
+      setLoading(true);
+    }
     try {
       const [statsRes, bizRes] = await Promise.all([
         apiClient.get('/api/v1/admin/stats'),
@@ -237,6 +266,11 @@ export function AdminDashboard() {
       ]);
       setStats(statsRes.data);
       setBusinesses(bizRes.data);
+      // Cache for instant display on next visit
+      try {
+        sessionStorage.setItem(CACHE_KEY_STATS, JSON.stringify(statsRes.data));
+        sessionStorage.setItem(CACHE_KEY_BUSINESSES, JSON.stringify(bizRes.data));
+      } catch { /* Ignore storage errors */ }
     } catch (error) {
       console.error('Failed to fetch admin data:', error);
       addToast('Failed to load Overlord data', 'error');
@@ -301,7 +335,7 @@ export function AdminDashboard() {
     // For now, we'll just navigate to the business view
     // In a real system, we would swap the active profile and user session
     localStorage.setItem('stimulir_active_profile_id', biz.id);
-    window.location.href = '/';
+    navigate('/', { replace: true });
   };
 
   const handleAdminResync = async (biz: BusinessSummary) => {
@@ -553,6 +587,7 @@ export function AdminDashboard() {
     let deletedCount = 0;
     const errors: string[] = [];
 
+    let lastError: string | null = null;
     for (const taskId of selectedTaskIds) {
       try {
         await apiClient.delete(`/api/v1/admin/businesses/${businessId}/tasks/${taskId}`, {
@@ -561,6 +596,7 @@ export function AdminDashboard() {
         deletedCount++;
       } catch (error: any) {
         console.error(`Failed to delete task ${taskId}:`, error);
+        lastError = error.response?.data?.detail || error.message || 'Unknown error';
         errors.push(taskId);
       }
     }
@@ -582,7 +618,7 @@ export function AdminDashboard() {
     }
 
     if (errors.length > 0) {
-      addToast(`Failed to delete ${errors.length} tasks`, 'error');
+      addToast(`Failed to delete ${errors.length} tasks: ${lastError}`, 'error');
     }
 
     setDeletingSelected(false);
@@ -703,7 +739,9 @@ export function AdminDashboard() {
   const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
   const hasLiveView = Boolean(workerOverview?.live_view_enabled && workerOverview?.novnc_url);
 
-  if (loading || isAuthLoading) {
+  // Only show loading screen on first load (when no data yet)
+  // On subsequent refreshes, show content with refresh spinner in header
+  if ((loading && !stats) || isAuthLoading) {
     return (
       <div className="flex items-center justify-center h-screen bg-background">
         <div className="flex flex-col items-center gap-4">
@@ -751,7 +789,7 @@ export function AdminDashboard() {
           {/* Tabs */}
           <div className="flex gap-1 border-b border-border -mb-px">
             <button
-              onClick={() => setActiveTab('businesses')}
+              onClick={() => navigate('/admin/businesses')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
                 activeTab === 'businesses'
@@ -763,7 +801,7 @@ export function AdminDashboard() {
               Businesses
             </button>
             <button
-              onClick={() => setActiveTab('integrations')}
+              onClick={() => navigate('/admin/integrations')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
                 activeTab === 'integrations'
@@ -780,7 +818,7 @@ export function AdminDashboard() {
               )}
             </button>
             <button
-              onClick={() => setActiveTab('workers')}
+              onClick={() => navigate('/admin/workers')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
                 activeTab === 'workers'
@@ -792,7 +830,7 @@ export function AdminDashboard() {
               Workers
             </button>
             <button
-              onClick={() => setActiveTab('prompts')}
+              onClick={() => navigate('/admin/prompts')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
                 activeTab === 'prompts'
@@ -804,7 +842,7 @@ export function AdminDashboard() {
               Prompts
             </button>
             <button
-              onClick={() => setActiveTab('traces')}
+              onClick={() => navigate('/admin/traces')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
                 activeTab === 'traces'

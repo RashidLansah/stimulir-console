@@ -22,6 +22,7 @@ from sqlalchemy.future import select
 from app.models.task import Task, TaskStatus
 from app.models.notification import Notification, NotificationType, NotificationPriority
 from app.models.user import ProfileMember
+from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.services.research_prompts import aggregate_research_results
 
 logger = logging.getLogger(__name__)
@@ -33,16 +34,12 @@ class TaskTags:
     INVOICE_FOUND = "invoice_found"  # Invoice found but needs verification
     CONTEXT_FOUND = "context_found"  # Additional context found
     CALENDAR_MATCHED = "calendar_matched"  # Calendar event matches
-    NEEDS_CONTEXT = "needs_context"  # No matches, needs human input
+    NEEDS_CONTEXT = "needs_context"  # Low confidence, needs human input
+    RESEARCH_COMPLETE = "research_complete"  # High confidence search, no matches found
     HIGH_VALUE = "high_value"  # Amount exceeds threshold
     TRAVEL = "travel"  # Travel-related expense
     RECURRING = "recurring"  # Appears to be recurring expense
 
-
-# Confidence thresholds
-HIGH_CONFIDENCE_THRESHOLD = 0.85
-MEDIUM_CONFIDENCE_THRESHOLD = 0.6
-LOW_CONFIDENCE_THRESHOLD = 0.3
 
 # Amount threshold for high_value tag (matches context search threshold)
 HIGH_VALUE_THRESHOLD = 100.0
@@ -58,38 +55,48 @@ def calculate_confidence_and_tags(
     Returns:
         tuple of (confidence_score, tags_list)
     """
+    # Extract amount and category for context-aware confidence calculation
+    txn_amount = task_data.get("amount")
+    if txn_amount is not None:
+        try:
+            txn_amount = float(txn_amount)
+        except (ValueError, TypeError):
+            txn_amount = None
+    txn_category = task_data.get("category") or task_data.get("suggested_category")
+
+    # Normalize research_results to guard against older/partial aggregations where
+    # `all_results` contains valid per-step JSON but top-level `overall_confidence`
+    # and flags were not computed (leads to "Needs Context" + 30% despite success).
+    research_results = normalize_research_results(
+        research_results,
+        amount=txn_amount,
+        category=txn_category,
+    )
+
     tags = []
-    # Confidence should come from research JSON output (overall_confidence), not a hardcoded base.
-    overall_confidence = research_results.get('overall_confidence', 0)
-    confidence = float(overall_confidence) if isinstance(overall_confidence, (int, float)) else 0.0
+    # Confidence should come from research JSON output (`overall_confidence` only).
+    # We tolerate numeric strings, but do not fall back to other keys.
+    confidence = _coerce_confidence(research_results.get('overall_confidence', 0))
 
     # Extract research findings
     invoice_found = research_results.get('invoice_found', False)
     context_found = research_results.get('context_found', False)
     calendar_event_found = research_results.get('calendar_event_found', False)
 
-    # Invoice matching
+    # Simple binary tagging: invoice found = auto_matched, else = needs_context
+    # This provides a clear, reliable decision without subjective confidence scoring
     if invoice_found:
         tags.append(TaskTags.INVOICE_FOUND)
+        tags.append(TaskTags.AUTO_MATCHED)
+    else:
+        tags.append(TaskTags.NEEDS_CONTEXT)
 
-        # Check if amounts match (would need invoice_details.amount_found)
-        invoice_details = research_results.get('invoice_details', {})
-        if invoice_details:
-            # If we have high confidence from research, likely amounts matched
-            if overall_confidence > 0.8:
-                tags.append(TaskTags.AUTO_MATCHED)
-
-    # Context found
+    # Additional context tags (informational only, don't affect primary decision)
     if context_found:
         tags.append(TaskTags.CONTEXT_FOUND)
 
-    # Calendar match
     if calendar_event_found:
         tags.append(TaskTags.CALENDAR_MATCHED)
-
-    # No matches found
-    if not invoice_found and not context_found and not calendar_event_found:
-        tags.append(TaskTags.NEEDS_CONTEXT)
 
     # High value check
     try:
@@ -110,10 +117,192 @@ def calculate_confidence_and_tags(
         if tag not in tags:
             tags.append(tag)
 
-    # Clamp confidence to 0-1
+    # Clamp confidence to [0, 1]
     confidence = max(0.0, min(1.0, confidence))
 
     return confidence, tags
+
+
+def _coerce_confidence(value: Any) -> float:
+    """
+    Convert overall_confidence into a float in [0, 1].
+    Supports ints/floats and numeric strings like "0.75".
+
+    Returns 0.0 for invalid/missing values - let the actual research
+    results determine confidence, not artificial minimums.
+    """
+    try:
+        if isinstance(value, bool) or value is None:
+            return 0.0
+        if isinstance(value, (int, float)):
+            v = float(value)
+        elif isinstance(value, str):
+            v = float(value.strip())
+        else:
+            return 0.0
+        if not (v == v) or v < 0:  # NaN check + negative guard
+            return 0.0
+        # Clamp to [0, 1.0]
+        return max(0.0, min(1.0, v))
+    except Exception:
+        return 0.0
+
+
+def normalize_research_results(
+    research_results: Dict[str, Any],
+    amount: float | None = None,
+    category: str | None = None,
+) -> Dict[str, Any]:
+    """
+    Ensure research_results has correct top-level aggregation fields.
+
+    If `all_results` is present, re-run aggregation so `overall_confidence`,
+    `invoice_found`, `context_found`, and `calendar_event_found` reflect the raw
+    step outputs.
+
+    Args:
+        research_results: The research results dict
+        amount: Transaction amount (for context-aware confidence)
+        category: Transaction category (for context-aware confidence)
+    """
+    if not isinstance(research_results, dict):
+        return {}
+
+    all_results = research_results.get("all_results")
+    if not isinstance(all_results, list) or len(all_results) == 0:
+        return research_results
+
+    # If the stored aggregation looks "empty" but we have raw results, recompute.
+    # NOTE: Only recompute if overall_confidence is 0 or None - don't override
+    # a valid context-aware confidence that was already computed.
+    looks_empty = (
+        (research_results.get("overall_confidence") in (None, 0, 0.0))
+        and not bool(research_results.get("invoice_found"))
+        and not bool(research_results.get("context_found"))
+        and not bool(research_results.get("calendar_event_found"))
+    )
+
+    # Don't recompute just because tags are needs_context - the context-aware
+    # confidence calculation may have correctly determined this is a valid
+    # "no match found" result with appropriate confidence (e.g., 40% for
+    # low-value transaction with completed search).
+
+    if looks_empty:
+        try:
+            recomputed = aggregate_research_results(
+                all_results,  # type: ignore[arg-type]
+                amount=amount,
+                category=category,
+            )
+            return recomputed if isinstance(recomputed, dict) else research_results
+        except Exception as e:
+            logger.warning(f"Failed to normalize research_results via re-aggregation: {e}")
+            return research_results
+
+    return research_results
+
+
+def _build_needs_context_schema(task_data: Dict[str, Any]) -> dict:
+    """
+    Build JSON Schema for Agent GUI Protocol when a task needs context.
+
+    This provides a structured form for users to provide missing information
+    about a transaction that couldn't be automatically matched.
+    """
+    vendor = (
+        task_data.get('vendor_name')
+        or task_data.get('vendor')
+        or task_data.get('contact_name')
+        or task_data.get('contactName')
+        or task_data.get('description')
+        or 'this vendor'
+    )
+    amount = task_data.get('amount', '0.00')
+    currency = task_data.get('currency', 'GBP')
+
+    return {
+        "type": "object",
+        "title": "Help Match This Transaction",
+        "description": f"We couldn't automatically find a matching invoice for {vendor} ({currency} {amount}). Please help by providing context.",
+        "properties": {
+            "action": {
+                "type": "string",
+                "title": "What would you like to do?",
+                "enum": ["provide_invoice", "provide_explanation", "approve_as_is", "reject"],
+                "enumNames": [
+                    "I have the invoice/receipt",
+                    "Provide explanation (no invoice needed)",
+                    "Approve without matching invoice",
+                    "Reject this transaction"
+                ]
+            },
+            "invoice_details": {
+                "type": "string",
+                "title": "Invoice/Receipt Details",
+                "format": "textarea",
+                "description": "Paste invoice number, email content, or describe where to find it"
+            },
+            "explanation": {
+                "type": "string",
+                "title": "Explanation",
+                "format": "textarea",
+                "description": "Why was this payment made? What is it for?"
+            },
+            "category_suggestion": {
+                "type": "string",
+                "title": "Suggested Category",
+                "description": "What category should this expense be?"
+            }
+        },
+        "required": ["action"]
+    }
+
+
+async def create_needs_context_request(
+    db: AsyncSession,
+    task: Task,
+    task_data: Dict[str, Any],
+) -> Optional[ContextRequest]:
+    """
+    Create an Agent GUI Protocol context request for a task that needs context.
+
+    This creates a structured form that appears in both the task detail panel
+    and notifications, allowing users to provide missing information.
+    """
+    # Build the schema for this task
+    input_schema = _build_needs_context_schema(task_data)
+
+    vendor = (
+        task_data.get('vendor_name')
+        or task_data.get('vendor')
+        or task_data.get('contact_name')
+        or task_data.get('description')
+        or 'Unknown vendor'
+    )
+    amount = task_data.get('amount', '0.00')
+    currency = task_data.get('currency', 'GBP')
+
+    context_request = ContextRequest(
+        task_id=task.id,
+        request_type=ContextType.AGENT_INPUT.value,
+        message=f"Help match transaction: {vendor} - {currency} {amount}",
+        status=ContextRequestStatus.PENDING.value,
+        input_schema=input_schema,
+        requested_by_agent=True,  # Treated as agent request for consistent UI
+        agent_context={
+            "reason": "no_invoice_match",
+            "vendor": vendor,
+            "amount": amount,
+            "currency": currency,
+            "task_summary": task.summary,
+            "research_completed": True,
+        },
+    )
+    db.add(context_request)
+    await db.flush()  # Get the ID without committing
+
+    logger.info(f"Created needs_context request {context_request.id} for task {task.id}")
+    return context_request
 
 
 async def graduate_to_reconciliation(
@@ -151,6 +340,9 @@ async def graduate_to_reconciliation(
         )
         # Instead of leaving the existing reconciliation stale, update it with the latest
         # research results + recalculated confidence/tags. This enables "re-research" flows.
+        # Normalize so tags/confidence reflect raw results (no trace-based confidence fallback).
+        research_results = normalize_research_results(research_results)
+
         task_data = bank_transaction_task.extracted_data or {}
         confidence, tags = calculate_confidence_and_tags(research_results, task_data)
 
@@ -161,6 +353,14 @@ async def graduate_to_reconciliation(
             'research_completed_at': datetime.utcnow().isoformat(),
         }
 
+        # Carry forward durable/executor metadata so the reconciliation task stays connected
+        # to the agent execution and session timeline.
+        if isinstance(task_data, dict):
+            if task_data.get("durable_session"):
+                merged_data["durable_session"] = task_data.get("durable_session")
+            if task_data.get("executor_plan"):
+                merged_data["executor_plan"] = task_data.get("executor_plan")
+
         # Add specific findings to extracted_data for display
         if research_results.get('invoice_details'):
             merged_data['matched_invoice'] = research_results['invoice_details']
@@ -169,13 +369,24 @@ async def graduate_to_reconciliation(
         if research_results.get('event_details'):
             merged_data['related_event'] = research_results['event_details']
 
-        vendor = task_data.get('vendor_name', task_data.get('vendor', 'Unknown'))
+        vendor = (
+            task_data.get('vendor_name')
+            or task_data.get('vendor')
+            or task_data.get('contact_name')
+            or task_data.get('contactName')
+            or task_data.get('merchant_name')
+            or task_data.get('merchantName')
+            or task_data.get('payee')
+            or task_data.get('description')
+            or 'Unknown'
+        )
         amount = task_data.get('amount', '0.00')
         currency = task_data.get('currency', 'GBP')
         summary = f"Review: {vendor} - {currency} {amount}"
+        # Simple binary prefix: auto-matched or needs context
         if TaskTags.AUTO_MATCHED in tags:
             summary = f"[Auto-matched] {summary}"
-        elif TaskTags.NEEDS_CONTEXT in tags:
+        else:
             summary = f"[Needs Context] {summary}"
 
         existing_reconciliation.summary = summary
@@ -193,8 +404,24 @@ async def graduate_to_reconciliation(
             bank_transaction_task.status = TaskStatus.COMPLETED.value
             bank_transaction_task.verified_at = datetime.utcnow()
 
-            await db.commit()
+        # IMPORTANT: Always commit the reconciliation updates, even if the source task
+        # was already completed. Otherwise the UI can show stale confidence/summary/tags.
+        await db.commit()
         await db.refresh(existing_reconciliation)
+
+        # Create Agent GUI Protocol context request if task needs context (re-research scenario)
+        context_request = None
+        if TaskTags.NEEDS_CONTEXT in tags:
+            try:
+                context_request = await create_needs_context_request(
+                    db=db,
+                    task=existing_reconciliation,
+                    task_data=task_data,
+                )
+                await db.commit()
+            except Exception as e:
+                logger.error(f"Failed to create needs_context request for updated task {existing_reconciliation.id}: {e}")
+
         return existing_reconciliation
 
     # GUARD: Check if bank_transaction is already completed
@@ -216,6 +443,9 @@ async def graduate_to_reconciliation(
         # If no reconciliation exists but task is completed, something is wrong
         # Continue to create one anyway
 
+    # Normalize research results (ensures aggregation matches raw results; no trace-based confidence fallback).
+    research_results = normalize_research_results(research_results)
+
     # Calculate confidence and tags
     task_data = bank_transaction_task.extracted_data or {}
     confidence, tags = calculate_confidence_and_tags(research_results, task_data)
@@ -227,6 +457,14 @@ async def graduate_to_reconciliation(
         'research_completed_at': datetime.utcnow().isoformat(),
     }
 
+    # Carry forward durable/executor metadata so the reconciliation task stays connected
+    # to the agent execution and session timeline.
+    if isinstance(task_data, dict):
+        if task_data.get("durable_session"):
+            merged_data["durable_session"] = task_data.get("durable_session")
+        if task_data.get("executor_plan"):
+            merged_data["executor_plan"] = task_data.get("executor_plan")
+
     # Add specific findings to extracted_data for display
     if research_results.get('invoice_details'):
         merged_data['matched_invoice'] = research_results['invoice_details']
@@ -236,14 +474,25 @@ async def graduate_to_reconciliation(
         merged_data['related_event'] = research_results['event_details']
 
     # Create summary for reconciliation task
-    vendor = task_data.get('vendor_name', task_data.get('vendor', 'Unknown'))
+    vendor = (
+        task_data.get('vendor_name')
+        or task_data.get('vendor')
+        or task_data.get('contact_name')
+        or task_data.get('contactName')
+        or task_data.get('merchant_name')
+        or task_data.get('merchantName')
+        or task_data.get('payee')
+        or task_data.get('description')
+        or 'Unknown'
+    )
     amount = task_data.get('amount', '0.00')
     currency = task_data.get('currency', 'GBP')
 
     summary = f"Review: {vendor} - {currency} {amount}"
+    # Simple binary prefix: auto-matched or needs context
     if TaskTags.AUTO_MATCHED in tags:
         summary = f"[Auto-matched] {summary}"
-    elif TaskTags.NEEDS_CONTEXT in tags:
+    else:
         summary = f"[Needs Context] {summary}"
 
     # Create reconciliation task
@@ -277,11 +526,25 @@ async def graduate_to_reconciliation(
         f"(confidence: {confidence:.2f}, tags: {tags})"
     )
 
+    # Create Agent GUI Protocol context request if task needs context
+    context_request = None
+    if TaskTags.NEEDS_CONTEXT in tags:
+        try:
+            context_request = await create_needs_context_request(
+                db=db,
+                task=reconciliation_task,
+                task_data=task_data,
+            )
+            await db.commit()
+        except Exception as e:
+            logger.error(f"Failed to create needs_context request for task {reconciliation_task.id}: {e}")
+
     # Create notifications for team members
     await notify_task_ready_for_review(
         db=db,
         task=reconciliation_task,
         tags=tags,
+        context_request_id=context_request.id if context_request else None,
     )
 
     return reconciliation_task
@@ -291,9 +554,16 @@ async def notify_task_ready_for_review(
     db: AsyncSession,
     task: Task,
     tags: List[str],
+    context_request_id: Optional[UUID] = None,
 ) -> None:
     """
     Create notifications for profile members when a task is ready for review.
+
+    Args:
+        db: Database session
+        task: The reconciliation task
+        tags: Task tags
+        context_request_id: Optional context request ID for Agent GUI Protocol
     """
     if not task.business_profile_id:
         return
@@ -305,9 +575,11 @@ async def notify_task_ready_for_review(
     if TaskTags.NEEDS_CONTEXT in tags:
         priority = NotificationPriority.HIGH.value
 
-    # Determine notification type
+    # Determine notification type - use AGENT_NEEDS_INPUT if there's a context request
     notification_type = NotificationType.TASK_NEEDS_REVIEW.value
-    if TaskTags.HIGH_VALUE in tags:
+    if context_request_id and TaskTags.NEEDS_CONTEXT in tags:
+        notification_type = NotificationType.AGENT_NEEDS_INPUT.value
+    elif TaskTags.HIGH_VALUE in tags:
         notification_type = NotificationType.TASK_HIGH_VALUE.value
 
     # Build notification message
@@ -315,7 +587,7 @@ async def notify_task_ready_for_review(
     if TaskTags.AUTO_MATCHED in tags:
         title = "Auto-matched task ready for verification"
     elif TaskTags.NEEDS_CONTEXT in tags:
-        title = "Task needs additional context"
+        title = "Help match this transaction"
     elif TaskTags.HIGH_VALUE in tags:
         title = "High-value transaction needs review"
 
@@ -327,6 +599,14 @@ async def notify_task_ready_for_review(
     )
     member_ids = result.scalars().all()
 
+    # Build notification data
+    notification_data = {
+        'tags': tags,
+        'confidence': task.confidence_score,
+    }
+    if context_request_id:
+        notification_data['context_request_id'] = str(context_request_id)
+
     # Create notifications for each member
     for user_id in member_ids:
         notification = Notification(
@@ -337,10 +617,8 @@ async def notify_task_ready_for_review(
             message=task.summary,
             priority=priority,
             task_id=task.id,
-            data={
-                'tags': tags,
-                'confidence': task.confidence_score,
-            },
+            context_request_id=context_request_id,
+            data=notification_data,
         )
         db.add(notification)
 

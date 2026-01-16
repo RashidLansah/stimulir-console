@@ -40,6 +40,7 @@ import {
 interface Trace {
   id: string;
   task_id: string | null;
+  durable_session_id?: string | null;
   business_profile_id: string | null;
   model_name: string | null;
   model_provider: string | null;
@@ -102,6 +103,31 @@ interface TraceDetail {
   debug_logs: DebugLog[];
 }
 
+interface DurableFork {
+  id: string;
+  session_id: string;
+  parent_fork_id: string | null;
+  created_at: string;
+  created_by: string | null;
+  reason: string | null;
+  metadata: Record<string, any> | null;
+  last_seq: number;
+}
+
+interface DurableEvent {
+  id: string;
+  session_id: string;
+  fork_id: string;
+  seq: number;
+  event_type: string;
+  actor_type: string | null;
+  actor_id: string | null;
+  idempotency_key: string | null;
+  txid: string | null;
+  payload: Record<string, any> | null;
+  created_at: string;
+}
+
 export function TracesViewer() {
   const [traces, setTraces] = useState<Trace[]>([]);
   const [loading, setLoading] = useState(true);
@@ -110,6 +136,11 @@ export function TracesViewer() {
   const [expandedTrace, setExpandedTrace] = useState<string | null>(null);
   const [traceDetails, setTraceDetails] = useState<Record<string, TraceDetail>>({});
   const [loadingDetail, setLoadingDetail] = useState<string | null>(null);
+  const [durableForksBySession, setDurableForksBySession] = useState<Record<string, DurableFork[]>>({});
+  const [durableEventsByFork, setDurableEventsByFork] = useState<Record<string, DurableEvent[]>>({});
+  const [durableLoadingBySession, setDurableLoadingBySession] = useState<Record<string, boolean>>({});
+  const [selectedForkBySession, setSelectedForkBySession] = useState<Record<string, string>>({});
+  const [resolvedSessionIdByTaskId, setResolvedSessionIdByTaskId] = useState<Record<string, string>>({});
   const [limit, setLimit] = useState(50);
   const [showFilters, setShowFilters] = useState(false);
   const [dateFilter, setDateFilter] = useState<{ start: string; end: string }>({
@@ -167,12 +198,85 @@ export function TracesViewer() {
     }
   };
 
-  const handleToggleExpand = async (chatId: string) => {
+  const fetchDurableForSession = async (sessionId: string) => {
+    if (!sessionId) return;
+    if (durableForksBySession[sessionId]) return;
+
+    setDurableLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
+    try {
+      const forksRes = await apiClient.get(`/api/v1/admin/durable-sessions/${sessionId}/forks`);
+      const forks: DurableFork[] = forksRes.data || [];
+      setDurableForksBySession((prev) => ({ ...prev, [sessionId]: forks }));
+
+      if (forks.length > 0) {
+        // Default to most recent fork (API returns desc created_at)
+        setSelectedForkBySession((prev) => ({ ...prev, [sessionId]: forks[0].id }));
+      }
+    } catch (error) {
+      console.warn('Failed to fetch durable session forks:', error);
+      setDurableForksBySession((prev) => ({ ...prev, [sessionId]: [] }));
+    } finally {
+      setDurableLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
+    }
+  };
+
+  const resolveSessionIdForTask = async (taskId: string): Promise<string> => {
+    if (!taskId) return taskId;
+    if (resolvedSessionIdByTaskId[taskId]) return resolvedSessionIdByTaskId[taskId];
+
+    // Default: treat taskId as sessionId (works for root bank_transaction tasks).
+    let resolved = taskId;
+    try {
+      const taskRes = await apiClient.get(`/api/v1/tasks/${taskId}`);
+      const t = taskRes.data || {};
+      const extracted = t.extracted_data ?? t.extractedData ?? {};
+      const dsMeta = extracted?.durable_session ?? extracted?.durableSession ?? null;
+
+      if (dsMeta?.session_id) {
+        resolved = String(dsMeta.session_id);
+      } else if (t.source_task_id) {
+        resolved = String(t.source_task_id);
+      } else if (t.sourceTaskId) {
+        resolved = String(t.sourceTaskId);
+      }
+    } catch {
+      // ignore; fall back to taskId
+    }
+
+    setResolvedSessionIdByTaskId((prev) => ({ ...prev, [taskId]: resolved }));
+    return resolved;
+  };
+
+  const fetchDurableEvents = async (sessionId: string, forkId: string) => {
+    if (!sessionId || !forkId) return;
+    const key = `${sessionId}:${forkId}`;
+    if (durableEventsByFork[key]) return;
+
+    try {
+      const eventsRes = await apiClient.get(`/api/v1/admin/durable-sessions/${sessionId}/events`, {
+        params: { fork_id: forkId, limit: 1000 }
+      });
+      const events: DurableEvent[] = eventsRes.data || [];
+      // API returns desc created_at; display ascending seq
+      const ordered = [...events].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      setDurableEventsByFork((prev) => ({ ...prev, [key]: ordered }));
+    } catch (error) {
+      console.warn('Failed to fetch durable session events:', error);
+      setDurableEventsByFork((prev) => ({ ...prev, [key]: [] }));
+    }
+  };
+
+  const handleToggleExpand = async (trace: Trace) => {
+    const chatId = trace.id;
     if (expandedTrace === chatId) {
       setExpandedTrace(null);
     } else {
       setExpandedTrace(chatId);
       await fetchTraceDetail(chatId);
+      if (trace.task_id) {
+        const sessionId = trace.durable_session_id || (await resolveSessionIdForTask(trace.task_id));
+        await fetchDurableForSession(sessionId);
+      }
     }
   };
 
@@ -230,16 +334,39 @@ export function TracesViewer() {
       // Worker pipeline events
       'TASK_LEASED': { icon: <Key className="w-4 h-4" />, color: 'text-blue-400', label: 'Task Leased' },
       'TASK_RELEASED': { icon: <ArrowRight className="w-4 h-4" />, color: 'text-yellow-400', label: 'Task Released' },
+      'MODE_SELECTED': { icon: <Settings className="w-4 h-4" />, color: 'text-blue-300', label: 'Mode Selected' },
+      'PLAN_CREATED': { icon: <FileText className="w-4 h-4" />, color: 'text-purple-400', label: 'Plan' },
+      'STEP_STARTED': { icon: <ArrowRight className="w-4 h-4" />, color: 'text-blue-300', label: 'Step Start' },
+      'STEP_COMPLETED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-300', label: 'Step Done' },
+      'STEP_FAILED': { icon: <XCircle className="w-4 h-4" />, color: 'text-red-300', label: 'Step Failed' },
+      'SUBSTEP_STARTED': { icon: <ArrowRight className="w-4 h-4" />, color: 'text-blue-200', label: 'Substep Start' },
+      'SUBSTEP_COMPLETED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-200', label: 'Substep Done' },
+      'SUBSTEP_FAILED': { icon: <XCircle className="w-4 h-4" />, color: 'text-red-200', label: 'Substep Failed' },
+      'CHECKPOINT_CREATED': { icon: <Database className="w-4 h-4" />, color: 'text-cyan-300', label: 'Checkpoint' },
+      'CONTEXT_REQUESTED': { icon: <Key className="w-4 h-4" />, color: 'text-yellow-400', label: 'Context Requested' },
+      'CONTEXT_PROVIDED': { icon: <Database className="w-4 h-4" />, color: 'text-cyan-400', label: 'Context Provided' },
+      'CONTEXT_DECLINED': { icon: <XCircle className="w-4 h-4" />, color: 'text-red-400', label: 'Context Declined' },
+      'CONTEXT_EXPIRED': { icon: <AlertTriangle className="w-4 h-4" />, color: 'text-yellow-400', label: 'Context Expired' },
+      'CONTEXT_NEEDS_REAUTH': { icon: <Key className="w-4 h-4" />, color: 'text-red-400', label: 'Needs Reauth' },
       'PROMPT_LOADED': { icon: <FileText className="w-4 h-4" />, color: 'text-purple-400', label: 'Prompt Loaded' },
       'PROMPT_RENDERED': { icon: <Settings className="w-4 h-4" />, color: 'text-purple-300', label: 'Prompt Rendered' },
       'COOKIES_LOADED': { icon: <Cookie className="w-4 h-4" />, color: 'text-orange-400', label: 'Cookies Loaded' },
       'BROWSER_STARTED': { icon: <Globe className="w-4 h-4" />, color: 'text-blue-400', label: 'Browser Started' },
       'BROWSER_STEP': { icon: <ArrowRight className="w-4 h-4" />, color: 'text-blue-300', label: 'Browser Step' },
       'BROWSER_COMPLETED': { icon: <Globe className="w-4 h-4" />, color: 'text-green-400', label: 'Browser Done' },
+      'BROWSER_EXECUTION_STARTED': { icon: <Globe className="w-4 h-4" />, color: 'text-blue-400', label: 'Browser Start' },
+      'BROWSER_EXECUTION_COMPLETED': { icon: <Globe className="w-4 h-4" />, color: 'text-green-400', label: 'Browser End' },
       'LLM_REQUEST': { icon: <Zap className="w-4 h-4" />, color: 'text-yellow-400', label: 'LLM Request' },
       'LLM_RESPONSE': { icon: <Zap className="w-4 h-4" />, color: 'text-yellow-300', label: 'LLM Response' },
       'RESULT_PROCESSED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-400', label: 'Result' },
       'CONFIDENCE_UPDATED': { icon: <TrendingUp className="w-4 h-4" />, color: 'text-cyan-400', label: 'Confidence' },
+      'CONFIDENCE_COMPUTED': { icon: <TrendingUp className="w-4 h-4" />, color: 'text-cyan-400', label: 'Confidence' },
+      'RAW_OUTPUT_CAPTURED': { icon: <FileText className="w-4 h-4" />, color: 'text-purple-300', label: 'Raw Output' },
+      'EXTRACTION_COMPUTED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-300', label: 'Extraction' },
+      'GRADUATION_ATTEMPTED': { icon: <ArrowRight className="w-4 h-4" />, color: 'text-yellow-300', label: 'Graduation' },
+      'GRADUATION_COMPLETED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-400', label: 'Graduated' },
+      'HUMAN_ACTION': { icon: <Wrench className="w-4 h-4" />, color: 'text-orange-400', label: 'Human Action' },
+      'TASK_STATUS_CHANGED': { icon: <Settings className="w-4 h-4" />, color: 'text-blue-400', label: 'Status Changed' },
       'TASK_COMPLETED': { icon: <CheckCircle2 className="w-4 h-4" />, color: 'text-green-400', label: 'Completed' },
       'TASK_FAILED': { icon: <XCircle className="w-4 h-4" />, color: 'text-red-400', label: 'Failed' },
       'REAUTH_NEEDED': { icon: <Key className="w-4 h-4" />, color: 'text-red-400', label: 'Reauth Needed' },
@@ -267,6 +394,22 @@ export function TracesViewer() {
     if (!tokens) return '-';
     if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
     return tokens.toString();
+  };
+
+  const estimateTokensFromText = (text: string) => {
+    // Very rough heuristic: ~4 chars/token for English-ish text.
+    // Useful for budgeting when provider/model doesn't report usage.
+    return Math.max(1, Math.ceil(text.length / 4));
+  };
+
+  const estimateTraceTokens = (detail: TraceDetail | undefined) => {
+    if (!detail) return null;
+    let chars = 0;
+    for (const m of detail.messages || []) {
+      if (m.content) chars += m.content.length;
+      if (m.json_response) chars += JSON.stringify(m.json_response).length;
+    }
+    return chars > 0 ? Math.max(1, Math.ceil(chars / 4)) : null;
   };
 
   const filteredTraces = traces.filter((trace) => {
@@ -404,7 +547,7 @@ export function TracesViewer() {
               {/* Trace Header */}
               <div
                 className="flex items-center justify-between p-4 cursor-pointer hover:bg-secondary/50 transition-colors"
-                onClick={() => handleToggleExpand(trace.id)}
+                onClick={() => handleToggleExpand(trace)}
               >
                 <div className="flex items-center gap-3">
                   {expandedTrace === trace.id ? (
@@ -583,6 +726,164 @@ export function TracesViewer() {
                           </div>
                         </div>
 
+                        {/* Durable Session Timeline */}
+                        {trace.task_id && (
+                          <div className="p-4 border-t border-border space-y-4">
+                            <h4 className="text-sm font-medium flex items-center gap-2">
+                              <Database className="w-4 h-4" />
+                              Durable Session
+                            </h4>
+
+                            {(() => {
+                              const sid = resolvedSessionIdByTaskId[trace.task_id as string] || trace.task_id;
+                              const forks = durableForksBySession[sid] || [];
+                              const selectedFork = selectedForkBySession[sid] || '';
+
+                              return durableLoadingBySession[sid] ? (
+                              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                Loading session forks…
+                              </div>
+                            ) : (
+                              <>
+                                <div className="text-[11px] text-muted-foreground">
+                                  Session: <span className="font-mono">{sid}</span>
+                                  {sid !== trace.task_id ? (
+                                    <span className="ml-2">(resolved from task lineage)</span>
+                                  ) : null}
+                                </div>
+
+                                {forks.length === 0 ? (
+                                  <div className="text-xs text-muted-foreground">
+                                    No durable session forks found for this task yet.
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xs text-muted-foreground">Fork:</span>
+                                      <select
+                                        value={selectedFork}
+                                        onChange={(e) => {
+                                          const forkId = e.target.value;
+                                          setSelectedForkBySession((prev) => ({ ...prev, [sid]: forkId }));
+                                          fetchDurableEvents(sid, forkId);
+                                        }}
+                                        className="h-8 rounded-lg border border-border bg-background px-2 text-xs"
+                                      >
+                                        {forks.map((f) => (
+                                          <option key={f.id} value={f.id}>
+                                            {f.id.slice(0, 8)} • {new Date(f.created_at).toLocaleString()}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          fetchDurableForSession(sid);
+                                          const forkId = selectedFork || (forks[0]?.id ?? '');
+                                          if (forkId) fetchDurableEvents(sid, forkId);
+                                        }}
+                                        className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground"
+                                        title="Refresh durable session"
+                                      >
+                                        <RefreshCw className="w-4 h-4" />
+                                      </button>
+                                    </div>
+
+                                    {(() => {
+                                      const forkId = selectedFork || forks[0]?.id;
+                                      if (!forkId) return null;
+                                      const key = `${sid}:${forkId}`;
+                                      const events = durableEventsByFork[key];
+                                      if (!events) {
+                                        // kick initial fetch
+                                        fetchDurableEvents(sid, forkId);
+                                        return (
+                                          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                            <Loader2 className="w-4 h-4 animate-spin" />
+                                            Loading events…
+                                          </div>
+                                        );
+                                      }
+                                      if (events.length === 0) {
+                                        return (
+                                          <div className="text-xs text-muted-foreground">
+                                            No events recorded for this fork yet.
+                                          </div>
+                                        );
+                                      }
+                                      return (
+                                        <div className="space-y-1 max-h-64 overflow-y-auto">
+                                          {events.map((ev, idx) => {
+                                            const eventInfo = getEventTypeInfo(ev.event_type);
+                                            return (
+                                              <div
+                                                key={ev.id}
+                                                className="flex items-start gap-3 p-2 rounded text-sm bg-secondary/30"
+                                              >
+                                                <div className="flex items-center gap-2 shrink-0">
+                                                  <span className="text-xs text-muted-foreground w-5">{idx + 1}</span>
+                                                  <span className={eventInfo.color}>{eventInfo.icon}</span>
+                                                </div>
+                                                <div className="flex-1 min-w-0">
+                                                  <div className="flex items-center gap-2">
+                                                    <span className={cn("text-xs font-medium", eventInfo.color)}>
+                                                      {eventInfo.label}
+                                                    </span>
+                                                    <span className="text-xs text-muted-foreground">
+                                                      #{ev.seq} • {new Date(ev.created_at).toLocaleTimeString()}
+                                                    </span>
+                                                  </div>
+                                                  {(ev.actor_type || ev.actor_id) && (
+                                                    <p className="text-xs mt-0.5 text-muted-foreground">
+                                                      {(ev.actor_type || 'actor')}{ev.actor_id ? ` • ${ev.actor_id}` : ''}
+                                                    </p>
+                                                  )}
+                                                  {ev.payload && Object.keys(ev.payload).length > 0 && (
+                                                    <details className="mt-1">
+                                                      <summary className="text-xs text-muted-foreground cursor-pointer hover:text-foreground">
+                                                        View payload
+                                                      </summary>
+                                                      <pre className="text-xs mt-1 bg-black/20 p-2 rounded overflow-x-auto max-h-32">
+                                                        {JSON.stringify(ev.payload, null, 2)}
+                                                      </pre>
+                                                    </details>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      );
+                                    })()}
+                                  </>
+                                )}
+                              </>
+                            );
+                            })()}
+                          </div>
+                        )}
+
+                        {/* Token / budget info */}
+                        <div className="p-4 border-t border-border">
+                          <h4 className="text-sm font-medium flex items-center gap-2">
+                            <TrendingUp className="w-4 h-4" />
+                            Tokens
+                          </h4>
+                          <div className="mt-2 text-xs text-muted-foreground">
+                            {trace.total_tokens ? (
+                              <span>{trace.input_tokens || 0} in / {trace.output_tokens || 0} out • {trace.total_tokens} total</span>
+                            ) : (
+                              <span>
+                                {(() => {
+                                  const est = estimateTraceTokens(traceDetails[trace.id]);
+                                  return est ? `~${formatTokens(est)} est tokens (no provider usage reported)` : 'No token data available';
+                                })()}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
                         {/* Tool Calls */}
                         {traceDetails[trace.id].tool_calls.length > 0 && (
                           <div className="p-4 border-t border-border space-y-4">
@@ -719,7 +1020,9 @@ export function TracesViewer() {
                             <div>
                               <span className="text-muted-foreground">Tokens:</span>
                               <p>
-                                {trace.input_tokens || 0} in / {trace.output_tokens || 0} out
+                                {trace.total_tokens
+                                  ? `${trace.total_tokens} total`
+                                  : `~${estimateTraceTokens(traceDetails[trace.id]) || 0} est total`}
                               </p>
                             </div>
                           </div>

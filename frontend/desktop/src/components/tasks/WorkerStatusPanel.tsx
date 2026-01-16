@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, RotateCcw, Eye, Play } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
@@ -559,23 +559,15 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       {['pending', 'leased', 'needs_human'].includes(selectedTask.status) ? (
                         <div className="pt-2 border-t border-border/50 space-y-2">
                           <button
-                            onClick={() => resetTask(selectedTask.id, { resetConfidence: true })}
+                            onClick={() => resetTask(selectedTask.id, { resetAttempts: true, resetConfidence: true })}
                             disabled={resettingTask === selectedTask.id}
                             className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
                           >
-                            <RotateCcw className={cn("w-3 h-3", resettingTask === selectedTask.id && "animate-spin")} />
-                            {resettingTask === selectedTask.id ? 'Resetting...' : 'Re-queue for Research'}
-                          </button>
-                          <button
-                            onClick={() => resetTask(selectedTask.id, { resetAttempts: true, resetConfidence: true })}
-                            disabled={resettingTask === selectedTask.id}
-                            className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg text-xs font-medium transition-colors disabled:opacity-50"
-                          >
                             <RefreshCw className={cn("w-3 h-3", resettingTask === selectedTask.id && "animate-spin")} />
-                            {resettingTask === selectedTask.id ? 'Resetting...' : 'Reset & Start Fresh'}
+                            {resettingTask === selectedTask.id ? 'Resetting...' : 'Reset & Re-queue for Research'}
                           </button>
                           <p className="text-[10px] text-muted-foreground text-center">
-                            Both options re-queue for research. "Start Fresh" also resets attempt count.
+                            Resets attempt count and re-queues task for research.
                           </p>
                         </div>
                       ) : (
@@ -671,24 +663,14 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                             <p className="text-[10px] text-red-500">{formatTimeAgo(task.researched_at)}</p>
                           </div>
                         </div>
-                        <div className="flex gap-2 mt-2">
-                          <button
-                            onClick={() => resetTask(task.id, { resetConfidence: true })}
-                            disabled={resettingTask === task.id}
-                            className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded text-[10px] font-medium transition-colors disabled:opacity-50"
-                          >
-                            <RotateCcw className={cn("w-3 h-3", resettingTask === task.id && "animate-spin")} />
-                            Retry
-                          </button>
-                          <button
-                            onClick={() => resetTask(task.id, { resetAttempts: true, resetConfidence: true })}
-                            disabled={resettingTask === task.id}
-                            className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded text-[10px] font-medium transition-colors disabled:opacity-50"
-                          >
-                            <RefreshCw className={cn("w-3 h-3", resettingTask === task.id && "animate-spin")} />
-                            Fresh Start
-                          </button>
-                        </div>
+                        <button
+                          onClick={() => resetTask(task.id, { resetAttempts: true, resetConfidence: true })}
+                          disabled={resettingTask === task.id}
+                          className="w-full flex items-center justify-center gap-1 px-2 py-1.5 mt-2 bg-amber-100 hover:bg-amber-200 text-amber-700 rounded text-[10px] font-medium transition-colors disabled:opacity-50"
+                        >
+                          <RefreshCw className={cn("w-3 h-3", resettingTask === task.id && "animate-spin")} />
+                          {resettingTask === task.id ? 'Resetting...' : 'Reset & Re-queue'}
+                        </button>
                       </div>
                     ))
                   ) : (
@@ -807,6 +789,7 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const [hasActivity, setHasActivity] = useState(false);
+  const lastVisibleCheckAtRef = useRef(0);
 
   useEffect(() => {
     if (!session?.access_token || !activeProfile?.id) return;
@@ -832,9 +815,39 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
       }
     };
 
-    checkActivity();
-    const interval = setInterval(checkActivity, 10000);
-    return () => clearInterval(interval);
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (interval) return;
+      interval = setInterval(checkActivity, 10000);
+    };
+
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibleCheckAtRef.current > 5000) {
+          lastVisibleCheckAtRef.current = now;
+          checkActivity();
+        }
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [session?.access_token, activeProfile?.id]);
 
   return (

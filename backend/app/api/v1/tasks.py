@@ -12,6 +12,8 @@ from typing import List, Optional, Any
 from datetime import datetime
 from uuid import UUID
 
+from app.services import durable_sessions as ds
+
 router = APIRouter()
 
 
@@ -190,6 +192,8 @@ async def update_task(
     if db_task is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
+    previous_status = db_task.status
+
     # Check permissions (Owner, Accountant, or Staff of the business)
     if db_task.business_profile_id:
         role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
@@ -237,6 +241,42 @@ async def update_task(
 
     await db.commit()
     await db.refresh(db_task)
+
+    # Durable session: record status changes as human actions (best-effort).
+    try:
+        if db_task.status != previous_status:
+            session_id = db_task.source_task_id or db_task.id
+            extracted = db_task.extracted_data or {}
+            ds_meta = extracted.get("durable_session", {}) if isinstance(extracted, dict) else {}
+            fork_id = ds_meta.get("active_fork_id")
+            fork = None
+            if fork_id:
+                try:
+                    fork = await ds.get_fork(db, fork_id=UUID(str(fork_id)))
+                except Exception:
+                    fork = None
+            if fork is None:
+                fork = await ds.get_latest_fork(db, session_id=session_id)
+
+            if fork:
+                actor_id = current_user.get("email") or current_user.get("id")
+                await ds.append_event(
+                    db,
+                    session_id=session_id,
+                    fork_id=fork.id,
+                    event_type=ds.DurableSessionEventTypes.TASK_STATUS_CHANGED,
+                    actor_type="user",
+                    actor_id=actor_id,
+                    idempotency_key=f"status_change:{db_task.id}:{previous_status}:{db_task.status}:{db_task.updated_at.isoformat() if db_task.updated_at else ''}",
+                    payload={
+                        "task_id": str(db_task.id),
+                        "from_status": previous_status,
+                        "to_status": db_task.status,
+                    },
+                )
+                await db.commit()
+    except Exception:
+        pass
 
     # WebSocket deprecated - clients poll via worker loop instead
     # if db_task.business_profile_id:

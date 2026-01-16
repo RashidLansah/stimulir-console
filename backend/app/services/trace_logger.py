@@ -42,6 +42,10 @@ from app.models.agent_trace import (
     DebugSeverity,
 )
 
+def _estimate_tokens_from_chars(char_count: int) -> int:
+    # Heuristic: ~4 chars/token for English-ish text.
+    return max(1, (char_count + 3) // 4)
+
 
 class ChatTraceLogger:
     """
@@ -119,6 +123,30 @@ class ChatTraceLogger:
         """Mark the chat session as completed."""
         if not self.chat:
             return
+
+        # If provider/model doesn't report usage (common in browser-use / Kimi), estimate tokens
+        # from logged messages so UI can show budgeting per chat/task.
+        if self.chat.total_tokens is None:
+            try:
+                res = await self.db.execute(
+                    select(AgentMessage.content, AgentMessage.json_response).where(AgentMessage.chat_id == self.chat.id)
+                )
+                chars = 0
+                for content, json_resp in res.all():
+                    if content:
+                        chars += len(content)
+                    if json_resp is not None:
+                        try:
+                            import json as _json
+                            chars += len(_json.dumps(json_resp))
+                        except Exception:
+                            pass
+                est_total = _estimate_tokens_from_chars(chars) if chars > 0 else None
+                if est_total is not None:
+                    # Store only total by default; avoid pretending in/out split.
+                    self.chat.total_tokens = est_total
+            except Exception:
+                pass
 
         self.chat.complete(success=success, error=error)
 
@@ -548,6 +576,11 @@ class ChatTraceLogger:
 
     async def log_llm_request(self, model: str, provider: str = None, prompt_preview: str = None):
         """Log when LLM API call is made."""
+        # Best-effort: store model/provider on the chat for later analytics.
+        try:
+            self.set_model(model, provider=provider)
+        except Exception:
+            pass
         return await self._log_event(
             AgentDebugLog.EVENT_LLM_REQUEST,
             f"LLM request: {model}",
@@ -557,6 +590,12 @@ class ChatTraceLogger:
 
     async def log_llm_response(self, model: str, input_tokens: int = None, output_tokens: int = None, duration_ms: int = None):
         """Log LLM API response received."""
+        # Record usage totals on the chat (so the Admin Traces UI can show tokens/cost).
+        try:
+            self.set_tokens(input_tokens=input_tokens, output_tokens=output_tokens)
+        except Exception:
+            pass
+
         return await self._log_event(
             AgentDebugLog.EVENT_LLM_RESPONSE,
             f"LLM response: {model}",

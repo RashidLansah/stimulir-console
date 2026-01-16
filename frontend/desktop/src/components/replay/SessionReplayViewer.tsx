@@ -61,12 +61,16 @@ interface NetworkRequest {
 interface SessionReplayViewerProps {
   session: BrowserSession;
   onClose: () => void;
+  defaultPlaybackSpeed?: number;
 }
 
-export function SessionReplayViewer({ session, onClose }: SessionReplayViewerProps) {
+const DEFAULT_PLAYBACK_SPEED = 1.5;
+const SPEED_OPTIONS = [0.5, 1, 1.5, 2];
+
+export function SessionReplayViewer({ session, onClose, defaultPlaybackSpeed = DEFAULT_PLAYBACK_SPEED }: SessionReplayViewerProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [playbackSpeed, setPlaybackSpeed] = useState(defaultPlaybackSpeed);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [selectedTab, setSelectedTab] = useState<'actions' | 'network' | 'screenshots'>('actions');
   const [selectedScreenshot, setSelectedScreenshot] = useState<number>(0);
@@ -361,21 +365,24 @@ export function SessionReplayViewer({ session, onClose }: SessionReplayViewerPro
 
           <div className="flex items-center gap-3">
             {/* Speed control */}
-            <div className="flex items-center gap-1">
-              {[0.5, 1, 1.5, 2].map(speed => (
-                <button
-                  key={speed}
-                  onClick={() => setPlaybackSpeed(speed)}
-                  className={cn(
-                    "px-2 py-1 text-xs rounded transition-colors",
-                    playbackSpeed === speed 
-                      ? "bg-primary text-white" 
-                      : "text-gray-400 hover:text-white"
-                  )}
-                >
-                  {speed}x
-                </button>
-              ))}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-gray-400">Speed</span>
+              <div className="flex items-center gap-1">
+                {SPEED_OPTIONS.map(speed => (
+                  <button
+                    key={speed}
+                    onClick={() => setPlaybackSpeed(speed)}
+                    className={cn(
+                      "px-2 py-1 text-xs rounded transition-colors",
+                      playbackSpeed === speed 
+                        ? "bg-primary text-white" 
+                        : "text-gray-400 hover:text-white"
+                    )}
+                  >
+                    {speed}x
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -525,4 +532,3 @@ function formatTimeShort(seconds: number) {
   const secs = Math.floor(seconds % 60);
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
-

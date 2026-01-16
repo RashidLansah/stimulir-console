@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task } from '@/components/tasks/TaskCard';
 import apiClient from '@/lib/api/client';
@@ -10,16 +10,11 @@ export function TaskFeed() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState({ approved: 0, rejected: 0 });
+  const lastVisibleFetchAtRef = useRef(0);
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
 
-  useEffect(() => {
-    fetchTasks();
 
-    // Poll every 30 seconds to pick up researched tasks
-    const interval = setInterval(fetchTasks, 30000);
-    return () => clearInterval(interval);
-  }, [session, activeProfile]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -56,7 +51,7 @@ export function TaskFeed() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [tasks]);
 
-  const fetchTasks = async () => {
+  const fetchTasks = useCallback(async () => {
     try {
       const url = activeProfile
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
@@ -88,7 +83,47 @@ export function TaskFeed() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [activeProfile]);
+
+  useEffect(() => {
+    if (!session) return;
+
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (interval) return;
+      interval = setInterval(() => {
+        fetchTasks();
+      }, 30000);
+    };
+
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibleFetchAtRef.current > 5000) {
+          lastVisibleFetchAtRef.current = now;
+          fetchTasks();
+        }
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [session, activeProfile?.id, fetchTasks]);
 
   const handleSwipe = useCallback(async (taskId: string, direction: "left" | "right" | "up" | "down") => {
     console.log(`Swiped ${direction} on task ${taskId}`);

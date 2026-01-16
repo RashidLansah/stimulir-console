@@ -28,6 +28,7 @@ from app.api import deps
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.models.agent_trace import AgentChat
+from app.models.durable_session import DurableSessionFork, DurableSessionEvent
 from app.services.supabase_storage import supabase_storage_service
 from pydantic import BaseModel, Field
 import logging
@@ -813,7 +814,7 @@ async def _hard_delete_tasks_with_cleanup(
     from app.models.notification import Notification
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
-    from app.models.context import ContextRequest
+    from app.models.context import ContextRequest, ContextResponse
 
     recordings_deleted = 0
     traces_deleted = 0
@@ -861,6 +862,10 @@ async def _hard_delete_tasks_with_cleanup(
     )
     context_req_ids = [row[0] for row in context_req_ids_result.all()]
     if context_req_ids:
+        await db.execute(
+            ContextResponse.__table__.delete()
+            .where(ContextResponse.request_id.in_(context_req_ids))
+        )
         ctx_notif_result = await db.execute(
             Notification.__table__.delete()
             .where(Notification.context_request_id.in_(context_req_ids))
@@ -1174,7 +1179,7 @@ async def admin_delete_single_task(
     from app.models.notification import Notification
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
-    from app.models.context import ContextRequest
+    from app.models.context import ContextRequest, ContextResponse
 
     # Verify business exists
     biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
@@ -1269,25 +1274,30 @@ async def admin_delete_single_task(
                 select(ContextRequest.id).where(ContextRequest.task_id == tid)
             )
             context_req_ids = [row[0] for row in context_req_ids_result.all()]
-            # 4. Delete notifications referencing context requests we're about to delete
+            # 4. Delete context responses before deleting requests (FK constraint)
             if context_req_ids:
+                await db.execute(
+                    ContextResponse.__table__.delete()
+                    .where(ContextResponse.request_id.in_(context_req_ids))
+                )
+                # 5. Delete notifications referencing context requests we're about to delete
                 ctx_notif_result = await db.execute(
                     Notification.__table__.delete()
                     .where(Notification.context_request_id.in_(context_req_ids))
                 )
                 notifications_deleted += ctx_notif_result.rowcount or 0
-            # 5. Delete ContextRequest entries (nullable=False)
+            # 6. Delete ContextRequest entries (nullable=False)
             await db.execute(
                 ContextRequest.__table__.delete()
                 .where(ContextRequest.task_id == tid)
             )
-            # 6. Delete notifications referencing this task (they're meaningless without the task)
+            # 7. Delete notifications referencing this task (they're meaningless without the task)
             task_notif_result = await db.execute(
                 Notification.__table__.delete()
                 .where(Notification.task_id == tid)
             )
             notifications_deleted += task_notif_result.rowcount or 0
-            # 7. Nullify browser sessions referencing this task
+            # 8. Nullify browser sessions referencing this task
             await db.execute(
                 BrowserSession.__table__.update()
                 .where(BrowserSession.task_id == tid)
@@ -2126,6 +2136,7 @@ class ChatTraceOut(BaseModel):
     """Chat trace output model"""
     id: str
     task_id: Optional[str] = None
+    durable_session_id: Optional[str] = None
     business_profile_id: Optional[str] = None
     model_name: Optional[str] = None
     model_provider: Optional[str] = None
@@ -2214,27 +2225,50 @@ async def admin_list_traces(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(superadmin_only)
 ):
-    """List chat traces with optional filters"""
+    """List chat traces with optional filters.
+
+    This endpoint combines:
+    1. AgentChat records (LLM chat traces)
+    2. DurableSessionEvent records (research worker execution traces)
+    """
     from app.models.agent_trace import AgentChat
 
-    query = select(AgentChat).order_by(desc(AgentChat.created_at))
+    combined_traces: List[ChatTraceOut] = []
 
+    # 1. Query AgentChat traces
+    agent_query = select(AgentChat).order_by(desc(AgentChat.created_at))
     if business_id:
-        query = query.where(AgentChat.business_profile_id == business_id)
+        agent_query = agent_query.where(AgentChat.business_profile_id == business_id)
     if task_id:
-        query = query.where(AgentChat.task_id == task_id)
+        agent_query = agent_query.where(AgentChat.task_id == task_id)
     if status_filter:
-        query = query.where(AgentChat.status == status_filter)
+        agent_query = agent_query.where(AgentChat.status == status_filter)
+    agent_query = agent_query.limit(limit)
 
-    query = query.offset(offset).limit(limit)
+    result = await db.execute(agent_query)
+    agent_traces = result.scalars().all()
 
-    result = await db.execute(query)
-    traces = result.scalars().all()
+    # Resolve durable session root IDs for agent traces
+    task_map: dict[str, Task] = {}
+    task_ids = [t.task_id for t in agent_traces if t.task_id]
+    if task_ids:
+        task_res = await db.execute(select(Task).where(Task.id.in_(task_ids)))
+        for task in task_res.scalars().all():
+            task_map[str(task.id)] = task
 
-    return [
-        ChatTraceOut(
+    for t in agent_traces:
+        combined_traces.append(ChatTraceOut(
             id=str(t.id),
             task_id=str(t.task_id) if t.task_id else None,
+            durable_session_id=(
+                (
+                    (task_map.get(str(t.task_id)).extracted_data or {}).get("durable_session", {}).get("session_id")
+                    if t.task_id and task_map.get(str(t.task_id)) is not None
+                    else None
+                )
+                or (str(task_map.get(str(t.task_id)).source_task_id) if t.task_id and task_map.get(str(t.task_id)) and task_map.get(str(t.task_id)).source_task_id else None)
+                or (str(t.task_id) if t.task_id else None)
+            ),
             business_profile_id=str(t.business_profile_id) if t.business_profile_id else None,
             model_name=t.model_name,
             model_provider=t.model_provider,
@@ -2251,37 +2285,320 @@ async def admin_list_traces(
             output_tokens=t.output_tokens,
             total_tokens=t.total_tokens,
             created_at=t.created_at
+        ))
+
+    # 2. Query DurableSessionEvent traces - ONE TRACE PER TASK (grouped by session_id)
+    from sqlalchemy import func
+
+    # Get distinct session_ids with their event stats
+    session_stats_query = (
+        select(
+            DurableSessionEvent.session_id,
+            func.min(DurableSessionEvent.created_at).label("started_at"),
+            func.max(DurableSessionEvent.created_at).label("completed_at"),
+            func.count(DurableSessionEvent.id).label("event_count"),
         )
-        for t in traces
-    ]
+        .group_by(DurableSessionEvent.session_id)
+        .order_by(desc(func.max(DurableSessionEvent.created_at)))
+    )
+
+    if task_id:
+        session_stats_query = session_stats_query.where(DurableSessionEvent.session_id == task_id)
+
+    session_stats_query = session_stats_query.limit(limit)
+    session_stats_result = await db.execute(session_stats_query)
+    session_stats = session_stats_result.all()
+
+    if session_stats:
+        session_ids = [s.session_id for s in session_stats]
+
+        # Map session_ids to tasks
+        durable_task_map: dict[str, Task] = {}
+        task_res = await db.execute(select(Task).where(Task.id.in_(session_ids)))
+        for task in task_res.scalars().all():
+            durable_task_map[str(task.id)] = task
+
+        # Filter by business_id
+        if business_id:
+            session_ids = [
+                sid for sid in session_ids
+                if durable_task_map.get(str(sid))
+                and durable_task_map[str(sid)].business_profile_id == business_id
+            ]
+
+        if session_ids:
+            # Get key events to determine status/summary
+            key_events_query = (
+                select(DurableSessionEvent)
+                .where(
+                    DurableSessionEvent.session_id.in_(session_ids),
+                    DurableSessionEvent.event_type.in_([
+                        "GRADUATION_COMPLETED", "CONFIDENCE_COMPUTED", "STEP_COMPLETED",
+                        "STEP_FAILED", "CONTEXT_NEEDS_REAUTH"
+                    ])
+                )
+                .order_by(DurableSessionEvent.session_id, desc(DurableSessionEvent.created_at))
+            )
+            key_events_result = await db.execute(key_events_query)
+            key_events = key_events_result.scalars().all()
+
+            # Group events by session
+            events_by_session: dict[str, list] = {}
+            for e in key_events:
+                sid = str(e.session_id)
+                if sid not in events_by_session:
+                    events_by_session[sid] = []
+                events_by_session[sid].append(e)
+
+            stats_by_session = {str(s.session_id): s for s in session_stats}
+
+            for sid in session_ids:
+                sid_str = str(sid)
+                task = durable_task_map.get(sid_str)
+                stats = stats_by_session.get(sid_str)
+                events = events_by_session.get(sid_str, [])
+
+                if not stats:
+                    continue
+
+                # Determine status and build title
+                status = "completed"
+                confidence = None
+                error_msg = None
+                graduated = False
+                steps_completed = 0
+
+                for e in events:
+                    payload = e.payload or {}
+                    if e.event_type == "GRADUATION_COMPLETED":
+                        graduated = True
+                    elif e.event_type == "CONFIDENCE_COMPUTED":
+                        confidence = payload.get("confidence", 0)
+                    elif e.event_type == "STEP_COMPLETED":
+                        steps_completed += 1
+                    elif e.event_type == "STEP_FAILED":
+                        status = "failed"
+                        error_msg = payload.get("reason", "Step failed")
+                    elif e.event_type == "CONTEXT_NEEDS_REAUTH":
+                        status = "failed"
+                        error_msg = "Re-authentication required"
+
+                # Build title
+                if graduated:
+                    title = f"Research → Graduated ({confidence:.0%})" if confidence else "Research → Graduated"
+                elif status == "failed":
+                    title = f"Research Failed: {error_msg or 'Unknown'}"
+                elif steps_completed > 0:
+                    title = f"Research: {steps_completed} steps" + (f" ({confidence:.0%})" if confidence else "")
+                else:
+                    title = "Research in progress..."
+                    status = "running"
+
+                # Apply status filter
+                if status_filter and status_filter != status:
+                    continue
+
+                # Duration
+                duration_ms = None
+                if stats.started_at and stats.completed_at:
+                    duration_ms = int((stats.completed_at - stats.started_at).total_seconds() * 1000)
+
+                combined_traces.append(ChatTraceOut(
+                    id=f"durable:{sid_str}",  # Prefix to distinguish from AgentChat
+                    task_id=sid_str,
+                    durable_session_id=sid_str,
+                    business_profile_id=str(task.business_profile_id) if task and task.business_profile_id else None,
+                    model_name=None,
+                    model_provider="research_worker",
+                    title=title,
+                    context_type=f"{stats.event_count} events",
+                    prompt_key=task.summary if task else None,
+                    prompt_version=None,
+                    status=status,
+                    error_message=error_msg,
+                    started_at=stats.started_at,
+                    completed_at=stats.completed_at,
+                    duration_ms=duration_ms,
+                    input_tokens=None,
+                    output_tokens=None,
+                    total_tokens=None,
+                    created_at=stats.completed_at or stats.started_at
+                ))
+
+    # Sort and paginate
+    combined_traces.sort(key=lambda x: x.created_at, reverse=True)
+    return combined_traces[offset:offset + limit]
 
 
-@router.get("/traces/{chat_id}", response_model=ChatTraceDetailOut)
+@router.get("/traces/{chat_id}")
 async def admin_get_trace_detail(
-    chat_id: uuid.UUID,
+    chat_id: str,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(superadmin_only)
 ):
-    """Get detailed chat trace with messages, tool calls, and debug logs"""
+    """Get detailed chat trace with messages, tool calls, and debug logs.
+
+    Supports both:
+    - AgentChat traces (UUID format)
+    - Durable session traces (format: "durable:{session_id}")
+    """
     from app.services.trace_logger import (
         get_chat_trace,
         get_chat_messages,
         get_chat_tool_calls,
         get_chat_debug_logs
     )
+    from sqlalchemy import func
 
-    trace = await get_chat_trace(db, chat_id)
+    # Handle durable session traces
+    if chat_id.startswith("durable:"):
+        session_id_str = chat_id.replace("durable:", "")
+        try:
+            session_id = uuid.UUID(session_id_str)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid session ID format")
+
+        # Get all events for this session
+        events_query = (
+            select(DurableSessionEvent)
+            .where(DurableSessionEvent.session_id == session_id)
+            .order_by(DurableSessionEvent.seq.asc())
+        )
+        events_result = await db.execute(events_query)
+        events = events_result.scalars().all()
+
+        if not events:
+            raise HTTPException(status_code=404, detail="Durable session not found")
+
+        # Get task info
+        task = await db.get(Task, session_id)
+
+        # Calculate stats
+        started_at = events[0].created_at if events else None
+        completed_at = events[-1].created_at if events else None
+        duration_ms = int((completed_at - started_at).total_seconds() * 1000) if started_at and completed_at else None
+
+        # Determine final status
+        status = "completed"
+        error_msg = None
+        confidence = None
+        for e in events:
+            payload = e.payload or {}
+            if e.event_type == "CONFIDENCE_COMPUTED":
+                confidence = payload.get("confidence")
+            elif e.event_type in ["STEP_FAILED", "SUBSTEP_FAILED"]:
+                status = "failed"
+                error_msg = payload.get("reason")
+            elif e.event_type == "CONTEXT_NEEDS_REAUTH":
+                status = "failed"
+                error_msg = "Re-authentication required"
+
+        # Build title
+        graduated = any(e.event_type == "GRADUATION_COMPLETED" for e in events)
+        if graduated:
+            title = f"Research → Graduated ({confidence:.0%})" if confidence else "Research → Graduated"
+        elif status == "failed":
+            title = f"Research Failed: {error_msg or 'Unknown'}"
+        else:
+            title = f"Research Execution ({len(events)} events)"
+
+        # Convert events to messages format for UI compatibility
+        messages = []
+        for e in events:
+            payload = e.payload or {}
+
+            # Human-readable event titles
+            event_titles = {
+                "TASK_LEASED": "Task Acquired by Worker",
+                "MODE_SELECTED": f"Mode: {payload.get('mode', 'unknown')}",
+                "PLAN_CREATED": "Research Plan Created",
+                "CONTEXT_REQUESTED": "Browser Context Requested",
+                "CONTEXT_PROVIDED": "Browser Context Received",
+                "BROWSER_EXECUTION_STARTED": "Browser Research Started",
+                "BROWSER_EXECUTION_COMPLETED": "Browser Research Completed",
+                "STEP_STARTED": f"Step Started: {payload.get('step_name', '')}",
+                "STEP_COMPLETED": f"Step Completed: {payload.get('step_name', '')}",
+                "STEP_FAILED": f"Step Failed: {payload.get('step_name', '')} - {payload.get('reason', '')}",
+                "SUBSTEP_STARTED": f"Substep: {payload.get('step_name', '')}/{payload.get('substep', '')}",
+                "SUBSTEP_COMPLETED": f"Substep Done: {payload.get('step_name', '')}/{payload.get('substep', '')}",
+                "RAW_OUTPUT_CAPTURED": "Output Captured",
+                "EXTRACTION_COMPUTED": "Research Results Extracted",
+                "CHECKPOINT_CREATED": "Checkpoint Created",
+                "CONFIDENCE_COMPUTED": f"Confidence: {payload.get('confidence', 0):.0%}",
+                "GRADUATION_ATTEMPTED": "Graduation Started",
+                "GRADUATION_COMPLETED": f"Graduated → {payload.get('reconciliation_task_id', '')[:8]}...",
+            }
+
+            content = event_titles.get(e.event_type, e.event_type.replace("_", " ").title())
+
+            messages.append(ChatMessageOut(
+                id=str(e.id),
+                chat_id=session_id_str,
+                role="assistant" if "COMPLETED" in e.event_type else "system",
+                content=content,
+                json_response=payload if payload else None,
+                tool_call_id=e.idempotency_key,
+                sequence_number=e.seq,
+                created_at=e.created_at
+            ))
+
+        return ChatTraceDetailOut(
+            trace=ChatTraceOut(
+                id=chat_id,
+                task_id=session_id_str,
+                durable_session_id=session_id_str,
+                business_profile_id=str(task.business_profile_id) if task and task.business_profile_id else None,
+                model_name=None,
+                model_provider="research_worker",
+                title=title,
+                context_type=f"{len(events)} events",
+                prompt_key=task.summary if task else None,
+                prompt_version=None,
+                status=status,
+                error_message=error_msg,
+                started_at=started_at,
+                completed_at=completed_at,
+                duration_ms=duration_ms,
+                input_tokens=None,
+                output_tokens=None,
+                total_tokens=None,
+                created_at=completed_at or started_at
+            ),
+            messages=messages,
+            tool_calls=[],
+            debug_logs=[]
+        )
+
+    # Regular AgentChat trace handling
+    try:
+        chat_uuid = uuid.UUID(chat_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid chat ID format")
+
+    trace = await get_chat_trace(db, chat_uuid)
     if not trace:
         raise HTTPException(status_code=404, detail="Chat trace not found")
 
-    messages = await get_chat_messages(db, chat_id)
-    tool_calls = await get_chat_tool_calls(db, chat_id)
-    debug_logs = await get_chat_debug_logs(db, chat_id)
+    messages = await get_chat_messages(db, chat_uuid)
+    tool_calls = await get_chat_tool_calls(db, chat_uuid)
+    debug_logs = await get_chat_debug_logs(db, chat_uuid)
+
+    durable_session_id: Optional[str] = None
+    if trace.task_id:
+        task = await db.get(Task, trace.task_id)
+        if task:
+            ds_meta = (task.extracted_data or {}).get("durable_session", {}) if isinstance(task.extracted_data, dict) else {}
+            durable_session_id = (
+                (str(ds_meta.get("session_id")) if ds_meta.get("session_id") else None)
+                or (str(task.source_task_id) if task.source_task_id else None)
+                or str(task.id)
+            )
 
     return ChatTraceDetailOut(
         trace=ChatTraceOut(
             id=str(trace.id),
             task_id=str(trace.task_id) if trace.task_id else None,
+            durable_session_id=durable_session_id,
             business_profile_id=str(trace.business_profile_id) if trace.business_profile_id else None,
             model_name=trace.model_name,
             model_provider=trace.model_provider,
@@ -2470,4 +2787,95 @@ async def admin_get_task_traces(
             created_at=t.created_at
         )
         for t in traces
+    ]
+
+
+# =============================================================================
+# DURABLE SESSIONS (forks + events)
+# =============================================================================
+
+
+class DurableSessionForkOut(BaseModel):
+    id: str
+    session_id: str
+    parent_fork_id: Optional[str] = None
+    created_at: datetime
+    created_by: Optional[str] = None
+    reason: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    last_seq: int
+
+
+class DurableSessionEventOut(BaseModel):
+    id: str
+    session_id: str
+    fork_id: str
+    seq: int
+    event_type: str
+    actor_type: Optional[str] = None
+    actor_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    txid: Optional[str] = None
+    payload: Optional[Dict[str, Any]] = None
+    created_at: datetime
+
+
+@router.get("/durable-sessions/{session_id}/forks", response_model=List[DurableSessionForkOut])
+async def admin_list_durable_session_forks(
+    session_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    query = (
+        select(DurableSessionFork)
+        .where(DurableSessionFork.session_id == session_id)
+        .order_by(desc(DurableSessionFork.created_at))
+    )
+    res = await db.execute(query)
+    forks = res.scalars().all()
+    return [
+        DurableSessionForkOut(
+            id=str(f.id),
+            session_id=str(f.session_id),
+            parent_fork_id=str(f.parent_fork_id) if f.parent_fork_id else None,
+            created_at=f.created_at,
+            created_by=f.created_by,
+            reason=f.reason,
+            metadata=f.metadata_,
+            last_seq=int(f.last_seq or 0),
+        )
+        for f in forks
+    ]
+
+
+@router.get("/durable-sessions/{session_id}/events", response_model=List[DurableSessionEventOut])
+async def admin_list_durable_session_events(
+    session_id: uuid.UUID,
+    fork_id: Optional[uuid.UUID] = Query(None),
+    limit: int = Query(200, le=1000),
+    offset: int = Query(0),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    query = select(DurableSessionEvent).where(DurableSessionEvent.session_id == session_id)
+    if fork_id:
+        query = query.where(DurableSessionEvent.fork_id == fork_id)
+    query = query.order_by(desc(DurableSessionEvent.created_at)).offset(offset).limit(limit)
+    res = await db.execute(query)
+    events = res.scalars().all()
+    return [
+        DurableSessionEventOut(
+            id=str(e.id),
+            session_id=str(e.session_id),
+            fork_id=str(e.fork_id),
+            seq=int(e.seq),
+            event_type=e.event_type,
+            actor_type=e.actor_type,
+            actor_id=e.actor_id,
+            idempotency_key=e.idempotency_key,
+            txid=e.txid,
+            payload=e.payload,
+            created_at=e.created_at,
+        )
+        for e in events
     ]

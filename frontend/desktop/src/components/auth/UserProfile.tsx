@@ -90,7 +90,7 @@ export function UserProfile() {
             <div className="p-1">
               {(user as any).is_superadmin && (
                 <button 
-                  onClick={() => { setIsOpen(false); navigate('/admin'); }}
+                  onClick={() => { setIsOpen(false); navigate('/admin/businesses'); }}
                   className="w-full flex items-center gap-2 px-3 py-2 text-sm text-primary font-bold hover:bg-primary/5 rounded-lg transition-colors"
                 >
                   <ShieldAlert className="w-4 h-4" />

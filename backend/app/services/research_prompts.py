@@ -68,31 +68,38 @@ You are researching a bank transaction to find matching invoices or receipts in 
 
 <instructions>
 1. Navigate to Gmail (https://mail.google.com)
-2. Use the search bar to search for emails related to this transaction
-3. Try these search queries in order:
-   - from:{vendor_name} invoice OR receipt
-   - "{vendor_name}" {amount}
-   - subject:invoice {vendor_name}
-   - subject:receipt {vendor_name}
-4. Filter results by date range: after:{date_range_start} before:{date_range_end}
-5. Look for emails containing:
-   - Invoice/receipt attachments (PDF, images)
-   - Order confirmations
-   - Payment confirmations
-   - Booking confirmations
-6. If you find a matching email, extract:
+
+2. Click the search box, type this query, then PRESS ENTER:
+   {vendor_name} invoice {transaction_day}
+
+   DO NOT click any filter buttons or icons - just type and press Enter.
+
+3. If no results, type this backup query and PRESS ENTER:
+   {vendor_name} receipt {transaction_day}
+
+4. When you find a matching email in the list:
+   a. CLICK on the email to open it
+   b. Read the email body for invoice details
+   c. Check for any attachments (PDF invoice, etc.)
+
+5. Extract from the opened email:
    - Email subject and sender
-   - Invoice number if visible
-   - Amount mentioned
-   - Date of invoice/receipt
-   - Any attachment names
+   - Invoice number (from body or attachment)
+   - Amount (any currency is OK)
+
+6. STOP after extracting details from one matching email.
+
+IMPORTANT:
+- Press ENTER to search, do NOT click filter/search buttons
+- CLICK on email to open it before extracting details
+- Mark found_invoice=true for ANY invoice from this vendor
+- Currency may differ (USD invoice for GBP transaction) - normal
 </instructions>
 
 <output_format>
 Return a JSON object with:
 {{
   "found_invoice": true/false,
-  "confidence": 0.0-1.0,
   "invoice_details": {{
     "email_subject": "...",
     "email_from": "...",
@@ -146,7 +153,6 @@ You are gathering additional context about a high-value bank transaction from Gm
 Return a JSON object with:
 {{
   "context_found": true/false,
-  "confidence": 0.0-1.0,
   "context_details": {{
     "purpose": "Why this expense was made",
     "project_or_client": "Related project/client if mentioned",
@@ -208,7 +214,6 @@ You are searching Google Calendar for events related to a bank transaction.
 Return a JSON object with:
 {{
   "event_found": true/false,
-  "confidence": 0.0-1.0,
   "event_details": {{
     "event_title": "...",
     "event_date": "...",
@@ -247,7 +252,13 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     prompts = []
 
     # Extract and escape data
-    vendor_name = escape_xml(task_data.get('vendor_name', task_data.get('vendor', 'Unknown')))
+    # Check multiple possible field names for vendor (Xero uses contact_name)
+    vendor_name = escape_xml(
+        task_data.get('vendor_name') or
+        task_data.get('contact_name') or
+        task_data.get('vendor') or
+        'Unknown'
+    )
     amount = escape_xml(task_data.get('amount', '0.00'))
     currency = escape_xml(task_data.get('currency', 'GBP'))
     transaction_date = task_data.get('transaction_date', task_data.get('date', ''))
@@ -258,12 +269,25 @@ def get_research_prompts(task_data: Dict[str, Any]) -> List[ResearchPrompt]:
     # Calculate date range
     date_range_start, date_range_end = format_date_range(transaction_date)
 
+    # Extract day of month for optimized search (e.g., "28" from "2025-12-28")
+    transaction_day = ''
+    if transaction_date:
+        try:
+            # Handle various date formats: "2025-12-28", "2025-12-28T10:00:00", etc.
+            date_str = str(transaction_date).split('T')[0]  # Remove time if present
+            parts = date_str.split('-')
+            if len(parts) >= 3:
+                transaction_day = parts[2].lstrip('0')  # "28" not "028"
+        except Exception:
+            pass
+
     # Format common substitutions
     substitutions = {
         'vendor_name': vendor_name,
         'amount': amount,
         'currency': currency,
         'transaction_date': escape_xml(transaction_date),
+        'transaction_day': transaction_day,
         'reference': reference,
         'description': description,
         'category': category,
@@ -319,26 +343,249 @@ def get_all_required_domains(prompts: List[ResearchPrompt]) -> List[str]:
     return list(domains)
 
 
-def _try_parse_json(value: Any) -> Any:
+def _sanitize_json_string(json_str: str) -> str:
     """
-    Try to parse a value as JSON if it's a string.
-    Returns the parsed dict/list or the original value if parsing fails.
+    Fix common LLM JSON mistakes:
+    - Trailing commas: {"key": "value",} -> {"key": "value"}
+    - Single quotes: {'key': 'value'} -> {"key": "value"}
+    - Unquoted keys: {key: "value"} -> {"key": "value"}
+    - Python literals: True/False/None -> true/false/null
     """
-    if not isinstance(value, str):
-        return value
+    import re
 
-    # Try to find JSON in the string (agent output might have surrounding text)
+    s = json_str
+
+    # Fix trailing commas before } or ]
+    s = re.sub(r',(\s*[}\]])', r'\1', s)
+
+    # Fix Python boolean/None literals (outside of strings)
+    # This is a simple approach - replace whole words
+    s = re.sub(r'\bTrue\b', 'true', s)
+    s = re.sub(r'\bFalse\b', 'false', s)
+    s = re.sub(r'\bNone\b', 'null', s)
+
+    return s
+
+
+def _parse_prose_research_output(text: str) -> dict | None:
+    """
+    Parse prose/markdown research output when JSON parsing fails.
+    Extracts structured data from patterns like:
+    - "✅ **Invoice Found**: Yes"
+    - "**Confidence**: 0.95"
+    """
+    import re
+
+    result = {}
+
+    # Check for invoice found indicators
+    invoice_patterns = [
+        r'invoice\s*found[:\s]*yes',
+        r'✅.*invoice\s*found',
+        r'found.*invoice.*yes',
+        r'"found_invoice":\s*true',
+    ]
+    for pattern in invoice_patterns:
+        if re.search(pattern, text, re.IGNORECASE):
+            result['found_invoice'] = True
+            break
+    else:
+        no_invoice_patterns = [
+            r'invoice\s*found[:\s]*no',
+            r'no\s*invoice\s*found',
+            r'"found_invoice":\s*false',
+        ]
+        for pattern in no_invoice_patterns:
+            if re.search(pattern, text, re.IGNORECASE):
+                result['found_invoice'] = False
+                break
+
+    # Extract confidence value
+    confidence_patterns = [
+        r'\*\*confidence\*\*[:\s]*([0-9.]+)',
+        r'confidence[:\s]*([0-9.]+)',
+        r'"confidence"[:\s]*([0-9.]+)',
+    ]
+    for pattern in confidence_patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            try:
+                conf = float(match.group(1))
+                if 0 <= conf <= 1:
+                    result['confidence'] = conf
+                elif 0 <= conf <= 100:
+                    result['confidence'] = conf / 100
+                break
+            except ValueError:
+                pass
+
+    # Extract invoice details
+    invoice_details = {}
+    email_subject_match = re.search(r'email\s*subject[:\s]*["\']?([^"\'\n]+)', text, re.IGNORECASE)
+    if email_subject_match:
+        invoice_details['email_subject'] = email_subject_match.group(1).strip()
+    email_from_match = re.search(r'email\s*from[:\s]*["\']?([^"\'\n]+)', text, re.IGNORECASE)
+    if email_from_match:
+        invoice_details['email_from'] = email_from_match.group(1).strip()
+    invoice_num_match = re.search(r'invoice\s*(?:number|#|no)[:\s]*["\']?([A-Z0-9-]+)', text, re.IGNORECASE)
+    if invoice_num_match:
+        invoice_details['invoice_number'] = invoice_num_match.group(1).strip()
+
+    if invoice_details:
+        result['invoice_details'] = invoice_details
+
+    # Only return if we extracted something meaningful
+    if result.get('found_invoice') is not None or result.get('confidence') is not None:
+        return result
+    return None
+
+
+def _robust_parse(value: str) -> Any:
+    """
+    Robustly parse a string as JSON/dict using multiple strategies.
+    Returns parsed dict/list or None if all strategies fail.
+    """
+    import ast
+
+    if not value or not value.strip():
+        return None
+
+    s = value.strip()
+
+    # Strategy 1: Direct JSON parse
     try:
-        # First try direct parsing
-        return json_module.loads(value)
-    except json_module.JSONDecodeError:
+        return json_module.loads(s)
+    except (json_module.JSONDecodeError, ValueError):
         pass
 
-    # Try to extract JSON object with nested braces from the string
-    # Agent output often has explanatory text before/after the JSON
+    # Strategy 2: Sanitize and parse JSON
+    try:
+        sanitized = _sanitize_json_string(s)
+        return json_module.loads(sanitized)
+    except (json_module.JSONDecodeError, ValueError):
+        pass
+
+    # Strategy 3: ast.literal_eval (handles Python dict literals)
+    try:
+        result = ast.literal_eval(s)
+        if isinstance(result, (dict, list)):
+            return result
+    except (ValueError, SyntaxError, RecursionError):
+        pass
+
+    # Strategy 4: ast.literal_eval on sanitized string
+    try:
+        sanitized = _sanitize_json_string(s)
+        result = ast.literal_eval(sanitized)
+        if isinstance(result, (dict, list)):
+            return result
+    except (ValueError, SyntaxError, RecursionError):
+        pass
+
+    # Strategy 5: Parse prose/markdown output (fallback for non-JSON agent output)
+    prose_result = _parse_prose_research_output(s)
+    if prose_result:
+        return prose_result
+
+    return None
+
+
+def _normalize_step_keys(data: Any) -> Any:
+    """
+    Normalize JSON keys that browser agent may return without underscores.
+    Maps keys like 'gmail_invoicesearch' -> 'gmail_invoice_search'.
+    Also normalizes field names like 'found_invoices' -> 'found_invoice'.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    # Top-level step key mappings (browser removes underscores)
+    step_key_map = {
+        "gmail_invoicesearch": "gmail_invoice_search",
+        "gmailinvoicesearch": "gmail_invoice_search",
+        "gmailinvoice_search": "gmail_invoice_search",
+        "gmail_contextsearch": "gmail_context_search",
+        "gmailcontextsearch": "gmail_context_search",
+        "gmailcontext_search": "gmail_context_search",
+        "calendar_eventsearch": "calendar_event_search",
+        "calendareventsearch": "calendar_event_search",
+        "calendarevent_search": "calendar_event_search",
+    }
+
+    # Field name mappings within step results
+    field_key_map = {
+        "found_invoices": "found_invoice",
+        "foundinvoice": "found_invoice",
+        "foundinvoices": "found_invoice",
+        "invoicedetails": "invoice_details",
+        "invoice_detail": "invoice_details",
+        "searchqueriestried": "search_queries_tried",
+        "searchqueries": "search_queries_tried",
+        "context_found": "context_found",
+        "contextfound": "context_found",
+        "event_found": "event_found",
+        "eventfound": "event_found",
+        "amountfound": "amount_found",
+        "invoicenumber": "invoice_number",
+        "emailsubject": "email_subject",
+        "emailfrom": "email_from",
+        "emaildate": "email_date",
+    }
+
+    normalized = {}
+    for key, value in data.items():
+        # Normalize step key (top level)
+        normalized_key = step_key_map.get(key.lower().replace("_", ""), key)
+        if normalized_key == key:
+            # Try exact match
+            normalized_key = step_key_map.get(key, key)
+
+        # Recursively normalize nested dicts
+        if isinstance(value, dict):
+            normalized_value = {}
+            for k, v in value.items():
+                norm_k = field_key_map.get(k.lower().replace("_", ""), k)
+                if norm_k == k:
+                    norm_k = field_key_map.get(k, k)
+                # Handle nested dicts (like invoice_details)
+                if isinstance(v, dict):
+                    norm_v = {}
+                    for kk, vv in v.items():
+                        norm_kk = field_key_map.get(kk.lower().replace("_", ""), kk)
+                        if norm_kk == kk:
+                            norm_kk = field_key_map.get(kk, kk)
+                        norm_v[norm_kk] = vv
+                    normalized_value[norm_k] = norm_v
+                else:
+                    normalized_value[norm_k] = v
+            normalized[normalized_key] = normalized_value
+        else:
+            normalized[normalized_key] = value
+
+    return normalized
+
+
+def _try_parse_json(value: Any) -> Any:
+    """
+    Try to parse a value as JSON/dict if it's a string.
+    Uses multiple parsing strategies for robustness.
+    Returns the parsed dict/list or the original value if all parsing fails.
+    """
+    if not isinstance(value, str):
+        # If already a dict, normalize keys
+        if isinstance(value, dict):
+            return _normalize_step_keys(value)
+        return value
+
+    # Try robust parsing on the full string
+    parsed = _robust_parse(value)
+    if parsed is not None:
+        return _normalize_step_keys(parsed)
+
+    # Try to extract JSON object from surrounding text
     extracted = _extract_json_from_text(value)
     if extracted is not None:
-        return extracted
+        return _normalize_step_keys(extracted)
 
     return value
 
@@ -387,18 +634,143 @@ def _extract_json_from_text(text: str) -> Any:
         return None
 
     json_str = text[start_idx:end_idx + 1]
-    try:
-        return json_module.loads(json_str)
-    except json_module.JSONDecodeError:
-        return None
+    return _robust_parse(json_str)
 
 
-def aggregate_research_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+def compute_confidence_from_binary_flags(step_outputs: Dict[str, Any]) -> float:
+    """
+    Basic confidence computation from binary flags.
+    For context-aware computation, use compute_context_aware_confidence() instead.
+    """
+    return compute_context_aware_confidence(step_outputs, amount=None, category=None)
+
+
+def compute_context_aware_confidence(
+    step_outputs: Dict[str, Any],
+    amount: float | None = None,
+    category: str | None = None,
+) -> float:
+    """
+    Context-aware confidence computation based on transaction characteristics.
+
+    Key insights:
+    - Transactions < £100: Invoice search is primary, context/calendar rarely needed
+    - Non-travel categories: Calendar search not required
+    - Travel categories: Calendar check adds value
+
+    Confidence is based on:
+    1. Did we find what we NEEDED for this transaction type?
+    2. What was actually found vs what was required?
+    """
+    # Determine requirements based on transaction context
+    is_low_value = amount is not None and amount < 100
+    is_travel = category and category.lower() in ('travel', 'transport', 'flights', 'hotels', 'accommodation')
+
+    # Define what's required for this transaction
+    needs_invoice = True  # Always need invoice search
+    needs_context = not is_low_value  # Only for higher value transactions
+    needs_calendar = is_travel  # Only for travel-related
+
+    # Extract results
+    gmail = step_outputs.get('gmail_invoice_search', {})
+    context = step_outputs.get('gmail_context_search', {})
+    calendar = step_outputs.get('calendar_event_search', {})
+
+    # Ensure they're dicts
+    gmail = gmail if isinstance(gmail, dict) else {}
+    context = context if isinstance(context, dict) else {}
+    calendar = calendar if isinstance(calendar, dict) else {}
+
+    # Check what was found
+    invoice_found = gmail.get('found_invoice', False)
+    context_found = context.get('context_found', False)
+    calendar_found = calendar.get('event_found', False)
+
+    # Check invoice details
+    invoice_details = gmail.get('invoice_details', {})
+    invoice_details = invoice_details if isinstance(invoice_details, dict) else {}
+    has_amount = invoice_details.get('amount_found', False)
+    has_invoice_number = invoice_details.get('invoice_number') is not None
+
+    # -------------------------------------------------------------------
+    # Context-aware confidence calculation
+    # -------------------------------------------------------------------
+    confidence = 0.0
+
+    # Base: Did we complete the required searches?
+    if 'gmail_invoice_search' in step_outputs:
+        # Invoice search is always the most important
+        confidence += 0.40 if is_low_value else 0.30
+
+    if not needs_context and 'gmail_context_search' not in step_outputs:
+        # Don't penalize for skipping context search if not needed
+        pass
+    elif 'gmail_context_search' in step_outputs:
+        confidence += 0.10
+
+    if not needs_calendar and 'calendar_event_search' not in step_outputs:
+        # Don't penalize for skipping calendar if not travel
+        pass
+    elif 'calendar_event_search' in step_outputs:
+        confidence += 0.10
+
+    # -------------------------------------------------------------------
+    # Finding bonuses - weighted by what was NEEDED
+    # -------------------------------------------------------------------
+    if invoice_found:
+        # Invoice found is the main success criteria
+        confidence += 0.35 if is_low_value else 0.25
+
+        # Invoice details add confidence
+        if has_amount:
+            confidence += 0.10
+        if has_invoice_number:
+            confidence += 0.05
+
+    if context_found and needs_context:
+        confidence += 0.10
+
+    if calendar_found and needs_calendar:
+        confidence += 0.15  # Calendar match is valuable for travel
+
+    # -------------------------------------------------------------------
+    # Penalties for missing required findings (but only if required!)
+    # -------------------------------------------------------------------
+    # If we searched but didn't find what was NEEDED, that's still useful info
+    # A thorough search with no match is better than no search
+
+    # Low-value transaction with completed search = good enough even without match
+    if is_low_value and 'gmail_invoice_search' in step_outputs and not invoice_found:
+        # Completed search, nothing found - still valuable (0.40 base)
+        pass  # No penalty, we know there's no invoice
+
+    # -------------------------------------------------------------------
+    # Final adjustments
+    # -------------------------------------------------------------------
+
+    # Minimum floor: If we completed the primary search, at least 0.30
+    if 'gmail_invoice_search' in step_outputs:
+        confidence = max(confidence, 0.30)
+
+    # Cap confidence
+    return min(confidence, 0.95)
+
+
+def aggregate_research_results(
+    results: List[Dict[str, Any]],
+    amount: float | None = None,
+    category: str | None = None,
+) -> Dict[str, Any]:
     """
     Aggregate results from multiple research prompts.
 
+    Args:
+        results: List of research step outputs
+        amount: Transaction amount (for context-aware confidence)
+        category: Transaction category (for context-aware confidence)
+
     Returns a combined result with:
-    - Overall confidence score
+    - Overall confidence score (computed from binary flags, NOT agent confidence)
     - All found invoices/context
     - Suggested tags based on findings
     """
@@ -465,18 +837,21 @@ def aggregate_research_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
                 aggregated['event_details'] = entry.get('event_details')
                 aggregated['suggested_tags'].append('calendar_matched')
 
-    # Calculate overall confidence
-    if confidence_scores:
-        aggregated['overall_confidence'] = sum(confidence_scores) / len(confidence_scores)
-    elif fallback_overall_confidences:
-        aggregated['overall_confidence'] = (
-            sum(fallback_overall_confidences) / len(fallback_overall_confidences)
-        )
+    # Calculate overall confidence from binary flags (ignoring agent's self-reported confidence)
+    # Flatten results to get step outputs for binary confidence computation
+    step_outputs = {}
+    for result in results:
+        if isinstance(result, dict):
+            for key in ['gmail_invoice_search', 'gmail_context_search', 'calendar_event_search']:
+                if key in result:
+                    step_outputs[key] = result[key]
 
-    # Add tags based on findings
-    if aggregated['invoice_found'] and aggregated['overall_confidence'] > 0.8:
+    aggregated['overall_confidence'] = compute_context_aware_confidence(step_outputs, amount=amount, category=category)
+
+    # Simple binary tagging: invoice found = auto_matched, else = needs_context
+    if aggregated['invoice_found']:
         aggregated['suggested_tags'].append('auto_matched')
-    elif not aggregated['invoice_found'] and not aggregated['context_found']:
+    else:
         aggregated['suggested_tags'].append('needs_context')
 
     # Deduplicate tags

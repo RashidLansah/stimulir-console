@@ -51,7 +51,7 @@ const router = createBrowserRouter([
         element: <RequireAuth><BusinessProfiles /></RequireAuth>,
       },
       {
-        path: "admin",
+        path: "admin/:tab?",
         element: <RequireAuth><AdminDashboard /></RequireAuth>,
       },
       {

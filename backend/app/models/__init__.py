@@ -26,3 +26,6 @@ from app.models.agent_trace import (
     ToolCallStatus,
     DebugSeverity
 )
+
+# Durable session (append-only session log + forks)
+from app.models.durable_session import DurableSessionFork, DurableSessionEvent

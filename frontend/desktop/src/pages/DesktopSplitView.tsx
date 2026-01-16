@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
@@ -104,20 +104,41 @@ export function DesktopSplitView() {
     type: [],
     confidenceRange: [0, 100],
   });
-  const [isResettingTask, setIsResettingTask] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const lastVisibleFetchAtRef = useRef(0);
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
 
-  useEffect(() => {
-    fetchTasks();
+  const fetchTasks = useCallback(async (isManualRefresh = false) => {
+    if (isManualRefresh) setIsRefreshing(true);
+    try {
+      const url = activeProfile
+        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
+        : '/api/v1/tasks/';
+      const response = await apiClient.get(url);
+      const mappedTasks = response.data
+        .map(mapTask)
+        .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
+      setAllTasks(mappedTasks);
 
-    // Poll every 30 seconds to pick up researched tasks
-    const interval = setInterval(fetchTasks, 30000);
-    return () => clearInterval(interval);
-  }, [session, activeProfile]);
+      // Update stats from database
+      setStats({
+        approved: mappedTasks.filter((t: Task) => t.status === 'approved').length,
+        rejected: mappedTasks.filter((t: Task) => t.status === 'rejected').length,
+        needsContext: mappedTasks.filter((t: Task) => t.status === 'needs_context').length,
+      });
+    } catch (error) {
+      console.error("Failed to fetch tasks:", error);
+      addToast("Failed to fetch tasks", "error");
+    } finally {
+      setLoading(false);
+      setIsRefreshing(false);
+    }
+  }, [activeProfile, addToast]);
+
+
 
   // Apply filters
   useEffect(() => {
@@ -195,34 +216,46 @@ export function DesktopSplitView() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [tasks, viewMode]);
 
-  const fetchTasks = async (isManualRefresh = false) => {
-    if (isManualRefresh) setIsRefreshing(true);
-    try {
-      const url = activeProfile
-        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
-        : '/api/v1/tasks/';
-      const response = await apiClient.get(url);
-      const mappedTasks = response.data
-        .map(mapTask)
-        .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
-      setAllTasks(mappedTasks);
-      const pendingTasks = mappedTasks.filter((t: Task) => t.status === 'pending');
-      setTasks(pendingTasks);
+  useEffect(() => {
+    if (!session) return;
 
-      // Update stats from database
-      setStats({
-        approved: mappedTasks.filter((t: Task) => t.status === 'approved').length,
-        rejected: mappedTasks.filter((t: Task) => t.status === 'rejected').length,
-        needsContext: mappedTasks.filter((t: Task) => t.status === 'needs_context').length,
-      });
-    } catch (error) {
-      console.error("Failed to fetch tasks:", error);
-      addToast("Failed to fetch tasks", "error");
-    } finally {
-      setLoading(false);
-      setIsRefreshing(false);
-    }
-  };
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (interval) return;
+      interval = setInterval(() => {
+        fetchTasks();
+      }, 30000);
+    };
+
+    const stopPolling = () => {
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        // Avoid "reload" feeling when window focus toggles rapidly (Electron/browser).
+        const now = Date.now();
+        if (now - lastVisibleFetchAtRef.current > 5000) {
+          lastVisibleFetchAtRef.current = now;
+          fetchTasks();
+        }
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [session, activeProfile?.id, fetchTasks]);
 
   const focusTaskInFeed = useCallback((task: Task) => {
     if (task.status === 'pending') {
@@ -461,70 +494,6 @@ export function DesktopSplitView() {
       if (task.status === 'needs_context') setStats(prev => ({ ...prev, needsContext: prev.needsContext + 1 }));
     }
   }, [allTasks, selectedTask, addToast]);
-
-  // Handle reset for research (re-queue task with low confidence to trigger re-research)
-  const handleResetForResearch = useCallback(async (taskId: string, resetAttempts: boolean = false) => {
-    const task = allTasks.find(t => t.id === taskId);
-    if (!task || !session?.access_token) return;
-
-    setIsResettingTask(true);
-
-    try {
-      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const response = await fetch(
-        `${API_URL}/api/v1/worker/reset-task/${taskId}`,
-        {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${session.access_token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            reset_attempts: resetAttempts,
-            reset_confidence: true, // Always reset confidence to trigger re-research
-          }),
-        }
-      );
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to reset task');
-      }
-
-      // Update local state - task goes back to pending with low confidence
-      const updatedTask = { ...task, status: 'pending' as const, confidence: 30 };
-      setAllTasks(prev => prev.map(t => t.id === taskId ? updatedTask : t));
-
-      // If filters include pending, add to displayed tasks
-      if (filters.status.length === 0 || filters.status.includes('pending')) {
-        setTasks(prev => {
-          // Remove if exists, then add back
-          const withoutCurrent = prev.filter(t => t.id !== taskId);
-          return [...withoutCurrent, updatedTask];
-        });
-      }
-
-      // Update selected task if it's the one being reset
-      if (selectedTask?.id === taskId) {
-        setSelectedTask(updatedTask);
-      }
-
-      addToast(
-        `Re-queued for research: ${task.summary.slice(0, 40)}...`,
-        "info",
-        3000
-      );
-
-      // Refresh tasks to get updated data
-      fetchTasks();
-
-    } catch (err) {
-      console.error('Failed to reset task for research:', err);
-      addToast(err instanceof Error ? err.message : 'Failed to reset task', "error");
-    } finally {
-      setIsResettingTask(false);
-    }
-  }, [allTasks, selectedTask, session, filters.status, addToast]);
 
   if (loading) {
     return (
@@ -897,8 +866,6 @@ export function DesktopSplitView() {
                   setShowContextModal(true);
                 }}
                 onDelete={handleDeleteTask}
-                onResetForResearch={handleResetForResearch}
-                isResetting={isResettingTask}
               />
             </motion.div>
           )}

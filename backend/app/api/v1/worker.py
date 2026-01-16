@@ -25,8 +25,14 @@ import uuid
 import httpx
 import asyncio
 import json
+import logging
+
+from app.services import durable_sessions as ds
+from app.services.research_prompts import get_research_prompts, aggregate_research_results
+from app.services.graduation import graduate_to_reconciliation
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # Configuration
 LEASE_DURATION_SECONDS = 90  # 90 seconds lease duration
@@ -64,7 +70,7 @@ class CompleteTaskRequest(BaseModel):
     worker_id: str
     result: Literal["success", "partial"]  # Both map to completed
     new_confidence: float
-    artifacts: dict  # { context_gathered, execution_log, duration_ms, steps_executed }
+    artifacts: dict  # { context_gathered, execution_log, duration_ms, steps_executed, research_results? }
 
 
 class CompleteTaskResponse(BaseModel):
@@ -230,6 +236,118 @@ async def lease_task(
     await db.commit()
     await db.refresh(task)
 
+    # Durable session: ensure an active fork exists and record lease + plan (best-effort).
+    try:
+        session_id = task.source_task_id or task.id
+        fork = await ds.ensure_active_fork(
+            db,
+            session_id=session_id,
+            created_by=request.worker_id,
+            reason="lease",
+            metadata={
+                "task_id": str(task.id),
+                "lease_id": str(new_lease_id),
+                "worker_id": request.worker_id,
+                "execution_mode": task.execution_mode,
+                "attempt_count": task.attempt_count,
+            },
+            idempotency_key=f"lease:{new_lease_id}",
+        )
+
+        extracted = task.extracted_data or {}
+        extracted.setdefault("durable_session", {})
+        extracted["durable_session"] = {
+            **(extracted.get("durable_session") or {}),
+            "session_id": str(session_id),
+            "active_fork_id": str(fork.id),
+            "last_fork_id": str(fork.id),
+        }
+
+        # Persist an executor plan skeleton on the task for visibility/resume.
+        # (Execution fills in statuses/outputs as it runs.)
+        if task.task_type == TaskType.BANK_TRANSACTION.value and task.execution_mode == "browser":
+            prompts = get_research_prompts(task.extracted_data or {})
+            step_names = [p.name for p in prompts] if prompts else []
+            extracted["executor_plan"] = {
+                "version": 1,
+                "session_id": str(session_id),
+                "fork_id": str(fork.id),
+                "task_id": str(task.id),
+                "task_type": task.task_type,
+                "created_at": datetime.utcnow().isoformat(),
+                "updated_at": datetime.utcnow().isoformat(),
+                "status": "running",
+                "current_step_index": 0,
+                "steps": [
+                    {
+                        "name": name,
+                        "status": "pending",
+                        "started_at": None,
+                        "completed_at": None,
+                        "substeps": [
+                            {"name": "clarify", "status": "pending", "started_at": None, "completed_at": None, "output": None, "error": None},
+                            {"name": "execute", "status": "pending", "started_at": None, "completed_at": None, "output": None, "error": None},
+                            {"name": "verify", "status": "pending", "started_at": None, "completed_at": None, "output": None, "error": None},
+                        ],
+                        "output": None,
+                        "raw_output_preview": None,
+                        "error": None,
+                    }
+                    for name in step_names
+                ],
+            }
+        task.extracted_data = extracted
+
+        await ds.append_event(
+            db,
+            session_id=session_id,
+            fork_id=fork.id,
+            event_type=ds.DurableSessionEventTypes.TASK_LEASED,
+            actor_type="worker",
+            actor_id=request.worker_id,
+            idempotency_key=f"task_leased:{new_lease_id}",
+            payload={
+                "task_id": str(task.id),
+                "lease_id": str(new_lease_id),
+                "attempt_count": task.attempt_count,
+                "task_type": task.task_type,
+                "execution_mode": task.execution_mode,
+            },
+        )
+
+        # Emit a plan for bank_transaction research (browser mode).
+        if task.task_type == TaskType.BANK_TRANSACTION.value and task.execution_mode == "browser":
+            prompts = get_research_prompts(task.extracted_data or {})
+            steps = [
+                {
+                    "step_name": p.name,
+                    "priority": p.priority,
+                    "required_domains": p.required_domains,
+                    "substeps": ["clarify", "execute", "verify"],
+                }
+                for p in prompts
+            ]
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.PLAN_CREATED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"plan:{new_lease_id}",
+                payload={
+                    "plan_version": 1,
+                    "task_type": task.task_type,
+                    "execution_mode": task.execution_mode,
+                    "steps": steps,
+                },
+            )
+
+        await db.commit()
+    except Exception:
+        # Do not fail leasing due to tracing
+        pass
+
     return LeaseTaskResponse(
         task=task_to_dict(task),
         lease_id=new_lease_id,
@@ -306,15 +424,6 @@ async def complete_task(
     # Verify ownership
     await verify_lease_ownership(db, task, request.lease_id, request.worker_id, current_user)
 
-    # Return to PENDING for human review - NOT completed!
-    task.status = TaskStatus.PENDING.value
-    task.confidence_score = request.new_confidence
-
-    # Clear lease fields
-    task.lease_id = None
-    task.leased_by = None
-    task.lease_expires_at = None
-
     # Store research artifacts in extracted_data
     existing_data = task.extracted_data or {}
     browser_execution = existing_data.get("browserExecution", {})
@@ -330,14 +439,177 @@ async def complete_task(
         "execution_log": request.artifacts.get("execution_log"),
         "duration_ms": request.artifacts.get("duration_ms"),
         "steps_executed": request.artifacts.get("steps_executed"),
+        "research_confidence": request.new_confidence,
     })
 
     browser_execution["attempts"] = attempts
     browser_execution["last_research_at"] = now.isoformat()
     existing_data["browserExecution"] = browser_execution
+
+    # Attempt to persist structured research results if provided.
+    research_results = request.artifacts.get("research_results")
+    if not isinstance(research_results, dict):
+        # Try to derive research_results from a structured output in artifacts.
+        candidate = (
+            request.artifacts.get("output")
+            or request.artifacts.get("extraction")
+            or request.artifacts.get("llm_output")
+        )
+        if isinstance(candidate, dict):
+            research_results = aggregate_research_results([candidate])
+        else:
+            research_results = None
+
+    if isinstance(research_results, dict):
+        existing_data["research_results"] = research_results
+
     task.extracted_data = existing_data
 
+    # Return to PENDING for human review - NOT completed (unless we graduate below).
+    task.status = TaskStatus.PENDING.value
+    task.confidence_score = request.new_confidence
+
+    # Clear lease fields
+    task.lease_id = None
+    task.leased_by = None
+    task.lease_expires_at = None
+
+    # Durable session: append checkpoint + confidence + status change (best-effort)
+    try:
+        extracted = task.extracted_data or {}
+        ds_meta = extracted.get("durable_session", {}) if isinstance(extracted, dict) else {}
+        session_id = UUID(str(ds_meta.get("session_id"))) if ds_meta.get("session_id") else (task.source_task_id or task.id)
+        fork_id_str = ds_meta.get("active_fork_id")
+        fork = None
+        if fork_id_str:
+            fork = await ds.get_fork(db, fork_id=UUID(str(fork_id_str)))
+        if fork is None:
+            fork = await ds.get_latest_fork(db, session_id=session_id)
+
+        if fork:
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.CHECKPOINT_CREATED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"checkpoint_complete:{request.lease_id}",
+                payload={
+                    "artifacts": request.artifacts,
+                },
+            )
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"conf_complete:{request.lease_id}",
+                payload={
+                    "confidence_score": request.new_confidence,
+                },
+            )
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.TASK_STATUS_CHANGED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"status_complete:{request.lease_id}",
+                payload={
+                    "task_id": str(task.id),
+                    "to_status": TaskStatus.PENDING.value,
+                },
+            )
+    except Exception:
+        pass
+
     await db.commit()
+
+    # If this is a bank_transaction, graduate to reconciliation (to close the loop).
+    if task.task_type == TaskType.BANK_TRANSACTION.value:
+        try:
+            research_results = (task.extracted_data or {}).get("research_results") if isinstance(task.extracted_data, dict) else None
+            if not isinstance(research_results, dict):
+                research_results = aggregate_research_results([request.artifacts.get("output", {})])
+
+            # Durable session: graduation attempted (best-effort)
+            try:
+                extracted = task.extracted_data or {}
+                ds_meta = extracted.get("durable_session", {}) if isinstance(extracted, dict) else {}
+                session_id = UUID(str(ds_meta.get("session_id"))) if ds_meta.get("session_id") else (task.source_task_id or task.id)
+                fork_id_str = ds_meta.get("active_fork_id")
+                fork = None
+                if fork_id_str:
+                    fork = await ds.get_fork(db, fork_id=UUID(str(fork_id_str)))
+                if fork is None:
+                    fork = await ds.get_latest_fork(db, session_id=session_id)
+                if fork:
+                    await ds.append_event(
+                        db,
+                        session_id=session_id,
+                        fork_id=fork.id,
+                        event_type=ds.DurableSessionEventTypes.GRADUATION_ATTEMPTED,
+                        actor_type="worker",
+                        actor_id=request.worker_id,
+                        idempotency_key=f"grad_attempt:{request.lease_id}",
+                        payload={
+                            "from_task_id": str(task.id),
+                            "to_task_type": "reconciliation",
+                        },
+                    )
+                    await db.commit()
+            except Exception:
+                pass
+
+            reconciliation_task = await graduate_to_reconciliation(
+                db=db,
+                bank_transaction_task=task,
+                research_results=research_results or {},
+            )
+
+            # Durable session: graduation completed (best-effort)
+            try:
+                extracted = task.extracted_data or {}
+                ds_meta = extracted.get("durable_session", {}) if isinstance(extracted, dict) else {}
+                session_id = UUID(str(ds_meta.get("session_id"))) if ds_meta.get("session_id") else (task.source_task_id or task.id)
+                fork_id_str = ds_meta.get("active_fork_id")
+                fork = None
+                if fork_id_str:
+                    fork = await ds.get_fork(db, fork_id=UUID(str(fork_id_str)))
+                if fork is None:
+                    fork = await ds.get_latest_fork(db, session_id=session_id)
+                if fork:
+                    await ds.append_event(
+                        db,
+                        session_id=session_id,
+                        fork_id=fork.id,
+                        event_type=ds.DurableSessionEventTypes.GRADUATION_COMPLETED,
+                        actor_type="worker",
+                        actor_id=request.worker_id,
+                        idempotency_key=f"grad_done:{request.lease_id}",
+                        payload={
+                            "reconciliation_task_id": str(reconciliation_task.id),
+                            "confidence_score": reconciliation_task.confidence_score,
+                            "tags": reconciliation_task.tags or [],
+                            "summary": reconciliation_task.summary,
+                        },
+                    )
+                    await db.commit()
+            except Exception:
+                pass
+
+            return CompleteTaskResponse(
+                success=True,
+                task_status=task.status,
+                next_poll_delay_ms=60000
+            )
+        except Exception as e:
+            # Fall through to normal pending flow on graduation failure
+            logger.exception(f"Failed to graduate task {task.id} from worker completion: {e}")
 
     return CompleteTaskResponse(
         success=True,
@@ -409,6 +681,51 @@ async def fail_task(
     browser_execution["attempts"] = attempts
     existing_data["browserExecution"] = browser_execution
     task.extracted_data = existing_data
+
+    # Durable session: record failure + status change (best-effort)
+    try:
+        extracted = task.extracted_data or {}
+        ds_meta = extracted.get("durable_session", {}) if isinstance(extracted, dict) else {}
+        session_id = UUID(str(ds_meta.get("session_id"))) if ds_meta.get("session_id") else (task.source_task_id or task.id)
+        fork_id_str = ds_meta.get("active_fork_id")
+        fork = None
+        if fork_id_str:
+            fork = await ds.get_fork(db, fork_id=UUID(str(fork_id_str)))
+        if fork is None:
+            fork = await ds.get_latest_fork(db, session_id=session_id)
+
+        if fork:
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.STEP_FAILED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"fail:{request.lease_id}",
+                payload={
+                    "task_id": str(task.id),
+                    "reason": request.reason,
+                    "recoverable": request.recoverable,
+                    "details": request.error_details,
+                },
+            )
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=ds.DurableSessionEventTypes.TASK_STATUS_CHANGED,
+                actor_type="worker",
+                actor_id=request.worker_id,
+                idempotency_key=f"status_fail:{request.lease_id}",
+                payload={
+                    "task_id": str(task.id),
+                    "to_status": task.status,
+                    "will_retry": will_retry,
+                },
+            )
+    except Exception:
+        pass
 
     await db.commit()
 
@@ -932,9 +1249,9 @@ async def reset_task(
         task.attempt_count = 0
 
     # Optionally reset confidence to trigger re-research
-    # Sets to 0.3 which is below LOW_CONFIDENCE_THRESHOLD (0.5)
+    # Sets to 0.0 which is below LOW_CONFIDENCE_THRESHOLD (0.5) but avoids hardcoded "30%" semantics.
     if request.reset_confidence:
-        task.confidence_score = 0.3
+        task.confidence_score = 0.0
 
     # Log the reset in extracted_data
     existing_data = task.extracted_data or {}
@@ -953,13 +1270,92 @@ async def reset_task(
     existing_data["browserExecution"] = browser_execution
     task.extracted_data = existing_data
 
+    # Durable session: start a new fork for this reset and append human/admin events.
+    try:
+        session_id = task.source_task_id or task.id
+
+        ds_meta = existing_data.get("durable_session", {}) if isinstance(existing_data, dict) else {}
+        active_fork_id = ds_meta.get("active_fork_id")
+        parent_fork = None
+        if active_fork_id:
+            try:
+                parent_fork = await ds.get_fork(db, fork_id=UUID(str(active_fork_id)))
+            except Exception:
+                parent_fork = None
+        if parent_fork is None:
+            parent_fork = await ds.get_latest_fork(db, session_id=session_id)
+
+        reset_at = resets[-1].get("reset_at")
+        fork = await ds.ensure_active_fork(
+            db,
+            session_id=session_id,
+            parent_fork_id=parent_fork.id if parent_fork else None,
+            created_by=current_user.get("email") or current_user.get("id"),
+            reason="task_reset",
+            metadata={
+                "task_id": str(task.id),
+                "previous_status": previous_status,
+                "previous_attempts": previous_attempts,
+                "reset_confidence": bool(request.reset_confidence),
+                "reset_attempts": bool(request.reset_attempts),
+            },
+            idempotency_key=f"reset:{task.id}:{reset_at}",
+        )
+
+        # Store fork metadata on task for easy UI lookup
+        existing_data.setdefault("durable_session", {})
+        existing_data["durable_session"] = {
+            **(existing_data.get("durable_session") or {}),
+            "session_id": str(session_id),
+            "active_fork_id": str(fork.id),
+            "last_fork_id": str(fork.id),
+        }
+        task.extracted_data = existing_data
+
+        await ds.append_event(
+            db,
+            session_id=session_id,
+            fork_id=fork.id,
+            event_type=ds.DurableSessionEventTypes.HUMAN_ACTION,
+            actor_type="user",
+            actor_id=current_user.get("email") or current_user.get("id"),
+            idempotency_key=f"human_reset:{task.id}:{reset_at}",
+            payload={
+                "action": "reset_task",
+                "task_id": str(task.id),
+                "previous_status": previous_status,
+                "new_status": TaskStatus.PENDING.value,
+                "previous_attempts": previous_attempts,
+                "previous_confidence": previous_confidence,
+                "reset_attempts": bool(request.reset_attempts),
+                "reset_confidence": bool(request.reset_confidence),
+            },
+        )
+        await ds.append_event(
+            db,
+            session_id=session_id,
+            fork_id=fork.id,
+            event_type=ds.DurableSessionEventTypes.TASK_STATUS_CHANGED,
+            actor_type="user",
+            actor_id=current_user.get("email") or current_user.get("id"),
+            idempotency_key=f"status_reset:{task.id}:{reset_at}",
+            payload={
+                "task_id": str(task.id),
+                "from_status": previous_status,
+                "to_status": TaskStatus.PENDING.value,
+            },
+        )
+    except Exception:
+        # Never fail the reset endpoint due to tracing
+        pass
+
     await db.commit()
 
     message = f"Task reset from '{previous_status}' to 'pending'"
     if request.reset_attempts:
         message += f", attempt count reset from {previous_attempts} to 0"
     if request.reset_confidence:
-        message += f", confidence reset from {previous_confidence:.0%} to 30% (will re-queue for research)"
+        message += f", confidence reset from {previous_confidence:.0%} to 0% (will re-queue for research)"
 
     return ResetTaskResponse(
         success=True,

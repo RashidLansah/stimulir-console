@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -10,23 +10,27 @@ import {
   ExternalLink
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { PlyrVideoPlayer } from './PlyrVideoPlayer';
 
 interface VideoReplayViewerProps {
   videoUrl: string;
   duration?: number;
   taskSummary?: string;
   onClose: () => void;
+  defaultPlaybackSpeed?: number;
 }
+
+const DEFAULT_PLAYBACK_SPEED = 1.5;
 
 export function VideoReplayViewer({
   videoUrl,
   duration,
   taskSummary = 'Session Recording',
-  onClose
+  onClose,
+  defaultPlaybackSpeed = DEFAULT_PLAYBACK_SPEED
 }: VideoReplayViewerProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const formatDuration = (seconds?: number) => {
@@ -60,6 +64,8 @@ export function VideoReplayViewer({
     link.click();
     document.body.removeChild(link);
   };
+
+  // Note: playback rate is handled by Plyr (with a built-in speed menu).
 
   return (
     <AnimatePresence>
@@ -143,16 +149,15 @@ export function VideoReplayViewer({
                 <p className="text-sm text-muted-foreground">{error}</p>
               </div>
             ) : (
-              <video
-                ref={videoRef}
+              <PlyrVideoPlayer
                 src={videoUrl}
-                controls
-                autoPlay={false}
+                defaultPlaybackSpeed={defaultPlaybackSpeed}
                 className="w-full h-full max-h-[70vh] object-contain"
-                onError={(e) => setError('Could not load video. The recording may have been deleted.')}
-              >
-                Your browser does not support video playback.
-              </video>
+                onLoadError={() => {
+                  // If Plyr fails to load (offline), we still show native <video> controls as fallback.
+                  // Keep error null so playback remains possible.
+                }}
+              />
             )}
           </div>
 
