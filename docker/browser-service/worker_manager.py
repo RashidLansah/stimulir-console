@@ -386,8 +386,10 @@ class BrowserWorker:
     
     async def _run_browser_use_agent(self, request: ExecuteRequest) -> dict[str, Any]:
         """Run the browser-use agent with the task."""
+        browser_use_browser = None
+        storage_state_path = None
         try:
-            from browser_use import Agent
+            from browser_use import Agent, Browser
             from langchain_openai import ChatOpenAI
             
             # Get Nebius API configuration
@@ -433,21 +435,36 @@ class BrowserWorker:
             if context_info:
                 full_task += f"\n\nContext from user's browser:{context_info}"
             
-            # Create and run agent
-            # Note: browser-use Agent expects a Browser object, but we're using our own context
-            # We need to use the lower-level API or pass our page
-            from browser_use import Browser
+            # Write storage state to temp file if provided
+            if request.storage_state:
+                import tempfile
+                import json as json_module
+                fd, storage_state_path = tempfile.mkstemp(suffix=".json")
+                with os.fdopen(fd, "w") as f:
+                    json_module.dump(request.storage_state, f)
             
-            # Create a Browser wrapper around our existing browser
-            browser_wrapper = Browser(
-                browser=self.browser,
+            # Prepare recording directory
+            video_dir = None
+            traces_dir = None
+            if self.recording_dir:
+                video_dir = str(self.recording_dir)
+                traces_dir = str(self.recording_dir)
+            
+            # Create browser-use Browser with native recording support
+            # browser-use 0.11.x+ has built-in video recording
+            browser_use_browser = Browser(
                 headless=True,
+                highlight_elements=False,  # Disable red boundary highlighting
+                storage_state=storage_state_path,
+                record_video_dir=video_dir,
+                traces_dir=traces_dir,
+                viewport={"width": 1920, "height": 1080},
             )
             
             agent = Agent(
                 task=full_task,
                 llm=llm,
-                browser=browser_wrapper,
+                browser=browser_use_browser,
                 use_vision=False,  # Kimi K2 doesn't support vision
             )
             
@@ -476,6 +493,20 @@ class BrowserWorker:
                 "reason": "agent_failed",
                 "message": str(e),
             }
+        finally:
+            # Clean up browser-use browser
+            if browser_use_browser:
+                try:
+                    await browser_use_browser.close()
+                except Exception as close_err:
+                    logger.debug(f"Error closing browser-use browser: {close_err}")
+            
+            # Clean up temp storage state file
+            if storage_state_path:
+                try:
+                    os.unlink(storage_state_path)
+                except Exception:
+                    pass
     
     async def _start_video_recording(self) -> None:
         """Start ffmpeg video recording."""
