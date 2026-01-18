@@ -1,13 +1,15 @@
 """
 Browser-Service API
 
-Runs browser-use inside the browser-service container so noVNC can display
-the live browser session. Backend calls /execute with a storage_state.
+Runs browser-use inside the browser-service container.
+Supports two modes:
+1. Single-worker mode (legacy): Uses noVNC for live view, single execution lock
+2. Multi-worker mode (growth): Dynamic pool of headless workers with MJPEG streaming
 
 Features:
-- Session recording via ffmpeg for audit/replay
-- Recordings stored in /tmp/recordings/{task_id}.webm
-- Endpoint to download recordings
+- Session recording via ffmpeg/Playwright tracing
+- Recordings stored in /tmp/recordings/{task_id}.webm (single) or /tmp/recordings/growth/{task_id}/ (multi)
+- WebSocket streaming for live view (multi-worker mode)
 """
 import asyncio
 import json
@@ -21,24 +23,34 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-# Nebius AI Studio configuration
+# Nebius AI Studio configuration (for single-worker mode)
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
 NEBIUS_MODEL = "moonshotai/Kimi-K2-Thinking"
 
-# Recording configuration
+# Recording configuration (single-worker mode)
 RECORDINGS_DIR = Path("/tmp/recordings")
 RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Mode detection
+HEADLESS_MODE = os.getenv("HEADLESS", "false").lower() == "true"
+ENABLE_WORKER_POOL = os.getenv("ENABLE_WORKER_POOL", "true").lower() == "true"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+app = FastAPI(title="Browser-Use Service", version="2.0.0")
+
+# Single-worker mode globals (legacy)
 _execution_lock = asyncio.Lock()
 _BROWSER_USE_BRANDING_PATCHED = False
+
+# Multi-worker mode globals
+_pool_manager = None
+
 
 def disable_browser_use_branding() -> None:
     """
@@ -101,6 +113,10 @@ def disable_browser_use_branding() -> None:
         logger.info(f"Browser-use branding patches applied: {patches_applied}")
 
 
+# =============================================================================
+# PYDANTIC MODELS
+# =============================================================================
+
 class ExecuteRequest(BaseModel):
     task_description: str
     storage_state: dict[str, Any]
@@ -108,6 +124,7 @@ class ExecuteRequest(BaseModel):
     task_id: str | None = None  # Optional task ID for recording filename
     record_session: bool = True  # Whether to record the session
     include_branding: bool = True  # Whether to show browser-use branding overlays
+    platform: str | None = None  # Platform hint (reddit, hackernews, etc.)
 
 
 class ExecuteResponse(BaseModel):
@@ -118,11 +135,43 @@ class ExecuteResponse(BaseModel):
     reason: str | None = None
     message: str | None = None
     recording_path: str | None = None  # Path to recording file in container
+    trace_path: str | None = None  # Path to Playwright trace (multi-worker mode)
     recording_duration: float | None = None  # Duration in seconds
+    worker_id: str | None = None  # Worker that executed the task (multi-worker mode)
 
+
+class WorkerInfoResponse(BaseModel):
+    id: str
+    status: str
+    task_id: str | None
+    task_name: str | None
+    platform: str | None
+    started_at: str | None
+    last_active_at: str
+    recording: bool
+    stream_clients: int
+
+
+class WorkerListResponse(BaseModel):
+    workers: list[WorkerInfoResponse]
+    pool_stats: dict[str, Any]
+
+
+class RecordingInfo(BaseModel):
+    task_id: str
+    video_exists: bool
+    video_size: int
+    trace_exists: bool
+    trace_size: int
+    created_at: str
+
+
+# =============================================================================
+# SINGLE-WORKER MODE (LEGACY) - Screen Recording
+# =============================================================================
 
 class ScreenRecorder:
-    """Records the X11 display using ffmpeg."""
+    """Records the X11 display using ffmpeg (for single-worker mode with noVNC)."""
 
     def __init__(self, task_id: str, display: str = ":99"):
         self.task_id = task_id
@@ -198,21 +247,212 @@ class ScreenRecorder:
         return None, duration
 
 
+# =============================================================================
+# STARTUP / SHUTDOWN
+# =============================================================================
+
 @app.on_event("startup")
 async def startup_event():
-    """Pre-apply branding patches at startup to ensure they're in place before any request."""
+    """Initialize the service based on mode."""
+    global _pool_manager
+    
+    # Pre-apply branding patches
     disable_browser_use_branding()
-    logger.info("Browser-service started with branding patches pre-applied")
+    
+    if ENABLE_WORKER_POOL:
+        # Multi-worker mode: Initialize worker pool
+        from worker_manager import WorkerPoolManager
+        
+        _pool_manager = WorkerPoolManager()
+        await _pool_manager.start()
+        logger.info("Browser-service started in MULTI-WORKER mode with worker pool")
+    else:
+        # Single-worker mode: Legacy behavior
+        logger.info("Browser-service started in SINGLE-WORKER mode (legacy)")
 
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Cleanup on shutdown."""
+    global _pool_manager
+    
+    if _pool_manager:
+        await _pool_manager.stop()
+        _pool_manager = None
+
+
+# =============================================================================
+# HEALTH & STATUS ENDPOINTS
+# =============================================================================
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True}
+    """Health check endpoint."""
+    return {
+        "ok": True,
+        "mode": "multi-worker" if _pool_manager else "single-worker",
+        "headless": HEADLESS_MODE,
+    }
 
+
+@app.get("/status")
+async def status() -> dict[str, Any]:
+    """Get service status."""
+    if _pool_manager:
+        return {
+            "mode": "multi-worker",
+            "pool_stats": _pool_manager.get_stats(),
+            "workers": [w.get_info().__dict__ for w in _pool_manager.workers.values()],
+        }
+    else:
+        return {
+            "mode": "single-worker",
+            "locked": _execution_lock.locked(),
+        }
+
+
+# =============================================================================
+# WORKER POOL ENDPOINTS (Multi-worker mode)
+# =============================================================================
+
+@app.get("/workers", response_model=WorkerListResponse)
+async def list_workers() -> WorkerListResponse:
+    """List all workers and their status."""
+    if not _pool_manager:
+        raise HTTPException(status_code=400, detail="Worker pool not enabled")
+    
+    workers = []
+    for w in _pool_manager.workers.values():
+        info = w.get_info()
+        workers.append(WorkerInfoResponse(
+            id=info.id,
+            status=info.status.value,
+            task_id=info.task_id,
+            task_name=info.task_name,
+            platform=info.platform,
+            started_at=info.started_at,
+            last_active_at=info.last_active_at,
+            recording=info.recording,
+            stream_clients=info.stream_clients,
+        ))
+    
+    return WorkerListResponse(
+        workers=workers,
+        pool_stats=_pool_manager.get_stats(),
+    )
+
+
+@app.get("/workers/{worker_id}")
+async def get_worker(worker_id: str) -> WorkerInfoResponse:
+    """Get details of a specific worker."""
+    if not _pool_manager:
+        raise HTTPException(status_code=400, detail="Worker pool not enabled")
+    
+    worker = _pool_manager.get_worker(worker_id)
+    if not worker:
+        raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+    
+    info = worker.get_info()
+    return WorkerInfoResponse(
+        id=info.id,
+        status=info.status.value,
+        task_id=info.task_id,
+        task_name=info.task_name,
+        platform=info.platform,
+        started_at=info.started_at,
+        last_active_at=info.last_active_at,
+        recording=info.recording,
+        stream_clients=info.stream_clients,
+    )
+
+
+@app.delete("/workers/{worker_id}")
+async def terminate_worker(worker_id: str) -> dict[str, Any]:
+    """Force terminate a worker."""
+    if not _pool_manager:
+        raise HTTPException(status_code=400, detail="Worker pool not enabled")
+    
+    success = await _pool_manager.force_terminate_worker(worker_id)
+    if not success:
+        raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+    
+    return {"terminated": True, "worker_id": worker_id}
+
+
+# =============================================================================
+# WEBSOCKET STREAMING ENDPOINTS (Multi-worker mode)
+# =============================================================================
+
+@app.websocket("/ws/workers/{worker_id}/stream")
+async def worker_stream(websocket: WebSocket, worker_id: str):
+    """WebSocket endpoint for MJPEG streaming from a specific worker."""
+    if not _pool_manager:
+        await websocket.close(code=4000, reason="Worker pool not enabled")
+        return
+    
+    worker = _pool_manager.get_worker(worker_id)
+    if not worker:
+        await websocket.close(code=4004, reason=f"Worker {worker_id} not found")
+        return
+    
+    await websocket.accept()
+    worker.stream_clients.add(websocket)
+    logger.info(f"Client connected to {worker_id} stream (total: {len(worker.stream_clients)})")
+    
+    try:
+        # Send last frame immediately if available
+        if worker.last_frame:
+            await websocket.send_bytes(worker.last_frame)
+        
+        # Keep connection alive
+        while True:
+            # Wait for client messages (ping/pong or close)
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=30)
+            except asyncio.TimeoutError:
+                # Send ping
+                await websocket.send_text("ping")
+                
+    except WebSocketDisconnect:
+        pass
+    finally:
+        worker.stream_clients.discard(websocket)
+        logger.info(f"Client disconnected from {worker_id} stream (remaining: {len(worker.stream_clients)})")
+
+
+@app.websocket("/ws/workers/thumbnails")
+async def thumbnails_stream(websocket: WebSocket):
+    """WebSocket endpoint for thumbnail stream of all workers."""
+    if not _pool_manager:
+        await websocket.close(code=4000, reason="Worker pool not enabled")
+        return
+    
+    await websocket.accept()
+    _pool_manager.thumbnail_subscribers.add(websocket)
+    logger.info(f"Thumbnail subscriber connected (total: {len(_pool_manager.thumbnail_subscribers)})")
+    
+    try:
+        # Keep connection alive
+        while True:
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=30)
+            except asyncio.TimeoutError:
+                await websocket.send_text("ping")
+                
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _pool_manager.thumbnail_subscribers.discard(websocket)
+        logger.info(f"Thumbnail subscriber disconnected (remaining: {len(_pool_manager.thumbnail_subscribers)})")
+
+
+# =============================================================================
+# RECORDING ENDPOINTS
+# =============================================================================
 
 @app.get("/recordings/{task_id}")
 async def get_recording(task_id: str) -> FileResponse:
-    """Download a session recording by task ID."""
+    """Download a session recording by task ID (single-worker mode)."""
     recording_path = RECORDINGS_DIR / f"{task_id}.webm"
     if not recording_path.exists():
         raise HTTPException(status_code=404, detail="Recording not found")
@@ -227,15 +467,131 @@ async def get_recording(task_id: str) -> FileResponse:
 @app.delete("/recordings/{task_id}")
 async def delete_recording(task_id: str) -> dict[str, Any]:
     """Delete a session recording by task ID."""
+    # Try single-worker path first
     recording_path = RECORDINGS_DIR / f"{task_id}.webm"
     if recording_path.exists():
         recording_path.unlink()
-        return {"deleted": True, "task_id": task_id}
+        return {"deleted": True, "task_id": task_id, "mode": "single-worker"}
+    
+    # Try multi-worker path
+    if _pool_manager:
+        from worker_manager import delete_recording
+        if delete_recording(task_id):
+            return {"deleted": True, "task_id": task_id, "mode": "multi-worker"}
+    
     return {"deleted": False, "task_id": task_id, "reason": "not_found"}
 
 
+@app.get("/recordings/growth")
+async def list_growth_recordings() -> list[RecordingInfo]:
+    """List all growth recordings (multi-worker mode)."""
+    if not _pool_manager:
+        return []
+    
+    from worker_manager import list_growth_recordings as list_recordings
+    recordings = list_recordings()
+    
+    return [
+        RecordingInfo(
+            task_id=r["task_id"],
+            video_exists=r["video_exists"],
+            video_size=r["video_size"],
+            trace_exists=r["trace_exists"],
+            trace_size=r["trace_size"],
+            created_at=r["created_at"],
+        )
+        for r in recordings
+    ]
+
+
+@app.get("/recordings/growth/{task_id}/video")
+async def get_growth_video(task_id: str) -> FileResponse:
+    """Download video recording for a growth task."""
+    from worker_manager import get_recording_paths
+    
+    video_path, _ = get_recording_paths(task_id)
+    if not video_path:
+        raise HTTPException(status_code=404, detail="Video not found")
+    
+    return FileResponse(
+        path=str(video_path),
+        media_type="video/webm",
+        filename=f"growth_{task_id}_video.webm",
+    )
+
+
+@app.get("/recordings/growth/{task_id}/trace")
+async def get_growth_trace(task_id: str) -> FileResponse:
+    """Download Playwright trace for a growth task."""
+    from worker_manager import get_recording_paths
+    
+    _, trace_path = get_recording_paths(task_id)
+    if not trace_path:
+        raise HTTPException(status_code=404, detail="Trace not found")
+    
+    return FileResponse(
+        path=str(trace_path),
+        media_type="application/zip",
+        filename=f"growth_{task_id}_trace.zip",
+    )
+
+
+@app.delete("/recordings/growth/{task_id}")
+async def delete_growth_recording(task_id: str) -> dict[str, Any]:
+    """Delete a growth recording (video + trace)."""
+    from worker_manager import delete_recording
+    
+    success = delete_recording(task_id)
+    return {"deleted": success, "task_id": task_id}
+
+
+# =============================================================================
+# TASK EXECUTION ENDPOINT
+# =============================================================================
+
 @app.post("/execute", response_model=ExecuteResponse)
 async def execute_task(request: ExecuteRequest) -> ExecuteResponse:
+    """
+    Execute a browser automation task.
+    
+    In multi-worker mode, routes to an available worker.
+    In single-worker mode, uses the legacy execution lock.
+    """
+    # Multi-worker mode
+    if _pool_manager:
+        from worker_manager import ExecuteRequest as WMExecuteRequest
+        
+        wm_request = WMExecuteRequest(
+            task_description=request.task_description,
+            storage_state=request.storage_state,
+            extension_context=request.extension_context,
+            task_id=request.task_id,
+            record_session=request.record_session,
+            include_branding=request.include_branding,
+            platform=request.platform,
+        )
+        
+        result = await _pool_manager.execute_task(wm_request)
+        
+        return ExecuteResponse(
+            success=result.success,
+            output=result.output,
+            history=result.history,
+            needs_reauth=result.needs_reauth,
+            reason=result.reason,
+            message=result.message,
+            recording_path=result.recording_path,
+            trace_path=result.trace_path,
+            recording_duration=result.recording_duration,
+            worker_id=result.worker_id,
+        )
+    
+    # Single-worker mode (legacy)
+    return await _execute_single_worker(request)
+
+
+async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
+    """Legacy single-worker execution with noVNC display."""
     nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
     if not nebius_api_key:
         return ExecuteResponse(

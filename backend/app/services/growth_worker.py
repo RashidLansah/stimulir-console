@@ -126,12 +126,13 @@ async def execute_growth_browser_task(
     platform: Optional[str] = None,
     use_auth: bool = False,
     business_profile_id: Optional[UUID] = None,
+    record_session: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
     
     Uses the dedicated growth browser service to avoid conflicts with
-    verification tasks.
+    verification tasks. Now supports parallel workers and always-on recording.
     
     Args:
         prompt: The browser-use prompt/instructions
@@ -139,6 +140,7 @@ async def execute_growth_browser_task(
         platform: Target platform for auth context ('linkedin', 'twitter', 'reddit')
         use_auth: Whether to use stored browser context for authentication
         business_profile_id: Business profile to get auth context for
+        record_session: Whether to record the session (default True)
     
     The browser-service API expects:
     - task_description: The prompt/instructions
@@ -146,7 +148,20 @@ async def execute_growth_browser_task(
     - task_id: Optional identifier for recordings
     - record_session: Whether to record (default True)
     - include_branding: Whether to show browser-use branding
+    - platform: Platform hint for worker routing
+    
+    Returns:
+        Dict with keys:
+        - success: bool
+        - output: task output
+        - history: execution history
+        - worker_id: which worker executed the task (multi-worker mode)
+        - recording_path: path to video recording (if recorded)
+        - trace_path: path to Playwright trace (if recorded)
+        - recording_urls: dict with video_url and trace_url after upload
     """
+    from app.services.supabase_storage import supabase_storage_service
+    
     browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
     
     if not browser_service_url:
@@ -166,7 +181,7 @@ async def execute_growth_browser_task(
     
     try:
         logger.info(f"Sending task to browser service: {execute_url}")
-        async with httpx.AsyncClient(timeout=300.0) as client:
+        async with httpx.AsyncClient(timeout=600.0) as client:  # 10 min timeout for complex tasks
             response = await client.post(
                 execute_url,
                 json={
@@ -174,14 +189,25 @@ async def execute_growth_browser_task(
                     "task_id": task_name,
                     "storage_state": storage_state,  # Playwright-compatible storage state
                     "extension_context": {},
-                    "record_session": False,  # Disable recording for growth tasks to save resources
+                    "record_session": record_session,  # Enable recording for all growth tasks
                     "include_branding": False,  # No branding overlays
+                    "platform": platform,  # Platform hint for worker
                 }
             )
             
             if response.status_code == 200:
                 result = response.json()
-                logger.info(f"Browser task completed: success={result.get('success')}")
+                logger.info(f"Browser task completed: success={result.get('success')}, worker={result.get('worker_id')}")
+                
+                # Upload recordings to Supabase if recording was enabled and paths are returned
+                if record_session and (result.get("recording_path") or result.get("trace_path")):
+                    recording_urls = await _upload_growth_recordings(
+                        task_id=task_name,
+                        browser_service_url=browser_service_url,
+                    )
+                    result["recording_urls"] = recording_urls
+                    logger.info(f"Recording uploaded: video={recording_urls.get('video_url') is not None}, trace={recording_urls.get('trace_url') is not None}")
+                
                 return result
             else:
                 logger.error(f"Browser service error: {response.status_code} - {response.text}")
@@ -197,6 +223,56 @@ async def execute_growth_browser_task(
     except httpx.RequestError as e:
         logger.error(f"Failed to connect to growth browser service: {e}")
         return {"error": "browser_service_request_error", "message": str(e)}
+
+
+async def _upload_growth_recordings(
+    task_id: str,
+    browser_service_url: str,
+) -> Dict[str, Optional[str]]:
+    """
+    Download recordings from browser-service and upload to Supabase Storage.
+    
+    Args:
+        task_id: Task ID for the recording
+        browser_service_url: Base URL of browser-service
+        
+    Returns:
+        {"video_url": str | None, "trace_url": str | None}
+    """
+    from app.services.supabase_storage import supabase_storage_service
+    
+    try:
+        # Download video and trace from browser-service
+        recordings = await supabase_storage_service.download_growth_recording(
+            task_id=task_id,
+            browser_service_url=browser_service_url,
+        )
+        
+        video_data = recordings.get("video")
+        trace_data = recordings.get("trace")
+        
+        if not video_data and not trace_data:
+            logger.warning(f"No recordings to upload for task {task_id}")
+            return {"video_url": None, "trace_url": None}
+        
+        # Upload to Supabase
+        urls = await supabase_storage_service.upload_growth_recording(
+            task_id=task_id,
+            video_data=video_data,
+            trace_data=trace_data,
+        )
+        
+        # Cleanup from browser-service container
+        await supabase_storage_service.delete_growth_recording_from_browser_service(
+            task_id=task_id,
+            browser_service_url=browser_service_url,
+        )
+        
+        return urls
+        
+    except Exception as e:
+        logger.error(f"Failed to upload growth recordings for task {task_id}: {e}")
+        return {"video_url": None, "trace_url": None}
 
 
 def parse_browser_result(result: Dict[str, Any]) -> Dict[str, Any]:

@@ -56,6 +56,10 @@ GROWTH_WORKER_LAST_ERROR: Optional[str] = None
 GROWTH_WORKER_TASKS_PROCESSED = 0
 GROWTH_WORKER_TASKS_FAILED = 0
 
+# Track which browser worker is executing which task (for multi-worker mode)
+# Maps task_id -> {"worker_id": str, "started_at": datetime}
+GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
@@ -507,12 +511,44 @@ class GrowthWorkerExecutor:
         logger.info(f"Executing radar scan for topic '{topic.name}' on {platform}")
         await trace.log_browser_started(prompt_text[:500])
         
-        browser_result = await execute_growth_browser_task(
-            prompt=prompt_text,
-            task_name=task.prompt_name or f"radar_{platform}_{topic.name}",
-            platform=platform,
-            use_auth=task.config.get("use_auth", False),
-        )
+        # Use task.id as the task_name for unique recording IDs
+        task_name = str(task.id)
+        
+        # Track active task
+        GROWTH_ACTIVE_TASK_WORKERS[task_name] = {
+            "task_id": str(task.id),
+            "started_at": datetime.utcnow(),
+            "platform": platform,
+            "topic_name": topic.name,
+        }
+        
+        try:
+            browser_result = await execute_growth_browser_task(
+                prompt=prompt_text,
+                task_name=task_name,
+                platform=platform,
+                use_auth=task.config.get("use_auth", False),
+                record_session=True,  # Always record
+            )
+            
+            # Track which worker executed the task
+            worker_id = browser_result.get("worker_id")
+            if worker_id:
+                GROWTH_ACTIVE_TASK_WORKERS[task_name]["worker_id"] = worker_id
+                await trace.log_info(f"Task executed by worker {worker_id}", {"worker_id": worker_id})
+            
+            # Store recording URLs if available
+            recording_urls = browser_result.get("recording_urls")
+            if recording_urls:
+                task.result = {
+                    **(task.result or {}),
+                    "recording_urls": recording_urls,
+                    "worker_id": worker_id,
+                }
+                await db.commit()
+        finally:
+            # Clean up active task tracking
+            GROWTH_ACTIVE_TASK_WORKERS.pop(task_name, None)
         
         parsed = parse_browser_result(browser_result)
         

@@ -20,3 +20,7 @@ aiohttp>=3.9.0
 pydantic>=2.0.0
 python-dotenv>=1.0.0
 loguru>=0.7.0
+
+# Multi-worker mode dependencies
+pillow>=10.0.0          # Screenshot compression to JPEG for MJPEG streaming
+websockets>=12.0        # WebSocket support (for async websocket connections)

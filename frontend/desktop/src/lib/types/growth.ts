@@ -641,3 +641,73 @@ export interface PaginatedResponse<T> {
   page_size: number;
   has_more: boolean;
 }
+
+// =============================================================================
+// BROWSER WORKER POOL TYPES (Multi-worker mode)
+// =============================================================================
+
+export type WorkerStatus = 'starting' | 'idle' | 'busy' | 'streaming' | 'error' | 'stopping' | 'stopped';
+
+export interface WorkerInfo {
+  id: string;
+  status: WorkerStatus;
+  task_id: string | null;
+  task_name: string | null;
+  platform: string | null;
+  started_at: string | null;
+  last_active_at: string;
+  recording: boolean;
+  stream_clients: number;
+}
+
+export interface WorkerThumbnail {
+  id: string;
+  status: WorkerStatus;
+  task_id: string | null;
+  thumbnail: string; // base64 JPEG
+}
+
+export interface ThumbnailsMessage {
+  workers: WorkerThumbnail[];
+}
+
+export interface WorkerPoolStats {
+  total_workers: number;
+  min_workers: number;
+  max_workers: number;
+  idle_timeout: number;
+  by_status: Record<string, number>;
+  thumbnail_subscribers: number;
+}
+
+export interface WorkerListResponse {
+  workers: WorkerInfo[];
+  pool_stats: WorkerPoolStats;
+  error?: string;
+}
+
+// =============================================================================
+// GROWTH RECORDINGS TYPES
+// =============================================================================
+
+export interface GrowthRecording {
+  task_id: string;
+  video_url: string | null;
+  trace_url: string | null;
+  video_size_bytes: number;
+  trace_size_bytes: number;
+  created_at: string;
+}
+
+export interface ActiveGrowthTask {
+  task_id: string;
+  worker_id?: string;
+  platform?: string;
+  topic_name?: string;
+  started_at: string | null;
+}
+
+export interface ActiveTasksResponse {
+  active_tasks: ActiveGrowthTask[];
+  count: number;
+}

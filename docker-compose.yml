@@ -64,6 +64,7 @@ services:
 
   # Growth Engine Browser Service (separate from verification)
   # Handles demand radar, lead enrichment, and experiment simulations
+  # Supports multi-worker mode with up to 10 parallel headless browsers
   growth-browser-service:
     build:
       context: ./docker/browser-service
@@ -73,22 +74,30 @@ services:
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=growth-engine
+      # Multi-worker mode configuration
+      - HEADLESS=true                    # Enable headless mode for parallel workers
+      - ENABLE_WORKER_POOL=true          # Enable dynamic worker pool
+      - WORKER_POOL_MIN=1                # Minimum workers (always running)
+      - WORKER_POOL_MAX=10               # Maximum parallel workers
+      - WORKER_IDLE_TIMEOUT=300          # Despawn idle workers after 5 minutes
+      - STREAM_FPS=5                     # MJPEG stream frame rate
+      - THUMBNAIL_WIDTH=160              # Thumbnail width for multi-view
+      - THUMBNAIL_HEIGHT=90              # Thumbnail height for multi-view
     ports:
-      - "6081:6080"  # noVNC web client (different port from main browser-service)
-      - "5902:5900"  # VNC server
-      - "8889:8888"  # browser-use API
+      - "8889:8888"  # browser-use API (noVNC not used in headless mode)
     volumes:
       - /tmp/growth-browser-sessions:/tmp/browser-sessions
+      - /tmp/growth-recordings:/tmp/recordings
     networks:
       - stimulir-network
     deploy:
       resources:
         limits:
-          cpus: '2'
-          memory: 4G
+          cpus: '4'       # Increased for parallel workers
+          memory: 8G      # Increased for parallel workers
         reservations:
-          cpus: '0.5'
-          memory: 1G
+          cpus: '1'
+          memory: 2G
 
   # PostgreSQL Database (for local development)
   # Comment out if using Supabase hosted

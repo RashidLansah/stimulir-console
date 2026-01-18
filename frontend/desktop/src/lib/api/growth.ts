@@ -1335,6 +1335,118 @@ export const actionBatchesApi = {
 };
 
 // =============================================================================
+// BROWSER WORKERS API (Multi-worker mode)
+// =============================================================================
+
+import type {
+  WorkerInfo,
+  WorkerListResponse,
+  GrowthRecording,
+  ActiveTasksResponse,
+} from '../types/growth';
+
+export const workersApi = {
+  /**
+   * List all browser workers and their status.
+   */
+  list: async (): Promise<WorkerListResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/workers`);
+    return res.data;
+  },
+
+  /**
+   * Get a specific worker's status.
+   */
+  get: async (workerId: string): Promise<WorkerInfo> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/workers/${workerId}`);
+    return res.data;
+  },
+
+  /**
+   * Force terminate a worker.
+   */
+  terminate: async (workerId: string): Promise<{ terminated: boolean; worker_id: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/workers/${workerId}`);
+    return res.data;
+  },
+
+  /**
+   * Get WebSocket URL for worker stream.
+   */
+  getStreamUrl: (workerId: string): string => {
+    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/api/v1/growth/ws/workers/${workerId}/stream`;
+  },
+
+  /**
+   * Get WebSocket URL for thumbnails stream.
+   */
+  getThumbnailsUrl: (): string => {
+    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/api/v1/growth/ws/workers/thumbnails`;
+  },
+
+  /**
+   * Get currently active growth tasks.
+   */
+  getActiveTasks: async (): Promise<ActiveTasksResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/active-tasks`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// GROWTH RECORDINGS API
+// =============================================================================
+
+export const recordingsApi = {
+  /**
+   * List all growth recordings.
+   */
+  list: async (): Promise<GrowthRecording[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings`);
+    return res.data;
+  },
+
+  /**
+   * Get a specific recording's URLs.
+   */
+  get: async (taskId: string): Promise<{ task_id: string; video_url: string | null; trace_url: string | null }> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings/${taskId}`);
+    return res.data;
+  },
+
+  /**
+   * Delete a recording (video + trace).
+   */
+  delete: async (taskId: string): Promise<{ deleted: boolean; task_id: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings/${taskId}`);
+    return res.data;
+  },
+
+  /**
+   * Delete all recordings. Requires confirmation.
+   */
+  deleteAll: async (): Promise<{ deleted: number; failed: number; total: number }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings`, {
+      params: { confirm: true },
+    });
+    return res.data;
+  },
+
+  /**
+   * Format bytes to human-readable string.
+   */
+  formatSize: (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  },
+};
+
+// =============================================================================
 // COMBINED EXPORT
 // =============================================================================
 
@@ -1359,6 +1471,8 @@ export const growthApi = {
   browserService: browserServiceApi,
   agentActions: agentActionsApi,
   actionBatches: actionBatchesApi,
+  workers: workersApi,
+  recordings: recordingsApi,
 };
 
 export default growthApi;

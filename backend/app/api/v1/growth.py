@@ -4152,3 +4152,235 @@ async def batch_reject_actions(
         "rejected": rejected,
         "failed": failed,
     }
+
+
+# =============================================================================
+# BROWSER WORKER POOL ENDPOINTS (Multi-worker mode)
+# =============================================================================
+
+class WorkerInfoResponse(BaseModel):
+    """Response schema for worker information."""
+    id: str
+    status: str
+    task_id: Optional[str]
+    task_name: Optional[str]
+    platform: Optional[str]
+    started_at: Optional[str]
+    last_active_at: str
+    recording: bool
+    stream_clients: int
+
+
+class WorkerListResponse(BaseModel):
+    """Response schema for list of workers."""
+    workers: List[WorkerInfoResponse]
+    pool_stats: Dict[str, Any]
+
+
+class GrowthRecordingResponse(BaseModel):
+    """Response schema for growth recording information."""
+    task_id: str
+    video_url: Optional[str]
+    trace_url: Optional[str]
+    video_size_bytes: int
+    trace_size_bytes: int
+    created_at: datetime
+
+
+@router.get("/workers")
+async def list_browser_workers(
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """
+    List all browser workers and their status.
+    Requires the growth-browser-service to be running with worker pool enabled.
+    """
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    if not browser_service_url:
+        return {"error": "browser_service_not_configured", "workers": [], "pool_stats": {}}
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{browser_service_url.rstrip('/')}/workers")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 400:
+                # Worker pool not enabled
+                return {"error": "worker_pool_not_enabled", "workers": [], "pool_stats": {}}
+            else:
+                return {"error": f"browser_service_error_{response.status_code}", "workers": [], "pool_stats": {}}
+    except httpx.ConnectError:
+        return {"error": "browser_service_unreachable", "workers": [], "pool_stats": {}}
+    except Exception as e:
+        logger.error(f"Failed to get workers: {e}")
+        return {"error": str(e), "workers": [], "pool_stats": {}}
+
+
+@router.get("/workers/{worker_id}")
+async def get_browser_worker(
+    worker_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get status of a specific browser worker."""
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    if not browser_service_url:
+        raise HTTPException(status_code=400, detail="Browser service not configured")
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{browser_service_url.rstrip('/')}/workers/{worker_id}")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+            else:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="Browser service unreachable")
+
+
+@router.delete("/workers/{worker_id}")
+async def terminate_browser_worker(
+    worker_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Force terminate a browser worker."""
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    if not browser_service_url:
+        raise HTTPException(status_code=400, detail="Browser service not configured")
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.delete(f"{browser_service_url.rstrip('/')}/workers/{worker_id}")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+            else:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="Browser service unreachable")
+
+
+# =============================================================================
+# GROWTH RECORDINGS ENDPOINTS
+# =============================================================================
+
+@router.get("/recordings", response_model=List[GrowthRecordingResponse])
+async def list_growth_recordings(
+    current_user: dict = Depends(superadmin_only),
+) -> List[Dict[str, Any]]:
+    """
+    List all growth recordings stored in Supabase.
+    Returns recordings with video and trace URLs for playback/download.
+    """
+    from app.services.supabase_storage import supabase_storage_service
+    
+    try:
+        recordings = await supabase_storage_service.list_growth_recordings()
+        return [
+            {
+                "task_id": r.task_id,
+                "video_url": r.video_url,
+                "trace_url": r.trace_url,
+                "video_size_bytes": r.video_size_bytes,
+                "trace_size_bytes": r.trace_size_bytes,
+                "created_at": r.created_at,
+            }
+            for r in recordings
+        ]
+    except Exception as e:
+        logger.error(f"Failed to list recordings: {e}")
+        return []
+
+
+@router.get("/recordings/{task_id}")
+async def get_growth_recording(
+    task_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get recording URLs for a specific task."""
+    from app.services.supabase_storage import supabase_storage_service
+    
+    urls = await supabase_storage_service.get_growth_recording_urls(task_id)
+    if not urls.get("video_url") and not urls.get("trace_url"):
+        raise HTTPException(status_code=404, detail=f"Recording not found for task {task_id}")
+    
+    return {
+        "task_id": task_id,
+        "video_url": urls.get("video_url"),
+        "trace_url": urls.get("trace_url"),
+    }
+
+
+@router.delete("/recordings/{task_id}")
+async def delete_growth_recording(
+    task_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Delete a growth recording (video + trace) from Supabase."""
+    from app.services.supabase_storage import supabase_storage_service
+    
+    success = await supabase_storage_service.delete_growth_recording(task_id)
+    return {"deleted": success, "task_id": task_id}
+
+
+@router.delete("/recordings")
+async def delete_all_growth_recordings(
+    confirm: bool = Query(False, description="Must be True to confirm deletion"),
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Delete all growth recordings. Requires confirm=True."""
+    if not confirm:
+        raise HTTPException(
+            status_code=400, 
+            detail="Must set confirm=True to delete all recordings"
+        )
+    
+    from app.services.supabase_storage import supabase_storage_service
+    
+    recordings = await supabase_storage_service.list_growth_recordings()
+    deleted = 0
+    failed = 0
+    
+    for recording in recordings:
+        success = await supabase_storage_service.delete_growth_recording(recording.task_id)
+        if success:
+            deleted += 1
+        else:
+            failed += 1
+    
+    return {
+        "deleted": deleted,
+        "failed": failed,
+        "total": len(recordings),
+    }
+
+
+@router.get("/active-tasks")
+async def get_active_growth_tasks(
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get currently active growth tasks and their worker assignments."""
+    from app.services.growth_worker_executor import GROWTH_ACTIVE_TASK_WORKERS
+    
+    return {
+        "active_tasks": [
+            {
+                "task_id": task_id,
+                **task_info,
+                "started_at": task_info.get("started_at").isoformat() if task_info.get("started_at") else None,
+            }
+            for task_id, task_info in GROWTH_ACTIVE_TASK_WORKERS.items()
+        ],
+        "count": len(GROWTH_ACTIVE_TASK_WORKERS),
+    }

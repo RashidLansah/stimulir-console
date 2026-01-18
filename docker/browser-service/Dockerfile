@@ -30,13 +30,17 @@ RUN apt-get update && apt-get install -y \
     libpango-1.0-0 \
     libcairo2 \
     fonts-liberation \
-    # VNC dependencies
+    # VNC dependencies (for single-worker mode)
     xvfb \
     x11vnc \
     novnc \
     websockify \
     # Recording dependencies
     ffmpeg \
+    # Pillow dependencies (for multi-worker mode MJPEG streaming)
+    libjpeg-dev \
+    zlib1g-dev \
+    libpng-dev \
     # Utilities
     procps \
     wget \
