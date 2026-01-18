@@ -64,9 +64,10 @@ GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
 # CONFIGURATION
 # =============================================================================
 
-POLL_INTERVAL_SECONDS = 10  # How often to check for new tasks
+POLL_INTERVAL_SECONDS = 3  # How often to check for new tasks (faster for parallel)
 LEASE_DURATION_SECONDS = 300  # 5 minutes - browser tasks can be slow
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
+MAX_PARALLEL_TASKS = 5  # Maximum concurrent browser tasks
 
 # Context types for trace logging
 GROWTH_RADAR_CONTEXT = "growth_radar"
@@ -92,26 +93,31 @@ class GrowthWorkerExecutor:
     - Lease-based execution with automatic expiry
     - Retry logic with exponential backoff potential
     - Heartbeat tracking for monitoring
+    
+    Supports parallel task execution to utilize multiple browser workers.
     """
     
     def __init__(
         self, 
         worker_id: Optional[str] = None,
+        max_parallel: int = MAX_PARALLEL_TASKS,
     ):
         self.worker_id = worker_id or f"growth-worker-{uuid.uuid4().hex[:8]}"
         self.running = False
-        self._current_task: Optional[GrowthWorkerTask] = None
+        self._current_tasks: Dict[str, GrowthWorkerTask] = {}  # task_id -> task
         self._consecutive_errors = 0
+        self._max_parallel = max_parallel
+        self._running_tasks: set = set()  # Set of asyncio.Task objects
     
     async def run_loop(self):
-        """Main worker loop that continuously processes tasks."""
+        """Main worker loop that continuously processes tasks in parallel."""
         global GROWTH_WORKER_RUNNING, GROWTH_WORKER_HEARTBEAT
         
         self.running = True
         GROWTH_WORKER_RUNNING = True
         GROWTH_WORKER_HEARTBEAT = datetime.utcnow()
         
-        logger.info(f"Growth Worker {self.worker_id} starting")
+        logger.info(f"Growth Worker {self.worker_id} starting (max_parallel={self._max_parallel})")
         
         # Check browser service availability at startup
         browser_ok = await self._check_browser_service()
@@ -123,8 +129,23 @@ class GrowthWorkerExecutor:
         
         while self.running:
             try:
-                await self._process_next_task()
-                self._consecutive_errors = 0  # Reset on success
+                # Clean up completed tasks
+                done_tasks = {t for t in self._running_tasks if t.done()}
+                for t in done_tasks:
+                    self._running_tasks.discard(t)
+                    # Check for exceptions
+                    try:
+                        t.result()
+                    except Exception as e:
+                        logger.error(f"Task raised exception: {e}")
+                
+                # Calculate available slots
+                available_slots = self._max_parallel - len(self._running_tasks)
+                
+                if available_slots > 0:
+                    # Try to lease and start multiple tasks
+                    await self._process_parallel_tasks(available_slots)
+                    self._consecutive_errors = 0  # Reset on success
                 
             except Exception as e:
                 global GROWTH_WORKER_LAST_ERROR
@@ -138,24 +159,179 @@ class GrowthWorkerExecutor:
             
             GROWTH_WORKER_HEARTBEAT = datetime.utcnow()
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
+    
+    async def _process_parallel_tasks(self, max_tasks: int):
+        """Lease and start multiple tasks in parallel."""
+        async with get_async_session() as db:
+            # Lease multiple tasks at once
+            tasks = await self._lease_multiple_tasks(db, max_tasks)
+            
+            if not tasks:
+                logger.debug("No growth tasks available")
+                return
+            
+            logger.info(f"Leased {len(tasks)} growth tasks for parallel execution")
+            
+            # Start each task as a background asyncio task
+            for task in tasks:
+                self._current_tasks[str(task.id)] = task
+                asyncio_task = asyncio.create_task(
+                    self._process_single_task(task),
+                    name=f"growth-task-{task.id}"
+                )
+                self._running_tasks.add(asyncio_task)
+    
+    async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
+        """Lease multiple pending tasks atomically."""
+        # Release any expired leases first
+        await db.execute(
+            update(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.LEASED,
+                    GrowthWorkerTask.lease_expires_at < datetime.utcnow()
+                )
+            )
+            .values(
+                status=GrowthTaskStatus.PENDING,
+                lease_id=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+                updated_at=datetime.utcnow(),
+            )
+        )
+        await db.commit()
         
-        GROWTH_WORKER_RUNNING = False
-        logger.info(f"Growth Worker {self.worker_id} stopped")
+        # Select and lock multiple pending tasks
+        result = await db.execute(
+            select(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.PENDING,
+                    GrowthWorkerTask.attempt_count < GrowthWorkerTask.max_attempts,
+                )
+            )
+            .order_by(GrowthWorkerTask.priority.desc(), GrowthWorkerTask.created_at.asc())
+            .limit(max_tasks)
+            .with_for_update(skip_locked=True)
+        )
+        tasks = list(result.scalars().all())
+        
+        if not tasks:
+            await db.rollback()
+            return []
+        
+        # Lease all tasks
+        lease_id = uuid.uuid4()
+        lease_expires = datetime.utcnow() + timedelta(seconds=LEASE_DURATION_SECONDS)
+        
+        for task in tasks:
+            task.status = GrowthTaskStatus.LEASED
+            task.lease_id = lease_id
+            task.leased_by = self.worker_id
+            task.leased_at = datetime.utcnow()
+            task.lease_expires_at = lease_expires
+            task.attempt_count += 1
+            task.last_attempt_at = datetime.utcnow()
+            task.updated_at = datetime.utcnow()
+        
+        await db.commit()
+        return tasks
+    
+    async def _process_single_task(self, task: GrowthWorkerTask):
+        """Process a single task (runs as background asyncio task)."""
+        try:
+            async with get_async_session() as db:
+                # Re-fetch task to ensure we have fresh state
+                result = await db.execute(
+                    select(GrowthWorkerTask).where(GrowthWorkerTask.id == task.id)
+                )
+                task = result.scalar_one_or_none()
+                if not task:
+                    logger.warning(f"Task {task.id} not found during processing")
+                    return
+                
+                context_type = self._get_context_type(task.task_type)
+                trace = ChatTraceLogger(
+                    db,
+                    task_id=None,
+                    context_type=context_type,
+                    prompt_key=f"{task.prompt_name or task.task_type}:{task.id}",
+                )
+                
+                try:
+                    await trace.start()
+                    trace.set_title(f"Growth: {task.task_type} - {task.platform or 'general'}")
+                    
+                    await trace.log_info(
+                        f"Starting {task.task_type} task",
+                        {
+                            "task_id": str(task.id),
+                            "platform": task.platform,
+                            "attempt": task.attempt_count,
+                            "topic_id": str(task.topic_id) if task.topic_id else None,
+                        }
+                    )
+                    
+                    # Execute based on task type
+                    result = await self._execute_task(db, task, trace, fork=None)
+                    
+                    if result.get("success"):
+                        await self._complete_task(db, task, result)
+                        await trace.log_info("Task completed successfully", result)
+                        await trace.complete(success=True)
+                        
+                        global GROWTH_WORKER_TASKS_PROCESSED
+                        GROWTH_WORKER_TASKS_PROCESSED += 1
+                        logger.info(f"Growth task {task.id} completed successfully")
+                    else:
+                        error = result.get("error", "Unknown error")
+                        recoverable = result.get("recoverable", True)
+                        await self._release_task(db, task, error=error, recoverable=recoverable)
+                        await trace.log_error(f"Task failed: {error}", result)
+                        await trace.complete(success=False, error=error)
+                        
+                        global GROWTH_WORKER_TASKS_FAILED
+                        GROWTH_WORKER_TASKS_FAILED += 1
+                        logger.warning(f"Growth task {task.id} failed: {error}")
+                        
+                except Exception as e:
+                    logger.exception(f"Error executing growth task {task.id}: {e}")
+                    await self._release_task(db, task, error=str(e), recoverable=True)
+                    GROWTH_WORKER_TASKS_FAILED += 1
+                    try:
+                        await trace.complete(success=False, error=str(e))
+                    except:
+                        pass
+                        
+        finally:
+            # Clean up tracking
+            self._current_tasks.pop(str(task.id), None)
     
     async def stop(self):
         """Stop the worker loop gracefully."""
+        global GROWTH_WORKER_RUNNING
         logger.info(f"Stopping Growth Worker {self.worker_id}")
         self.running = False
         
-        if self._current_task:
-            # Release the current lease
+        # Cancel all running tasks
+        for asyncio_task in self._running_tasks:
+            asyncio_task.cancel()
+        
+        # Release all current task leases
+        if self._current_tasks:
             async with get_async_session() as db:
-                await self._release_task(
-                    db, 
-                    self._current_task, 
-                    error="worker_shutdown",
-                    recoverable=True
-                )
+                for task in self._current_tasks.values():
+                    await self._release_task(
+                        db, 
+                        task, 
+                        error="worker_shutdown",
+                        recoverable=True
+                    )
+        
+        GROWTH_WORKER_RUNNING = False
+        logger.info(f"Growth Worker {self.worker_id} stopped")
     
     async def _check_browser_service(self) -> bool:
         """Check if the growth browser service is available."""
@@ -175,128 +351,6 @@ class GrowthWorkerExecutor:
         
         return False
     
-    async def _process_next_task(self):
-        """Attempt to lease and process the next available task."""
-        async with get_async_session() as db:
-            # Try to lease a task
-            task = await self._lease_task(db)
-            if not task:
-                logger.debug("No growth tasks available")
-                return
-            
-            self._current_task = task
-            logger.info(f"Leased growth task {task.id} (type: {task.task_type}, attempt: {task.attempt_count})")
-            
-            # Note: Durable sessions have a FK constraint to 'tasks' table,
-            # which doesn't apply to growth_worker_tasks. We skip durable sessions
-            # for growth tasks and rely solely on ChatTraceLogger for tracing.
-            # This keeps the growth engine decoupled from the research worker's task system.
-            fork = None  # Durable sessions not used for growth tasks
-            
-            # Create trace logger for this task
-            # Note: We don't pass task_id because agent_chats.task_id has a FK to 'tasks' table
-            # which doesn't include growth_worker_tasks. Instead, we use context_type and
-            # prompt_key to identify growth-related traces.
-            context_type = self._get_context_type(task.task_type)
-            trace = ChatTraceLogger(
-                db,
-                task_id=None,  # Can't use growth task ID due to FK constraint
-                context_type=context_type,
-                prompt_key=f"{task.prompt_name or task.task_type}:{task.id}",  # Include task ID in key
-            )
-            
-            try:
-                await trace.start()
-                trace.set_title(f"Growth: {task.task_type} - {task.platform or 'general'}")
-                
-                # Log initial state
-                await trace.log_info(
-                    f"Starting {task.task_type} task",
-                    {
-                        "task_id": str(task.id),
-                        "platform": task.platform,
-                        "attempt": task.attempt_count,
-                        "topic_id": str(task.topic_id) if task.topic_id else None,
-                    }
-                )
-                
-                # Execute based on task type
-                result = await self._execute_task(db, task, trace, fork)
-                
-                if result.get("success"):
-                    await self._complete_task(db, task, result)
-                    await trace.log_info("Task completed successfully", result)
-                    await trace.complete(success=True)
-                    
-                    # Log completion event to durable session
-                    if fork:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_COMPLETED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"complete:{task.id}:{task.attempt_count}",
-                            payload={"result": result},
-                        )
-                        await db.commit()
-                    
-                    global GROWTH_WORKER_TASKS_PROCESSED
-                    GROWTH_WORKER_TASKS_PROCESSED += 1
-                    logger.info(f"Growth task {task.id} completed successfully")
-                else:
-                    error = result.get("error", "Unknown error")
-                    recoverable = result.get("recoverable", True)
-                    await self._release_task(db, task, error=error, recoverable=recoverable)
-                    await trace.log_error(f"Task failed: {error}", result)
-                    await trace.complete(success=False, error=error)
-                    
-                    # Log failure event to durable session
-                    if fork:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_FAILED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"fail:{task.id}:{task.attempt_count}",
-                            payload={"error": error, "recoverable": recoverable},
-                        )
-                        await db.commit()
-                    
-                    logger.warning(f"Growth task {task.id} failed: {error}")
-                    
-            except Exception as e:
-                logger.exception(f"Error executing growth task {task.id}: {e}")
-                await self._release_task(db, task, error=str(e), recoverable=True)
-                await trace.log_error(f"Task exception: {e}")
-                await trace.complete(success=False, error=str(e))
-                
-                # Log exception to durable session
-                if fork:
-                    try:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_FAILED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"exception:{task.id}:{task.attempt_count}",
-                            payload={"error": str(e), "recoverable": True},
-                        )
-                        await db.commit()
-                    except Exception:
-                        pass
-                
-                global GROWTH_WORKER_TASKS_FAILED
-                GROWTH_WORKER_TASKS_FAILED += 1
-            
-            finally:
-                self._current_task = None
-    
     def _get_context_type(self, task_type: str) -> str:
         """Map task type to trace context type."""
         mapping = {
@@ -307,77 +361,6 @@ class GrowthWorkerExecutor:
             GrowthTaskType.EXPERIMENT_RUN.value: GROWTH_EXPERIMENT_CONTEXT,
         }
         return mapping.get(task_type, GROWTH_RADAR_CONTEXT)
-    
-    async def _lease_task(self, db: AsyncSession) -> Optional[GrowthWorkerTask]:
-        """
-        Acquire a lease on the next runnable task.
-        
-        Uses SELECT FOR UPDATE with SKIP LOCKED to prevent race conditions
-        when multiple workers are running.
-        """
-        now = datetime.utcnow()
-        
-        # First, reset any expired leases back to pending
-        await db.execute(
-            update(GrowthWorkerTask)
-            .where(
-                and_(
-                    GrowthWorkerTask.status == GrowthTaskStatus.LEASED.value,
-                    GrowthWorkerTask.lease_expires_at < now
-                )
-            )
-            .values(
-                status=GrowthTaskStatus.PENDING.value,
-                lease_id=None,
-                leased_by=None,
-                leased_at=None,
-                lease_expires_at=None
-            )
-        )
-        await db.commit()
-        
-        # Find the next runnable task (ordered by priority desc, then created_at asc)
-        query = (
-            select(GrowthWorkerTask)
-            .where(
-                and_(
-                    GrowthWorkerTask.status == GrowthTaskStatus.PENDING.value,
-                    GrowthWorkerTask.attempt_count < GrowthWorkerTask.max_attempts,
-                )
-            )
-            .order_by(
-                GrowthWorkerTask.priority.desc(),
-                GrowthWorkerTask.created_at.asc()
-            )
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-        
-        result = await db.execute(query)
-        task = result.scalar_one_or_none()
-        
-        if not task:
-            return None
-        
-        # Acquire lease
-        new_lease_id = uuid.uuid4()
-        lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-        
-        task.status = GrowthTaskStatus.LEASED.value
-        task.lease_id = new_lease_id
-        task.leased_by = self.worker_id
-        task.leased_at = now
-        task.lease_expires_at = lease_expires
-        task.attempt_count += 1
-        task.last_attempt_at = now
-        
-        if task.attempt_count == 1:
-            task.started_at = now
-        
-        await db.commit()
-        await db.refresh(task)
-        
-        return task
     
     async def _execute_task(
         self, 
