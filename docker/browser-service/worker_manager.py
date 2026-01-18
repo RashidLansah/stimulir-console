@@ -390,7 +390,8 @@ class BrowserWorker:
         storage_state_path = None
         try:
             from browser_use import Agent, Browser
-            from langchain_openai import ChatOpenAI
+            # Use browser-use's own ChatOpenAI wrapper instead of langchain's
+            from browser_use import ChatOpenAI
             
             # Get Nebius API configuration
             nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
@@ -404,12 +405,12 @@ class BrowserWorker:
             nebius_base_url = "https://api.studio.nebius.com/v1"
             nebius_model = "moonshotai/Kimi-K2-Thinking"
             
+            # browser-use's ChatOpenAI wrapper
             llm = ChatOpenAI(
                 model=nebius_model,
                 api_key=nebius_api_key,
                 base_url=nebius_base_url,
                 temperature=0.3,
-                top_p=0.85,
             )
             
             # Build context info
