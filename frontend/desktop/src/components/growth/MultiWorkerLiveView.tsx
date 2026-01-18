@@ -4,7 +4,7 @@
  * Displays a main worker stream with a thumbnail strip of all active workers.
  * Uses MJPEG streaming over WebSocket instead of noVNC iframe.
  */
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { X, Maximize2, Minimize2, MonitorPlay, AlertCircle, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useWorkerStream } from '@/lib/hooks/useWorkerStream';
@@ -96,13 +96,23 @@ export function MultiWorkerLiveView({
     { autoConnect: true }
   );
   
-  // If thumbnails connection fails, fall back to single-worker mode
+  // If thumbnails connection fails persistently, fall back to single-worker mode
+  // Use a ref to track consecutive errors before falling back
+  const errorCountRef = useRef(0);
   useEffect(() => {
-    if (thumbnailsError && fallbackNoVncUrl) {
-      console.log('[MultiWorkerLiveView] Falling back to single-worker mode');
-      setUseMultiWorkerMode(false);
+    if (thumbnailsError) {
+      errorCountRef.current += 1;
+      console.log(`[MultiWorkerLiveView] Connection error (${errorCountRef.current}):`, thumbnailsError);
+      // Only fall back after 3 consecutive errors
+      if (errorCountRef.current >= 3 && fallbackNoVncUrl) {
+        console.log('[MultiWorkerLiveView] Falling back to single-worker mode after repeated errors');
+        setUseMultiWorkerMode(false);
+      }
+    } else if (thumbnailsConnected) {
+      // Reset error count on successful connection
+      errorCountRef.current = 0;
     }
-  }, [thumbnailsError, fallbackNoVncUrl]);
+  }, [thumbnailsError, thumbnailsConnected, fallbackNoVncUrl]);
   
   // Auto-select busy worker when radar starts
   useEffect(() => {
