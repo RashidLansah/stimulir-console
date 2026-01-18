@@ -1372,20 +1372,25 @@ export const workersApi = {
 
   /**
    * Get WebSocket URL for worker stream.
+   * Connects directly to browser-service for MJPEG streaming.
    */
   getStreamUrl: (workerId: string): string => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
-    return `${wsUrl}/api/v1/growth/ws/workers/${workerId}/stream`;
+    // Connect directly to browser-service for WebSocket streaming
+    // The browser-service exposes WebSocket endpoints on port 8889
+    const browserServiceUrl = import.meta.env.VITE_GROWTH_BROWSER_SERVICE_URL || 'http://localhost:8889';
+    const wsUrl = browserServiceUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/ws/workers/${workerId}/stream`;
   },
 
   /**
    * Get WebSocket URL for thumbnails stream.
+   * Connects directly to browser-service for thumbnail updates.
    */
   getThumbnailsUrl: (): string => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
-    return `${wsUrl}/api/v1/growth/ws/workers/thumbnails`;
+    // Connect directly to browser-service for WebSocket streaming
+    const browserServiceUrl = import.meta.env.VITE_GROWTH_BROWSER_SERVICE_URL || 'http://localhost:8889';
+    const wsUrl = browserServiceUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/ws/workers/thumbnails`;
   },
 
   /**
