@@ -17,14 +17,16 @@ import {
   EyeOff,
   Maximize2,
   Minimize2,
-  ExternalLink,
   FolderKanban,
+  Video,
   ChevronDown,
   Settings,
   Trash2,
 } from 'lucide-react';
 import { SignalCard } from './SignalCard';
 import { SignalDetailModal } from './SignalDetailModal';
+import { MultiWorkerLiveView } from './MultiWorkerLiveView';
+import { RecordingsBrowser } from './RecordingsBrowser';
 import { useToast } from '@/components/ui/toaster';
 import { 
   projectsApi,
@@ -135,6 +137,9 @@ export function DemandRadar() {
   // Live view state
   const [showLiveView, setShowLiveView] = useState(false);
   const [liveViewExpanded, setLiveViewExpanded] = useState(false);
+  
+  // Recordings browser modal state
+  const [showRecordings, setShowRecordings] = useState(false);
   
   // Platform filtering and direct search
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('all');
@@ -915,6 +920,16 @@ export function DemandRadar() {
             </button>
           )}
           
+          {/* Recordings Button */}
+          <button
+            onClick={() => setShowRecordings(true)}
+            className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium bg-secondary text-muted-foreground hover:text-foreground transition-colors"
+            title="View session recordings"
+          >
+            <Video className="w-4 h-4" />
+            Recordings
+          </button>
+          
           <button
             onClick={handleRunRadar}
             disabled={isRunningRadar || !browserReady}
@@ -936,96 +951,18 @@ export function DemandRadar() {
         </div>
       </div>
 
-      {/* Live View Panel */}
+      {/* Live View Panel - Multi-Worker View */}
       {showLiveView && browserStatus?.novnc_url && (
-        <>
-          {/* Backdrop when expanded */}
-          {liveViewExpanded && (
-            <div 
-              className="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm"
-              onClick={() => setLiveViewExpanded(false)}
-            />
-          )}
-          <div className={cn(
-            "bg-card border border-border rounded-xl overflow-hidden transition-all",
-            liveViewExpanded ? "fixed inset-4 z-50" : ""
-          )}>
-          {/* Live View Header */}
-          <div className="flex items-center justify-between px-4 py-3 bg-secondary/30 border-b border-border">
-            <div className="flex items-center gap-3">
-              <div className="flex items-center gap-2">
-                <div className={cn(
-                  "w-2 h-2 rounded-full animate-pulse",
-                  isRunningRadar ? "bg-green-500" : "bg-amber-500"
-                )} />
-                <span className="font-medium text-sm">
-                  {isRunningRadar ? 'Agent Active' : 'Agent Idle'}
-                </span>
-              </div>
-              {isRunningRadar && workerStatus && (
-                <span className="text-xs text-muted-foreground">
-                  {workerStatus.queue.total_pending > 0 
-                    ? `${workerStatus.queue.total_pending} tasks pending, ${workerStatus.queue.total_running || 0} running...`
-                    : 'Searching for demand signals...'}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <a
-                href={browserStatus.novnc_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
-                title="Open in new window"
-              >
-                <ExternalLink className="w-4 h-4" />
-              </a>
-              <button
-                onClick={() => setLiveViewExpanded(!liveViewExpanded)}
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
-                title={liveViewExpanded ? 'Minimize' : 'Expand'}
-              >
-                {liveViewExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
-              <button
-                onClick={() => {
-                  setShowLiveView(false);
-                  setLiveViewExpanded(false);
-                }}
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
-                title="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-          
-          {/* Live View Content */}
-          <div className={cn(
-            "bg-black relative",
-            liveViewExpanded ? "h-[calc(100%-48px)]" : "h-80"
-          )}>
-            <iframe
-              title="Growth Agent Live View"
-              src={browserStatus.novnc_url}
-              className="w-full h-full"
-              loading="lazy"
-              allow="fullscreen"
-            />
-            
-            {/* Hint overlay when not running */}
-            {!isRunningRadar && !isSearching && (
-              <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-                <div className="text-center text-white/90">
-                  <Radar className="w-12 h-12 mx-auto mb-3 opacity-60" />
-                  <p className="text-sm font-medium">Click "Run Radar" or search a platform</p>
-                  <p className="text-xs text-white/60 mt-1">The browser agent will search for demand signals</p>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-        </>
+        <MultiWorkerLiveView
+          isRunning={isRunningRadar || isSearching}
+          expanded={liveViewExpanded}
+          onExpandedChange={setLiveViewExpanded}
+          onClose={() => {
+            setShowLiveView(false);
+            setLiveViewExpanded(false);
+          }}
+          fallbackNoVncUrl={browserStatus.novnc_url}
+        />
       )}
 
       {/* Platform Tabs & Direct Search */}
@@ -1766,6 +1703,33 @@ export function DemandRadar() {
           onQualify={handleQualifySignal}
           onDismiss={handleDismissSignal}
         />
+      )}
+
+      {/* Recordings Browser Modal */}
+      {showRecordings && (
+        <>
+          <div 
+            className="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm"
+            onClick={() => setShowRecordings(false)}
+          />
+          <div className="fixed inset-4 z-50 bg-card border border-border rounded-xl overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between px-4 py-3 bg-secondary/30 border-b border-border">
+              <div className="flex items-center gap-2">
+                <Video className="w-5 h-5 text-primary" />
+                <h3 className="font-semibold">Session Recordings</h3>
+              </div>
+              <button
+                onClick={() => setShowRecordings(false)}
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4">
+              <RecordingsBrowser />
+            </div>
+          </div>
+        </>
       )}
     </div>
   );
