@@ -1,0 +1,65 @@
+# Twitter/X Research Prompts
+# Browser-use templates for demand radar signal capture from Twitter
+#
+# Variables available:
+#   {keyword} - Search keyword
+#   {hashtags} - Space-separated hashtags
+#   {hashtag} - Single hashtag (without #)
+
+signal_search:
+  name: "twitter_search_{keyword}"
+  description: "Search Twitter/X for '{keyword}' buying signals with all replies"
+  platform: "twitter_x"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://twitter.com/search?q={keyword}&f=live
+    
+    Click FIRST relevant tweet to open it.
+    
+    SCROLL DOWN 4 TIMES to load all replies. Wait 1 second between scrolls.
+    
+    Extract from the tweet:
+    - source_id: tweet ID from URL (e.g. "1234567890")
+    - title: null (tweets don't have titles)
+    - author (@handle)
+    - author_profile_url
+    - posted_ago (e.g. "2h", "1d", "Jan 15")
+    - content (full tweet text)
+    - score (likes count)
+    - num_comments (replies count)
+    
+    Extract ALL VISIBLE replies after scrolling:
+    - author (@handle)
+    - text (full reply text)
+    - posted_ago (e.g. "1h", "30m")
+    
+    done([{{"source":"twitter_x","source_id":"1234567890","title":null,"author":"@handle","author_profile_url":"https://twitter.com/handle","posted_ago":"2h","content":"full tweet text...","score":25,"num_comments":8,"comments":[{{"author":"@replier","text":"full reply...","posted_ago":"1h"}}]}}])
+
+hashtag_search:
+  name: "twitter_hashtag_{hashtag}"
+  description: "Search Twitter/X for #{hashtag} conversations with replies"
+  platform: "twitter_x"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://twitter.com/search?q=%23{hashtag}&f=live
+    
+    Click FIRST relevant tweet to open it.
+    
+    SCROLL DOWN 4 TIMES to load all replies. Wait 1 second between scrolls.
+    
+    Extract from the tweet:
+    - source_id: tweet ID from URL
+    - title: null
+    - author (@handle)
+    - author_profile_url
+    - posted_ago (e.g. "3h", "2d")
+    - content (full tweet text including hashtags)
+    - score (likes)
+    - num_comments (replies count)
+    
+    Extract ALL VISIBLE replies:
+    - author (@handle)
+    - text (full reply)
+    - posted_ago
+    
+    done([{{"source":"twitter_x","source_id":"...","title":null,"author":"@...","author_profile_url":"...","posted_ago":"3h","content":"...","score":50,"num_comments":15,"comments":[{{"author":"@...","text":"...","posted_ago":"2h"}}]}}])

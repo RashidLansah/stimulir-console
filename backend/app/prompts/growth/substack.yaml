@@ -1,0 +1,85 @@
+# Substack Research Prompts
+# Browser-use templates for demand radar signal capture from Substack
+#
+# Variables available:
+#   {keyword} - Search keyword
+#   {publication} - Specific Substack publication name
+
+signal_search:
+  name: "substack_search_{keyword}"
+  description: "Search Substack for '{keyword}' articles and discussions with all comments"
+  platform: "substack"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://substack.com/search/{keyword}?searching=all_posts
+    
+    Click FIRST relevant article to open it.
+    
+    SCROLL DOWN 4 TIMES to load full article and all comments. Wait 1 second between scrolls.
+    Click "Load more comments" if visible.
+    
+    Extract from the article:
+    - source_id: post slug from URL
+    - title (article headline)
+    - author (writer name)
+    - author_profile_url (publication URL)
+    - posted_ago (e.g. "Jan 15", "2 days ago")
+    - content (article excerpt - first 500 words or intro section)
+    - score (likes/hearts count)
+    - num_comments (total comments)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (commenter name)
+    - text (full comment text)
+    - posted_ago (e.g. "2d ago", "Jan 14")
+    
+    done([{{"source":"substack","source_id":"my-article-slug","title":"Why Finance Teams Are Struggling...","author":"Jane Writer","author_profile_url":"https://janewrites.substack.com","posted_ago":"2 days ago","content":"article excerpt...","score":150,"num_comments":45,"comments":[{{"author":"Reader Name","text":"Great point about...","posted_ago":"1d ago"}}]}}])
+
+publication_search:
+  name: "substack_pub_{publication}_{keyword}"
+  description: "Search specific Substack publication {publication} for '{keyword}'"
+  platform: "substack"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://{publication}.substack.com/search?query={keyword}
+    
+    If no search results, go to https://{publication}.substack.com/archive and scroll to find relevant posts.
+    
+    Click FIRST relevant article.
+    
+    SCROLL DOWN 4 TIMES to load comments.
+    
+    Extract article details and ALL comments:
+    - source_id, title, author, posted_ago
+    - content (article intro/excerpt)
+    - score (likes), num_comments
+    - comments array with author, text, posted_ago
+    
+    done([{{"source":"substack","source_id":"...","title":"...","author":"...","author_profile_url":"https://{publication}.substack.com","posted_ago":"...","content":"...","score":0,"num_comments":0,"comments":[{{"author":"...","text":"...","posted_ago":"..."}}]}}])
+
+notes_search:
+  name: "substack_notes_{keyword}"
+  description: "Search Substack Notes for '{keyword}' short-form discussions"
+  platform: "substack"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://substack.com/search/{keyword}?searching=notes
+    
+    Click FIRST relevant note to open it.
+    
+    SCROLL DOWN 3 TIMES to load all replies.
+    
+    Extract from the note:
+    - source_id: note ID from URL
+    - title: null (notes don't have titles)
+    - author (writer name)
+    - author_profile_url
+    - posted_ago (e.g. "3h", "2d")
+    - content (full note text)
+    - score (likes/restacks count)
+    - num_comments (replies count)
+    
+    Extract ALL replies:
+    - author, text, posted_ago
+    
+    done([{{"source":"substack","source_id":"...","title":null,"author":"...","author_profile_url":"...","posted_ago":"3h","content":"...","score":25,"num_comments":8,"comments":[{{"author":"...","text":"...","posted_ago":"1h"}}]}}])

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, desc, and_
+from sqlalchemy import func, desc, and_, or_
 from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime, timedelta
@@ -2246,6 +2246,9 @@ async def admin_list_traces(
     business_id: Optional[uuid.UUID] = Query(None),
     task_id: Optional[uuid.UUID] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
+    context_type: Optional[str] = Query(None, description="Filter by exact context type (e.g., growth_radar, growth_agent)"),
+    context_type_prefix: Optional[str] = Query(None, description="Filter by context type prefix (e.g., growth_ for all growth traces)"),
+    exclude_context_types: Optional[str] = Query(None, description="Comma-separated context types to exclude"),
     limit: int = Query(50, le=200),
     offset: int = Query(0),
     db: AsyncSession = Depends(get_db),
@@ -2256,6 +2259,19 @@ async def admin_list_traces(
     This endpoint combines:
     1. AgentChat records (LLM chat traces)
     2. DurableSessionEvent records (research worker execution traces)
+    
+    Categories:
+    - Worker Tasks: Business task execution (has task_id, no growth_ prefix)
+    - Growth Traces: Admin-level Growth Engine operations
+    
+    Growth Engine context types:
+    - growth_radar: Demand radar signal capture
+    - growth_signal: Signal processing & qualification
+    - growth_lead: Lead creation & enrichment
+    - growth_agent: AI agent proposed actions
+    - growth_playbook: Playbook generation
+    - growth_experiment: OASIS simulations
+    - growth_llm: Kimi K2 API calls
     """
     from app.models.agent_trace import AgentChat
 
@@ -2269,6 +2285,15 @@ async def admin_list_traces(
         agent_query = agent_query.where(AgentChat.task_id == task_id)
     if status_filter:
         agent_query = agent_query.where(AgentChat.status == status_filter)
+    if context_type:
+        agent_query = agent_query.where(AgentChat.context_type == context_type)
+    if context_type_prefix:
+        agent_query = agent_query.where(AgentChat.context_type.like(f"{context_type_prefix}%"))
+    if exclude_context_types:
+        excluded = [ct.strip() for ct in exclude_context_types.split(',')]
+        agent_query = agent_query.where(
+            or_(AgentChat.context_type.is_(None), ~AgentChat.context_type.in_(excluded))
+        )
     agent_query = agent_query.limit(limit)
 
     result = await db.execute(agent_query)

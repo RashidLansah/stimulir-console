@@ -1,0 +1,1772 @@
+import React, { useState, useEffect } from 'react';
+import { cn } from '@/lib/utils';
+import { 
+  Radar, 
+  Plus, 
+  Filter,
+  RefreshCw,
+  Search,
+  Zap,
+  Database,
+  Sparkles,
+  Map,
+  X,
+  Check,
+  Loader2,
+  Eye,
+  EyeOff,
+  Maximize2,
+  Minimize2,
+  ExternalLink,
+  FolderKanban,
+  ChevronDown,
+  Settings,
+  Trash2,
+} from 'lucide-react';
+import { SignalCard } from './SignalCard';
+import { SignalDetailModal } from './SignalDetailModal';
+import { useToast } from '@/components/ui/toaster';
+import { 
+  projectsApi,
+  topicsApi, 
+  topicProjectApi,
+  signalsApi, 
+  subredditsApi, 
+  browserServiceApi, 
+  radarApi, 
+  linkedinApi,
+  workerApi,
+  SubredditResult, 
+  BrowserServiceStatus, 
+  ContextStatusResponse, 
+  PlatformSearchRequest, 
+  CommunityDiscoveryRequest, 
+  DiscoveredCommunity,
+  LinkedInCommunity,
+  LinkedInGraphStatus,
+  WorkerStatusResponse,
+} from '@/lib/api/growth';
+import type { GrowthProject, GrowthTopic, DemandSignal } from '@/lib/types/growth';
+
+// Platform configuration with SVG icons
+const PLATFORMS = [
+  { id: 'all', label: 'All Platforms', icon: null, emoji: '🌐', requiresAuth: false },
+  { id: 'reddit', label: 'Reddit', icon: '/icons/reddit.svg', emoji: '🔴', requiresAuth: false },
+  { id: 'linkedin', label: 'LinkedIn', icon: '/icons/linkedin.svg', emoji: '🔵', requiresAuth: true },
+  { id: 'twitter', label: 'Twitter/X', icon: '/icons/twitter.svg', emoji: '🐦', requiresAuth: true },
+  { id: 'hackernews', label: 'Hacker News', icon: '/icons/hackernews.svg', emoji: '🟠', requiresAuth: false },
+  { id: 'instagram', label: 'Instagram', icon: '/icons/instagram.svg', emoji: '📸', requiresAuth: true },
+  { id: 'producthunt', label: 'Product Hunt', icon: '/icons/producthunt.svg', emoji: '🚀', requiresAuth: false },
+  { id: 'substack', label: 'Substack', icon: '/icons/substack.svg', emoji: '📝', requiresAuth: false },
+] as const;
+
+// Platform icon component for filter buttons
+function PlatformFilterIcon({ platform }: { platform: typeof PLATFORMS[number] }) {
+  const [imgError, setImgError] = React.useState(false);
+  
+  if (platform.icon && !imgError) {
+    return (
+      <img 
+        src={platform.icon} 
+        alt={platform.label} 
+        className="w-4 h-4"
+        onError={() => setImgError(true)}
+      />
+    );
+  }
+  
+  return <span>{platform.emoji}</span>;
+}
+
+type PlatformId = typeof PLATFORMS[number]['id'];
+
+export function DemandRadar() {
+  // Project state
+  const [projects, setProjects] = useState<GrowthProject[]>([]);
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [showProjectDropdown, setShowProjectDropdown] = useState(false);
+  const [showProjectForm, setShowProjectForm] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [newProjectColor, setNewProjectColor] = useState('#6366F1');
+  
+  const [topics, setTopics] = useState<GrowthTopic[]>([]);
+  const [signals, setSignals] = useState<DemandSignal[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadingSignals, setLoadingSignals] = useState(false);
+  const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isRunningRadar, setIsRunningRadar] = useState(false);
+  const [showTopicForm, setShowTopicForm] = useState(false);
+  const { addToast } = useToast();
+
+  // New topic form state
+  const [newTopic, setNewTopic] = useState({
+    name: '',
+    keywords: '',
+    subreddits: '',
+    twitter_hashtags: '',
+    linkedin_keywords: '',
+  });
+
+  // Discovery method: 'reddit-graph' (Map of Reddit), 'linkedin-graph' (Map of LinkedIn), or 'browser' (Browser Agent)
+  type DiscoveryMethod = 'reddit-graph' | 'linkedin-graph' | 'browser';
+  const [discoveryMethod, setDiscoveryMethod] = useState<DiscoveryMethod>('reddit-graph');
+  
+  // Subreddit/community discovery state
+  const [showSubredditDiscovery, setShowSubredditDiscovery] = useState(false);
+  const [discoveredSubreddits, setDiscoveredSubreddits] = useState<SubredditResult[]>([]);
+  const [isDiscovering, setIsDiscovering] = useState(false);
+  const [selectedSuggestions, setSelectedSuggestions] = useState<Set<string>>(new Set());
+  const [graphStatus, setGraphStatus] = useState<{ loaded: boolean; node_count?: number } | null>(null);
+  
+  // LinkedIn graph status
+  const [linkedinGraphStatus, setLinkedinGraphStatus] = useState<LinkedInGraphStatus | null>(null);
+  
+  // Browser-based discovery results (for LinkedIn, Twitter, etc.)
+  const [browserDiscoveryResults, setBrowserDiscoveryResults] = useState<{
+    platform: string;
+    results: Array<{ name: string; description?: string; url?: string; followers?: number; type?: string }>;
+  } | null>(null);
+  
+  // Browser service status
+  const [browserStatus, setBrowserStatus] = useState<BrowserServiceStatus | null>(null);
+  
+  // Live view state
+  const [showLiveView, setShowLiveView] = useState(false);
+  const [liveViewExpanded, setLiveViewExpanded] = useState(false);
+  
+  // Platform filtering and direct search
+  const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('all');
+  const [contextStatus, setContextStatus] = useState<ContextStatusResponse | null>(null);
+  const [directSearchKeywords, setDirectSearchKeywords] = useState('');
+  const [isSearching, setIsSearching] = useState(false);
+  
+  // Worker status for tracking radar runs across tab switches
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatusResponse | null>(null);
+  const [pollIntervalRef, setPollIntervalRef] = useState<NodeJS.Timeout | null>(null);
+  
+  // Signal detail modal
+  const [selectedSignal, setSelectedSignal] = useState<DemandSignal | null>(null);
+  
+  // Topic context menu for moving to projects
+  const [topicMenuOpen, setTopicMenuOpen] = useState<string | null>(null);
+
+  // Check worker status to restore running state after tab switch
+  const fetchWorkerStatus = async () => {
+    try {
+      const status = await workerApi.getStatus();
+      setWorkerStatus(status);
+      
+      // If there are pending/running tasks, set isRunningRadar
+      const hasPendingTasks = (status.queue.total_pending || 0) > 0 || (status.queue.total_running || 0) > 0;
+      if (hasPendingTasks && !isRunningRadar) {
+        setIsRunningRadar(true);
+        // Start polling for updates if not already polling
+        if (!pollIntervalRef) {
+          startPolling();
+        }
+      } else if (!hasPendingTasks && isRunningRadar) {
+        setIsRunningRadar(false);
+        if (pollIntervalRef) {
+          clearInterval(pollIntervalRef);
+          setPollIntervalRef(null);
+        }
+      }
+      
+      return status;
+    } catch (err) {
+      console.error('Failed to fetch worker status:', err);
+      return null;
+    }
+  };
+  
+  // Start polling for task completion
+  const startPolling = () => {
+    if (pollIntervalRef) return; // Already polling
+    
+    const interval = setInterval(async () => {
+      const status = await fetchWorkerStatus();
+      
+      // Refresh signals periodically
+      fetchTopics();
+      if (selectedTopic) {
+        await fetchSignals(selectedTopic);
+      }
+      
+      // Check if all tasks are done
+      if (status && status.queue.total_pending === 0 && status.queue.total_running === 0) {
+        setIsRunningRadar(false);
+        clearInterval(interval);
+        setPollIntervalRef(null);
+        addToast('Radar scan completed. Check signals below for new findings.', 'success');
+      }
+    }, 10000); // Poll every 10 seconds
+    
+    setPollIntervalRef(interval);
+  };
+  
+  // Cleanup polling on unmount
+  useEffect(() => {
+    return () => {
+      if (pollIntervalRef) {
+        clearInterval(pollIntervalRef);
+      }
+    };
+  }, [pollIntervalRef]);
+
+  // Close dropdowns when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Element;
+      if (showProjectDropdown && !target.closest('[data-project-dropdown]')) {
+        setShowProjectDropdown(false);
+      }
+      if (topicMenuOpen && !target.closest('[data-topic-menu]')) {
+        setTopicMenuOpen(null);
+      }
+    };
+    document.addEventListener('click', handleClickOutside);
+    return () => document.removeEventListener('click', handleClickOutside);
+  }, [showProjectDropdown, topicMenuOpen]);
+
+  useEffect(() => {
+    fetchProjects();
+    fetchTopics();
+    fetchBrowserStatus();
+    fetchContextStatus();
+    fetchLinkedInGraphStatus();
+    fetchWorkerStatus(); // Check if radar is already running
+  }, []);
+  
+  // Fetch projects
+  const fetchProjects = async () => {
+    try {
+      const data = await projectsApi.list(true);
+      setProjects(data || []);
+      // Auto-select default project if none selected
+      if (!selectedProject && data.length > 0) {
+        const defaultProject = data.find(p => p.is_default) || data[0];
+        setSelectedProject(defaultProject.id);
+      }
+    } catch (err) {
+      console.error('Failed to fetch projects:', err);
+    }
+  };
+  
+  // Re-fetch topics when project changes
+  useEffect(() => {
+    if (selectedProject) {
+      fetchTopics(selectedProject);
+    }
+  }, [selectedProject]);
+  
+  // Auto-show live view when radar starts running
+  useEffect(() => {
+    if (isRunningRadar && browserStatus?.novnc_url) {
+      setShowLiveView(true);
+    }
+  }, [isRunningRadar, browserStatus?.novnc_url]);
+  
+  const fetchBrowserStatus = async () => {
+    try {
+      const status = await browserServiceApi.getStatus();
+      setBrowserStatus(status);
+    } catch (err) {
+      console.error('Failed to fetch browser status:', err);
+      setBrowserStatus({
+        success: false,
+        configured: false,
+        running: false,
+        browser_url: null,
+        novnc_url: null,
+        message: 'Failed to check browser service status',
+      });
+    }
+  };
+  
+  const fetchContextStatus = async () => {
+    try {
+      const status = await radarApi.getContextStatus();
+      setContextStatus(status);
+    } catch (err) {
+      console.error('Failed to fetch context status:', err);
+    }
+  };
+  
+  const fetchLinkedInGraphStatus = async () => {
+    try {
+      const status = await linkedinApi.getGraphStatus();
+      setLinkedinGraphStatus(status);
+    } catch (err) {
+      console.error('Failed to fetch LinkedIn graph status:', err);
+    }
+  };
+
+  useEffect(() => {
+    if (topics.length > 0 && !selectedTopic) {
+      setSelectedTopic(topics[0].id);
+    }
+  }, [topics]);
+
+  useEffect(() => {
+    if (selectedTopic) {
+      fetchSignals(selectedTopic);
+    }
+  }, [selectedTopic, statusFilter]);
+
+  const fetchTopics = async (projectId?: string) => {
+    setLoading(true);
+    try {
+      const data = await topicsApi.list(false, projectId); // Include inactive, filter by project
+      setTopics(data || []);
+      // Reset selected topic if it's not in the new list
+      if (selectedTopic && !data?.find(t => t.id === selectedTopic)) {
+        setSelectedTopic(data?.[0]?.id || null);
+      }
+    } catch (err: any) {
+      console.error('Failed to fetch topics:', err);
+      setTopics([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchSignals = async (topicId: string) => {
+    setLoadingSignals(true);
+    try {
+      const params: any = { topic_id: topicId };
+      if (statusFilter === 'qualified') params.stage = 'qualified';
+      if (statusFilter === 'dismissed') params.dismissed = true;
+      
+      const data = await signalsApi.list(params);
+      setSignals(data || []);
+    } catch (err: any) {
+      console.error('Failed to fetch signals:', err);
+      setSignals([]);
+    } finally {
+      setLoadingSignals(false);
+    }
+  };
+
+  const handleRunRadar = async () => {
+    // Double-check browser status before running
+    if (!browserStatus?.running) {
+      await fetchBrowserStatus();
+      if (!browserStatus?.running) {
+        addToast(
+          'Browser agent is not running. Start it with: ./scripts/start.sh growth',
+          'error'
+        );
+        return;
+      }
+    }
+    
+    setIsRunningRadar(true);
+    setShowLiveView(true);
+    
+    try {
+      const result = await topicsApi.runRadar(selectedTopic ? [selectedTopic] : undefined);
+      
+      // Show task count if available
+      const taskCount = (result as any).task_count || 'multiple';
+      addToast(
+        `Radar scan started with ${taskCount} tasks! Browser agents are searching communities. Progress persists across tab switches.`,
+        'success'
+      );
+      
+      // Start polling to track task completion
+      // This polling is resilient to tab switches - it checks worker status
+      startPolling();
+      
+    } catch (err: any) {
+      const errorDetail = err.response?.data?.detail || err.message || 'Failed to start radar scan';
+      
+      // Check if it's a browser service connection error
+      if (errorDetail.includes('browser_service') || errorDetail.includes('unreachable') || errorDetail.includes('connect')) {
+        addToast(
+          'Cannot connect to browser agent. Start it with: ./scripts/start.sh growth',
+          'error'
+        );
+        // Refresh browser status
+        fetchBrowserStatus();
+      } else if (errorDetail.includes('Superadmin') || errorDetail.includes('403')) {
+        addToast('Superadmin privileges required to run radar scan', 'error');
+      } else {
+        addToast(errorDetail, 'error');
+      }
+      setIsRunningRadar(false);
+    }
+  };
+  
+  // Direct platform search without pre-defined topics
+  const handleDirectSearch = async () => {
+    if (!directSearchKeywords.trim()) {
+      addToast('Enter keywords to search', 'warning');
+      return;
+    }
+    
+    if (selectedPlatform === 'all') {
+      addToast('Select a specific platform for direct search', 'warning');
+      return;
+    }
+    
+    // Check browser status
+    if (!browserStatus?.running) {
+      addToast('Browser agent is not running. Start it with: ./scripts/start.sh growth', 'error');
+      return;
+    }
+    
+    const platform = selectedPlatform as Exclude<PlatformId, 'all'>;
+    const platformConfig = PLATFORMS.find(p => p.id === platform);
+    
+    // Check if platform requires auth and if context is available
+    const hasAuth = contextStatus?.platforms?.[platform]?.has_context ?? false;
+    if (platformConfig?.requiresAuth && !hasAuth) {
+      addToast(
+        `${platformConfig.label} works best with authentication. Login to ${platformConfig.label} in your browser and sync cookies from stimulir-browser extension.`,
+        'warning'
+      );
+    }
+    
+    setIsSearching(true);
+    setShowLiveView(true);
+    
+    try {
+      const keywords = directSearchKeywords.split(',').map(k => k.trim()).filter(Boolean);
+      
+      const request: PlatformSearchRequest = {
+        platform,
+        keywords,
+        use_auth: hasAuth,
+        max_results: 15,
+      };
+      
+      // Add subreddits for Reddit searches
+      if (platform === 'reddit' && newTopic.subreddits) {
+        request.subreddits = newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean);
+      }
+      
+      // Add hashtags for Twitter/Instagram
+      if ((platform === 'twitter' || platform === 'instagram') && newTopic.twitter_hashtags) {
+        request.hashtags = newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean);
+      }
+      
+      const result = await radarApi.searchPlatform(request);
+      addToast(
+        `${platformConfig?.icon} Search started on ${platformConfig?.label}. Results will appear below.`,
+        'success'
+      );
+      
+      // Poll for new signals
+      let pollCount = 0;
+      const maxPolls = 12;
+      const pollInterval = setInterval(async () => {
+        pollCount++;
+        if (pollCount >= maxPolls) {
+          clearInterval(pollInterval);
+          setIsSearching(false);
+          addToast('Search completed. Check signals below.', 'success');
+          return;
+        }
+        
+        // Refresh signals (filter by platform)
+        if (selectedTopic) {
+          await fetchSignals(selectedTopic);
+        }
+      }, 10000);
+      
+    } catch (err: any) {
+      const errorDetail = err.response?.data?.detail || err.message || 'Search failed';
+      addToast(errorDetail, 'error');
+      setIsSearching(false);
+    }
+  };
+
+  const handleCreateTopic = async () => {
+    if (!newTopic.name || !newTopic.keywords) {
+      addToast('Please fill in topic name and keywords', 'warning');
+      return;
+    }
+
+    try {
+      await topicsApi.create({
+        project_id: selectedProject || undefined,
+        name: newTopic.name,
+        keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
+        subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+        twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
+        linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+      });
+      addToast('Topic created successfully', 'success');
+      setShowTopicForm(false);
+      setNewTopic({ name: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+      setDiscoveredSubreddits([]);
+      setSelectedSuggestions(new Set());
+      fetchTopics(selectedProject || undefined);
+      fetchProjects(); // Refresh project counts
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to create topic', 'error');
+    }
+  };
+
+  // Discover communities - supports Map of Reddit, Map of LinkedIn, and browser-based methods
+  const handleDiscoverCommunities = async (platform: 'reddit' | 'linkedin' | 'twitter' | 'instagram' = 'reddit') => {
+    const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
+    const existingSubs = newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean);
+    const linkedinKeywords = newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean);
+    
+    // Use linkedin keywords if available for linkedin discovery
+    const searchKeywords = platform === 'linkedin' && linkedinKeywords.length > 0 
+      ? linkedinKeywords 
+      : keywords;
+    
+    if (searchKeywords.length === 0 && existingSubs.length === 0) {
+      addToast('Add some keywords first to discover communities', 'warning');
+      return;
+    }
+
+    setIsDiscovering(true);
+    setShowSubredditDiscovery(true);
+    setBrowserDiscoveryResults(null);
+    
+    try {
+      // Map of Reddit (graph-based, fast)
+      if (platform === 'reddit' && discoveryMethod === 'reddit-graph') {
+        let response;
+        
+        if (existingSubs.length > 0) {
+          response = await subredditsApi.discover({
+            seeds: existingSubs,
+            depth: 2,
+            min_weight: 8.0,
+            max_results: 25,
+          });
+          setDiscoveredSubreddits(response.subreddits);
+        } else {
+          response = await subredditsApi.suggest({
+            keywords: keywords,
+            existing_subreddits: [],
+            max_results: 25,
+          });
+          setDiscoveredSubreddits(response.subreddits);
+        }
+        
+        addToast(`Found ${response.count} related subreddits via Map of Reddit`, 'success');
+      }
+      // Map of LinkedIn (browser-based, requires auth)
+      else if (discoveryMethod === 'linkedin-graph' || (platform === 'linkedin' && discoveryMethod !== 'browser')) {
+        if (!browserStatus?.running) {
+          addToast('Browser agent not running. Start it with: ./scripts/start.sh growth', 'error');
+          setIsDiscovering(false);
+          return;
+        }
+        
+        if (!linkedinGraphStatus?.has_auth) {
+          addToast('LinkedIn authentication needed. Login to LinkedIn and sync cookies via stimulir-browser extension.', 'warning');
+        }
+        
+        setShowLiveView(true);
+        
+        const response = await linkedinApi.discoverCommunities({
+          keywords: searchKeywords,
+          max_results: 25,
+        });
+        
+        if (response.success) {
+          // Convert to SubredditResult format for compatibility in the UI
+          const asSubreddits: SubredditResult[] = response.communities.map(c => ({
+            name: c.name,
+            score: c.relevance_score || 0.5,
+            connection_count: c.member_count || c.follower_count || 0,
+          }));
+          setDiscoveredSubreddits(asSubreddits);
+          
+          // Store full LinkedIn results with type info
+          setBrowserDiscoveryResults({
+            platform: 'linkedin',
+            results: response.communities.map(c => ({
+              name: c.name,
+              description: c.description,
+              url: c.url,
+              followers: c.follower_count || c.member_count,
+              type: c.type,
+            })),
+          });
+          
+          const breakdown = response.breakdown;
+          addToast(
+            `Found ${response.count} LinkedIn communities: ${breakdown?.groups || 0} groups, ${breakdown?.companies || 0} companies, ${breakdown?.influencers || 0} influencers, ${breakdown?.hashtags || 0} hashtags`,
+            'success'
+          );
+        } else {
+          throw new Error(response.message || 'LinkedIn discovery failed');
+        }
+      }
+      // Browser Agent (works for any platform)
+      else {
+        if (!browserStatus?.running) {
+          addToast('Browser agent not running. Start it with: ./scripts/start.sh growth', 'error');
+          setIsDiscovering(false);
+          return;
+        }
+        
+        setShowLiveView(true);
+        
+        const hasAuth = contextStatus?.platforms?.[platform]?.has_context ?? false;
+        
+        const response = await radarApi.discoverCommunities({
+          platform,
+          keywords: searchKeywords,
+          seed_communities: platform === 'reddit' ? existingSubs : undefined,
+          use_auth: hasAuth,
+          max_results: 25,
+        });
+        
+        if (response.success) {
+          const asSubreddits: SubredditResult[] = response.communities.map(c => ({
+            name: c.name,
+            score: c.relevance_score || 0.5,
+            connection_count: c.member_count || 0,
+          }));
+          setDiscoveredSubreddits(asSubreddits);
+          
+          setBrowserDiscoveryResults({
+            platform,
+            results: response.communities.map(c => ({
+              name: c.name,
+              description: c.description,
+              url: c.url,
+              followers: c.member_count,
+              type: c.type,
+            })),
+          });
+          
+          addToast(`Found ${response.count} communities on ${platform} via Browser Agent`, 'success');
+        } else {
+          throw new Error(response.message || 'Discovery failed');
+        }
+      }
+    } catch (err: any) {
+      console.error('Failed to discover communities:', err);
+      addToast(err.response?.data?.detail || err.message || 'Failed to discover communities', 'error');
+      setDiscoveredSubreddits([]);
+    } finally {
+      setIsDiscovering(false);
+    }
+  };
+  
+  // Legacy alias for backwards compatibility
+  const handleDiscoverSubreddits = () => handleDiscoverCommunities('reddit');
+
+  // Toggle subreddit selection
+  const toggleSubredditSelection = (name: string) => {
+    setSelectedSuggestions(prev => {
+      const newSet = new Set(prev);
+      if (newSet.has(name)) {
+        newSet.delete(name);
+      } else {
+        newSet.add(name);
+      }
+      return newSet;
+    });
+  };
+
+  // Add selected subreddits to the topic form
+  const addSelectedSubreddits = () => {
+    if (selectedSuggestions.size === 0) return;
+    
+    const currentSubs = newTopic.subreddits
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+    
+    const newSubs = Array.from(selectedSuggestions).filter(
+      s => !currentSubs.includes(s.toLowerCase())
+    );
+    
+    if (newSubs.length > 0) {
+      const updatedSubs = currentSubs.length > 0
+        ? `${newTopic.subreddits}, ${newSubs.join(', ')}`
+        : newSubs.join(', ');
+      
+      setNewTopic({ ...newTopic, subreddits: updatedSubs });
+      addToast(`Added ${newSubs.length} subreddit${newSubs.length > 1 ? 's' : ''}`, 'success');
+    }
+    
+    setSelectedSuggestions(new Set());
+    setShowSubredditDiscovery(false);
+  };
+
+  // Fetch graph status on mount
+  useEffect(() => {
+    const fetchGraphStatus = async () => {
+      try {
+        const status = await subredditsApi.getGraphStatus();
+        setGraphStatus(status);
+      } catch (err) {
+        console.error('Failed to fetch graph status:', err);
+      }
+    };
+    fetchGraphStatus();
+  }, []);
+
+  // Auto-suggest subreddits when keywords change (debounced)
+  useEffect(() => {
+    const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
+    
+    // Only auto-suggest if we have 2+ keywords and no subreddits yet
+    if (keywords.length < 2 || newTopic.subreddits.trim().length > 0) {
+      return;
+    }
+
+    const timeoutId = setTimeout(async () => {
+      try {
+        const response = await subredditsApi.suggest({
+          keywords: keywords,
+          existing_subreddits: [],
+          max_results: 10,
+        });
+        
+        if (response.subreddits.length > 0) {
+          setDiscoveredSubreddits(response.subreddits);
+          setShowSubredditDiscovery(true);
+        }
+      } catch (err) {
+        // Silent fail for auto-suggest
+        console.error('Auto-suggest failed:', err);
+      }
+    }, 1000); // 1 second debounce
+
+    return () => clearTimeout(timeoutId);
+  }, [newTopic.keywords]);
+
+  const handleQualifySignal = async (signalId: string) => {
+    try {
+      await signalsApi.qualify(signalId);
+      setSignals(prev => prev.map(s => 
+        s.id === signalId ? { ...s, stage: 'qualified' as const } : s
+      ));
+      addToast('Signal qualified and lead created', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to qualify signal', 'error');
+    }
+  };
+
+  const handleDismissSignal = async (signalId: string) => {
+    try {
+      await signalsApi.dismiss(signalId);
+      setSignals(prev => prev.map(s => 
+        s.id === signalId ? { ...s, dismissed: true } : s
+      ));
+      addToast('Signal dismissed', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to dismiss signal', 'error');
+    }
+  };
+
+  const handleCreateProject = async () => {
+    if (!newProjectName.trim()) {
+      addToast('Please enter a project name', 'error');
+      return;
+    }
+    try {
+      const newProject = await projectsApi.create({
+        name: newProjectName.trim(),
+        color: newProjectColor,
+      });
+      setProjects(prev => [...prev, newProject]);
+      setSelectedProject(newProject.id);
+      setNewProjectName('');
+      setShowProjectForm(false);
+      addToast('Project created successfully', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to create project', 'error');
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    const project = projects.find(p => p.id === projectId);
+    if (project?.is_default) {
+      addToast('Cannot delete the default project', 'error');
+      return;
+    }
+    try {
+      await projectsApi.delete(projectId);
+      setProjects(prev => prev.filter(p => p.id !== projectId));
+      if (selectedProject === projectId) {
+        const defaultProject = projects.find(p => p.is_default);
+        setSelectedProject(defaultProject?.id || projects[0]?.id || null);
+      }
+      addToast('Project deleted', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to delete project', 'error');
+    }
+  };
+
+  const handleMoveTopicToProject = async (topicId: string, newProjectId: string) => {
+    try {
+      const result = await topicProjectApi.moveToProject(topicId, newProjectId, true);
+      addToast(`Topic moved with ${result.signals_moved} signals`, 'success');
+      setTopicMenuOpen(null);
+      // Refresh data
+      fetchProjects();
+      fetchTopics(selectedProject || undefined);
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to move topic', 'error');
+    }
+  };
+
+  const getSignalStatus = (signal: DemandSignal): 'new' | 'qualified' | 'converted' | 'dismissed' => {
+    if (signal.dismissed) return 'dismissed';
+    if (signal.lead_id) return 'converted';
+    if (signal.stage === 'qualified') return 'qualified';
+    return 'new';
+  };
+
+  const filteredSignals = signals.filter(signal => {
+    if (searchQuery) {
+      const query = searchQuery.toLowerCase();
+      return (
+        signal.title?.toLowerCase().includes(query) ||
+        signal.content?.toLowerCase().includes(query) ||
+        signal.author?.toLowerCase().includes(query)
+      );
+    }
+    return true;
+  });
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20">
+        <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  const browserReady = browserStatus?.running === true;
+
+  return (
+    <div className="space-y-6">
+      {/* Browser Service Warning */}
+      {browserStatus && !browserReady && (
+        <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-4">
+          <div className="flex items-start gap-3">
+            <div className="p-2 bg-amber-100 dark:bg-amber-900/50 rounded-lg">
+              <Zap className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+            </div>
+            <div className="flex-1">
+              <h3 className="font-semibold text-amber-800 dark:text-amber-200">Browser Agent Not Running</h3>
+              <p className="text-sm text-amber-700 dark:text-amber-300 mt-1">
+                {browserStatus.configured 
+                  ? 'The growth browser service is configured but not responding. Start it to enable radar scanning.'
+                  : 'No browser service URL configured. Set GROWTH_BROWSER_SERVICE_URL in your .env file.'}
+              </p>
+              <div className="mt-2 flex items-center gap-4">
+                <code className="text-xs bg-amber-100 dark:bg-amber-900/50 px-2 py-1 rounded font-mono">
+                  ./scripts/start.sh growth
+                </code>
+                <button
+                  onClick={fetchBrowserStatus}
+                  className="text-xs text-amber-700 dark:text-amber-300 hover:underline"
+                >
+                  Refresh status
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold">Demand Radar</h2>
+          <p className="text-muted-foreground mt-1">
+            Capture buying signals from communities and social platforms
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          {/* Browser Status Indicator */}
+          <div className="flex items-center gap-2 text-sm">
+            <div className={cn(
+              "w-2 h-2 rounded-full",
+              browserReady ? "bg-green-500" : browserStatus?.configured ? "bg-amber-500" : "bg-red-500"
+            )} />
+            <span className="text-muted-foreground">
+              {browserReady ? 'Agent Ready' : browserStatus?.configured ? 'Agent Offline' : 'Not Configured'}
+            </span>
+          </div>
+          
+          {/* Live View Toggle */}
+          {browserStatus?.novnc_url && (
+            <button
+              onClick={() => setShowLiveView(!showLiveView)}
+              className={cn(
+                "flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors",
+                showLiveView
+                  ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
+                  : "bg-secondary text-muted-foreground hover:text-foreground"
+              )}
+              title={showLiveView ? 'Hide live view' : 'Show live view'}
+            >
+              {showLiveView ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              {showLiveView ? 'Hide' : 'Live'}
+            </button>
+          )}
+          
+          <button
+            onClick={handleRunRadar}
+            disabled={isRunningRadar || !browserReady}
+            title={!browserReady ? 'Start the growth browser service first' : undefined}
+            className={cn(
+              "flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-colors",
+              isRunningRadar || !browserReady
+                ? "bg-secondary text-muted-foreground cursor-not-allowed"
+                : "bg-primary text-primary-foreground hover:bg-primary/90"
+            )}
+          >
+            {isRunningRadar ? (
+              <RefreshCw className="w-4 h-4 animate-spin" />
+            ) : (
+              <Radar className="w-4 h-4" />
+            )}
+            {isRunningRadar ? 'Scanning...' : 'Run Radar'}
+          </button>
+        </div>
+      </div>
+
+      {/* Live View Panel */}
+      {showLiveView && browserStatus?.novnc_url && (
+        <>
+          {/* Backdrop when expanded */}
+          {liveViewExpanded && (
+            <div 
+              className="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm"
+              onClick={() => setLiveViewExpanded(false)}
+            />
+          )}
+          <div className={cn(
+            "bg-card border border-border rounded-xl overflow-hidden transition-all",
+            liveViewExpanded ? "fixed inset-4 z-50" : ""
+          )}>
+          {/* Live View Header */}
+          <div className="flex items-center justify-between px-4 py-3 bg-secondary/30 border-b border-border">
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <div className={cn(
+                  "w-2 h-2 rounded-full animate-pulse",
+                  isRunningRadar ? "bg-green-500" : "bg-amber-500"
+                )} />
+                <span className="font-medium text-sm">
+                  {isRunningRadar ? 'Agent Active' : 'Agent Idle'}
+                </span>
+              </div>
+              {isRunningRadar && workerStatus && (
+                <span className="text-xs text-muted-foreground">
+                  {workerStatus.queue.total_pending > 0 
+                    ? `${workerStatus.queue.total_pending} tasks pending, ${workerStatus.queue.total_running || 0} running...`
+                    : 'Searching for demand signals...'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href={browserStatus.novnc_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+                title="Open in new window"
+              >
+                <ExternalLink className="w-4 h-4" />
+              </a>
+              <button
+                onClick={() => setLiveViewExpanded(!liveViewExpanded)}
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+                title={liveViewExpanded ? 'Minimize' : 'Expand'}
+              >
+                {liveViewExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              </button>
+              <button
+                onClick={() => {
+                  setShowLiveView(false);
+                  setLiveViewExpanded(false);
+                }}
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+                title="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          
+          {/* Live View Content */}
+          <div className={cn(
+            "bg-black relative",
+            liveViewExpanded ? "h-[calc(100%-48px)]" : "h-80"
+          )}>
+            <iframe
+              title="Growth Agent Live View"
+              src={browserStatus.novnc_url}
+              className="w-full h-full"
+              loading="lazy"
+              allow="fullscreen"
+            />
+            
+            {/* Hint overlay when not running */}
+            {!isRunningRadar && !isSearching && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+                <div className="text-center text-white/90">
+                  <Radar className="w-12 h-12 mx-auto mb-3 opacity-60" />
+                  <p className="text-sm font-medium">Click "Run Radar" or search a platform</p>
+                  <p className="text-xs text-white/60 mt-1">The browser agent will search for demand signals</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+        </>
+      )}
+
+      {/* Platform Tabs & Direct Search */}
+      <div className="bg-card border border-border rounded-xl p-4 space-y-4">
+        {/* Platform Tabs */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-2">
+          {PLATFORMS.map((platform) => {
+            const hasContext = contextStatus?.platforms?.[platform.id]?.has_context ?? false;
+            const isSelected = selectedPlatform === platform.id;
+            
+            return (
+              <button
+                key={platform.id}
+                onClick={() => setSelectedPlatform(platform.id)}
+                className={cn(
+                  "flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors",
+                  isSelected
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <PlatformFilterIcon platform={platform} />
+                <span>{platform.label}</span>
+                {platform.requiresAuth && (
+                  <span className={cn(
+                    "w-2 h-2 rounded-full",
+                    hasContext ? "bg-green-500" : "bg-amber-500"
+                  )} title={hasContext ? 'Authenticated' : 'No auth - login to browser and sync'} />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        
+        {/* Direct Search Bar */}
+        {selectedPlatform !== 'all' && (
+          <div className="flex items-center gap-3">
+            <div className="flex-1 relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+              <input
+                type="text"
+                value={directSearchKeywords}
+                onChange={(e) => setDirectSearchKeywords(e.target.value)}
+                placeholder={`Search ${PLATFORMS.find(p => p.id === selectedPlatform)?.label} for keywords (comma-separated)...`}
+                className="w-full pl-10 pr-4 py-2.5 bg-secondary rounded-lg focus:outline-none focus:ring-2 focus:ring-primary"
+                onKeyDown={(e) => e.key === 'Enter' && handleDirectSearch()}
+              />
+            </div>
+            <button
+              onClick={handleDirectSearch}
+              disabled={isSearching || !browserReady || !directSearchKeywords.trim()}
+              className={cn(
+                "flex items-center gap-2 px-4 py-2.5 rounded-lg font-medium transition-colors",
+                isSearching || !browserReady || !directSearchKeywords.trim()
+                  ? "bg-secondary text-muted-foreground cursor-not-allowed"
+                  : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600"
+              )}
+            >
+              {isSearching ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Search className="w-4 h-4" />
+              )}
+              {isSearching ? 'Searching...' : 'Search'}
+            </button>
+          </div>
+        )}
+        
+        {/* Auth hint for selected platform */}
+        {selectedPlatform !== 'all' && PLATFORMS.find(p => p.id === selectedPlatform)?.requiresAuth && 
+         !contextStatus?.platforms?.[selectedPlatform]?.has_context && (
+          <div className="flex items-center gap-2 p-3 bg-amber-50 dark:bg-amber-950/30 rounded-lg text-sm">
+            <Zap className="w-4 h-4 text-amber-500" />
+            <span className="text-amber-700 dark:text-amber-300">
+              For best results, login to {PLATFORMS.find(p => p.id === selectedPlatform)?.label} in your browser, 
+              then sync cookies using the stimulir-browser extension.
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Project Selector */}
+      <div className="bg-card border border-border rounded-xl p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <FolderKanban className="w-5 h-5 text-muted-foreground" />
+            <h3 className="font-semibold">Project</h3>
+          </div>
+          <button
+            onClick={() => setShowProjectForm(!showProjectForm)}
+            className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            New Project
+          </button>
+        </div>
+        
+        {/* Project Dropdown */}
+        <div className="relative" data-project-dropdown>
+          <button
+            onClick={() => setShowProjectDropdown(!showProjectDropdown)}
+            className="w-full flex items-center justify-between px-4 py-3 bg-secondary/50 hover:bg-secondary rounded-lg transition-colors"
+          >
+            <div className="flex items-center gap-3">
+              <div 
+                className="w-3 h-3 rounded-full" 
+                style={{ backgroundColor: projects.find(p => p.id === selectedProject)?.color || '#6366F1' }}
+              />
+              <span className="font-medium">
+                {projects.find(p => p.id === selectedProject)?.name || 'Select Project'}
+              </span>
+              {projects.find(p => p.id === selectedProject)?.is_default && (
+                <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                {projects.find(p => p.id === selectedProject)?.topic_count || 0} topics, {' '}
+                {projects.find(p => p.id === selectedProject)?.signal_count || 0} signals
+              </span>
+              <ChevronDown className={cn("w-4 h-4 transition-transform", showProjectDropdown && "rotate-180")} />
+            </div>
+          </button>
+          
+          {/* Dropdown Menu */}
+          {showProjectDropdown && (
+            <div className="absolute z-20 w-full mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden">
+              {projects.map((project) => (
+                <button
+                  key={project.id}
+                  onClick={() => {
+                    setSelectedProject(project.id);
+                    setShowProjectDropdown(false);
+                  }}
+                  className={cn(
+                    "w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/50 transition-colors",
+                    selectedProject === project.id && "bg-secondary"
+                  )}
+                >
+                  <div className="flex items-center gap-3">
+                    <div 
+                      className="w-3 h-3 rounded-full" 
+                      style={{ backgroundColor: project.color || '#6366F1' }}
+                    />
+                    <span className="font-medium">{project.name}</span>
+                    {project.is_default && (
+                      <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs text-muted-foreground">
+                      {project.topic_count} topics
+                    </span>
+                    {!project.is_default && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteProject(project.id);
+                        }}
+                        className="p-1 hover:bg-red-100 dark:hover:bg-red-900/30 rounded text-red-500"
+                        title="Delete project"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        
+        {/* New Project Form */}
+        {showProjectForm && (
+          <div className="mt-3 p-3 bg-secondary/30 rounded-lg space-y-3">
+            <input
+              type="text"
+              placeholder="Project name (e.g., Q1 Accounting Campaign)"
+              value={newProjectName}
+              onChange={(e) => setNewProjectName(e.target.value)}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              onKeyDown={(e) => e.key === 'Enter' && handleCreateProject()}
+            />
+            <div className="flex items-center gap-3">
+              <label className="text-sm text-muted-foreground">Color:</label>
+              <div className="flex gap-2">
+                {['#6366F1', '#EC4899', '#F59E0B', '#10B981', '#3B82F6', '#8B5CF6'].map((color) => (
+                  <button
+                    key={color}
+                    onClick={() => setNewProjectColor(color)}
+                    className={cn(
+                      "w-6 h-6 rounded-full transition-transform",
+                      newProjectColor === color && "ring-2 ring-offset-2 ring-primary scale-110"
+                    )}
+                    style={{ backgroundColor: color }}
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={handleCreateProject}
+                className="flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90"
+              >
+                Create Project
+              </button>
+              <button
+                onClick={() => {
+                  setShowProjectForm(false);
+                  setNewProjectName('');
+                }}
+                className="px-3 py-2 bg-secondary text-muted-foreground rounded-lg text-sm hover:bg-secondary/80"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Topics Bar */}
+      <div className="bg-card border border-border rounded-xl p-4">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="font-semibold">Topics</h3>
+          <button
+            onClick={() => setShowTopicForm(!showTopicForm)}
+            className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Add Topic
+          </button>
+        </div>
+
+        {/* Topic Form */}
+        {showTopicForm && (
+          <div className="mb-4 p-4 bg-secondary/30 rounded-lg space-y-3">
+            <input
+              type="text"
+              placeholder="Topic name"
+              value={newTopic.name}
+              onChange={(e) => setNewTopic({ ...newTopic, name: e.target.value })}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+            <input
+              type="text"
+              placeholder="Keywords (comma-separated)"
+              value={newTopic.keywords}
+              onChange={(e) => setNewTopic({ ...newTopic, keywords: e.target.value })}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+            
+            {/* Discovery Method Toggle */}
+            <div className="flex items-center gap-2 p-2 bg-secondary/50 rounded-lg">
+              <span className="text-xs text-muted-foreground">Discovery:</span>
+              <div className="flex rounded-lg overflow-hidden border border-border">
+                <button
+                  onClick={() => setDiscoveryMethod('reddit-graph')}
+                  className={cn(
+                    "px-3 py-1 text-xs font-medium transition-colors",
+                    discoveryMethod === 'reddit-graph'
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-background hover:bg-secondary"
+                  )}
+                  title="Fast, uses pre-computed Map of Reddit graph (115K+ subreddits)"
+                >
+                  <Map className="w-3 h-3 inline mr-1" />
+                  Reddit
+                </button>
+                <button
+                  onClick={() => setDiscoveryMethod('linkedin-graph')}
+                  className={cn(
+                    "px-3 py-1 text-xs font-medium transition-colors",
+                    discoveryMethod === 'linkedin-graph'
+                      ? "bg-blue-600 text-white"
+                      : "bg-background hover:bg-secondary"
+                  )}
+                  title="Map of LinkedIn - discover groups, companies, influencers"
+                >
+                  <Map className="w-3 h-3 inline mr-1" />
+                  LinkedIn
+                </button>
+                <button
+                  onClick={() => setDiscoveryMethod('browser')}
+                  className={cn(
+                    "px-3 py-1 text-xs font-medium transition-colors",
+                    discoveryMethod === 'browser'
+                      ? "bg-gradient-to-r from-orange-500 to-amber-500 text-white"
+                      : "bg-background hover:bg-secondary"
+                  )}
+                  title="Live search using browser agent (works for all platforms)"
+                >
+                  <Eye className="w-3 h-3 inline mr-1" />
+                  Browser
+                </button>
+              </div>
+              {discoveryMethod === 'browser' && !browserStatus?.running && (
+                <span className="text-xs text-amber-600">Agent offline</span>
+              )}
+              {discoveryMethod === 'linkedin-graph' && !linkedinGraphStatus?.has_auth && (
+                <span className="text-xs text-amber-600">Needs auth</span>
+              )}
+            </div>
+
+            {/* Communities Discovery - dynamic based on selected method */}
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder={
+                    discoveryMethod === 'reddit-graph' 
+                      ? "Subreddits (comma-separated, e.g., webdev, programming)"
+                      : discoveryMethod === 'linkedin-graph'
+                      ? "LinkedIn groups, companies (comma-separated, e.g., CFO Network, Fintech)"
+                      : "Communities (comma-separated)"
+                  }
+                  value={discoveryMethod === 'linkedin-graph' ? newTopic.linkedin_keywords : newTopic.subreddits}
+                  onChange={(e) => {
+                    if (discoveryMethod === 'linkedin-graph') {
+                      setNewTopic({ ...newTopic, linkedin_keywords: e.target.value });
+                    } else {
+                      setNewTopic({ ...newTopic, subreddits: e.target.value });
+                    }
+                  }}
+                  className="flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+                <button
+                  onClick={() => handleDiscoverCommunities(discoveryMethod === 'linkedin-graph' ? 'linkedin' : 'reddit')}
+                  disabled={isDiscovering || (discoveryMethod === 'browser' && !browserStatus?.running)}
+                  className={cn(
+                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
+                    discoveryMethod === 'reddit-graph'
+                      ? "bg-primary text-primary-foreground hover:bg-primary/90"
+                      : discoveryMethod === 'linkedin-graph'
+                      ? "bg-blue-600 text-white hover:bg-blue-700"
+                      : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600",
+                    "disabled:opacity-50 disabled:cursor-not-allowed"
+                  )}
+                  title={
+                    discoveryMethod === 'reddit-graph' 
+                      ? "Discover via Map of Reddit" 
+                      : discoveryMethod === 'linkedin-graph'
+                      ? "Discover via Map of LinkedIn"
+                      : "Discover via Browser Agent"
+                  }
+                >
+                  {isDiscovering ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Map className="w-4 h-4" />
+                  )}
+                  <span className="hidden sm:inline">Discover</span>
+                </button>
+              </div>
+              
+              {/* Discovery method hint */}
+              {discoveryMethod === 'reddit-graph' && graphStatus?.loaded && (
+                <p className="text-xs text-muted-foreground flex items-center gap-1">
+                  <Sparkles className="w-3 h-3" />
+                  Powered by Map of Reddit ({graphStatus.node_count?.toLocaleString()} communities)
+                </p>
+              )}
+              {discoveryMethod === 'linkedin-graph' && (
+                <p className="text-xs text-muted-foreground flex items-center gap-1">
+                  <Map className="w-3 h-3" />
+                  Map of LinkedIn - discovers groups, companies, influencers, hashtags
+                </p>
+              )}
+              {discoveryMethod === 'browser' && (
+                <p className="text-xs text-muted-foreground flex items-center gap-1">
+                  <Eye className="w-3 h-3" />
+                  Live search via browser agent - works for any platform
+                </p>
+              )}
+            </div>
+            
+            {/* LinkedIn Keywords (for browser-based discovery) */}
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="LinkedIn keywords (optional, for LinkedIn radar)"
+                  value={newTopic.linkedin_keywords}
+                  onChange={(e) => setNewTopic({ ...newTopic, linkedin_keywords: e.target.value })}
+                  className="flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+                <button
+                  onClick={() => handleDiscoverCommunities('linkedin')}
+                  disabled={isDiscovering || !browserStatus?.running}
+                  className={cn(
+                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
+                    "bg-blue-500 text-white hover:bg-blue-600",
+                    "disabled:opacity-50 disabled:cursor-not-allowed"
+                  )}
+                  title="Discover LinkedIn groups, companies, and influencers"
+                >
+                  {isDiscovering ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <span>🔵</span>
+                  )}
+                  <span className="hidden sm:inline">LinkedIn</span>
+                </button>
+                <button
+                  onClick={() => handleDiscoverCommunities('twitter')}
+                  disabled={isDiscovering || !browserStatus?.running}
+                  className={cn(
+                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
+                    "bg-sky-500 text-white hover:bg-sky-600",
+                    "disabled:opacity-50 disabled:cursor-not-allowed"
+                  )}
+                  title="Discover Twitter hashtags and accounts"
+                >
+                  {isDiscovering ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <span>🐦</span>
+                  )}
+                  <span className="hidden sm:inline">Twitter</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Subreddit Discovery Panel */}
+            {showSubredditDiscovery && (
+              <div className="p-3 bg-background border border-border rounded-lg space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-sm font-medium flex items-center gap-2">
+                    <Map className="w-4 h-4 text-orange-500" />
+                    Related Subreddits
+                  </h4>
+                  <button
+                    onClick={() => setShowSubredditDiscovery(false)}
+                    className="p-1 hover:bg-secondary rounded"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {isDiscovering ? (
+                  <div className="flex items-center justify-center py-6">
+                    <Loader2 className="w-5 h-5 animate-spin text-orange-500" />
+                    <span className="ml-2 text-sm text-muted-foreground">Analyzing community relationships...</span>
+                  </div>
+                ) : discoveredSubreddits.length > 0 ? (
+                  <>
+                    <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto">
+                      {discoveredSubreddits.map((sub) => {
+                        const isSelected = selectedSuggestions.has(sub.name);
+                        return (
+                          <button
+                            key={sub.name}
+                            onClick={() => toggleSubredditSelection(sub.name)}
+                            className={cn(
+                              "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all",
+                              isSelected
+                                ? "bg-orange-500 text-white"
+                                : "bg-secondary hover:bg-secondary/80"
+                            )}
+                            title={`Score: ${sub.score} | Connections: ${sub.connection_count}${sub.via?.length ? ` | Via: ${sub.via.join(', ')}` : ''}`}
+                          >
+                            {isSelected && <Check className="w-3 h-3" />}
+                            <span>r/{sub.name}</span>
+                            <span className={cn(
+                              "px-1 py-0.5 rounded text-[10px]",
+                              isSelected ? "bg-white/20" : "bg-background"
+                            )}>
+                              {sub.connection_count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    
+                    {selectedSuggestions.size > 0 && (
+                      <div className="flex items-center justify-between pt-2 border-t border-border">
+                        <span className="text-xs text-muted-foreground">
+                          {selectedSuggestions.size} selected
+                        </span>
+                        <button
+                          onClick={addSelectedSubreddits}
+                          className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 text-white rounded-lg text-xs font-medium hover:bg-orange-600 transition-colors"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Add to Topic
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-sm text-muted-foreground text-center py-4">
+                    No related subreddits found. Try different keywords or seed subreddits.
+                  </p>
+                )}
+              </div>
+            )}
+
+            <input
+              type="text"
+              placeholder="Twitter hashtags (comma-separated)"
+              value={newTopic.twitter_hashtags}
+              onChange={(e) => setNewTopic({ ...newTopic, twitter_hashtags: e.target.value })}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  setShowTopicForm(false);
+                  setShowSubredditDiscovery(false);
+                  setDiscoveredSubreddits([]);
+                  setSelectedSuggestions(new Set());
+                }}
+                className="px-3 py-1.5 text-sm hover:bg-secondary rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateTopic}
+                className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+              >
+                Create
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Topics List */}
+        <div className="flex flex-wrap gap-2">
+          {topics.map((topic) => (
+            <div key={topic.id} className="relative" data-topic-menu>
+              <button
+                onClick={() => setSelectedTopic(topic.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTopicMenuOpen(topicMenuOpen === topic.id ? null : topic.id);
+                }}
+                className={cn(
+                  "flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                  selectedTopic === topic.id
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-secondary hover:bg-secondary/80",
+                  !topic.is_active && "opacity-50"
+                )}
+              >
+                <span>{topic.name}</span>
+                <span className={cn(
+                  "px-1.5 py-0.5 rounded text-xs",
+                  selectedTopic === topic.id
+                    ? "bg-white/20"
+                    : "bg-background"
+                )}>
+                  {topic.signal_count || 0}
+                </span>
+                {/* Dropdown trigger */}
+                <ChevronDown 
+                  className="w-3 h-3 opacity-50 hover:opacity-100" 
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTopicMenuOpen(topicMenuOpen === topic.id ? null : topic.id);
+                  }}
+                />
+              </button>
+              
+              {/* Topic context menu */}
+              {topicMenuOpen === topic.id && (
+                <div className="absolute z-30 top-full left-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg overflow-hidden">
+                  <div className="px-3 py-2 border-b border-border">
+                    <span className="text-xs text-muted-foreground">Move to project:</span>
+                  </div>
+                  {projects.map((project) => (
+                    <button
+                      key={project.id}
+                      onClick={() => handleMoveTopicToProject(topic.id, project.id)}
+                      disabled={project.id === topic.project_id}
+                      className={cn(
+                        "w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary/50 transition-colors text-left",
+                        project.id === topic.project_id && "opacity-50 cursor-not-allowed"
+                      )}
+                    >
+                      <div 
+                        className="w-2.5 h-2.5 rounded-full" 
+                        style={{ backgroundColor: project.color || '#6366F1' }}
+                      />
+                      <span>{project.name}</span>
+                      {project.id === topic.project_id && (
+                        <Check className="w-3 h-3 ml-auto text-green-500" />
+                      )}
+                    </button>
+                  ))}
+                  <div className="border-t border-border">
+                    <button
+                      onClick={async () => {
+                        try {
+                          await topicsApi.delete(topic.id);
+                          addToast('Topic deleted', 'success');
+                          setTopicMenuOpen(null);
+                          fetchTopics(selectedProject || undefined);
+                          fetchProjects();
+                        } catch (err: any) {
+                          addToast(err.response?.data?.detail || 'Failed to delete topic', 'error');
+                        }
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-sm text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Delete Topic
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+          {topics.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              No topics yet. Create one to start capturing signals.
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Signals Section */}
+      <div className="space-y-4">
+        {/* Filters */}
+        <div className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <input
+              type="text"
+              placeholder="Search signals..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-10 pr-4 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Filter className="w-4 h-4 text-muted-foreground" />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            >
+              <option value="all">All Signals</option>
+              <option value="new">New</option>
+              <option value="qualified">Qualified</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Signals Grid */}
+        {loadingSignals ? (
+          <div className="flex items-center justify-center py-12">
+            <RefreshCw className="w-6 h-6 animate-spin text-muted-foreground" />
+          </div>
+        ) : filteredSignals.length > 0 ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {filteredSignals.map((signal) => {
+              // Convert numeric sentiment to string for SignalCard
+              const sentimentLabel = signal.sentiment !== undefined
+                ? signal.sentiment > 0.3 ? 'positive' 
+                  : signal.sentiment < -0.3 ? 'negative' 
+                  : 'neutral'
+                : undefined;
+              
+              return (
+                <SignalCard
+                  key={signal.id}
+                  id={signal.id}
+                  source={signal.source || 'manual'}
+                  sourceId={signal.source_id}
+                  sourceUrl={signal.source_url}
+                  title={signal.title || 'Untitled Signal'}
+                  content={signal.content || ''}
+                  url={signal.source_url}
+                  author={signal.author}
+                  authorProfileUrl={signal.author_profile_url}
+                  score={signal.score}
+                  numComments={signal.num_comments}
+                  commentsCount={signal.comments?.length}
+                  painPoints={signal.pain_points}
+                  buyingTriggers={signal.buying_triggers}
+                  engagement={signal.engagement}
+                  intentScore={signal.urgency_score !== undefined ? Math.round(signal.urgency_score * 100) : undefined}
+                  sentiment={sentimentLabel}
+                  capturedAt={signal.captured_at || signal.created_at}
+                  status={getSignalStatus(signal)}
+                  leadId={signal.lead_id}
+                  onQualify={handleQualifySignal}
+                  onDismiss={handleDismissSignal}
+                  onClick={() => setSelectedSignal(signal)}
+                />
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center py-12 text-center">
+            <Database className="w-12 h-12 text-muted-foreground/30 mb-4" />
+            <h3 className="font-semibold mb-1">No signals found</h3>
+            <p className="text-sm text-muted-foreground">
+              {selectedTopic ? 'Run the radar to capture new signals' : 'Select a topic to view signals'}
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Signal Detail Modal */}
+      {selectedSignal && (
+        <SignalDetailModal
+          signal={{
+            id: selectedSignal.id,
+            source: selectedSignal.source || 'manual',
+            source_id: selectedSignal.source_id,
+            source_url: selectedSignal.source_url,
+            title: selectedSignal.title || 'Untitled Signal',
+            content: selectedSignal.content,
+            author: selectedSignal.author,
+            author_profile_url: selectedSignal.author_profile_url,
+            comments: selectedSignal.comments,
+            score: selectedSignal.score,
+            num_comments: selectedSignal.num_comments,
+            posted_ago: selectedSignal.posted_ago,
+            pain_points: selectedSignal.pain_points,
+            buying_triggers: selectedSignal.buying_triggers,
+            sentiment: selectedSignal.sentiment !== undefined
+              ? selectedSignal.sentiment > 0.3 ? 'positive' 
+                : selectedSignal.sentiment < -0.3 ? 'negative' 
+                : 'neutral'
+              : undefined,
+            urgency_score: selectedSignal.urgency_score !== undefined 
+              ? Math.round(selectedSignal.urgency_score * 100) 
+              : undefined,
+            stage: selectedSignal.stage,
+            lead_id: selectedSignal.lead_id,
+            captured_at: selectedSignal.captured_at || selectedSignal.created_at,
+            created_at: selectedSignal.created_at,
+          }}
+          isOpen={!!selectedSignal}
+          onClose={() => setSelectedSignal(null)}
+          onQualify={handleQualifySignal}
+          onDismiss={handleDismissSignal}
+        />
+      )}
+    </div>
+  );
+}

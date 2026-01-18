@@ -1,0 +1,60 @@
+# Instagram Research Prompts
+# Browser-use templates for demand radar signal capture from Instagram
+# NOTE: Instagram often requires authentication for searches
+#
+# Variables available:
+#   {hashtag} - Hashtag to search (without #)
+#   {keyword} - Search keyword
+
+signal_search:
+  name: "instagram_search_{hashtag}"
+  description: "Search Instagram for #{hashtag} business discussions with all comments"
+  platform: "instagram"
+  estimated_duration_seconds: 180
+  requires_auth: true
+  prompt: |
+    Go to https://www.instagram.com/explore/tags/{hashtag}/
+    
+    If prompted to log in, return: done({{"error":"authentication_required","message":"Instagram login required"}})
+    
+    Click FIRST relevant post to open it.
+    
+    SCROLL DOWN in the comments section 3 TIMES. Wait 1 second between scrolls.
+    Click "Load more comments" or "View all comments" if visible.
+    
+    Extract from the post:
+    - source_id: post shortcode from URL (e.g. "CxYz123")
+    - title: null (Instagram posts don't have titles)
+    - author (@handle)
+    - author_profile_url
+    - posted_ago (e.g. "2d", "1w", "3h")
+    - content (full caption text)
+    - score (likes count)
+    - num_comments (total comments shown)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (@handle)
+    - text (full comment text)
+    - posted_ago (e.g. "1d", "5h")
+    
+    done([{{"source":"instagram","source_id":"CxYz123","title":null,"author":"@handle","author_profile_url":"https://instagram.com/handle","posted_ago":"2d","content":"full caption...","score":500,"num_comments":25,"comments":[{{"author":"@commenter","text":"full comment...","posted_ago":"1d"}}]}}])
+
+hashtag_search:
+  name: "instagram_hashtag_{hashtag}"
+  description: "Search Instagram hashtag #{hashtag} for business signals"
+  platform: "instagram"
+  estimated_duration_seconds: 180
+  requires_auth: true
+  prompt: |
+    Go to https://www.instagram.com/explore/tags/{hashtag}/
+    
+    If prompted to log in, return: done({{"error":"authentication_required","message":"Instagram login required"}})
+    
+    Look at the "Recent" posts section.
+    Click FIRST business-related post.
+    
+    SCROLL DOWN 3 TIMES to load comments. Click "Load more comments" if visible.
+    
+    Extract post and ALL comments with author, text, posted_ago.
+    
+    done([{{"source":"instagram","source_id":"...","title":null,"author":"@...","posted_ago":"...","content":"...","score":0,"num_comments":0,"comments":[{{"author":"@...","text":"...","posted_ago":"..."}}]}}])

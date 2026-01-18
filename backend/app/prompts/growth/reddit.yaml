@@ -1,0 +1,96 @@
+# Reddit Research Prompts
+# Browser-use templates for demand radar signal capture from Reddit
+#
+# Variables available:
+#   {subreddit} - Target subreddit name (without r/)
+#   {keyword} - Search keyword
+#   {keywords} - Comma-separated list of keywords
+
+signal_search:
+  name: "reddit_search_{subreddit}_{keyword}"
+  description: "Search r/{subreddit} for '{keyword}' buying signals with full content and all comments"
+  platform: "reddit"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://www.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
+    
+    Click FIRST post to open it.
+    
+    SCROLL DOWN 4 TIMES to load all comments. Wait 1 second between scrolls.
+    
+    Extract from the post:
+    - source_id from URL (e.g. "1qf1br7")
+    - title (full title)
+    - author (OP username)
+    - posted_ago (e.g. "22h ago", "2d ago")
+    - content (full post body text)
+    - score (upvotes number)
+    - num_comments (total count shown)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (commenter username)
+    - text (full comment text)
+    - score (comment upvotes if visible)
+    - posted_ago (e.g. "1d ago")
+    
+    done([{{"source":"reddit","source_id":"xxx","title":"...","author":"...","posted_ago":"22h ago","content":"...","score":45,"num_comments":12,"comments":[{{"author":"...","text":"full comment text...","score":5,"posted_ago":"1d ago"}}]}}])
+
+community_analysis:
+  name: "reddit_community_{subreddit}"
+  description: "Analyze r/{subreddit} community culture and engagement opportunities"
+  platform: "reddit"
+  estimated_duration_seconds: 240
+  prompt: |
+    You are analyzing a subreddit to understand the community and find engagement opportunities.
+
+    <target_subreddit>{subreddit}</target_subreddit>
+
+    <instructions>
+    1. Navigate to https://www.reddit.com/r/{subreddit}
+
+    2. Analyze the subreddit:
+       a. Read the sidebar/about section for rules and culture
+       b. Note the subscriber count and active users
+       c. Identify the top post types (questions, discussions, announcements)
+       d. Note posting frequency and engagement levels
+
+    3. Look at the top posts from this week:
+       a. What topics get the most engagement?
+       b. What language/tone is used?
+       c. Are promotional posts allowed or frowned upon?
+
+    4. Identify recurring themes and pain points:
+       a. What problems do people frequently discuss?
+       b. What tools/solutions are commonly mentioned?
+       c. What frustrations come up repeatedly?
+
+    5. Assess opportunity for engagement:
+       a. Is this community receptive to tool recommendations?
+       b. What value could we provide?
+       c. What's the best way to engage authentically?
+    </instructions>
+
+    <output_format>
+    Return a JSON object:
+    {{
+      "subreddit": "r/{subreddit}",
+      "subscribers": 150000,
+      "active_users": 500,
+      "culture": {{
+        "tone": "professional/casual/technical",
+        "self_promotion_rules": "description of rules",
+        "engagement_style": "description"
+      }},
+      "top_themes": [
+        {{"theme": "theme 1", "frequency": "high/medium/low"}},
+        {{"theme": "theme 2", "frequency": "high/medium/low"}}
+      ],
+      "common_pain_points": ["pain 1", "pain 2"],
+      "tools_mentioned": ["tool 1", "tool 2"],
+      "engagement_opportunity": {{
+        "score": 0.7,
+        "recommended_approach": "description",
+        "topics_to_engage": ["topic 1", "topic 2"]
+      }}
+    }}
+    </output_format>

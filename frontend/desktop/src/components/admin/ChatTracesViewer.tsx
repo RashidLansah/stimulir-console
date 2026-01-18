@@ -34,7 +34,15 @@ import {
   Play,
   Square,
   Key,
-  Settings
+  Settings,
+  Radar,
+  Target,
+  UserPlus,
+  Sparkles,
+  FlaskConical,
+  BookOpen,
+  Building2,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface Trace {
@@ -148,7 +156,43 @@ export function TracesViewer() {
     end: ''
   });
   const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set());
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
   const { addToast } = useToast();
+
+  // Main trace categories (top-level)
+  const MAIN_CATEGORIES = [
+    { id: 'all', label: 'All Traces', icon: MessageSquare, description: 'All activity traces', badge: null },
+    { id: 'worker', label: 'Worker Tasks', icon: Cpu, description: 'Business customer task execution', badge: { icon: Building2, color: 'text-blue-500', label: 'Business' } },
+  ] as const;
+
+  // Growth Engine trace categories (grouped under dropdown)
+  const GROWTH_CATEGORIES = [
+    { id: 'growth_all', label: 'All Growth', icon: TrendingUp, description: 'All Growth Engine traces' },
+    { id: 'growth_radar', label: 'Demand Radar', icon: Radar, description: 'Signal capture from platforms' },
+    { id: 'growth_signal', label: 'Signal Processing', icon: Target, description: 'Signal qualification & enrichment' },
+    { id: 'growth_lead', label: 'Lead Discovery', icon: UserPlus, description: 'Lead creation & enrichment' },
+    { id: 'growth_agent', label: 'Agent Actions', icon: Bot, description: 'AI agent proposed actions' },
+    { id: 'growth_playbook', label: 'Playbooks', icon: BookOpen, description: 'Playbook generation' },
+    { id: 'growth_experiment', label: 'Experiments', icon: FlaskConical, description: 'OASIS simulations' },
+    { id: 'growth_llm', label: 'LLM Calls', icon: Sparkles, description: 'Kimi K2 API calls' },
+  ] as const;
+
+  // Badge for Growth Engine (Admin)
+  const GROWTH_BADGE = { icon: ShieldCheck, color: 'text-orange-500', label: 'Admin' };
+
+  // Check if current filter is a growth filter
+  const isGrowthFilter = categoryFilter.startsWith('growth_');
+  const currentGrowthCategory = GROWTH_CATEGORIES.find(c => c.id === categoryFilter) || GROWTH_CATEGORIES[0];
+
+  // Close dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = () => setShowGrowthDropdown(false);
+    if (showGrowthDropdown) {
+      document.addEventListener('click', handleClickOutside);
+      return () => document.removeEventListener('click', handleClickOutside);
+    }
+  }, [showGrowthDropdown]);
 
   const toggleMessageExpansion = (messageId: string) => {
     setExpandedMessages(prev => {
@@ -164,7 +208,7 @@ export function TracesViewer() {
 
   useEffect(() => {
     fetchTraces();
-  }, [statusFilter, limit]);
+  }, [statusFilter, limit, categoryFilter]);
 
   const fetchTraces = async () => {
     setLoading(true);
@@ -172,6 +216,19 @@ export function TracesViewer() {
       const params: Record<string, any> = { limit };
       if (statusFilter !== 'all') {
         params.status = statusFilter;
+      }
+      // Add category/context_type filter
+      if (categoryFilter !== 'all') {
+        if (categoryFilter === 'worker') {
+          // Worker tasks - exclude growth context types (business task traces)
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+        } else if (categoryFilter === 'growth_all') {
+          // All Growth traces - include all growth context types
+          params.context_type_prefix = 'growth_';
+        } else if (categoryFilter.startsWith('growth_')) {
+          // Specific growth category
+          params.context_type = categoryFilter;
+        }
       }
       const res = await apiClient.get('/api/v1/admin/traces', { params });
       setTraces(res.data);
@@ -488,6 +545,124 @@ export function TracesViewer() {
         <div className="bg-card rounded-lg p-4 border border-border">
           <div className="text-2xl font-bold">{formatDuration(stats.avgDuration)}</div>
           <div className="text-sm text-muted-foreground">Avg Duration</div>
+        </div>
+      </div>
+
+      {/* Category Filter with Growth Dropdown */}
+      <div className="flex items-center gap-3 flex-wrap">
+        <div className="flex items-center gap-2">
+          <Filter className="w-4 h-4 text-muted-foreground" />
+          <span className="text-sm text-muted-foreground">Category:</span>
+        </div>
+        
+        {/* Main categories (All Traces, Worker Tasks) */}
+        <div className="flex items-center gap-1">
+          {MAIN_CATEGORIES.map((cat) => {
+            const Icon = cat.icon;
+            const BadgeIcon = cat.badge?.icon;
+            const isActive = categoryFilter === cat.id;
+            return (
+              <button
+                key={cat.id}
+                onClick={() => {
+                  setCategoryFilter(cat.id);
+                  setShowGrowthDropdown(false);
+                }}
+                title={cat.description}
+                className={cn(
+                  "relative flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors",
+                  isActive
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
+                )}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{cat.label}</span>
+                {/* Floating badge for category type */}
+                {BadgeIcon && (
+                  <span 
+                    className={cn(
+                      "absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-card border border-border shadow-sm",
+                      cat.badge?.color
+                    )}
+                    title={cat.badge?.label}
+                  >
+                    <BadgeIcon className="w-2.5 h-2.5" />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Growth Engine Dropdown */}
+        <div className="relative">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowGrowthDropdown(!showGrowthDropdown);
+            }}
+            className={cn(
+              "relative flex items-center gap-2 px-3 py-1.5 text-sm rounded-lg transition-colors",
+              isGrowthFilter
+                ? "bg-gradient-to-r from-orange-500 to-amber-500 text-white"
+                : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
+            )}
+          >
+            <TrendingUp className="w-3.5 h-3.5" />
+            <span>{isGrowthFilter ? currentGrowthCategory.label : 'Growth Engine'}</span>
+            <ChevronDown className={cn(
+              "w-3.5 h-3.5 transition-transform",
+              showGrowthDropdown && "rotate-180"
+            )} />
+            {/* Floating Admin badge for Growth Engine */}
+            <span 
+              className="absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-card border border-border shadow-sm text-orange-500"
+              title="Admin"
+            >
+              <ShieldCheck className="w-2.5 h-2.5" />
+            </span>
+          </button>
+          
+          <AnimatePresence>
+            {showGrowthDropdown && (
+              <motion.div
+                initial={{ opacity: 0, y: -10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="absolute top-full left-0 mt-2 w-56 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+              >
+                <div className="p-1">
+                  {GROWTH_CATEGORIES.map((cat) => {
+                    const Icon = cat.icon;
+                    const isActive = categoryFilter === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        onClick={() => {
+                          setCategoryFilter(cat.id);
+                          setShowGrowthDropdown(false);
+                        }}
+                        className={cn(
+                          "w-full flex items-center gap-3 px-3 py-2 text-left rounded-lg transition-colors",
+                          isActive
+                            ? "bg-primary/10 text-primary"
+                            : "hover:bg-secondary"
+                        )}
+                      >
+                        <Icon className="w-4 h-4" />
+                        <div className="flex-1">
+                          <div className="text-sm font-medium">{cat.label}</div>
+                          <div className="text-xs text-muted-foreground">{cat.description}</div>
+                        </div>
+                        {isActive && <CheckCircle2 className="w-4 h-4" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 

@@ -33,8 +33,7 @@ class Settings(BaseSettings):
     # ============================================
     # Global LLM API Keys (used when business settings have "use_global")
     # ============================================
-    NEBIUS_API_KEY: str = ""  # Nebius AI Studio (Cloud provider)
-    ANTHROPIC_API_KEY: str = ""  # Anthropic Claude
+    NEBIUS_API_KEY: str = ""  # Nebius AI Studio - Kimi K2 Thinking model
     HYBRIE_API_URL: str = "http://localhost:9090"  # Local HybrIE server
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
 
@@ -47,6 +46,32 @@ class Settings(BaseSettings):
     LIVE_VIEW_ENABLED: bool = False
     # Optional browser-service URL for remote browser-use execution (e.g., http://browser-service:8001)
     BROWSER_SERVICE_URL: str = ""
+    
+    # ============================================
+    # Growth Engine Configuration
+    # ============================================
+    # Separate browser service for Growth Engine (demand radar, enrichment, experiments)
+    GROWTH_BROWSER_SERVICE_URL: str = ""
+    # noVNC URL for Growth Engine browser view
+    GROWTH_NOVNC_URL: str = ""
+    # Daily batch schedule for demand radar (cron format: hour)
+    GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
+    # Notion MCP server URL (if using self-hosted)
+    NOTION_MCP_URL: str = "https://mcp.notion.com"
+    # Notion integration token (for API access)
+    NOTION_INTEGRATION_TOKEN: str = ""
+    # Default experiment configuration
+    GROWTH_EXPERIMENT_DEFAULT_PERSONAS: int = 50
+    GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5
+    # Custom prompts directory (optional - defaults to backend/app/prompts/growth)
+    GROWTH_PROMPTS_DIR: str = ""
+    
+    # ============================================
+    # OASIS Multi-Agent Simulation Configuration
+    # ============================================
+    # OASIS uses Nebius AI Studio with Kimi K2 Thinking model
+    # Enable OASIS simulation (if False, uses deterministic fallback)
+    OASIS_ENABLED: bool = True
 
     # ============================================
     # Worker Concurrency

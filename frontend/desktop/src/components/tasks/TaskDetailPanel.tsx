@@ -84,6 +84,7 @@ interface TaskDetailPanelProps {
   onStatusChange?: (taskId: string, newStatus: string) => void;
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
+  onCancelContextRequest?: (taskId: string) => void;
 }
 
 const getConfidenceColor = (score: number) => {
@@ -125,11 +126,12 @@ const CONTEXT_TYPE_COLORS: Record<string, string> = {
   link: "bg-cyan-100 text-cyan-600",
 };
 
-export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContext, onDelete }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContext, onDelete, onCancelContextRequest }: TaskDetailPanelProps) {
   const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
   const [showAddContext, setShowAddContext] = useState<string | null>(null);
   const [showVideoReplay, setShowVideoReplay] = useState(false);
+  const [cancellingRequest, setCancellingRequest] = useState(false);
 
   // Fetch context requests when task changes
   useEffect(() => {
@@ -143,7 +145,11 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
     setLoadingContext(true);
     try {
       const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
-      setContextRequests(response.data);
+      // Filter out cancelled requests
+      const activeRequests = (response.data || []).filter(
+        (r: ContextRequest) => r.status !== 'cancelled'
+      );
+      setContextRequests(activeRequests);
     } catch (error) {
       console.log('No context requests found or error fetching:', error);
       setContextRequests([]);
@@ -155,6 +161,24 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
   const handleContextAdded = () => {
     fetchContextRequests();
     setShowAddContext(null);
+  };
+
+  const handleCancelContextRequest = async (requestId: string) => {
+    if (!task) return;
+    setCancellingRequest(true);
+    try {
+      await apiClient.delete(`/api/v1/context/requests/${requestId}`);
+      // Immediately remove the cancelled request from local state for instant UI feedback
+      setContextRequests(prev => prev.filter(r => r.id !== requestId));
+      // Notify parent to update task status
+      if (onCancelContextRequest) {
+        onCancelContextRequest(task.id);
+      }
+    } catch (error) {
+      console.error('Failed to cancel context request:', error);
+    } finally {
+      setCancellingRequest(false);
+    }
   };
 
   return (
@@ -387,7 +411,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                               <AgentInputForm
                                 request={request}
                                 onResponseAdded={handleContextAdded}
-                                onCancel={() => setShowAddContext(null)}
+                                onCancel={() => handleCancelContextRequest(request.id)}
                               />
                             </div>
                           ) : showAddContext === request.id ? (
@@ -399,13 +423,24 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                               />
                             </div>
                           ) : (
-                            <button
-                              onClick={() => setShowAddContext(request.id)}
-                              className="mt-3 w-full flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-white/80 text-blue-700 rounded-lg text-sm font-medium transition-colors"
-                            >
-                              <Plus className="w-4 h-4" />
-                              Add Context
-                            </button>
+                            <div className="mt-3 flex gap-2">
+                              <button
+                                onClick={() => setShowAddContext(request.id)}
+                                className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-white/80 text-blue-700 rounded-lg text-sm font-medium transition-colors"
+                              >
+                                <Plus className="w-4 h-4" />
+                                Add Context
+                              </button>
+                              <button
+                                onClick={() => handleCancelContextRequest(request.id)}
+                                disabled={cancellingRequest}
+                                className="flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-red-50 text-gray-600 hover:text-red-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                                title="Cancel this context request"
+                              >
+                                <X className="w-4 h-4" />
+                                Cancel
+                              </button>
+                            </div>
                           )}
                         </>
                       )}
@@ -586,7 +621,7 @@ function getStatusColor(status: string) {
     case 'approved': return 'bg-green-100 text-green-800';
     case 'rejected': return 'bg-red-100 text-red-800';
     case 'needs_context': return 'bg-blue-100 text-blue-800';
-    case 'failed': return 'bg-rose-100 text-rose-700';
+    case 'needs_human': return 'bg-orange-100 text-orange-800';
     case 'leased': return 'bg-indigo-100 text-indigo-700';
     case 'failed': return 'bg-rose-100 text-rose-700';
     case 'completed': return 'bg-emerald-100 text-emerald-700';

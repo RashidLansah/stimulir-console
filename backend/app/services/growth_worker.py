@@ -1,0 +1,1052 @@
+"""
+Growth Engine Worker Service
+
+Handles background tasks for the Growth Engine:
+- Demand radar batch processing (daily)
+- Lead enrichment via browser agent
+- Artifact generation via LLM (Nebius AI Studio)
+
+All operations are traced via context types:
+- growth_radar: Demand radar signal capture
+- growth_lead: Lead enrichment operations
+- growth_llm: LLM artifact generation
+"""
+import asyncio
+import json
+import logging
+from datetime import datetime, timedelta
+from typing import List, Dict, Any, Optional
+from uuid import UUID
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+
+from app.core.config import settings
+from app.core.database import get_async_session
+from app.models.growth import (
+    GrowthTopic,
+    DemandSignal,
+    GrowthLead,
+    GrowthPlaybook,
+    GrowthArtifact,
+    SignalSource,
+    ArtifactType,
+)
+from app.services.growth_prompt_loader import generate_research_prompts_for_topic
+from app.services.growth_enrichment_prompts import generate_enrichment_prompts_for_lead
+from app.services.growth_llm import generate_artifact_with_llm, get_growth_llm
+from app.services.trace_logger import ChatTraceLogger
+
+logger = logging.getLogger(__name__)
+
+# Trace context types
+GROWTH_RADAR_CONTEXT = "growth_radar"
+GROWTH_LEAD_CONTEXT = "growth_lead"
+GROWTH_LLM_CONTEXT = "growth_llm"
+
+
+# =============================================================================
+# BROWSER SERVICE INTEGRATION
+# =============================================================================
+
+async def get_stored_browser_context(
+    platform: str,
+    business_profile_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """
+    Retrieve stored browser context (cookies) for a platform.
+    
+    Uses cookies pushed by the stimulir-browser extension to enable
+    authenticated browsing on LinkedIn, Twitter, etc.
+    
+    Args:
+        platform: Target platform ('linkedin', 'twitter', 'reddit')
+        business_profile_id: Optional business profile to get context for
+        
+    Returns:
+        Playwright-compatible storage_state dict, or empty dict if not available
+    """
+    from app.services.storage_state import convert_to_storage_state, filter_cookies_for_domains
+    
+    # Map platforms to domains
+    PLATFORM_DOMAINS = {
+        'linkedin': ['.linkedin.com'],
+        'twitter': ['.twitter.com', '.x.com'],
+        'reddit': ['.reddit.com'],
+        'hackernews': ['.ycombinator.com', '.news.ycombinator.com'],
+        'instagram': ['.instagram.com'],
+        'producthunt': ['.producthunt.com'],
+    }
+    
+    domains = PLATFORM_DOMAINS.get(platform, [])
+    if not domains:
+        logger.warning(f"No domain mapping for platform: {platform}")
+        return {}
+    
+    try:
+        async with get_async_session() as session:
+            from app.models.browser_context import StoredBrowserContext
+            
+            # Get stored context - for now use any available context
+            # In production, filter by business_profile_id
+            query = select(StoredBrowserContext)
+            if business_profile_id:
+                query = query.where(StoredBrowserContext.business_profile_id == business_profile_id)
+            query = query.order_by(StoredBrowserContext.updated_at.desc()).limit(1)
+            
+            result = await session.execute(query)
+            stored_ctx = result.scalar_one_or_none()
+            
+            if not stored_ctx or not stored_ctx.cookies:
+                logger.info(f"No stored browser context found for {platform}")
+                return {}
+            
+            # Filter cookies for the target platform domains
+            filtered_cookies = filter_cookies_for_domains(stored_ctx.cookies, domains)
+            
+            if not filtered_cookies:
+                logger.info(f"No cookies found for {platform} domains: {domains}")
+                return {}
+            
+            logger.info(f"Found {len(filtered_cookies)} cookies for {platform}")
+            
+            # Convert to Playwright storage_state format
+            storage_state = convert_to_storage_state(filtered_cookies, [])
+            return storage_state
+            
+    except Exception as e:
+        logger.error(f"Failed to get stored browser context: {e}")
+        return {}
+
+
+async def execute_growth_browser_task(
+    prompt: str, 
+    task_name: str,
+    platform: Optional[str] = None,
+    use_auth: bool = False,
+    business_profile_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """
+    Execute a browser task using the growth-browser-service container.
+    
+    Uses the dedicated growth browser service to avoid conflicts with
+    verification tasks.
+    
+    Args:
+        prompt: The browser-use prompt/instructions
+        task_name: Identifier for the task (for logging/recordings)
+        platform: Target platform for auth context ('linkedin', 'twitter', 'reddit')
+        use_auth: Whether to use stored browser context for authentication
+        business_profile_id: Business profile to get auth context for
+    
+    The browser-service API expects:
+    - task_description: The prompt/instructions
+    - storage_state: Playwright storage_state dict (cookies + localStorage)
+    - task_id: Optional identifier for recordings
+    - record_session: Whether to record (default True)
+    - include_branding: Whether to show browser-use branding
+    """
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    
+    if not browser_service_url:
+        logger.warning("No browser service URL configured for growth tasks")
+        return {"error": "browser_service_not_configured", "message": "Set GROWTH_BROWSER_SERVICE_URL or BROWSER_SERVICE_URL"}
+    
+    execute_url = f"{browser_service_url.rstrip('/')}/execute"
+    
+    # Get storage state for authenticated browsing
+    storage_state = {}
+    if use_auth and platform:
+        storage_state = await get_stored_browser_context(platform, business_profile_id)
+        if storage_state:
+            logger.info(f"Using authenticated context for {platform}")
+        else:
+            logger.info(f"No auth context available for {platform}, proceeding without auth")
+    
+    try:
+        logger.info(f"Sending task to browser service: {execute_url}")
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            response = await client.post(
+                execute_url,
+                json={
+                    "task_description": prompt,
+                    "task_id": task_name,
+                    "storage_state": storage_state,  # Playwright-compatible storage state
+                    "extension_context": {},
+                    "record_session": False,  # Disable recording for growth tasks to save resources
+                    "include_branding": False,  # No branding overlays
+                }
+            )
+            
+            if response.status_code == 200:
+                result = response.json()
+                logger.info(f"Browser task completed: success={result.get('success')}")
+                return result
+            else:
+                logger.error(f"Browser service error: {response.status_code} - {response.text}")
+                return {"error": "browser_service_error", "status": response.status_code, "detail": response.text}
+    
+    except httpx.ConnectError as e:
+        logger.error(f"Cannot connect to growth browser service at {browser_service_url}: {e}")
+        return {
+            "error": "browser_service_unreachable", 
+            "message": f"Cannot connect to {browser_service_url}. Is the growth-browser-service container running?",
+            "hint": "Run: docker-compose up growth-browser-service"
+        }
+    except httpx.RequestError as e:
+        logger.error(f"Failed to connect to growth browser service: {e}")
+        return {"error": "browser_service_request_error", "message": str(e)}
+
+
+def parse_browser_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse the browser task result and extract JSON data."""
+    if "error" in result:
+        return result
+    
+    # Try to extract JSON from the result
+    output = result.get("output", "")
+    
+    # Try to parse as JSON
+    try:
+        # Look for JSON in the output
+        if isinstance(output, dict):
+            return output
+        elif isinstance(output, str):
+            # Try to find JSON in the string
+            import re
+            json_match = re.search(r'(\[[\s\S]*\]|\{[\s\S]*\})', output)
+            if json_match:
+                return json.loads(json_match.group(1))
+            return {"raw_output": output}
+    except json.JSONDecodeError:
+        return {"raw_output": output}
+    
+    return {"raw_output": str(output)}
+
+
+# =============================================================================
+# DEMAND RADAR BATCH PROCESSING
+# =============================================================================
+
+async def trigger_demand_radar_batch(topic_ids: Optional[List[UUID]] = None):
+    """
+    Run demand radar batch for all active topics (or specified topics).
+    Called by the API endpoint or scheduled cron job.
+    """
+    logger.info("Starting demand radar batch run")
+    
+    async with get_async_session() as session:
+        # Create trace for the entire batch run
+        trace = ChatTraceLogger(
+            session,
+            context_type=GROWTH_RADAR_CONTEXT,
+            prompt_key="demand_radar_batch",
+        )
+        
+        try:
+            await trace.start()
+            trace.set_title("Demand Radar Batch Run")
+            
+            # Get topics to process
+            query = select(GrowthTopic).where(GrowthTopic.is_active == True)
+            if topic_ids:
+                query = query.where(GrowthTopic.id.in_(topic_ids))
+            
+            result = await session.execute(query)
+            topics = result.scalars().all()
+            
+            await trace.log_info(f"Starting batch with {len(topics)} topics", {
+                "topic_count": len(topics),
+                "topic_ids": [str(t.id) for t in topics],
+                "specified_ids": [str(tid) for tid in topic_ids] if topic_ids else None,
+            })
+            
+            total_signals = 0
+            topic_results = []
+            
+            for topic in topics:
+                try:
+                    signals = await process_topic(session, topic, trace)
+                    signal_count = len(signals)
+                    total_signals += signal_count
+                    topic_results.append({
+                        "topic_id": str(topic.id),
+                        "topic_name": topic.name,
+                        "signals_captured": signal_count,
+                        "status": "success",
+                    })
+                    logger.info(f"Topic '{topic.name}': captured {signal_count} signals")
+                    
+                    # Update topic last_run_at
+                    topic.last_run_at = datetime.utcnow()
+                    await session.commit()
+                    
+                except Exception as e:
+                    logger.error(f"Error processing topic '{topic.name}': {e}")
+                    topic_results.append({
+                        "topic_id": str(topic.id),
+                        "topic_name": topic.name,
+                        "signals_captured": 0,
+                        "status": "failed",
+                        "error": str(e),
+                    })
+                    await trace.log_error(f"Topic '{topic.name}' failed: {e}")
+                    continue
+            
+            await trace.log_info(f"Batch completed: {total_signals} signals from {len(topics)} topics", {
+                "total_signals": total_signals,
+                "topic_results": topic_results,
+            })
+            await trace.complete(success=True)
+            logger.info("Demand radar batch completed")
+            
+        except Exception as e:
+            logger.error(f"Demand radar batch failed: {e}")
+            await trace.log_error(f"Batch failed: {e}")
+            await trace.complete(success=False, error=str(e))
+            raise
+
+
+async def process_topic(
+    session: AsyncSession, 
+    topic: GrowthTopic,
+    parent_trace: Optional[ChatTraceLogger] = None,
+) -> List[DemandSignal]:
+    """Process a single topic and capture signals."""
+    signals = []
+    
+    # Generate prompts for this topic
+    topic_data = {
+        "keywords": topic.keywords or [],
+        "subreddits": topic.subreddits or [],
+        "hn_tags": topic.hn_tags or [],
+        "twitter_hashtags": topic.twitter_hashtags or [],
+        "linkedin_keywords": topic.linkedin_keywords or [],
+    }
+    
+    prompts = generate_research_prompts_for_topic(topic_data)
+    logger.info(f"Generated {len(prompts)} research prompts for topic '{topic.name}'")
+    
+    if parent_trace:
+        await parent_trace.log_info(f"Processing topic: {topic.name}", {
+            "topic_id": str(topic.id),
+            "topic_name": topic.name,
+            "prompt_count": len(prompts),
+            "platforms": list(set(p.target_platform for p in prompts)),
+        })
+    
+    # Platforms that require authentication for best results
+    AUTH_PLATFORMS = {'linkedin', 'twitter', 'instagram'}
+    
+    # Execute each prompt
+    for prompt in prompts:
+        try:
+            logger.info(f"Executing: {prompt.name} (platform: {prompt.target_platform})")
+            
+            # Determine if this platform benefits from authentication
+            use_auth = prompt.target_platform in AUTH_PLATFORMS or prompt.requires_auth
+            
+            result = await execute_growth_browser_task(
+                prompt=prompt.prompt, 
+                task_name=prompt.name,
+                platform=prompt.target_platform,
+                use_auth=use_auth,
+            )
+            parsed = parse_browser_result(result)
+            
+            # Check for errors
+            if "error" in parsed:
+                logger.warning(f"Prompt {prompt.name} failed: {parsed.get('error')}")
+                if parent_trace:
+                    await parent_trace.log_warning(f"Prompt {prompt.name} failed", {
+                        "prompt_name": prompt.name,
+                        "platform": prompt.target_platform,
+                        "error": parsed.get('error'),
+                    })
+                continue
+            
+            # Parse signals from result
+            new_signals = await parse_and_store_signals(
+                session, topic, prompt.target_platform, parsed
+            )
+            signals.extend(new_signals)
+            
+            if parent_trace and new_signals:
+                await parent_trace.log_info(f"Captured {len(new_signals)} signals from {prompt.target_platform}", {
+                    "prompt_name": prompt.name,
+                    "platform": prompt.target_platform,
+                    "signal_count": len(new_signals),
+                })
+            
+            # Rate limiting - don't hammer the browser service
+            await asyncio.sleep(2)
+            
+        except Exception as e:
+            logger.error(f"Error executing prompt {prompt.name}: {e}")
+            if parent_trace:
+                await parent_trace.log_error(f"Prompt execution error: {e}")
+            continue
+    
+    return signals
+
+
+def _build_source_url(source: str, source_id: str) -> Optional[str]:
+    """Build the source URL from platform and post ID."""
+    if not source_id:
+        return None
+    
+    # Clean source_id (remove prefixes like t3_)
+    clean_id = source_id.replace("t3_", "").strip()
+    
+    if source == "reddit":
+        return f"https://www.reddit.com/comments/{clean_id}"
+    elif source == "hackernews":
+        return f"https://news.ycombinator.com/item?id={clean_id}"
+    elif source == "twitter":
+        return f"https://twitter.com/i/status/{clean_id}"
+    elif source == "linkedin":
+        return f"https://www.linkedin.com/feed/update/{clean_id}"
+    
+    return None
+
+
+def _parse_posted_ago(posted_ago: Optional[str]) -> Optional[datetime]:
+    """Parse relative time string like '2 days ago' to datetime."""
+    if not posted_ago:
+        return None
+    
+    try:
+        posted_ago = posted_ago.lower().strip()
+        now = datetime.utcnow()
+        
+        # Parse patterns like "2 days ago", "1 hour ago", "3 weeks ago"
+        import re
+        match = re.match(r"(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago", posted_ago)
+        if match:
+            amount = int(match.group(1))
+            unit = match.group(2)
+            
+            if unit == "second":
+                return now - timedelta(seconds=amount)
+            elif unit == "minute":
+                return now - timedelta(minutes=amount)
+            elif unit == "hour":
+                return now - timedelta(hours=amount)
+            elif unit == "day":
+                return now - timedelta(days=amount)
+            elif unit == "week":
+                return now - timedelta(weeks=amount)
+            elif unit == "month":
+                return now - timedelta(days=amount * 30)
+            elif unit == "year":
+                return now - timedelta(days=amount * 365)
+        
+        # Handle "just now", "now"
+        if "just now" in posted_ago or posted_ago == "now":
+            return now
+            
+    except Exception as e:
+        logger.warning(f"Failed to parse posted_ago '{posted_ago}': {e}")
+    
+    return None
+
+
+async def parse_and_store_signals(
+    session: AsyncSession,
+    topic: GrowthTopic,
+    source: str,
+    data: Dict[str, Any],
+) -> List[DemandSignal]:
+    """Parse browser result and store as DemandSignal records."""
+    signals = []
+    
+    # Handle different result formats
+    signal_list = []
+    
+    if isinstance(data, list):
+        signal_list = data
+    elif isinstance(data, dict):
+        # Check for common keys that might contain signal arrays
+        for key in ["signals", "results", "posts", "items"]:
+            if key in data and isinstance(data[key], list):
+                signal_list = data[key]
+                break
+        
+        # If it's a single signal dict
+        if not signal_list and ("source_url" in data or "source_id" in data or "title" in data):
+            signal_list = [data]
+    
+    for signal_data in signal_list:
+        try:
+            # Check if signal already exists (dedup by source_id)
+            source_id = signal_data.get("source_id")
+            if source_id:
+                existing = await session.execute(
+                    select(DemandSignal).where(
+                        DemandSignal.source_id == source_id,
+                        DemandSignal.source == source,
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    continue  # Skip duplicate
+            
+            # Store post content (just the body, not comments)
+            post_content = signal_data.get("content", "")
+            
+            # Extract and normalize comments - store all captured comments
+            raw_comments = signal_data.get("comments", [])
+            structured_comments = []
+            if raw_comments and isinstance(raw_comments, list):
+                for comment in raw_comments:
+                    if isinstance(comment, dict):
+                        comment_text = comment.get("text", "")
+                        if comment_text:
+                            structured_comments.append({
+                                "author": comment.get("author", "anonymous"),
+                                "text": comment_text,
+                                "score": comment.get("score"),
+                                "posted_ago": comment.get("posted_ago"),
+                            })
+            
+            # Build source URL if not provided
+            source_url = signal_data.get("source_url") or _build_source_url(source, source_id)
+            
+            # Parse the posted_ago timestamp
+            captured_at = _parse_posted_ago(signal_data.get("posted_ago"))
+            if not captured_at:
+                captured_at = datetime.utcnow()  # Fallback to now
+            
+            # Extract engagement metrics
+            score = signal_data.get("score")
+            if isinstance(score, str):
+                try:
+                    score = int(score.replace(",", "").replace("k", "000"))
+                except:
+                    score = None
+            
+            num_comments = signal_data.get("num_comments")
+            if isinstance(num_comments, str):
+                try:
+                    num_comments = int(num_comments.replace(",", ""))
+                except:
+                    num_comments = None
+            
+            # Create signal with structured data
+            signal = DemandSignal(
+                project_id=topic.project_id,  # Inherit project from topic
+                topic_id=topic.id,
+                source=source,
+                source_url=source_url,
+                source_id=source_id,
+                title=signal_data.get("title"),
+                content=post_content,
+                author=signal_data.get("author"),
+                author_profile_url=signal_data.get("author_profile_url"),
+                comments=structured_comments,
+                score=score,
+                num_comments=num_comments,
+                posted_ago=signal_data.get("posted_ago"),  # Store original relative time
+                pain_points=signal_data.get("pain_points", []),
+                buying_triggers=signal_data.get("buying_triggers", []),
+                sentiment=signal_data.get("sentiment"),
+                urgency_score=signal_data.get("urgency_score"),
+                captured_at=captured_at,
+            )
+            
+            session.add(signal)
+            signals.append(signal)
+            
+        except Exception as e:
+            logger.error(f"Error parsing signal: {e}")
+            continue
+    
+    await session.commit()
+    return signals
+
+
+# =============================================================================
+# LEAD ENRICHMENT
+# =============================================================================
+
+async def trigger_lead_enrichment(lead_id: UUID):
+    """
+    Enrich a lead using browser-based research.
+    Called as a background task.
+    """
+    logger.info(f"Starting enrichment for lead {lead_id}")
+    
+    async with get_async_session() as session:
+        # Create trace for lead enrichment
+        trace = ChatTraceLogger(
+            session,
+            context_type=GROWTH_LEAD_CONTEXT,
+            prompt_key="lead_enrichment",
+        )
+        
+        try:
+            await trace.start()
+            
+            # Get lead
+            result = await session.execute(
+                select(GrowthLead).where(GrowthLead.id == lead_id)
+            )
+            lead = result.scalar_one_or_none()
+            
+            if not lead:
+                logger.error(f"Lead {lead_id} not found")
+                await trace.log_error(f"Lead {lead_id} not found")
+                await trace.complete(success=False, error="Lead not found")
+                return
+            
+            trace.set_title(f"Enrich Lead: {lead.name or lead.email or str(lead_id)[:8]}")
+            await trace.log_info(f"Starting enrichment for lead", {
+                "lead_id": str(lead_id),
+                "name": lead.name,
+                "email": lead.email,
+                "company_name": lead.company_name,
+            })
+            
+            # Generate enrichment prompts
+            lead_data = {
+                "name": lead.name,
+                "email": lead.email,
+                "company_name": lead.company_name,
+                "company_domain": lead.company_domain,
+                "linkedin_url": lead.linkedin_url,
+                "twitter_handle": lead.twitter_handle,
+            }
+            
+            prompts = generate_enrichment_prompts_for_lead(lead_data)
+            logger.info(f"Generated {len(prompts)} enrichment prompts for lead")
+            
+            await trace.log_info(f"Generated {len(prompts)} enrichment prompts", {
+                "prompt_count": len(prompts),
+                "sources": [p.source for p in prompts],
+            })
+            
+            enrichment_data = lead.enrichment_data or {}
+            sources_enriched = []
+            sources_failed = []
+            
+            # Execute each prompt
+            for prompt in prompts:
+                try:
+                    logger.info(f"Executing: {prompt.name}")
+                    result = await execute_growth_browser_task(prompt.prompt, prompt.name)
+                    parsed = parse_browser_result(result)
+                    
+                    if "error" not in parsed:
+                        enrichment_data[prompt.source] = parsed
+                        sources_enriched.append(prompt.source)
+                        logger.info(f"Enriched from {prompt.source}")
+                        await trace.log_info(f"Enriched from {prompt.source}", {
+                            "source": prompt.source,
+                            "data_keys": list(parsed.keys()) if isinstance(parsed, dict) else None,
+                        })
+                    else:
+                        sources_failed.append(prompt.source)
+                        logger.warning(f"Enrichment from {prompt.source} failed: {parsed.get('error')}")
+                        await trace.log_warning(f"Enrichment from {prompt.source} failed", {
+                            "source": prompt.source,
+                            "error": parsed.get('error'),
+                        })
+                    
+                    # Rate limiting
+                    await asyncio.sleep(2)
+                    
+                except Exception as e:
+                    logger.error(f"Error in enrichment {prompt.name}: {e}")
+                    sources_failed.append(prompt.source)
+                    await trace.log_error(f"Enrichment error for {prompt.source}: {e}")
+                    continue
+            
+            # Update lead
+            lead.enrichment_data = enrichment_data
+            lead.enrichment_status = "completed"
+            lead.enriched_at = datetime.utcnow()
+            
+            # Try to extract additional fields from enrichment
+            await _update_lead_from_enrichment(lead, enrichment_data)
+            
+            await session.commit()
+            
+            await trace.log_info(f"Lead enrichment completed", {
+                "lead_id": str(lead_id),
+                "sources_enriched": sources_enriched,
+                "sources_failed": sources_failed,
+            })
+            await trace.complete(success=True)
+            logger.info(f"Enrichment completed for lead {lead_id}")
+            
+        except Exception as e:
+            logger.error(f"Lead enrichment failed: {e}")
+            await trace.log_error(f"Lead enrichment failed: {e}")
+            await trace.complete(success=False, error=str(e))
+            # Update status to failed
+            try:
+                lead.enrichment_status = "failed"
+                await session.commit()
+            except:
+                pass
+
+
+async def _update_lead_from_enrichment(lead: GrowthLead, enrichment_data: Dict[str, Any]):
+    """Extract and update lead fields from enrichment data."""
+    
+    # From LinkedIn
+    linkedin = enrichment_data.get("linkedin", {})
+    if linkedin:
+        person = linkedin.get("person", {})
+        if person:
+            if not lead.name and person.get("name"):
+                lead.name = person["name"]
+            if not lead.job_title and person.get("title"):
+                lead.job_title = person["title"]
+            if not lead.linkedin_url and linkedin.get("linkedin_url"):
+                lead.linkedin_url = linkedin["linkedin_url"]
+        
+        company = linkedin.get("company", {})
+        if company:
+            if not lead.company_name and company.get("name"):
+                lead.company_name = company["name"]
+            if not lead.company_linkedin_url and company.get("linkedin_url"):
+                lead.company_linkedin_url = company["linkedin_url"]
+    
+    # From Twitter
+    twitter = enrichment_data.get("twitter", {})
+    if twitter:
+        profile = twitter.get("profile", {})
+        if profile and not lead.twitter_handle:
+            lead.twitter_handle = profile.get("handle")
+    
+    # From Website
+    website = enrichment_data.get("website", {})
+    if website and not lead.company_domain:
+        lead.company_domain = website.get("domain")
+
+
+# =============================================================================
+# ARTIFACT GENERATION (LLM-POWERED)
+# =============================================================================
+
+async def generate_artifact_content(
+    playbook: GrowthPlaybook,
+    artifact_type: str,
+    context: Optional[str] = None,
+    session: Optional[AsyncSession] = None,
+) -> Dict[str, Any]:
+    """
+    Generate artifact content using LLM based on playbook.
+    
+    Uses Nebius AI Studio (Kimi K2 Thinking model) for content generation.
+    Falls back to template-based generation if LLM is unavailable.
+    """
+    # Build playbook context for LLM
+    playbook_context = {
+        "name": playbook.name,
+        "positioning_statement": playbook.positioning_statement,
+        "tagline": playbook.tagline,
+        "value_props": playbook.value_props or [],
+        "proof_points": playbook.proof_points or [],
+        "pain_points": [],  # Extract from ICP if available
+        "objection_handlers": playbook.objection_handlers or {},
+        "discovery_questions": playbook.discovery_questions or [],
+    }
+    
+    # Create trace for LLM generation if session provided
+    trace = None
+    if session:
+        trace = ChatTraceLogger(
+            session,
+            context_type=GROWTH_LLM_CONTEXT,
+            prompt_key=f"generate_{artifact_type}",
+        )
+        await trace.start()
+        trace.set_title(f"Generate {artifact_type}: {playbook.name}")
+        await trace.log_info(f"Starting artifact generation", {
+            "playbook_id": str(playbook.id),
+            "playbook_name": playbook.name,
+            "artifact_type": artifact_type,
+        })
+    
+    # Check if LLM is available
+    llm_client = get_growth_llm()
+    if not llm_client.api_key:
+        logger.warning("LLM not configured, falling back to template generation")
+        if trace:
+            await trace.log_warning("LLM not configured, using template fallback")
+            await trace.complete(success=True)
+        return await _fallback_generate(playbook, artifact_type, context)
+    
+    # Map artifact types to LLM-supported types
+    llm_artifact_type = artifact_type
+    type_mapping = {
+        ArtifactType.EMAIL_SEQUENCE.value: "cold_email",
+        ArtifactType.LINKEDIN_SEQUENCE.value: "linkedin_message",
+        ArtifactType.DEMO_SCRIPT.value: "demo_script",
+        ArtifactType.OBJECTION_HANDLER.value: "battlecard",  # Includes objection handling
+    }
+    
+    if artifact_type in type_mapping:
+        llm_artifact_type = type_mapping[artifact_type]
+    
+    try:
+        # Generate using LLM
+        logger.info(f"Generating {artifact_type} artifact using LLM")
+        if trace:
+            await trace.log_info(f"Calling LLM for {llm_artifact_type}", {
+                "llm_artifact_type": llm_artifact_type,
+                "model": "moonshotai/Kimi-K2-Instruct",
+            })
+        
+        result = await generate_artifact_with_llm(
+            artifact_type=llm_artifact_type,
+            playbook_context=playbook_context,
+            user_context=context,
+            llm_client=llm_client,
+        )
+        
+        if result.get("success"):
+            logger.info(f"LLM generation successful for {artifact_type}")
+            if trace:
+                await trace.log_info(f"LLM generation successful", {
+                    "model": result.get("model"),
+                    "content_length": len(str(result.get("content", ""))),
+                })
+                await trace.complete(success=True)
+            return {
+                "content": result["content"],
+                "generated_by": "llm",
+                "model": result.get("model"),
+                "artifact_type": artifact_type,
+            }
+        else:
+            logger.warning(f"LLM generation failed: {result.get('error')}, falling back to template")
+            if trace:
+                await trace.log_warning(f"LLM failed, using template", {"error": result.get("error")})
+                await trace.complete(success=True)
+            return await _fallback_generate(playbook, artifact_type, context)
+            
+    except Exception as e:
+        logger.error(f"LLM generation error: {e}, falling back to template")
+        if trace:
+            await trace.log_error(f"LLM generation error: {e}")
+            await trace.complete(success=False, error=str(e))
+        return await _fallback_generate(playbook, artifact_type, context)
+
+
+async def _fallback_generate(
+    playbook: GrowthPlaybook,
+    artifact_type: str,
+    context: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fallback to template-based generation when LLM is unavailable."""
+    if artifact_type == ArtifactType.EMAIL_SEQUENCE.value:
+        return await _generate_email_sequence(playbook, context)
+    elif artifact_type == ArtifactType.LANDING_PAGE.value:
+        return await _generate_landing_page(playbook, context)
+    elif artifact_type == ArtifactType.DEMO_SCRIPT.value:
+        return await _generate_demo_script(playbook, context)
+    elif artifact_type == ArtifactType.LINKEDIN_SEQUENCE.value:
+        return await _generate_linkedin_sequence(playbook, context)
+    elif artifact_type == ArtifactType.OBJECTION_HANDLER.value:
+        return await _generate_objection_handlers(playbook, context)
+    else:
+        return {"error": f"Unknown artifact type: {artifact_type}"}
+
+
+async def _generate_email_sequence(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:
+    """Generate an email sequence based on playbook."""
+    # In a real implementation, this would call an LLM
+    # For now, return a structured template
+    return {
+        "steps": [
+            {
+                "day": 0,
+                "type": "email",
+                "subject": f"Quick question about {playbook.tagline or 'your finance workflow'}",
+                "body": f"""Hi {{{{first_name}}}},
+
+I noticed {{{{company}}}} is growing quickly - congrats!
+
+{playbook.positioning_statement or 'We help finance teams automate their month-end close.'}
+
+{playbook.value_props[0].get('headline', 'Would love to show you how we can help.') if playbook.value_props else ''}
+
+Worth a quick chat?
+
+Best,
+{{{{sender_name}}}}""",
+                "cta": "Book a 15-min call",
+            },
+            {
+                "day": 3,
+                "type": "email",
+                "subject": "Re: Quick question",
+                "body": """{{{{first_name}}}},
+
+Just following up on my previous note.
+
+I know you're busy, so I'll keep this short: we've helped companies like {{{{similar_company}}}} reduce their close time by 70%.
+
+Happy to share how in a quick call.
+
+Best,
+{{{{sender_name}}}}""",
+                "cta": "Schedule call",
+            },
+            {
+                "day": 7,
+                "type": "email", 
+                "subject": "One last thing",
+                "body": """{{{{first_name}}}},
+
+I'll stop reaching out after this, but wanted to share a quick case study that might be relevant.
+
+[Link to case study]
+
+If timing isn't right now, no worries - feel free to reach out when it makes sense.
+
+Best,
+{{{{sender_name}}}}""",
+                "cta": "View case study",
+            },
+        ],
+        "metadata": {
+            "target_icp": playbook.name,
+            "generated_from_playbook": str(playbook.id),
+            "personalization_fields": ["first_name", "company", "similar_company", "sender_name"],
+        },
+    }
+
+
+async def _generate_landing_page(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:
+    """Generate landing page content based on playbook."""
+    return {
+        "hero": {
+            "headline": playbook.tagline or "Automate Your Finance Workflow",
+            "subheadline": playbook.positioning_statement,
+            "cta_text": "Start Free Trial",
+            "cta_url": "/signup",
+        },
+        "features": [
+            {"title": vp.get("headline", ""), "description": vp.get("description", ""), "icon": "check"}
+            for vp in (playbook.value_props or [])[:3]
+        ],
+        "proof_points": playbook.proof_points or [],
+        "testimonials": [],
+        "faq": [
+            {"question": obj, "answer": ans}
+            for obj, ans in (playbook.objection_handlers or {}).items()
+        ][:5],
+        "final_cta": {
+            "headline": "Ready to get started?",
+            "cta_text": "Book a Demo",
+            "cta_url": "/demo",
+        },
+    }
+
+
+async def _generate_demo_script(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:
+    """Generate demo script based on playbook."""
+    return {
+        "intro": {
+            "duration_minutes": 2,
+            "talking_points": [
+                "Thank them for their time",
+                "Quick intro to who we are",
+                f"Today's agenda: understand your needs, show how we can help",
+            ],
+        },
+        "discovery": {
+            "duration_minutes": 5,
+            "questions": playbook.discovery_questions or [
+                "Tell me about your current month-end close process",
+                "What's the biggest pain point?",
+                "What tools are you using today?",
+                "What would success look like for you?",
+            ],
+        },
+        "demo_flow": {
+            "duration_minutes": 15,
+            "sections": [
+                {
+                    "name": "Overview",
+                    "talking_points": [playbook.positioning_statement],
+                    "features_to_show": [],
+                },
+                {
+                    "name": "Key Value Props",
+                    "talking_points": [vp.get("headline", "") for vp in (playbook.value_props or [])],
+                    "features_to_show": [],
+                },
+            ],
+        },
+        "objection_handling": playbook.objection_handlers or {},
+        "close": {
+            "duration_minutes": 3,
+            "talking_points": [
+                "Summarize key points",
+                "Address any remaining questions",
+                "Propose next steps",
+                "Discuss timeline and pricing",
+            ],
+        },
+    }
+
+
+async def _generate_linkedin_sequence(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:
+    """Generate LinkedIn outreach sequence based on playbook."""
+    return {
+        "connection_request": {
+            "message": f"Hi {{{{first_name}}}}, I came across your profile and was impressed by your work at {{{{company}}}}. Would love to connect!",
+            "note": "Keep under 300 characters",
+        },
+        "followups": [
+            {
+                "day": 1,
+                "type": "message",
+                "content": f"""Thanks for connecting, {{{{first_name}}}}!
+
+I work with finance leaders to {playbook.tagline or 'streamline their operations'}. 
+
+Would you be open to a quick chat about how we might help {{{{company}}}}?""",
+            },
+            {
+                "day": 4,
+                "type": "message",
+                "content": """Just following up - I know you're busy!
+
+Happy to share a quick case study instead if a call doesn't work right now.""",
+            },
+        ],
+    }
+
+
+async def _generate_objection_handlers(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:
+    """Generate expanded objection handlers based on playbook."""
+    base_handlers = playbook.objection_handlers or {}
+    
+    # Expand with additional context
+    expanded = {}
+    for objection, response in base_handlers.items():
+        expanded[objection] = {
+            "quick_response": response,
+            "detailed_response": f"{response}\n\nWould you like me to share some specific examples?",
+            "follow_up_questions": [
+                "What specifically concerns you about that?",
+                "Have you had a bad experience with something similar?",
+            ],
+            "proof_points": [pp for pp in (playbook.proof_points or []) if objection.lower() in str(pp).lower()][:2],
+        }
+    
+    return {
+        "handlers": expanded,
+        "general_tips": [
+            "Always acknowledge the objection first",
+            "Ask clarifying questions before responding",
+            "Use proof points when available",
+            "Don't be defensive",
+        ],
+    }

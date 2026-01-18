@@ -206,13 +206,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session)
-      setUser(session?.user ?? null)
+      
+      // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
+      // to prevent the "Initializing Overlord" screen from flashing on token refresh
+      setUser(prevUser => {
+        if (!session?.user) return null;
+        // Preserve is_superadmin from previous user state if it exists
+        const isSuperadmin = (prevUser as any)?.is_superadmin;
+        if (isSuperadmin !== undefined) {
+          return { ...session.user, is_superadmin: isSuperadmin } as any;
+        }
+        return session.user;
+      })
       setLoading(false)
       
-      if (session?.user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED')) {
+      if (session?.user && event === 'SIGNED_IN') {
+        // Only sync on initial sign-in, not on token refresh
         syncUserWithBackend();
         
         // Broadcast session to Stimulir Browser Extension
+        broadcastSessionToExtension(session);
+      } else if (session?.user && event === 'TOKEN_REFRESHED') {
+        // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
       }
 

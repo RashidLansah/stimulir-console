@@ -876,7 +876,7 @@ export function WorkerStatusPanel() {
   return null; // No longer used inline, use popover instead
 }
 
-// Fullscreen Live Session Modal for Swimlane mode
+// Fullscreen Live Session Modal for Kanban mode
 interface FullscreenLiveModalProps {
   isOpen: boolean;
   onClose: () => void;

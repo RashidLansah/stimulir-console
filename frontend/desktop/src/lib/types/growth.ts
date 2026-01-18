@@ -1,0 +1,643 @@
+/**
+ * Growth Engine Type Definitions
+ * Matches backend Pydantic schemas from backend/app/api/v1/growth.py
+ */
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+export type SignalSource = 
+  | 'reddit' 
+  | 'hackernews' 
+  | 'twitter_x' 
+  | 'linkedin' 
+  | 'instagram' 
+  | 'producthunt' 
+  | 'substack'
+  | 'g2'
+  | 'manual';
+
+export type PipelineStage = 
+  | 'signal'
+  | 'qualified' 
+  | 'contacted'
+  | 'engaged' 
+  | 'demo' 
+  | 'converted'
+  | 'lost';
+
+export type ArtifactType = 
+  | 'cold_email' 
+  | 'linkedin_message' 
+  | 'blog_post' 
+  | 'case_study' 
+  | 'one_pager' 
+  | 'battlecard' 
+  | 'roi_calculator' 
+  | 'demo_script'
+  | 'email_sequence'
+  | 'landing_page'
+  | 'objection_handler';
+
+export type ArtifactStatus = 'draft' | 'review' | 'published' | 'archived';
+
+export type ExperimentStatus = 'draft' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export type PersonaType = 
+  | 'cfo' 
+  | 'vp_finance' 
+  | 'controller' 
+  | 'founder' 
+  | 'head_of_accounting' 
+  | 'finance_manager'
+  | 'bookkeeper'
+  | 'head_of_revops';
+
+export type NetworkRegion = 'us_west' | 'us_east' | 'eu_west' | 'eu_central' | 'uk' | 'apac' | 'latam';
+
+export type SocialPlatform = 'linkedin' | 'twitter_x' | 'reddit' | 'instagram' | 'hackernews' | 'producthunt';
+
+export type BottleneckSeverity = 'critical' | 'warning' | 'info';
+
+// =============================================================================
+// PROJECT TYPES
+// =============================================================================
+
+export interface GrowthProject {
+  id: string;
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  is_active: boolean;
+  is_default: boolean;
+  topic_count: number;
+  signal_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectCreate {
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+}
+
+export interface ProjectUpdate {
+  name?: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  is_active?: boolean;
+}
+
+// =============================================================================
+// TOPIC & SIGNAL TYPES
+// =============================================================================
+
+export interface GrowthTopic {
+  id: string;
+  project_id?: string;
+  name: string;
+  description?: string;
+  keywords: string[];
+  subreddits: string[];
+  hn_tags: string[];
+  twitter_hashtags: string[];
+  linkedin_keywords: string[];
+  substack_publications?: string[];
+  is_active: boolean;
+  signal_count?: number;
+  last_run_at?: string;  // Backend uses 'last_run_at'
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface TopicCreate {
+  project_id?: string;
+  name: string;
+  description?: string;
+  keywords?: string[];
+  subreddits?: string[];
+  hn_tags?: string[];
+  twitter_hashtags?: string[];
+  linkedin_keywords?: string[];
+  substack_publications?: string[];
+  is_active?: boolean;
+}
+
+export interface TopicUpdate {
+  project_id?: string;
+  name?: string;
+  description?: string;
+  keywords?: string[];
+  subreddits?: string[];
+  hn_tags?: string[];
+  twitter_hashtags?: string[];
+  linkedin_keywords?: string[];
+  substack_publications?: string[];
+  is_active?: boolean;
+}
+
+export interface SignalComment {
+  author: string;
+  text: string;
+  score?: number;
+  posted_ago?: string;
+}
+
+export interface DemandSignal {
+  id: string;
+  project_id?: string;
+  topic_id?: string;
+  source?: SignalSource;
+  source_id?: string;
+  source_url?: string;
+  author?: string;  // Backend uses 'author', not 'author_handle'
+  author_profile_url?: string;
+  title?: string;
+  content?: string;
+  comments?: SignalComment[];  // Structured comments array
+  score?: number;  // Post score/upvotes
+  num_comments?: number;  // Total comment count
+  posted_ago?: string;  // Original relative time e.g. "22h ago", "2d ago"
+  pain_points?: string[];
+  buying_triggers?: string[];
+  sentiment?: number;  // Backend returns float, not string
+  urgency_score?: number;
+  engagement?: {  // Optional engagement metrics (legacy)
+    likes?: number;
+    comments?: number;
+    shares?: number;
+  };
+  stage: PipelineStage;  // Backend uses 'stage' instead of is_qualified
+  dismissed: boolean;  // Backend uses 'dismissed', not 'is_dismissed'
+  dismissed_reason?: string;
+  lead_id?: string;  // Backend uses 'lead_id', not 'converted_lead_id'
+  captured_at?: string;
+  created_at: string;
+}
+
+export interface SignalCreate {
+  topic_id?: string;
+  source: SignalSource;
+  source_url?: string;
+  author?: string;
+  title?: string;
+  content?: string;
+  pain_points?: string[];
+  buying_triggers?: string[];
+}
+
+// =============================================================================
+// ICP & LEAD TYPES
+// =============================================================================
+
+export interface GrowthICP {
+  id: string;
+  name: string;
+  description?: string;
+  industries: string[];
+  company_sizes: string[];
+  titles: string[];
+  regions: string[];
+  tech_stack: string[];
+  pain_points: string[];
+  budget_range?: { min: number; max: number };
+  scoring_weights?: Record<string, number>;
+  is_active: boolean;
+  lead_count?: number;
+  conversion_rate?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ICPCreate {
+  name: string;
+  description?: string;
+  industries?: string[];
+  company_sizes?: string[];
+  titles?: string[];
+  regions?: string[];
+  tech_stack?: string[];
+  pain_points?: string[];
+  budget_range?: { min: number; max: number };
+  scoring_weights?: Record<string, number>;
+}
+
+export interface ICPUpdate extends Partial<ICPCreate> {
+  is_active?: boolean;
+}
+
+export interface LeadAssignee {
+  id: string;
+  name: string;
+  email?: string;
+  avatar?: string;
+}
+
+export interface GrowthLead {
+  id: string;
+  name: string;
+  title?: string;
+  company_name?: string;
+  company_url?: string;
+  email?: string;
+  phone?: string;
+  linkedin_url?: string;
+  twitter_handle?: string;
+  source_signal_id?: string;
+  icp_id?: string;
+  icp_name?: string;
+  icp_score?: number;
+  stage: PipelineStage;
+  deal_value?: number;
+  assigned_to: string[];
+  assignees?: LeadAssignee[];
+  enrichment_data?: Record<string, any>;
+  activity_log?: Array<{
+    action: string;
+    timestamp: string;
+    user_id?: string;
+    details?: any;
+  }>;
+  last_activity_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LeadCreate {
+  name: string;
+  title?: string;
+  company_name?: string;
+  company_url?: string;
+  email?: string;
+  phone?: string;
+  linkedin_url?: string;
+  twitter_handle?: string;
+  source_signal_id?: string;
+  icp_id?: string;
+  stage?: PipelineStage;
+  deal_value?: number;
+}
+
+export interface LeadUpdate extends Partial<LeadCreate> {}
+
+export interface LeadStageUpdate {
+  stage: PipelineStage;
+  reason?: string;
+}
+
+export interface LeadAssignUpdate {
+  assigned_to: string[];
+}
+
+// =============================================================================
+// PLAYBOOK & ARTIFACT TYPES
+// =============================================================================
+
+export interface GrowthPlaybook {
+  id: string;
+  name: string;
+  description?: string;
+  icp_id?: string;
+  icp_name?: string;
+  stages: string[];
+  value_props: string[];
+  objection_handlers: Record<string, string>;
+  proof_points: string[];
+  discovery_questions: string[];
+  status: 'draft' | 'active' | 'archived';
+  conversion_rate?: number;
+  artifacts_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlaybookCreate {
+  name: string;
+  description?: string;
+  icp_id?: string;
+  stages?: string[];
+  value_props?: string[];
+  objection_handlers?: Record<string, string>;
+  proof_points?: string[];
+  discovery_questions?: string[];
+}
+
+export interface PlaybookUpdate extends Partial<PlaybookCreate> {
+  status?: 'draft' | 'active' | 'archived';
+}
+
+export interface GrowthArtifact {
+  id: string;
+  title: string;
+  artifact_type: ArtifactType;
+  content?: string | Record<string, any>;
+  playbook_id?: string;
+  playbook_name?: string;
+  icp_id?: string;
+  icp_name?: string;
+  status: ArtifactStatus;
+  metrics?: {
+    views?: number;
+    clicks?: number;
+    conversions?: number;
+    response_rate?: number;
+  };
+  notion_page_id?: string;
+  published_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactCreate {
+  title: string;
+  artifact_type: ArtifactType;
+  content?: string | Record<string, any>;
+  playbook_id?: string;
+  icp_id?: string;
+}
+
+export interface ArtifactUpdate extends Partial<ArtifactCreate> {
+  status?: ArtifactStatus;
+}
+
+export interface ArtifactGenerateRequest {
+  artifact_type: ArtifactType;
+  icp_id?: string;
+  playbook_id?: string;
+  context?: string;
+  tone?: string;
+  length?: 'short' | 'medium' | 'long';
+}
+
+// =============================================================================
+// PIPELINE TYPES
+// =============================================================================
+
+export interface PipelineView {
+  [stage: string]: GrowthLead[];
+}
+
+export interface PipelineStats {
+  total_leads: number;
+  total_value: number;
+  by_stage: Record<string, { count: number; value: number }>;
+  by_icp: Record<string, { count: number; value: number }>;
+  conversion_rates: Record<string, number>;
+  avg_time_in_stage: Record<string, number>;
+}
+
+export interface BulkMoveRequest {
+  lead_ids: string[];
+  target_stage: PipelineStage;
+  reason?: string;
+}
+
+// =============================================================================
+// METRICS & BOTTLENECK TYPES
+// =============================================================================
+
+export interface GrowthMetric {
+  id: string;
+  date: string;
+  signals_captured: number;
+  signals_qualified: number;
+  leads_created: number;
+  leads_by_stage: Record<PipelineStage, number>;
+  conversions: number;
+  pipeline_value: number;
+  artifacts_generated: number;
+  artifacts_published: number;
+  by_source: Record<SignalSource, number>;
+  by_icp: Record<string, { leads: number; conversions: number }>;
+  created_at: string;
+}
+
+export interface MetricTrends {
+  '7d': {
+    signals_change: number;
+    leads_change: number;
+    conversions_change: number;
+    pipeline_change: number;
+  };
+  '30d': {
+    signals_change: number;
+    leads_change: number;
+    conversions_change: number;
+    pipeline_change: number;
+  };
+}
+
+export interface GrowthBottleneck {
+  id: string;
+  title: string;
+  description: string;
+  funnel_stage?: PipelineStage;
+  severity: BottleneckSeverity;
+  metric_name?: string;
+  metric_value?: number;
+  metric_change?: number;
+  evidence?: string[];
+  recommended_actions: string[];
+  is_resolved: boolean;
+  detected_at: string;
+  resolved_at?: string;
+}
+
+export interface GrowthRecommendation {
+  id: string;
+  type: 'action' | 'insight' | 'warning';
+  category: string;
+  title: string;
+  description: string;
+  priority: 'high' | 'medium' | 'low';
+  action_url?: string;
+  data?: Record<string, any>;
+}
+
+// =============================================================================
+// PERSONA & EXPERIMENT TYPES
+// =============================================================================
+
+export interface GrowthPersona {
+  id: string;
+  name: string;
+  persona_type: PersonaType;
+  title: string;
+  company_context: string;
+  pain_points: string[];
+  goals: string[];
+  objections: string[];
+  decision_factors: string[];
+  communication_style: string;
+  engagement_probability: number;
+  skepticism_level: number;
+  platform_activity_levels: Record<SocialPlatform, number>;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PersonaCreate {
+  name: string;
+  persona_type: PersonaType;
+  title: string;
+  company_context: string;
+  pain_points?: string[];
+  goals?: string[];
+  objections?: string[];
+  decision_factors?: string[];
+  communication_style?: string;
+  engagement_probability?: number;
+  skepticism_level?: number;
+  platform_activity_levels?: Record<SocialPlatform, number>;
+}
+
+export interface PersonaUpdate extends Partial<PersonaCreate> {}
+
+export interface ExperimentConfig {
+  rounds: number;
+  personas_per_round?: number;
+  platforms: SocialPlatform[];
+  regions: NetworkRegion[];
+}
+
+export interface ExperimentResults {
+  total_interactions: number;
+  positive_responses: number;
+  negative_responses: number;
+  neutral_responses: number;
+  response_rate: number;
+  by_platform: Record<SocialPlatform, {
+    interactions: number;
+    positive: number;
+    negative: number;
+    neutral: number;
+    response_rate: number;
+  }>;
+  by_region: Record<NetworkRegion, {
+    interactions: number;
+    positive: number;
+    negative: number;
+    neutral: number;
+    response_rate: number;
+  }>;
+  by_persona_type: Record<PersonaType, {
+    interactions: number;
+    positive: number;
+    negative: number;
+    neutral: number;
+    response_rate: number;
+  }>;
+  key_insights: string[];
+  recommendations: string[];
+  confidence_score: number;
+  raw_interactions?: Array<{
+    persona_id: string;
+    platform: SocialPlatform;
+    region: NetworkRegion;
+    response: 'positive' | 'negative' | 'neutral';
+    reasoning?: string;
+  }>;
+}
+
+export interface GrowthExperiment {
+  id: string;
+  name: string;
+  description?: string;
+  hypothesis: string;
+  artifact_ids: string[];
+  artifact_titles?: string[];
+  persona_ids: string[];
+  persona_names?: string[];
+  config: ExperimentConfig;
+  status: ExperimentStatus;
+  progress?: number;
+  results?: ExperimentResults;
+  error_message?: string;
+  started_at?: string;
+  completed_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExperimentCreate {
+  name: string;
+  description?: string;
+  hypothesis: string;
+  artifact_ids?: string[];
+  persona_ids: string[];
+  config: ExperimentConfig;
+}
+
+export interface ExperimentUpdate {
+  name?: string;
+  description?: string;
+  hypothesis?: string;
+  artifact_ids?: string[];
+  persona_ids?: string[];
+  config?: Partial<ExperimentConfig>;
+}
+
+// =============================================================================
+// NOTION TYPES
+// =============================================================================
+
+export interface NotionConfig {
+  id: string;
+  root_page_id: string;
+  page_ids: Record<string, string>;
+  integration_token?: string;
+  setup_completed_at?: string;
+  last_sync_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotionSetupRequest {
+  root_page_id: string;
+  integration_token?: string;
+}
+
+export interface NotionStatus {
+  configured: boolean;
+  setup_completed: boolean;
+  root_page_id?: string;
+  page_ids: Record<string, string>;
+  last_sync?: string;
+  setup_completed_at?: string;
+}
+
+export interface NotionSyncResult {
+  success: boolean;
+  leads_synced: number;
+  artifacts_synced: number;
+  playbooks_synced: number;
+  errors: string[];
+}
+
+// =============================================================================
+// API RESPONSE TYPES
+// =============================================================================
+
+export interface ApiResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: {
+    code: string;
+    message: string;
+    details?: any;
+  };
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+}

@@ -31,14 +31,32 @@ import {
   Calendar,
   FileText,
   FlaskConical,
-  MessageSquare
+  MessageSquare,
+  Rocket,
+  Radar,
+  Target,
+  BookOpen,
+  Package,
+  KanbanSquare,
+  BarChart3,
+  Bot,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
+import { 
+  GrowthOverview, 
+  DemandRadar, 
+  LeadDiscovery, 
+  PlaybookBuilder, 
+  ArtifactFactory, 
+  PipelineKanban, 
+  ExperimentLab,
+  AgentActionsReview,
+} from '@/components/growth';
 
 interface AdminStats {
   total_users: number;
@@ -162,7 +180,7 @@ interface WorkerOverview {
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces'] as const;
+const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
@@ -207,6 +225,29 @@ export function AdminDashboard() {
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
   const [loadingTaskStats, setLoadingTaskStats] = useState(false);
   const [deletingTasks, setDeletingTasks] = useState(false);
+
+  // Growth Engine state
+  const [searchParams, setSearchParams] = useSearchParams();
+  const growthView = searchParams.get('view') || 'overview';
+  const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
+  
+  const GROWTH_VIEWS = [
+    { id: 'overview', label: 'Overview', icon: BarChart3, description: 'Growth Scorecard' },
+    { id: 'radar', label: 'Demand Radar', icon: Radar, description: 'Signal Capture' },
+    { id: 'leads', label: 'Leads', icon: Users, description: 'ICP & Discovery' },
+    { id: 'playbooks', label: 'Playbooks', icon: BookOpen, description: 'Messaging' },
+    { id: 'artifacts', label: 'Artifacts', icon: Package, description: 'Content Factory' },
+    { id: 'pipeline', label: 'Pipeline', icon: KanbanSquare, description: 'Deal Flow' },
+    { id: 'lab', label: 'Experiment Lab', icon: FlaskConical, description: 'Market Simulation' },
+    { id: 'actions', label: 'Agent Actions', icon: Bot, description: 'Human-in-the-Loop' },
+  ] as const;
+  
+  const currentGrowthView = GROWTH_VIEWS.find(v => v.id === growthView) || GROWTH_VIEWS[0];
+  
+  const setGrowthView = (viewId: string) => {
+    setSearchParams({ view: viewId });
+    setShowGrowthDropdown(false);
+  };
   const [purgingSoftDeleted, setPurgingSoftDeleted] = useState(false);
   const [tasksList, setTasksList] = useState<AdminTask[]>([]);
   const [loadingTasks, setLoadingTasks] = useState(false);
@@ -220,6 +261,23 @@ export function AdminDashboard() {
   const { addToast } = useToast();
   const navigate = useNavigate();
   const hasFetchedData = useRef(false);
+  
+  // Cache superadmin verification in localStorage to prevent loading flash
+  const SUPERADMIN_CACHE_KEY = 'stimulir_superadmin_verified';
+  const getCachedSuperadmin = (): boolean | null => {
+    try {
+      const cached = localStorage.getItem(SUPERADMIN_CACHE_KEY);
+      if (cached) {
+        const { verified, timestamp } = JSON.parse(cached);
+        // Cache valid for 24 hours
+        if (verified && Date.now() - timestamp < 24 * 60 * 60 * 1000) {
+          return true;
+        }
+      }
+    } catch {}
+    return null;
+  };
+  const cachedSuperadmin = useRef<boolean | null>(getCachedSuperadmin());
 
   useEffect(() => {
     if (tab !== activeTab) {
@@ -234,6 +292,8 @@ export function AdminDashboard() {
     // Only redirect if we're certain the user is not a superadmin
     // (i.e., user exists but is_superadmin is explicitly false)
     if (!user) {
+      // Clear cache on logout
+      localStorage.removeItem(SUPERADMIN_CACHE_KEY);
       navigate('/');
       return;
     }
@@ -241,14 +301,25 @@ export function AdminDashboard() {
     // Check superadmin status - only redirect if explicitly not superadmin
     const isSuperadmin = (user as any).is_superadmin;
     if (isSuperadmin === false) {
+      // Clear cache if not superadmin
+      localStorage.removeItem(SUPERADMIN_CACHE_KEY);
       navigate('/');
       return;
     }
 
-    // If is_superadmin is true, fetch data only once
+    // If is_superadmin is true, cache it and fetch data only once
     // This prevents duplicate fetches during auth state changes
     if (isSuperadmin === true && !hasFetchedData.current) {
       hasFetchedData.current = true;
+      cachedSuperadmin.current = true;
+      // Cache superadmin verification
+      try {
+        localStorage.setItem(SUPERADMIN_CACHE_KEY, JSON.stringify({
+          verified: true,
+          userId: user.id,
+          timestamp: Date.now(),
+        }));
+      } catch {}
       fetchAdminData();
     }
   }, [user, authLoading, isSynced]);
@@ -688,6 +759,21 @@ export function AdminDashboard() {
     }
   }, [selectedBusiness?.id]);
 
+  // Close growth dropdown when clicking outside or switching tabs
+  useEffect(() => {
+    if (activeTab !== 'growth') {
+      setShowGrowthDropdown(false);
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    const handleClickOutside = () => setShowGrowthDropdown(false);
+    if (showGrowthDropdown) {
+      document.addEventListener('click', handleClickOutside);
+      return () => document.removeEventListener('click', handleClickOutside);
+    }
+  }, [showGrowthDropdown]);
+
   useEffect(() => {
     if (activeTab !== 'workers') {
       closeWorkerPopover();
@@ -743,13 +829,19 @@ export function AdminDashboard() {
     b.owner_email?.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  // Show loading state while:
-  // 1. Data is loading
-  // 2. Auth is loading
-  // 3. User sync is not complete
-  // 4. We have a user but is_superadmin status is not yet determined
+  // Show loading state ONLY on first ever visit (no cached verification)
+  // If we have cached superadmin status OR stats, skip the loading screen entirely
   const isSuperadmin = user ? (user as any).is_superadmin : undefined;
-  const isAuthLoading = authLoading || !isSynced || (user && isSuperadmin === undefined);
+  const hasCachedVerification = cachedSuperadmin.current === true || stats !== null;
+  
+  // Only show loading if:
+  // 1. No cached verification AND auth is still loading
+  // 2. No cached verification AND sync not complete AND no stats
+  const shouldShowLoading = !hasCachedVerification && (
+    authLoading || 
+    (!isSynced && !stats) || 
+    (!stats && user && isSuperadmin === undefined)
+  );
 
   const filteredWorkerBusinesses = (workerOverview?.businesses || []).filter((biz) => {
     if (!workerSearchQuery) return true;
@@ -764,9 +856,9 @@ export function AdminDashboard() {
   const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
   const hasLiveView = Boolean(workerOverview?.live_view_enabled && workerOverview?.novnc_url);
 
-  // Only show loading screen on first load (when no data yet)
-  // On subsequent refreshes, show content with refresh spinner in header
-  if ((loading && !stats) || isAuthLoading) {
+  // Only show loading screen on FIRST EVER visit (no cached verification)
+  // If user was previously verified as superadmin, skip loading entirely
+  if ((loading && !stats && !hasCachedVerification) || shouldShowLoading) {
     return (
       <div className="flex items-center justify-center h-screen bg-background">
         <div className="flex flex-col items-center gap-4">
@@ -826,6 +918,18 @@ export function AdminDashboard() {
               Businesses
             </button>
             <button
+              onClick={() => navigate('/admin/growth')}
+              className={cn(
+                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                activeTab === 'growth'
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Rocket className="w-4 h-4 inline-block mr-2" />
+              Growth
+            </button>
+            <button
               onClick={() => navigate('/admin/integrations')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
@@ -882,7 +986,7 @@ export function AdminDashboard() {
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-8 py-8">
+      <main className="max-w-7xl mx-auto px-8 py-8 pb-20">
         {activeTab === 'businesses' && (
           <>
             {/* Stats Grid */}
@@ -1521,6 +1625,92 @@ export function AdminDashboard() {
 
         {activeTab === 'traces' && (
           <TracesViewer />
+        )}
+
+        {activeTab === 'growth' && (
+          <div className="space-y-6">
+            {/* Growth Header with Dropdown */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="relative">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowGrowthDropdown(!showGrowthDropdown);
+                    }}
+                    className="flex items-center gap-3 px-4 py-2.5 bg-card border border-border rounded-xl hover:bg-secondary/50 transition-colors min-w-[220px]"
+                  >
+                    <div className="p-1.5 bg-primary/10 rounded-lg">
+                      <currentGrowthView.icon className="w-4 h-4 text-primary" />
+                    </div>
+                    <div className="flex-1 text-left">
+                      <div className="font-semibold text-sm">{currentGrowthView.label}</div>
+                      <div className="text-xs text-muted-foreground">{currentGrowthView.description}</div>
+                    </div>
+                    <ChevronDown className={cn(
+                      "w-4 h-4 text-muted-foreground transition-transform",
+                      showGrowthDropdown && "rotate-180"
+                    )} />
+                  </button>
+                  
+                  <AnimatePresence>
+                    {showGrowthDropdown && (
+                      <motion.div
+                        initial={{ opacity: 0, y: -10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
+                        className="absolute top-full left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+                      >
+                        {GROWTH_VIEWS.map((view) => {
+                          const Icon = view.icon;
+                          const isActive = growthView === view.id;
+                          return (
+                            <button
+                              key={view.id}
+                              onClick={() => setGrowthView(view.id)}
+                              className={cn(
+                                "w-full flex items-center gap-3 px-4 py-3 text-left transition-colors",
+                                isActive
+                                  ? "bg-primary/10 text-primary"
+                                  : "hover:bg-secondary"
+                              )}
+                            >
+                              <Icon className="w-4 h-4" />
+                              <div>
+                                <div className="font-medium text-sm">{view.label}</div>
+                                <div className="text-xs text-muted-foreground">{view.description}</div>
+                              </div>
+                              {isActive && <CheckCircle2 className="w-4 h-4 ml-auto" />}
+                            </button>
+                          );
+                        })}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              </div>
+            </div>
+
+            {/* Growth Content */}
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={growthView}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                transition={{ duration: 0.2 }}
+              >
+                {growthView === 'overview' && <GrowthOverview />}
+                {growthView === 'radar' && <DemandRadar />}
+                {growthView === 'leads' && <LeadDiscovery />}
+                {growthView === 'playbooks' && <PlaybookBuilder />}
+                {growthView === 'artifacts' && <ArtifactFactory />}
+                {growthView === 'pipeline' && <PipelineKanban />}
+                {growthView === 'lab' && <ExperimentLab />}
+                {growthView === 'actions' && <AgentActionsReview />}
+              </motion.div>
+            </AnimatePresence>
+          </div>
         )}
       </main>
 

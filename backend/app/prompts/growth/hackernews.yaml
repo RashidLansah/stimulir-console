@@ -1,0 +1,62 @@
+# Hacker News Research Prompts
+# Browser-use templates for demand radar signal capture from HN
+#
+# Variables available:
+#   {keyword} - Search keyword
+#   {keywords} - Comma-separated list of keywords
+
+signal_search:
+  name: "hn_search_{keyword}"
+  description: "Search Hacker News for '{keyword}' with full content and all comments"
+  platform: "hackernews"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://hn.algolia.com/?q={keyword}&type=story&dateRange=pastWeek&sort=byPopularity
+    
+    Click FIRST story to open on news.ycombinator.com.
+    
+    SCROLL DOWN 4 TIMES to load all comments. Wait 1 second between scrolls.
+    
+    Extract from the story:
+    - source_id: item ID from URL (e.g. "12345678")
+    - title (full story title)
+    - author (username who posted)
+    - posted_ago (e.g. "3 days ago", "5 hours ago")
+    - content (story text or link description if any)
+    - score (points number)
+    - num_comments (total count shown)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (commenter username)
+    - text (full comment text)
+    - posted_ago (e.g. "2 hours ago")
+    
+    done([{{"source":"hackernews","source_id":"12345678","title":"...","author":"...","posted_ago":"3 days ago","content":"...","score":150,"num_comments":45,"comments":[{{"author":"...","text":"full comment text...","posted_ago":"2h ago"}}]}}])
+
+ask_hn_search:
+  name: "hn_ask_{keyword}"
+  description: "Search Ask HN posts for '{keyword}' recommendations and discussions"
+  platform: "hackernews"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://hn.algolia.com/?q={keyword}&type=ask_hn&dateRange=pastMonth&sort=byPopularity
+    
+    Click FIRST "Ask HN" post to open on news.ycombinator.com.
+    
+    SCROLL DOWN 4 TIMES to load all comments. Wait 1 second between scrolls.
+    
+    Extract from the post:
+    - source_id: item ID from URL
+    - title (the Ask HN question)
+    - author (who asked)
+    - posted_ago (e.g. "5 days ago")
+    - content (additional context if any)
+    - score (points)
+    - num_comments (total count)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (commenter username)
+    - text (full comment/answer text)
+    - posted_ago (e.g. "1 day ago")
+    
+    done([{{"source":"hackernews","source_id":"...","title":"Ask HN: ...","author":"...","posted_ago":"5 days ago","content":"...","score":80,"num_comments":120,"comments":[{{"author":"...","text":"full answer text...","posted_ago":"1d ago"}}]}}])

@@ -65,11 +65,11 @@ const MOCK_SESSION: BrowserSession = {
   ],
 };
 
-type ViewMode = 'swipe' | 'list' | 'swimlane';
-type SwimlaneStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
+type ViewMode = 'swipe' | 'list' | 'kanban';
+type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
 
-const SWIMLANES: Array<{
-  id: SwimlaneStatus;
+const KANBAN_LANES: Array<{
+  id: KanbanStatus;
   label: string;
   description: string;
   empty: string;
@@ -147,7 +147,7 @@ const mapTask = (task: any): Task => {
   });
 };
 
-const getSwimlaneStatus = (task: Task): SwimlaneStatus | null => {
+const getKanbanStatus = (task: Task): KanbanStatus | null => {
   if (task.status === 'failed') return 'failed';
   if (task.status === 'leased') return 'leased';
 
@@ -157,7 +157,8 @@ const getSwimlaneStatus = (task: Task): SwimlaneStatus | null => {
   if (task.status === 'approved') return 'approved';
   if (task.status === 'rejected') return 'rejected';
 
-  if (task.status === 'pending') {
+  // Map needs_human to pending (requires human review)
+  if (task.status === 'pending' || task.status === 'needs_human') {
     if (task.type === 'bank_transaction' && task.confidence < 50) return 'leased';
     return 'pending';
   }
@@ -166,14 +167,14 @@ const getSwimlaneStatus = (task: Task): SwimlaneStatus | null => {
 };
 
 const getFilterStatus = (task: Task): string => {
-  const lane = getSwimlaneStatus(task);
+  const lane = getKanbanStatus(task);
   if (lane === 'pending' || lane === 'needs_context' || lane === 'approved' || lane === 'rejected') {
     return lane;
   }
   return task.status;
 };
 
-const SwimlaneIcon = ({ className }: { className?: string }) => (
+const KanbanIcon = ({ className }: { className?: string }) => (
   <span className={cn("inline-grid grid-cols-3 items-end gap-0.5", className)}>
     <span className="h-3 w-1 rounded-sm bg-current" />
     <span className="h-3 w-1 rounded-sm bg-current" />
@@ -195,8 +196,8 @@ export function DesktopSplitView() {
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
-  const [dragOverLane, setDragOverLane] = useState<SwimlaneStatus | null>(null);
-  const [isSwimlanePanning, setIsSwimlanePanning] = useState(false);
+  const [dragOverLane, setDragOverLane] = useState<KanbanStatus | null>(null);
+  const [isKanbanPanning, setIsKanbanPanning] = useState(false);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
     type: [],
@@ -204,15 +205,15 @@ export function DesktopSplitView() {
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
   const lastVisibleFetchAtRef = useRef(0);
-  const swimlaneScrollRef = useRef<HTMLDivElement | null>(null);
-  const swimlanePanRef = useRef({ startX: 0, startScrollLeft: 0 });
+  const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
+  const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
 
   const laneCounts = useMemo(() => {
-    const counts: Record<SwimlaneStatus, number> = {
+    const counts: Record<KanbanStatus, number> = {
       pending: 0,
       needs_context: 0,
       approved: 0,
@@ -221,7 +222,7 @@ export function DesktopSplitView() {
       failed: 0,
     };
     for (const task of allTasks) {
-      const lane = getSwimlaneStatus(task);
+      const lane = getKanbanStatus(task);
       if (lane) counts[lane] += 1;
     }
     return counts;
@@ -273,7 +274,7 @@ export function DesktopSplitView() {
     setTasks(filtered);
   }, [filters, allTasks, viewMode]);
 
-  const swimlaneTasks = useMemo(() => {
+  const kanbanTasks = useMemo(() => {
     let filtered = [...allTasks];
 
     if (filters.status.length > 0) {
@@ -292,8 +293,8 @@ export function DesktopSplitView() {
     return filtered;
   }, [allTasks, filters]);
 
-  const swimlaneGroups = useMemo(() => {
-    const groups: Record<SwimlaneStatus, Task[]> = {
+  const kanbanGroups = useMemo(() => {
+    const groups: Record<KanbanStatus, Task[]> = {
       pending: [],
       needs_context: [],
       approved: [],
@@ -302,13 +303,13 @@ export function DesktopSplitView() {
       failed: [],
     };
 
-    for (const task of swimlaneTasks) {
-      const lane = getSwimlaneStatus(task);
+    for (const task of kanbanTasks) {
+      const lane = getKanbanStatus(task);
       if (lane) groups[lane].push(task);
     }
 
     return groups;
-  }, [swimlaneTasks]);
+  }, [kanbanTasks]);
 
   // Quick filter function for clicking stat badges
   const setQuickFilter = (status: string) => {
@@ -404,7 +405,7 @@ export function DesktopSplitView() {
   }, [session, activeProfile?.id, fetchTasks]);
 
   const focusTaskInFeed = useCallback((task: Task) => {
-    const lane = getSwimlaneStatus(task);
+    const lane = getKanbanStatus(task);
     if (lane === 'pending') {
       setFocusedTaskId(task.id);
       setFilters({ status: ['pending'], type: [], confidenceRange: [0, 100] });
@@ -586,14 +587,15 @@ export function DesktopSplitView() {
     }
   }, [allTasks, selectedTask, addToast]);
 
-  const canDropInLane = useCallback((task: Task, targetLane: SwimlaneStatus) => {
-    const currentLane = getSwimlaneStatus(task);
+  const canDropInLane = useCallback((task: Task, targetLane: KanbanStatus) => {
+    const currentLane = getKanbanStatus(task);
     if (!currentLane || currentLane === targetLane) return false;
-    if (currentLane === 'leased' || currentLane === 'failed') return false;
+    if (currentLane === 'failed') return false;
     if (targetLane === 'failed') return false;
     if (targetLane === 'pending') return false;
 
     if (targetLane === 'leased') {
+      // Allow dragging from needs_context back to leased (cancels context request)
       return currentLane === 'pending' || currentLane === 'needs_context';
     }
 
@@ -608,17 +610,60 @@ export function DesktopSplitView() {
     return false;
   }, []);
 
-  const handleLaneDrop = useCallback((task: Task, targetLane: SwimlaneStatus) => {
+  const handleLaneDrop = useCallback(async (task: Task, targetLane: KanbanStatus) => {
     if (!canDropInLane(task, targetLane)) return;
+    
+    const currentLane = getKanbanStatus(task);
+    
+    // If moving from needs_context to leased, cancel context requests first
+    if (currentLane === 'needs_context' && targetLane === 'leased') {
+      try {
+        // Cancel all pending context requests for this task
+        const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
+        const contextRequests = response.data || [];
+        
+        for (const request of contextRequests) {
+          if (request.status === 'pending') {
+            await apiClient.delete(`/api/v1/context/requests/${request.id}`);
+          }
+        }
+        
+        // Remove needs_context tag from task
+        const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
+        await apiClient.put(`/api/v1/tasks/${task.id}`, { 
+          status: 'leased',
+          tags: updatedTags
+        });
+        
+        // Update local state
+        setAllTasks(prev => prev.map(t => 
+          t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+        ));
+        setTasks(prev => prev.map(t => 
+          t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+        ));
+        if (selectedTask?.id === task.id) {
+          setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
+        }
+        
+        addToast('Context request cancelled, task moved to agent', 'info', 3000);
+        return;
+      } catch (error) {
+        console.error('Failed to cancel context request:', error);
+        addToast('Failed to cancel context request', 'error');
+        return;
+      }
+    }
+    
     handleStatusChange(task.id, targetLane);
-  }, [canDropInLane, handleStatusChange]);
+  }, [canDropInLane, handleStatusChange, selectedTask, addToast]);
 
-  const handleSwimlaneWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
-    const container = swimlaneScrollRef.current;
+  const handleKanbanWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    const container = kanbanScrollRef.current;
     if (!container) return;
 
     const target = event.target as HTMLElement;
-    const isVerticalScrollArea = Boolean(target.closest('[data-swimlane-scroll]'));
+    const isVerticalScrollArea = Boolean(target.closest('[data-kanban-scroll]'));
 
     if (isVerticalScrollArea && !event.shiftKey) {
       return;
@@ -636,34 +681,34 @@ export function DesktopSplitView() {
     container.scrollLeft += event.deltaY;
   }, []);
 
-  const handleSwimlanePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+  const handleKanbanPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement;
-    if (target.closest('[data-swimlane-card]')) return;
-    const container = swimlaneScrollRef.current;
+    if (target.closest('[data-kanban-card]')) return;
+    const container = kanbanScrollRef.current;
     if (!container) return;
 
-    swimlanePanRef.current = {
+    kanbanPanRef.current = {
       startX: event.clientX,
       startScrollLeft: container.scrollLeft,
     };
-    setIsSwimlanePanning(true);
+    setIsKanbanPanning(true);
     container.setPointerCapture(event.pointerId);
   }, []);
 
-  const handleSwimlanePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (!isSwimlanePanning) return;
-    const container = swimlaneScrollRef.current;
+  const handleKanbanPointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isKanbanPanning) return;
+    const container = kanbanScrollRef.current;
     if (!container) return;
-    const deltaX = event.clientX - swimlanePanRef.current.startX;
-    container.scrollLeft = swimlanePanRef.current.startScrollLeft - deltaX;
-  }, [isSwimlanePanning]);
+    const deltaX = event.clientX - kanbanPanRef.current.startX;
+    container.scrollLeft = kanbanPanRef.current.startScrollLeft - deltaX;
+  }, [isKanbanPanning]);
 
-  const handleSwimlanePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (!isSwimlanePanning) return;
-    setIsSwimlanePanning(false);
-    swimlaneScrollRef.current?.releasePointerCapture(event.pointerId);
-  }, [isSwimlanePanning]);
+  const handleKanbanPointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (!isKanbanPanning) return;
+    setIsKanbanPanning(false);
+    kanbanScrollRef.current?.releasePointerCapture(event.pointerId);
+  }, [isKanbanPanning]);
 
   // Handle task deletion
   const handleDeleteTask = useCallback(async (taskId: string) => {
@@ -795,15 +840,15 @@ export function DesktopSplitView() {
                 <span className="hidden xl:inline">List</span>
               </button>
               <button
-                onClick={() => setViewMode('swimlane')}
+                onClick={() => setViewMode('kanban')}
                 className={cn(
                   "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-                  viewMode === 'swimlane' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  viewMode === 'kanban' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
-                title="Swimlane view"
+                title="Kanban view"
               >
-                <SwimlaneIcon className="h-4 w-4" />
-                <span className="hidden xl:inline">Swimlane</span>
+                <KanbanIcon className="h-4 w-4" />
+                <span className="hidden xl:inline">Kanban</span>
               </button>
             </div>
 
@@ -949,24 +994,24 @@ export function DesktopSplitView() {
                 </>
               )}
             </div>
-          ) : viewMode === 'swimlane' ? (
-            // Swimlane View
+          ) : viewMode === 'kanban' ? (
+            // Kanban View
             <div className="flex-1 overflow-hidden">
               <div
-                ref={swimlaneScrollRef}
-                onWheel={handleSwimlaneWheel}
-                onPointerDown={handleSwimlanePointerDown}
-                onPointerMove={handleSwimlanePointerMove}
-                onPointerUp={handleSwimlanePointerUp}
-                onPointerLeave={handleSwimlanePointerUp}
+                ref={kanbanScrollRef}
+                onWheel={handleKanbanWheel}
+                onPointerDown={handleKanbanPointerDown}
+                onPointerMove={handleKanbanPointerMove}
+                onPointerUp={handleKanbanPointerUp}
+                onPointerLeave={handleKanbanPointerUp}
                 className={cn(
                   "h-full overflow-x-auto overflow-y-hidden",
-                  isSwimlanePanning ? "cursor-grabbing" : "cursor-grab"
+                  isKanbanPanning ? "cursor-grabbing" : "cursor-grab"
                 )}
               >
                 <div className="inline-flex h-full w-max gap-4 px-4 py-6">
-                  {SWIMLANES.map((lane) => {
-                    const laneTasks = swimlaneGroups[lane.id];
+                  {KANBAN_LANES.map((lane) => {
+                    const laneTasks = kanbanGroups[lane.id];
                     const isDragTarget = dragOverLane === lane.id;
                     const draggedTask = draggedTaskId
                       ? allTasks.find(task => task.id === draggedTaskId) || null
@@ -1019,7 +1064,7 @@ export function DesktopSplitView() {
                         )}
                         <div
                           className="mt-3 flex-1 space-y-3 overflow-y-auto pb-2 pr-1"
-                          data-swimlane-scroll
+                          data-kanban-scroll
                         >
                           {laneTasks.length === 0 ? (
                             <div className="rounded-lg border border-dashed border-border/80 bg-background/60 px-3 py-4 text-center text-xs text-muted-foreground">
@@ -1027,7 +1072,7 @@ export function DesktopSplitView() {
                             </div>
                           ) : (
                             laneTasks.map((task) => {
-                              const taskLane = getSwimlaneStatus(task);
+                              const taskLane = getKanbanStatus(task);
                               const isLocked = taskLane === 'leased' || taskLane === 'failed';
                               return (
                                 <div
@@ -1044,7 +1089,7 @@ export function DesktopSplitView() {
                                     setDragOverLane(null);
                                   }}
                                   onClick={() => handleTaskSelect(task)}
-                                  data-swimlane-card
+                                  data-kanban-card
                                   className={cn(
                                     "cursor-pointer transition-all",
                                     selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2",
@@ -1190,6 +1235,33 @@ export function DesktopSplitView() {
                   setShowContextModal(true);
                 }}
                 onDelete={handleDeleteTask}
+                onCancelContextRequest={async (taskId) => {
+                  // Move task back to leased status when context request is cancelled
+                  const task = allTasks.find(t => t.id === taskId);
+                  if (task) {
+                    const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
+                    try {
+                      await apiClient.put(`/api/v1/tasks/${taskId}`, { 
+                        status: 'leased',
+                        tags: updatedTags
+                      });
+                      // Update local state
+                      setAllTasks(prev => prev.map(t => 
+                        t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                      ));
+                      setTasks(prev => prev.map(t => 
+                        t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                      ));
+                      if (selectedTask?.id === taskId) {
+                        setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
+                      }
+                      addToast('Context request cancelled, task returned to agent', 'info', 3000);
+                    } catch (error) {
+                      console.error('Failed to update task status:', error);
+                      addToast('Failed to update task status', 'error');
+                    }
+                  }
+                }}
               />
             </motion.div>
           )}

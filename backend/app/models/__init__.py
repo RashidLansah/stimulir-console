@@ -29,3 +29,27 @@ from app.models.agent_trace import (
 
 # Durable session (append-only session log + forks)
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent
+
+# Growth Engine models
+from app.models.growth import (
+    GrowthTopic,
+    DemandSignal,
+    GrowthICP,
+    GrowthLead,
+    GrowthPlaybook,
+    GrowthArtifact,
+    GrowthMetric,
+    GrowthBottleneck,
+    GrowthPersona,
+    GrowthExperiment,
+    GrowthNotionConfig,
+    # Enums
+    SignalSource,
+    PipelineStage,
+    ArtifactType,
+    ArtifactStatus,
+    ExperimentStatus,
+    PersonaType,
+    NetworkRegion,
+    SocialPlatform,
+)

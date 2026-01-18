@@ -1,0 +1,250 @@
+import React from 'react';
+import { cn } from '@/lib/utils';
+import { 
+  Building2, 
+  Mail, 
+  Linkedin, 
+  Twitter,
+  Globe,
+  MoreVertical,
+  Star,
+  UserPlus,
+  ArrowRight
+} from 'lucide-react';
+
+interface LeadCardProps {
+  id: string;
+  name: string;
+  title?: string;
+  company?: string;
+  email?: string;
+  linkedinUrl?: string;
+  twitterHandle?: string;
+  website?: string;
+  score?: number;
+  icpMatch?: string;
+  stage: string;
+  assignees?: Array<{ id: string; name: string; avatar?: string }>;
+  enrichedData?: Record<string, any>;
+  createdAt: string;
+  onStageChange?: (id: string, newStage: string) => void;
+  onAssign?: (id: string) => void;
+  onEnrich?: (id: string) => void;
+  onClick?: (id: string) => void;
+  className?: string;
+  draggable?: boolean;
+}
+
+export function LeadCard({
+  id,
+  name,
+  title,
+  company,
+  email,
+  linkedinUrl,
+  twitterHandle,
+  website,
+  score,
+  icpMatch,
+  stage,
+  assignees = [],
+  enrichedData,
+  createdAt,
+  onStageChange,
+  onAssign,
+  onEnrich,
+  onClick,
+  className,
+  draggable = false,
+}: LeadCardProps) {
+  const scoreColor = score !== undefined
+    ? score >= 80 ? 'text-green-600 bg-green-100 dark:bg-green-900/30'
+    : score >= 50 ? 'text-yellow-600 bg-yellow-100 dark:bg-yellow-900/30'
+    : 'text-gray-600 bg-gray-100 dark:bg-gray-900/30'
+    : '';
+
+  const handleDragStart = (e: React.DragEvent) => {
+    e.dataTransfer.setData('lead_id', id);
+    e.dataTransfer.setData('lead_stage', stage);
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  return (
+    <div
+      className={cn(
+        "bg-card border border-border rounded-lg p-3 transition-all hover:shadow-md cursor-pointer group",
+        draggable && "cursor-grab active:cursor-grabbing",
+        className
+      )}
+      onClick={() => onClick?.(id)}
+      draggable={draggable}
+      onDragStart={handleDragStart}
+    >
+      {/* Header with name and score */}
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div className="min-w-0 flex-1">
+          <h4 className="font-semibold text-foreground truncate">{name}</h4>
+          {title && (
+            <p className="text-xs text-muted-foreground truncate">{title}</p>
+          )}
+        </div>
+        
+        <div className="flex items-center gap-1">
+          {score !== undefined && (
+            <div className={cn(
+              "flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium",
+              scoreColor
+            )}>
+              <Star className="w-3 h-3" />
+              {score}
+            </div>
+          )}
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              // Show more options menu
+            }}
+            className="p-1 opacity-0 group-hover:opacity-100 hover:bg-secondary rounded transition-all"
+          >
+            <MoreVertical className="w-4 h-4 text-muted-foreground" />
+          </button>
+        </div>
+      </div>
+
+      {/* Company */}
+      {company && (
+        <div className="flex items-center gap-1.5 text-sm text-muted-foreground mb-2">
+          <Building2 className="w-3.5 h-3.5" />
+          <span className="truncate">{company}</span>
+        </div>
+      )}
+
+      {/* ICP Match Badge */}
+      {icpMatch && (
+        <div className="mb-2">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-primary/10 text-primary rounded-full text-xs font-medium">
+            {icpMatch}
+          </span>
+        </div>
+      )}
+
+      {/* Contact Links */}
+      <div className="flex items-center gap-2 mb-3">
+        {email && (
+          <a
+            href={`mailto:${email}`}
+            onClick={(e) => e.stopPropagation()}
+            className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground"
+            title={email}
+          >
+            <Mail className="w-3.5 h-3.5" />
+          </a>
+        )}
+        {linkedinUrl && (
+          <a
+            href={linkedinUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-blue-600"
+            title="LinkedIn"
+          >
+            <Linkedin className="w-3.5 h-3.5" />
+          </a>
+        )}
+        {twitterHandle && (
+          <a
+            href={`https://twitter.com/${twitterHandle}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-sky-500"
+            title={`@${twitterHandle}`}
+          >
+            <Twitter className="w-3.5 h-3.5" />
+          </a>
+        )}
+        {website && (
+          <a
+            href={website}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground"
+            title={website}
+          >
+            <Globe className="w-3.5 h-3.5" />
+          </a>
+        )}
+      </div>
+
+      {/* Assignees */}
+      {assignees.length > 0 && (
+        <div className="flex items-center gap-1 mb-3">
+          <div className="flex -space-x-2">
+            {assignees.slice(0, 3).map((assignee) => (
+              <div
+                key={assignee.id}
+                className="w-6 h-6 rounded-full bg-secondary border-2 border-card flex items-center justify-center text-[10px] font-medium"
+                title={assignee.name}
+              >
+                {assignee.avatar ? (
+                  <img src={assignee.avatar} alt={assignee.name} className="w-full h-full rounded-full object-cover" />
+                ) : (
+                  assignee.name.charAt(0).toUpperCase()
+                )}
+              </div>
+            ))}
+            {assignees.length > 3 && (
+              <div className="w-6 h-6 rounded-full bg-secondary border-2 border-card flex items-center justify-center text-[10px] font-medium">
+                +{assignees.length - 3}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Actions */}
+      <div className="flex items-center justify-between pt-2 border-t border-border">
+        <div className="flex items-center gap-1">
+          {onAssign && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onAssign(id);
+              }}
+              className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground text-xs flex items-center gap-1"
+              title="Assign"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {onEnrich && !enrichedData && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onEnrich(id);
+              }}
+              className="px-2 py-1 text-xs bg-secondary hover:bg-secondary/80 rounded transition-colors"
+            >
+              Enrich
+            </button>
+          )}
+        </div>
+        
+        {onStageChange && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              // Show stage selector
+            }}
+            className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+          >
+            Move
+            <ArrowRight className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

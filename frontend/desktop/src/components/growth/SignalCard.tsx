@@ -1,0 +1,348 @@
+import React, { useState } from 'react';
+import { cn } from '@/lib/utils';
+import { 
+  ExternalLink, 
+  MessageSquare, 
+  ThumbsUp,
+  Clock,
+  Zap,
+  CheckCircle2,
+  XCircle,
+  AlertCircle,
+  UserPlus,
+  Loader2,
+  Sparkles,
+} from 'lucide-react';
+
+// Platform icons mapping with colors for fallback
+const PLATFORM_CONFIG: Record<string, { icon: string; color: string; bg: string }> = {
+  reddit: { icon: '/icons/reddit.svg', color: '#FF4500', bg: 'bg-[#FF4500]' },
+  twitter: { icon: '/icons/twitter.svg', color: '#000000', bg: 'bg-black' },
+  linkedin: { icon: '/icons/linkedin.svg', color: '#0A66C2', bg: 'bg-[#0A66C2]' },
+  hackernews: { icon: '/icons/hackernews.svg', color: '#FF6600', bg: 'bg-[#FF6600]' },
+  instagram: { icon: '/icons/instagram.svg', color: '#E1306C', bg: 'bg-gradient-to-br from-[#FFDC80] via-[#E1306C] to-[#5851DB]' },
+  producthunt: { icon: '/icons/producthunt.svg', color: '#DA552F', bg: 'bg-[#DA552F]' },
+  g2: { icon: '/icons/g2.svg', color: '#FF492C', bg: 'bg-[#FF492C]' },
+};
+
+// Platform icon component with fallback
+function PlatformIcon({ source, size = 'sm' }: { source: string; size?: 'sm' | 'md' }) {
+  const [imgError, setImgError] = useState(false);
+  const config = PLATFORM_CONFIG[source.toLowerCase()];
+  const sizeClass = size === 'sm' ? 'w-5 h-5' : 'w-8 h-8';
+  const textSize = size === 'sm' ? 'text-[10px]' : 'text-sm';
+  
+  if (config && !imgError) {
+    return (
+      <img 
+        src={config.icon} 
+        alt={source} 
+        className={sizeClass}
+        onError={() => setImgError(true)}
+      />
+    );
+  }
+  
+  // Fallback: colored circle with letter
+  const bgClass = config?.bg || 'bg-secondary';
+  return (
+    <div className={cn(sizeClass, 'rounded flex items-center justify-center text-white font-bold', bgClass, textSize)}>
+      {source.charAt(0).toUpperCase()}
+    </div>
+  );
+}
+
+interface SignalCardProps {
+  id: string;
+  source: string;
+  sourceId?: string;
+  sourceUrl?: string;
+  title: string;
+  content: string;
+  url?: string;
+  author?: string;
+  authorProfileUrl?: string;
+  commentsCount?: number;
+  score?: number;
+  numComments?: number;
+  painPoints?: string[];
+  buyingTriggers?: string[];
+  engagement?: {
+    likes?: number;
+    comments?: number;
+    shares?: number;
+  };
+  intentScore?: number;
+  sentiment?: 'positive' | 'neutral' | 'negative' | 'question';
+  capturedAt: string;
+  status?: 'new' | 'qualified' | 'converted' | 'dismissed';
+  leadId?: string;
+  onQualify?: (id: string) => void;
+  onDismiss?: (id: string) => void;
+  onConvert?: (id: string) => void;
+  onAutoConvert?: (id: string) => Promise<{ success: boolean; lead_id?: string; error?: string }>;
+  onClick?: () => void;
+  className?: string;
+}
+
+export function SignalCard({
+  id,
+  source,
+  sourceId,
+  sourceUrl,
+  title,
+  content,
+  url,
+  author,
+  authorProfileUrl,
+  commentsCount,
+  score,
+  numComments,
+  painPoints,
+  buyingTriggers,
+  engagement,
+  intentScore,
+  sentiment,
+  capturedAt,
+  status = 'new',
+  leadId,
+  onQualify,
+  onDismiss,
+  onConvert,
+  onAutoConvert,
+  onClick,
+  className,
+}: SignalCardProps) {
+  const [isAutoConverting, setIsAutoConverting] = useState(false);
+  const [autoConvertError, setAutoConvertError] = useState<string | null>(null);
+  
+  const handleAutoConvert = async () => {
+    if (!onAutoConvert) return;
+    
+    setIsAutoConverting(true);
+    setAutoConvertError(null);
+    
+    try {
+      const result = await onAutoConvert(id);
+      if (!result.success) {
+        setAutoConvertError(result.error || 'Conversion failed');
+      }
+    } catch (err: any) {
+      setAutoConvertError(err.message || 'Conversion failed');
+    } finally {
+      setIsAutoConverting(false);
+    }
+  };
+  
+  // Check if signal has author info for auto-conversion
+  const canAutoConvert = !!(author || authorProfileUrl) && !leadId && status !== 'dismissed';
+  
+  // Build source URL from sourceId if url not provided
+  const getSourceUrl = () => {
+    if (url) return url;
+    if (sourceUrl) return sourceUrl;
+    if (!sourceId) return null;
+    
+    if (source.toLowerCase() === 'reddit') {
+      const postId = sourceId.replace('t3_', '');
+      return `https://www.reddit.com/comments/${postId}`;
+    } else if (source.toLowerCase() === 'hackernews') {
+      return `https://news.ycombinator.com/item?id=${sourceId}`;
+    }
+    return null;
+  };
+  
+  const sourceLink = getSourceUrl();
+  
+  const sentimentColors = {
+    positive: 'text-green-600 bg-green-100 dark:bg-green-900/30',
+    neutral: 'text-gray-600 bg-gray-100 dark:bg-gray-900/30',
+    negative: 'text-red-600 bg-red-100 dark:bg-red-900/30',
+    question: 'text-blue-600 bg-blue-100 dark:bg-blue-900/30',
+  };
+
+  const statusColors = {
+    new: 'border-l-blue-500',
+    qualified: 'border-l-green-500',
+    converted: 'border-l-purple-500',
+    dismissed: 'border-l-gray-400 opacity-60',
+  };
+
+  const formatTimeAgo = (dateString: string) => {
+    const date = new Date(dateString);
+    const now = new Date();
+    const diffMs = now.getTime() - date.getTime();
+    const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+    const diffDays = Math.floor(diffHours / 24);
+
+    if (diffHours < 1) return 'Just now';
+    if (diffHours < 24) return `${diffHours}h ago`;
+    if (diffDays < 7) return `${diffDays}d ago`;
+    return date.toLocaleDateString();
+  };
+
+  return (
+    <div 
+      className={cn(
+        "bg-card border border-border rounded-xl p-4 border-l-4 transition-all hover:shadow-md",
+        onClick && "cursor-pointer",
+        statusColors[status],
+        className
+      )}
+      onClick={onClick}
+    >
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="flex items-center gap-2">
+          <PlatformIcon source={source} size="sm" />
+          <span className="text-xs text-muted-foreground capitalize">{source}</span>
+          {author && (
+            <>
+              <span className="text-muted-foreground">·</span>
+              <span className="text-xs text-muted-foreground">@{author}</span>
+            </>
+          )}
+        </div>
+        
+        <div className="flex items-center gap-2">
+          {intentScore !== undefined && (
+            <div className={cn(
+              "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
+              intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
+              intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
+              "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+            )}>
+              <Zap className="w-3 h-3" />
+              {intentScore}
+            </div>
+          )}
+          {/* Only show sentiment if it's not neutral (neutral = no real analysis) */}
+          {sentiment && sentiment !== 'neutral' && (
+            <span className={cn(
+              "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
+              sentimentColors[sentiment]
+            )}>
+              {sentiment}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Title */}
+      <h4 className="font-semibold text-foreground mb-2 line-clamp-2">
+        {title}
+      </h4>
+
+      {/* Content preview */}
+      <p className="text-sm text-muted-foreground line-clamp-3 mb-3">
+        {content}
+      </p>
+
+      {/* Engagement metrics - use new score/numComments or fallback to engagement */}
+      {(score !== undefined || numComments !== undefined || commentsCount !== undefined || engagement) && (
+        <div className="flex items-center gap-3 mb-3 text-xs text-muted-foreground">
+          {(score !== undefined || engagement?.likes !== undefined) && (
+            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
+              <ThumbsUp className="w-3 h-3" />
+              {score ?? engagement?.likes}
+            </span>
+          )}
+          {(numComments !== undefined || commentsCount !== undefined || engagement?.comments !== undefined) && (
+            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
+              <MessageSquare className="w-3 h-3" />
+              {numComments ?? commentsCount ?? engagement?.comments}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Footer */}
+      <div className="flex items-center justify-between pt-3 border-t border-border">
+        <div className="flex items-center gap-1 text-xs text-muted-foreground" title={`Posted: ${new Date(capturedAt).toLocaleString()}`}>
+          <Clock className="w-3 h-3" />
+          <span>Posted {formatTimeAgo(capturedAt)}</span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {status === 'new' && (
+            <>
+              {onDismiss && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onDismiss(id); }}
+                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600"
+                  title="Dismiss"
+                >
+                  <XCircle className="w-4 h-4" />
+                </button>
+              )}
+              {onQualify && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onQualify(id); }}
+                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600"
+                  title="Qualify"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                </button>
+              )}
+              {/* Auto-convert button - searches LinkedIn and creates enriched lead */}
+              {canAutoConvert && onAutoConvert && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); handleAutoConvert(); }}
+                  disabled={isAutoConverting}
+                  className={cn(
+                    "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
+                    isAutoConverting
+                      ? "bg-blue-100 text-blue-600 dark:bg-blue-900/30"
+                      : "bg-gradient-to-r from-blue-500 to-cyan-500 text-white hover:from-blue-600 hover:to-cyan-600"
+                  )}
+                  title="Auto-convert: Search LinkedIn for author and create enriched lead"
+                >
+                  {isAutoConverting ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>{isAutoConverting ? 'Converting...' : 'Auto-Convert'}</span>
+                </button>
+              )}
+            </>
+          )}
+          {status === 'qualified' && onConvert && (
+            <button
+              onClick={() => onConvert(id)}
+              className="px-2 py-1 bg-primary/10 text-primary rounded text-xs font-medium hover:bg-primary/20 transition-colors"
+            >
+              Convert to Lead
+            </button>
+          )}
+          {/* Show linked lead indicator */}
+          {leadId && (
+            <span className="flex items-center gap-1 px-2 py-1 bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 rounded text-xs font-medium">
+              <UserPlus className="w-3 h-3" />
+              Lead Created
+            </span>
+          )}
+          {sourceLink && (
+            <a
+              href={sourceLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+              title="View original"
+            >
+              <ExternalLink className="w-4 h-4" />
+            </a>
+          )}
+        </div>
+        {/* Auto-convert error message */}
+        {autoConvertError && (
+          <div className="mt-2 text-xs text-red-600 dark:text-red-400 flex items-center gap-1">
+            <AlertCircle className="w-3 h-3" />
+            {autoConvertError}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

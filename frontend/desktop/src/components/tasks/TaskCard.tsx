@@ -10,6 +10,7 @@ const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = 
   context_found: { bg: 'bg-cyan-100', text: 'text-cyan-700', label: 'Context Found' },
   calendar_matched: { bg: 'bg-indigo-100', text: 'text-indigo-700', label: 'Calendar Match' },
   needs_context: { bg: 'bg-amber-100', text: 'text-amber-700', label: 'Needs Context' },
+  needs_human: { bg: 'bg-orange-100', text: 'text-orange-700', label: 'Needs Human' },
   failed: { bg: 'bg-rose-100', text: 'text-rose-700', label: 'Failed' },
   high_value: { bg: 'bg-purple-100', text: 'text-purple-700', label: 'High Value' },
   travel: { bg: 'bg-sky-100', text: 'text-sky-700', label: 'Travel' },
@@ -23,7 +24,7 @@ export interface Task {
   amount?: number;
   currency?: string;
   confidence: number;
-  status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'leased' | 'failed' | 'completed';
+  status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'needs_human' | 'leased' | 'failed' | 'completed';
   createdAt: string;
   extractedData?: Record<string, any>;
   sourceStatus?: 'active' | 'disconnected' | 'expired';

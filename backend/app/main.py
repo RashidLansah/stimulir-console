@@ -7,11 +7,13 @@ from app.core.config import settings
 from app.api.v1.api import api_router
 from app.api import deps
 from app.services import WorkerExecutor
+from app.services.growth_worker_executor import GrowthWorkerExecutor
 
 logger = logging.getLogger(__name__)
 
-# Background worker task
+# Background worker tasks
 worker_task: asyncio.Task | None = None
+growth_worker_task: asyncio.Task | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,23 +33,36 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to sync prompts on startup: {e}")
 
-    # Start the background worker
+    # Start the background worker (for research tasks)
     logger.info("Starting background worker...")
     worker = WorkerExecutor()
     worker_task = asyncio.create_task(worker.run_loop())
     logger.info("Background worker started")
+    
+    # Start the growth worker (for growth engine tasks)
+    logger.info("Starting growth worker...")
+    growth_worker = GrowthWorkerExecutor()
+    growth_worker_task = asyncio.create_task(growth_worker.run_loop())
+    logger.info("Growth worker started")
 
     yield
 
-    # Shutdown: stop the worker
-    logger.info("Stopping background worker...")
+    # Shutdown: stop the workers
+    logger.info("Stopping workers...")
     if worker_task:
         worker_task.cancel()
         try:
             await worker_task
         except asyncio.CancelledError:
             pass
-    logger.info("Background worker stopped")
+    
+    if growth_worker_task:
+        growth_worker_task.cancel()
+        try:
+            await growth_worker_task
+        except asyncio.CancelledError:
+            pass
+    logger.info("Workers stopped")
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

@@ -63,6 +63,7 @@ class TaskUpdate(BaseModel):
     verified_by: Optional[UUID] = None
     confidenceScore: Optional[float] = None  # Allow updating confidence from browser
     browserExecution: Optional[BrowserExecution] = None  # Browser agent execution data
+    tags: Optional[List[str]] = None  # Task tags (e.g., needs_context, auto_matched)
 
     @field_validator('verified_at', mode='before')
     @classmethod

@@ -1,0 +1,449 @@
+import React, { useState, useEffect } from 'react';
+import { icpsApi, leadsApi } from '@/lib/api/growth';
+import type { GrowthICP, GrowthLead, LeadCreate, ICPCreate } from '@/lib/types/growth';
+import { cn } from '@/lib/utils';
+import { 
+  Users, 
+  Plus, 
+  Search,
+  Filter,
+  RefreshCw,
+  Target,
+} from 'lucide-react';
+import { LeadCard } from './LeadCard';
+import { useToast } from '@/components/ui/toaster';
+
+export function LeadDiscovery() {
+  const [icps, setICPs] = useState<GrowthICP[]>([]);
+  const [leads, setLeads] = useState<GrowthLead[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadingLeads, setLoadingLeads] = useState(false);
+  const [selectedICP, setSelectedICP] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [stageFilter, setStageFilter] = useState<string>('all');
+  const [showICPForm, setShowICPForm] = useState(false);
+  const [showLeadForm, setShowLeadForm] = useState(false);
+  const { addToast } = useToast();
+
+  // New ICP form state
+  const [newICP, setNewICP] = useState({
+    name: '',
+    description: '',
+    company_size: [] as string[],
+    industries: '',
+    job_titles: '',
+  });
+
+  // New Lead form state
+  const [newLead, setNewLead] = useState({
+    name: '',
+    title: '',
+    company_name: '',
+    email: '',
+    linkedin_url: '',
+  });
+
+  useEffect(() => {
+    fetchICPs();
+    fetchLeads();
+  }, []);
+
+  useEffect(() => {
+    fetchLeads();
+  }, [selectedICP, stageFilter]);
+
+  const fetchICPs = async () => {
+    try {
+      const data = await icpsApi.list();
+      setICPs(data || []);
+    } catch (err: any) {
+      console.error('Failed to fetch ICPs:', err);
+      addToast('Failed to load ICPs', 'error');
+      setICPs([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchLeads = async () => {
+    setLoadingLeads(true);
+    try {
+      const params: { icp_id?: string; stage?: any } = {};
+      if (selectedICP) params.icp_id = selectedICP;
+      if (stageFilter !== 'all') params.stage = stageFilter;
+      
+      const data = await leadsApi.list(params);
+      setLeads(data || []);
+    } catch (err: any) {
+      console.error('Failed to fetch leads:', err);
+      addToast('Failed to load leads', 'error');
+      setLeads([]);
+    } finally {
+      setLoadingLeads(false);
+    }
+  };
+
+  const handleCreateICP = async () => {
+    if (!newICP.name) {
+      addToast('Please provide an ICP name', 'warning');
+      return;
+    }
+
+    try {
+      const icpData: ICPCreate = {
+        name: newICP.name,
+        description: newICP.description || undefined,
+        company_sizes: newICP.company_size.length > 0 ? newICP.company_size : undefined,
+        industries: newICP.industries ? newICP.industries.split(',').map(i => i.trim()).filter(Boolean) : undefined,
+        titles: newICP.job_titles ? newICP.job_titles.split(',').map(j => j.trim()).filter(Boolean) : undefined,
+      };
+      await icpsApi.create(icpData);
+      addToast('ICP created successfully', 'success');
+      setShowICPForm(false);
+      setNewICP({ name: '', description: '', company_size: [], industries: '', job_titles: '' });
+      fetchICPs();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to create ICP', 'error');
+    }
+  };
+
+  const handleCreateLead = async () => {
+    if (!newLead.name) {
+      addToast('Please provide a lead name', 'warning');
+      return;
+    }
+
+    try {
+      const leadData: LeadCreate = {
+        name: newLead.name,
+        title: newLead.title || undefined,
+        company_name: newLead.company_name || undefined,
+        email: newLead.email || undefined,
+        linkedin_url: newLead.linkedin_url || undefined,
+        icp_id: selectedICP || undefined,
+      };
+      await leadsApi.create(leadData);
+      addToast('Lead created successfully', 'success');
+      setShowLeadForm(false);
+      setNewLead({ name: '', title: '', company_name: '', email: '', linkedin_url: '' });
+      fetchLeads();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to create lead', 'error');
+    }
+  };
+
+  const handleEnrichLead = async (leadId: string) => {
+    try {
+      addToast('Starting lead enrichment...', 'info');
+      await leadsApi.enrich(leadId);
+      addToast('Lead enrichment started', 'success');
+      // Refresh after a delay
+      setTimeout(fetchLeads, 3000);
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to enrich lead', 'error');
+    }
+  };
+
+  const filteredLeads = leads.filter(lead => {
+    if (searchQuery) {
+      const query = searchQuery.toLowerCase();
+      return (
+        lead.name.toLowerCase().includes(query) ||
+        lead.company_name?.toLowerCase().includes(query) ||
+        lead.email?.toLowerCase().includes(query)
+      );
+    }
+    return true;
+  });
+
+  const stages = ['discovery', 'qualified', 'engaged', 'demo', 'proposal', 'negotiation', 'closed_won', 'closed_lost'];
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20">
+        <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold">Lead Discovery</h2>
+          <p className="text-muted-foreground mt-1">
+            Manage ICPs and discover qualified leads
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowLeadForm(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Add Lead
+          </button>
+        </div>
+      </div>
+
+      {/* ICP Section */}
+      <div className="bg-card border border-border rounded-xl p-4">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <Target className="w-5 h-5 text-primary" />
+            <h3 className="font-semibold">Ideal Customer Profiles</h3>
+          </div>
+          <button
+            onClick={() => setShowICPForm(!showICPForm)}
+            className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            New ICP
+          </button>
+        </div>
+
+        {/* ICP Form */}
+        {showICPForm && (
+          <div className="mb-4 p-4 bg-secondary/30 rounded-lg space-y-3">
+            <input
+              type="text"
+              placeholder="ICP Name (e.g., Enterprise CFO)"
+              value={newICP.name}
+              onChange={(e) => setNewICP({ ...newICP, name: e.target.value })}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+            <textarea
+              placeholder="Description"
+              value={newICP.description}
+              onChange={(e) => setNewICP({ ...newICP, description: e.target.value })}
+              className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+              rows={2}
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="text"
+                placeholder="Industries (comma-separated)"
+                value={newICP.industries}
+                onChange={(e) => setNewICP({ ...newICP, industries: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <input
+                type="text"
+                placeholder="Job Titles (comma-separated)"
+                value={newICP.job_titles}
+                onChange={(e) => setNewICP({ ...newICP, job_titles: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {['1-50', '51-200', '201-500', '500-1000', '1000+'].map((size) => (
+                <label key={size} className="flex items-center gap-1.5 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={newICP.company_size.includes(size)}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setNewICP({ ...newICP, company_size: [...newICP.company_size, size] });
+                      } else {
+                        setNewICP({ ...newICP, company_size: newICP.company_size.filter(s => s !== size) });
+                      }
+                    }}
+                    className="rounded border-border"
+                  />
+                  <span>{size}</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setShowICPForm(false)}
+                className="px-3 py-1.5 text-sm hover:bg-secondary rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateICP}
+                className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+              >
+                Create ICP
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ICP Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <button
+            onClick={() => setSelectedICP(null)}
+            className={cn(
+              "p-4 rounded-lg border text-left transition-all",
+              selectedICP === null
+                ? "border-primary bg-primary/5"
+                : "border-border hover:border-primary/50"
+            )}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <Users className="w-5 h-5 text-muted-foreground" />
+              <span className="text-lg font-bold">{leads.length}</span>
+            </div>
+            <div className="font-medium">All Leads</div>
+          </button>
+          
+          {icps.map((icp) => (
+            <button
+              key={icp.id}
+              onClick={() => setSelectedICP(icp.id)}
+              className={cn(
+                "p-4 rounded-lg border text-left transition-all",
+                selectedICP === icp.id
+                  ? "border-primary bg-primary/5"
+                  : "border-border hover:border-primary/50"
+              )}
+            >
+              <div className="flex items-center justify-between mb-2">
+                <Target className="w-5 h-5 text-primary" />
+                <span className="text-lg font-bold">{icp.lead_count || 0}</span>
+              </div>
+              <div className="font-medium truncate">{icp.name}</div>
+              {icp.conversion_rate && (
+                <div className="text-xs text-muted-foreground mt-1">
+                  {icp.conversion_rate}% conversion
+                </div>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Lead Form Modal */}
+      {showLeadForm && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-md">
+            <h3 className="text-lg font-semibold mb-4">Add New Lead</h3>
+            <div className="space-y-3">
+              <input
+                type="text"
+                placeholder="Full Name *"
+                value={newLead.name}
+                onChange={(e) => setNewLead({ ...newLead, name: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <input
+                type="text"
+                placeholder="Job Title"
+                value={newLead.title}
+                onChange={(e) => setNewLead({ ...newLead, title: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <input
+                type="text"
+                placeholder="Company Name"
+                value={newLead.company_name}
+                onChange={(e) => setNewLead({ ...newLead, company_name: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <input
+                type="email"
+                placeholder="Email"
+                value={newLead.email}
+                onChange={(e) => setNewLead({ ...newLead, email: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <input
+                type="url"
+                placeholder="LinkedIn URL"
+                value={newLead.linkedin_url}
+                onChange={(e) => setNewLead({ ...newLead, linkedin_url: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+            <div className="flex justify-end gap-2 mt-6">
+              <button
+                onClick={() => setShowLeadForm(false)}
+                className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateLead}
+                className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+              >
+                Add Lead
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Leads Section */}
+      <div className="space-y-4">
+        {/* Filters */}
+        <div className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <input
+              type="text"
+              placeholder="Search leads..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-10 pr-4 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Filter className="w-4 h-4 text-muted-foreground" />
+            <select
+              value={stageFilter}
+              onChange={(e) => setStageFilter(e.target.value)}
+              className="px-3 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+            >
+              <option value="all">All Stages</option>
+              {stages.map(stage => (
+                <option key={stage} value={stage}>
+                  {stage.replace('_', ' ').replace(/\b\w/g, l => l.toUpperCase())}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Leads Grid */}
+        {loadingLeads ? (
+          <div className="flex items-center justify-center py-12">
+            <RefreshCw className="w-6 h-6 animate-spin text-muted-foreground" />
+          </div>
+        ) : filteredLeads.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredLeads.map((lead) => (
+              <LeadCard
+                key={lead.id}
+                id={lead.id}
+                name={lead.name}
+                title={lead.title}
+                company={lead.company_name}
+                email={lead.email}
+                linkedinUrl={lead.linkedin_url}
+                twitterHandle={lead.twitter_handle}
+                score={lead.icp_score}
+                icpMatch={lead.icp_name}
+                stage={lead.stage}
+                assignees={lead.assignees || []}
+                enrichedData={lead.enrichment_data}
+                createdAt={lead.created_at}
+                onEnrich={handleEnrichLead}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center py-12 text-center">
+            <Users className="w-12 h-12 text-muted-foreground/30 mb-4" />
+            <h3 className="font-semibold mb-1">No leads found</h3>
+            <p className="text-sm text-muted-foreground">
+              Add leads manually or convert signals from the Demand Radar
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

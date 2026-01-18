@@ -1,0 +1,490 @@
+import React, { useState, useEffect } from 'react';
+import { personasApi, experimentsApi } from '@/lib/api/growth';
+import type { 
+  GrowthPersona, 
+  GrowthExperiment, 
+  ExperimentCreate, 
+  ExperimentConfig,
+  SocialPlatform,
+  NetworkRegion,
+  ExperimentStatus 
+} from '@/lib/types/growth';
+import { cn } from '@/lib/utils';
+import { 
+  FlaskConical, 
+  Plus, 
+  Play,
+  RefreshCw,
+  Users,
+  Globe,
+  Target,
+  Sparkles,
+  ChevronRight,
+  CheckCircle2,
+  Zap,
+} from 'lucide-react';
+import { useToast } from '@/components/ui/toaster';
+import { ExperimentResults } from './ExperimentResults';
+
+const PLATFORMS: { id: SocialPlatform; label: string; icon: string }[] = [
+  { id: 'linkedin', label: 'LinkedIn', icon: '💼' },
+  { id: 'twitter_x', label: 'Twitter/X', icon: '🐦' },
+  { id: 'reddit', label: 'Reddit', icon: '🔴' },
+  { id: 'hackernews', label: 'Hacker News', icon: '🟠' },
+  { id: 'instagram', label: 'Instagram', icon: '📸' },
+];
+
+const REGIONS: { id: NetworkRegion; label: string }[] = [
+  { id: 'us_west', label: 'US West' },
+  { id: 'us_east', label: 'US East' },
+  { id: 'uk', label: 'UK' },
+  { id: 'eu_west', label: 'EU West' },
+  { id: 'apac', label: 'APAC' },
+];
+
+export function ExperimentLab() {
+  const [experiments, setExperiments] = useState<GrowthExperiment[]>([]);
+  const [personas, setPersonas] = useState<GrowthPersona[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedExperiment, setSelectedExperiment] = useState<GrowthExperiment | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [isRunning, setIsRunning] = useState(false);
+  const { addToast } = useToast();
+
+  // Create experiment form
+  const [newExperiment, setNewExperiment] = useState<{
+    name: string;
+    description: string;
+    hypothesis: string;
+    artifact_ids: string[];
+    persona_ids: string[];
+    platforms: SocialPlatform[];
+    regions: NetworkRegion[];
+    rounds: number;
+  }>({
+    name: '',
+    description: '',
+    hypothesis: '',
+    artifact_ids: [],
+    persona_ids: [],
+    platforms: ['linkedin', 'twitter_x'],
+    regions: ['us_west', 'us_east'],
+    rounds: 5,
+  });
+
+  useEffect(() => {
+    fetchData();
+  }, []);
+
+  const fetchData = async () => {
+    setLoading(true);
+    try {
+      const [experimentsData, personasData] = await Promise.all([
+        experimentsApi.list(),
+        personasApi.list(),
+      ]);
+      setExperiments(experimentsData || []);
+      setPersonas(personasData || []);
+    } catch (err: any) {
+      console.error('Failed to fetch data:', err);
+      addToast('Failed to load experiment data', 'error');
+      setExperiments([]);
+      setPersonas([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCreateExperiment = async () => {
+    if (!newExperiment.name || !newExperiment.hypothesis) {
+      addToast('Please provide a name and hypothesis', 'warning');
+      return;
+    }
+
+    try {
+      const config: ExperimentConfig = {
+        rounds: newExperiment.rounds,
+        platforms: newExperiment.platforms,
+        regions: newExperiment.regions,
+      };
+      
+      const experimentData: ExperimentCreate = {
+        name: newExperiment.name,
+        description: newExperiment.description || undefined,
+        hypothesis: newExperiment.hypothesis,
+        artifact_ids: newExperiment.artifact_ids.length > 0 ? newExperiment.artifact_ids : undefined,
+        persona_ids: newExperiment.persona_ids,
+        config,
+      };
+      
+      await experimentsApi.create(experimentData);
+      addToast('Experiment created', 'success');
+      setShowCreateModal(false);
+      setNewExperiment({
+        name: '',
+        description: '',
+        hypothesis: '',
+        artifact_ids: [],
+        persona_ids: [],
+        platforms: ['linkedin', 'twitter_x'],
+        regions: ['us_west', 'us_east'],
+        rounds: 5,
+      });
+      fetchData();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to create experiment', 'error');
+    }
+  };
+
+  const handleRunExperiment = async (experimentId: string) => {
+    setIsRunning(true);
+    try {
+      await experimentsApi.run(experimentId);
+      addToast('Experiment started', 'success');
+      // Poll for updates
+      setTimeout(fetchData, 2000);
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to run experiment', 'error');
+    } finally {
+      setIsRunning(false);
+    }
+  };
+
+  const togglePersona = (personaId: string) => {
+    setNewExperiment(prev => ({
+      ...prev,
+      persona_ids: prev.persona_ids.includes(personaId)
+        ? prev.persona_ids.filter(id => id !== personaId)
+        : [...prev.persona_ids, personaId],
+    }));
+  };
+
+  const togglePlatform = (platformId: SocialPlatform) => {
+    setNewExperiment(prev => ({
+      ...prev,
+      platforms: prev.platforms.includes(platformId)
+        ? prev.platforms.filter(id => id !== platformId)
+        : [...prev.platforms, platformId],
+    }));
+  };
+
+  const toggleRegion = (regionId: NetworkRegion) => {
+    setNewExperiment(prev => ({
+      ...prev,
+      regions: prev.regions.includes(regionId)
+        ? prev.regions.filter(id => id !== regionId)
+        : [...prev.regions, regionId],
+    }));
+  };
+
+  const statusColors: Record<ExperimentStatus, string> = {
+    draft: 'bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400',
+    running: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',
+    completed: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
+    failed: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
+    cancelled: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20">
+        <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold">Experiment Lab</h2>
+          <p className="text-muted-foreground mt-1">
+            Run multi-agent simulations to test messaging
+          </p>
+        </div>
+        <button
+          onClick={() => setShowCreateModal(true)}
+          className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+        >
+          <Plus className="w-4 h-4" />
+          New Experiment
+        </button>
+      </div>
+
+      {/* Create Experiment Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-2xl max-h-[80vh] overflow-y-auto">
+            <h3 className="text-lg font-semibold mb-4">Create New Experiment</h3>
+            <div className="space-y-4">
+              <input
+                type="text"
+                placeholder="Experiment Name *"
+                value={newExperiment.name}
+                onChange={(e) => setNewExperiment({ ...newExperiment, name: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+              <textarea
+                placeholder="Description"
+                value={newExperiment.description}
+                onChange={(e) => setNewExperiment({ ...newExperiment, description: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                rows={2}
+              />
+              <textarea
+                placeholder="Hypothesis * (e.g., 'Pain-point messaging will generate 2x more responses')"
+                value={newExperiment.hypothesis}
+                onChange={(e) => setNewExperiment({ ...newExperiment, hypothesis: e.target.value })}
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                rows={2}
+              />
+
+              {/* Personas */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Personas to Simulate</label>
+                <div className="flex flex-wrap gap-2">
+                  {personas.map((persona) => (
+                    <button
+                      key={persona.id}
+                      onClick={() => togglePersona(persona.id)}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.persona_ids.includes(persona.id)
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      {persona.name}
+                    </button>
+                  ))}
+                </div>
+                {personas.length === 0 && (
+                  <p className="text-sm text-muted-foreground">No personas available. Create some first.</p>
+                )}
+              </div>
+
+              {/* Platforms */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Platforms</label>
+                <div className="flex flex-wrap gap-2">
+                  {PLATFORMS.map((platform) => (
+                    <button
+                      key={platform.id}
+                      onClick={() => togglePlatform(platform.id)}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all flex items-center gap-1",
+                        newExperiment.platforms.includes(platform.id)
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      <span>{platform.icon}</span>
+                      {platform.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Regions */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Regions</label>
+                <div className="flex flex-wrap gap-2">
+                  {REGIONS.map((region) => (
+                    <button
+                      key={region.id}
+                      onClick={() => toggleRegion(region.id)}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.regions.includes(region.id)
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      {region.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Rounds */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Simulation Rounds</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={newExperiment.rounds}
+                  onChange={(e) => setNewExperiment({ ...newExperiment, rounds: parseInt(e.target.value) || 5 })}
+                  className="w-24 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 mt-6">
+              <button
+                onClick={() => setShowCreateModal(false)}
+                className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleCreateExperiment}
+                className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+              >
+                Create Experiment
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Experiments Grid */}
+      {experiments.length > 0 ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {experiments.map((experiment) => (
+            <div
+              key={experiment.id}
+              className="bg-card border border-border rounded-xl overflow-hidden hover:shadow-md transition-all"
+            >
+              {/* Header */}
+              <div className="p-5 border-b border-border">
+                <div className="flex items-start justify-between gap-3 mb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-primary/10 rounded-lg">
+                      <FlaskConical className="w-5 h-5 text-primary" />
+                    </div>
+                    <div>
+                      <h3 className="font-semibold">{experiment.name}</h3>
+                      <span className={cn(
+                        "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
+                        statusColors[experiment.status]
+                      )}>
+                        {experiment.status}
+                      </span>
+                    </div>
+                  </div>
+                  {experiment.status === 'draft' && (
+                    <button
+                      onClick={() => handleRunExperiment(experiment.id)}
+                      disabled={isRunning}
+                      className="flex items-center gap-1 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                    >
+                      <Play className="w-4 h-4" />
+                      Run
+                    </button>
+                  )}
+                  {experiment.status === 'running' && (
+                    <div className="flex items-center gap-1 px-3 py-1.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg text-sm font-medium">
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      Running
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-sm text-muted-foreground mb-3">
+                  <strong>Hypothesis:</strong> {experiment.hypothesis}
+                </p>
+
+                {/* Config Summary */}
+                <div className="flex flex-wrap gap-3 text-xs">
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <Users className="w-3 h-3" />
+                    {experiment.persona_names?.join(', ') || `${experiment.persona_ids.length} personas`}
+                  </div>
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <Globe className="w-3 h-3" />
+                    {experiment.config.platforms.length} platforms
+                  </div>
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <Target className="w-3 h-3" />
+                    {experiment.config.regions.length} regions
+                  </div>
+                </div>
+              </div>
+
+              {/* Results */}
+              {experiment.results && (
+                <div className="p-5">
+                  {/* Stats */}
+                  <div className="grid grid-cols-4 gap-4 mb-4">
+                    <div className="text-center">
+                      <div className="text-2xl font-bold">{experiment.results.total_interactions}</div>
+                      <div className="text-xs text-muted-foreground">Total</div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-2xl font-bold text-green-600">{experiment.results.positive_responses}</div>
+                      <div className="text-xs text-muted-foreground">Positive</div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-2xl font-bold text-red-600">{experiment.results.negative_responses}</div>
+                      <div className="text-xs text-muted-foreground">Negative</div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-2xl font-bold text-blue-600">{experiment.results.confidence_score}%</div>
+                      <div className="text-xs text-muted-foreground">Confidence</div>
+                    </div>
+                  </div>
+
+                  {/* Key Insights */}
+                  {experiment.results.key_insights && experiment.results.key_insights.length > 0 && (
+                    <div className="p-3 bg-secondary/30 rounded-lg">
+                      <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground mb-2">
+                        <Sparkles className="w-3 h-3" />
+                        Key Insights
+                      </div>
+                      <ul className="space-y-1">
+                        {experiment.results.key_insights.slice(0, 3).map((insight, i) => (
+                          <li key={i} className="text-sm flex items-start gap-2">
+                            <CheckCircle2 className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" />
+                            {insight}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Footer */}
+              <div className="px-5 py-3 border-t border-border flex items-center justify-between bg-secondary/20">
+                <span className="text-xs text-muted-foreground">
+                  {experiment.config.rounds} rounds
+                </span>
+                <button
+                  onClick={() => setSelectedExperiment(experiment)}
+                  className="text-sm text-primary hover:text-primary/80 transition-colors font-medium flex items-center gap-1"
+                >
+                  View Details
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="flex flex-col items-center justify-center py-20 text-center">
+          <FlaskConical className="w-16 h-16 text-muted-foreground/30 mb-4" />
+          <h3 className="text-lg font-semibold mb-2">No experiments yet</h3>
+          <p className="text-muted-foreground mb-6 max-w-md">
+            Create your first experiment to test messaging with simulated buyer personas
+          </p>
+          <button
+            onClick={() => setShowCreateModal(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Create Experiment
+          </button>
+        </div>
+      )}
+      
+      {/* Experiment Results Modal */}
+      {selectedExperiment && (
+        <ExperimentResults
+          experiment={selectedExperiment}
+          onClose={() => setSelectedExperiment(null)}
+        />
+      )}
+    </div>
+  );
+}

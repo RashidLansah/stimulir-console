@@ -20,7 +20,11 @@ import {
   Check,
   AlertCircle,
   Copy,
-  Loader2
+  Loader2,
+  Rocket,
+  Globe,
+  Eye,
+  Play,
 } from 'lucide-react';
 
 interface Prompt {
@@ -50,6 +54,31 @@ interface SyncResult {
   synced_at: string;
 }
 
+// Growth prompts types
+interface GrowthPromptTemplate {
+  name: string;
+  description: string;
+  platform: string;
+  estimated_duration_seconds: number;
+  requires_auth: boolean;
+  prompt_preview: string;
+}
+
+interface GrowthPromptsResponse {
+  success: boolean;
+  platforms: string[];
+  prompts: Record<string, Record<string, GrowthPromptTemplate>>;
+}
+
+interface GrowthPromptDetail {
+  name: string;
+  description: string;
+  platform: string;
+  estimated_duration_seconds: number;
+  requires_auth: boolean;
+  prompt: string;
+}
+
 export function PromptsManager() {
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [loading, setLoading] = useState(true);
@@ -72,11 +101,31 @@ export function PromptsManager() {
     change_notes: ''
   });
   const [applyingLabel, setApplyingLabel] = useState<{ key: string; version: number } | null>(null);
+  
+  // Growth prompts state
+  const [growthPrompts, setGrowthPrompts] = useState<GrowthPromptsResponse | null>(null);
+  const [loadingGrowth, setLoadingGrowth] = useState(false);
+  const [expandedGrowthPrompt, setExpandedGrowthPrompt] = useState<string | null>(null);
+  const [growthPromptDetail, setGrowthPromptDetail] = useState<Record<string, GrowthPromptDetail>>({});
+  const [loadingGrowthDetail, setLoadingGrowthDetail] = useState<string | null>(null);
+  const [reloadingGrowth, setReloadingGrowth] = useState(false);
+  const [previewVariables, setPreviewVariables] = useState<Record<string, string>>({});
+  const [previewResult, setPreviewResult] = useState<string | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  
   const { addToast } = useToast();
 
   useEffect(() => {
     fetchPrompts();
+    fetchGrowthPrompts(); // Fetch growth prompts on load for total count
   }, []);
+  
+  // Fetch growth prompts when filter changes to 'growth' (if not already loaded)
+  useEffect(() => {
+    if (typeFilter === 'growth' && !growthPrompts && !loadingGrowth) {
+      fetchGrowthPrompts();
+    }
+  }, [typeFilter]);
 
   const fetchPrompts = async () => {
     setLoading(true);
@@ -88,6 +137,83 @@ export function PromptsManager() {
       addToast('Failed to load prompts', 'error');
     } finally {
       setLoading(false);
+    }
+  };
+  
+  const fetchGrowthPrompts = async () => {
+    setLoadingGrowth(true);
+    try {
+      const res = await apiClient.get('/api/v1/growth/prompts');
+      setGrowthPrompts(res.data);
+    } catch (error) {
+      console.error('Failed to fetch growth prompts:', error);
+      addToast('Failed to load growth prompts', 'error');
+    } finally {
+      setLoadingGrowth(false);
+    }
+  };
+  
+  const fetchGrowthPromptDetail = async (platform: string, promptType: string) => {
+    const key = `${platform}/${promptType}`;
+    if (growthPromptDetail[key]) return;
+    
+    setLoadingGrowthDetail(key);
+    try {
+      const res = await apiClient.get(`/api/v1/growth/prompts/${platform}/${promptType}`);
+      setGrowthPromptDetail(prev => ({
+        ...prev,
+        [key]: res.data.template,
+      }));
+    } catch (error) {
+      console.error('Failed to fetch growth prompt detail:', error);
+      addToast('Failed to load prompt details', 'error');
+    } finally {
+      setLoadingGrowthDetail(null);
+    }
+  };
+  
+  const handleReloadGrowthPrompts = async () => {
+    setReloadingGrowth(true);
+    try {
+      await apiClient.post('/api/v1/growth/prompts/reload');
+      // Clear cache and refetch
+      setGrowthPromptDetail({});
+      await fetchGrowthPrompts();
+      addToast('Growth prompts reloaded from YAML files', 'success');
+    } catch (error) {
+      console.error('Failed to reload growth prompts:', error);
+      addToast('Failed to reload prompts', 'error');
+    } finally {
+      setReloadingGrowth(false);
+    }
+  };
+  
+  const handlePreviewGrowthPrompt = async (platform: string, promptType: string) => {
+    setPreviewing(true);
+    try {
+      const res = await apiClient.post('/api/v1/growth/prompts/preview', null, {
+        params: {
+          platform,
+          prompt_type: promptType,
+        },
+        data: previewVariables,
+      });
+      setPreviewResult(res.data.result.prompt);
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to preview prompt', 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  };
+  
+  const handleToggleGrowthExpand = async (platform: string, promptType: string) => {
+    const key = `${platform}/${promptType}`;
+    if (expandedGrowthPrompt === key) {
+      setExpandedGrowthPrompt(null);
+      setPreviewResult(null);
+    } else {
+      setExpandedGrowthPrompt(key);
+      await fetchGrowthPromptDetail(platform, promptType);
     }
   };
 
@@ -264,7 +390,7 @@ export function PromptsManager() {
     return matchesSearch && matchesType;
   });
 
-  const promptTypes = ['all', 'system', 'utility', 'task'];
+  const promptTypes = ['all', 'system', 'utility', 'task', 'growth'];
 
   if (loading) {
     return (
@@ -275,7 +401,7 @@ export function PromptsManager() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 max-h-[calc(100vh-200px)] overflow-y-auto pb-8">
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
@@ -324,12 +450,17 @@ export function PromptsManager() {
               key={type}
               onClick={() => setTypeFilter(type)}
               className={cn(
-                "px-3 py-1.5 text-sm rounded-lg transition-colors capitalize",
+                "px-3 py-1.5 text-sm rounded-lg transition-colors capitalize flex items-center gap-1.5",
                 typeFilter === type
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
+                  ? type === 'growth' 
+                    ? "bg-orange-500 text-white"
+                    : "bg-primary text-primary-foreground"
+                  : type === 'growth'
+                    ? "bg-orange-500/10 text-orange-600 hover:bg-orange-500/20"
+                    : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
               )}
             >
+              {type === 'growth' && <Rocket className="w-3.5 h-3.5" />}
               {type}
             </button>
           ))}
@@ -337,9 +468,13 @@ export function PromptsManager() {
       </div>
 
       {/* Stats */}
-      <div className="grid grid-cols-4 gap-4">
+      <div className="grid grid-cols-5 gap-4">
         <div className="bg-card rounded-lg p-4 border border-border">
-          <div className="text-2xl font-bold">{prompts.length}</div>
+          <div className="text-2xl font-bold">
+            {prompts.length + (growthPrompts 
+              ? Object.values(growthPrompts.prompts).reduce((acc, platform) => acc + Object.keys(platform).length, 0)
+              : 0)}
+          </div>
           <div className="text-sm text-muted-foreground">Total Prompts</div>
         </div>
         <div className="bg-card rounded-lg p-4 border border-border">
@@ -355,6 +490,14 @@ export function PromptsManager() {
           <div className="text-sm text-muted-foreground">Utility Prompts</div>
         </div>
         <div className="bg-card rounded-lg p-4 border border-border">
+          <div className="text-2xl font-bold text-orange-500">
+            {growthPrompts 
+              ? Object.values(growthPrompts.prompts).reduce((acc, platform) => acc + Object.keys(platform).length, 0)
+              : '—'}
+          </div>
+          <div className="text-sm text-muted-foreground">Growth Prompts</div>
+        </div>
+        <div className="bg-card rounded-lg p-4 border border-border">
           <div className="text-2xl font-bold">
             {prompts.filter((p) => p.label === 'production').length}
           </div>
@@ -362,7 +505,166 @@ export function PromptsManager() {
         </div>
       </div>
 
-      {/* Prompts List */}
+      {/* Growth Prompts Section */}
+      {typeFilter === 'growth' && (
+        <div className="space-y-4">
+          {/* Growth Header */}
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Rocket className="w-5 h-5 text-orange-500" />
+              <span className="font-medium">Growth Engine Browser Prompts</span>
+              <span className="text-xs text-muted-foreground">
+                (YAML-based, hot-reloadable)
+              </span>
+            </div>
+            <button
+              onClick={handleReloadGrowthPrompts}
+              disabled={reloadingGrowth}
+              className={cn(
+                "flex items-center gap-2 px-3 py-1.5 text-sm bg-orange-500/10 text-orange-600 hover:bg-orange-500/20 rounded-lg transition-colors",
+                reloadingGrowth && "opacity-50 cursor-not-allowed"
+              )}
+            >
+              <RefreshCw className={cn("w-4 h-4", reloadingGrowth && "animate-spin")} />
+              Reload from YAML
+            </button>
+          </div>
+          
+          {loadingGrowth ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="w-8 h-8 animate-spin text-orange-500" />
+            </div>
+          ) : growthPrompts ? (
+            <div className="space-y-4">
+              {growthPrompts.platforms.map((platform) => (
+                <div key={platform} className="bg-card rounded-lg border border-border overflow-hidden">
+                  {/* Platform Header */}
+                  <div className="px-4 py-3 bg-secondary/30 border-b border-border flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-orange-500" />
+                    <span className="font-semibold capitalize">{platform}</span>
+                    <span className="text-xs text-muted-foreground">
+                      ({Object.keys(growthPrompts.prompts[platform] || {}).length} prompts)
+                    </span>
+                  </div>
+                  
+                  {/* Platform Prompts */}
+                  <div className="divide-y divide-border">
+                    {Object.entries(growthPrompts.prompts[platform] || {}).map(([promptType, template]) => {
+                      const key = `${platform}/${promptType}`;
+                      const isExpanded = expandedGrowthPrompt === key;
+                      const detail = growthPromptDetail[key];
+                      
+                      return (
+                        <div key={promptType}>
+                          <div
+                            className="flex items-center justify-between p-4 cursor-pointer hover:bg-secondary/30 transition-colors"
+                            onClick={() => handleToggleGrowthExpand(platform, promptType)}
+                          >
+                            <div className="flex items-center gap-3">
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-muted-foreground" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-muted-foreground" />
+                              )}
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-medium">{template.name}</span>
+                                  <code className="text-xs bg-secondary px-2 py-0.5 rounded">
+                                    {promptType}
+                                  </code>
+                                </div>
+                                <p className="text-xs text-muted-foreground mt-0.5">
+                                  {template.description}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {template.requires_auth && (
+                                <span className="px-2 py-0.5 text-xs bg-amber-500/20 text-amber-600 rounded-full">
+                                  Auth Required
+                                </span>
+                              )}
+                              <span className="text-xs text-muted-foreground">
+                                ~{template.estimated_duration_seconds}s
+                              </span>
+                            </div>
+                          </div>
+                          
+                          {/* Expanded Content */}
+                          <AnimatePresence>
+                            {isExpanded && (
+                              <motion.div
+                                initial={{ height: 0, opacity: 0 }}
+                                animate={{ height: 'auto', opacity: 1 }}
+                                exit={{ height: 0, opacity: 0 }}
+                                transition={{ duration: 0.2 }}
+                                className="overflow-hidden"
+                              >
+                                <div className="p-4 bg-secondary/20 border-t border-border space-y-4">
+                                  {loadingGrowthDetail === key ? (
+                                    <div className="flex items-center justify-center py-8">
+                                      <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                                    </div>
+                                  ) : detail ? (
+                                    <>
+                                      {/* Prompt Content */}
+                                      <div>
+                                        <div className="flex items-center justify-between mb-2">
+                                          <span className="text-sm font-medium">Prompt Template</span>
+                                          <button
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              navigator.clipboard.writeText(detail.prompt);
+                                              addToast('Copied to clipboard', 'success');
+                                            }}
+                                            className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+                                          >
+                                            <Copy className="w-3 h-3" />
+                                            Copy
+                                          </button>
+                                        </div>
+                                        <pre className="text-xs bg-black/50 text-green-400 p-4 rounded-lg overflow-x-auto max-h-96 whitespace-pre-wrap">
+                                          {detail.prompt}
+                                        </pre>
+                                      </div>
+                                      
+                                      {/* File Location Hint */}
+                                      <div className="text-xs text-muted-foreground flex items-center gap-2">
+                                        <FileText className="w-3 h-3" />
+                                        <span>
+                                          Edit in: <code className="bg-secondary px-1 rounded">backend/app/prompts/growth/{platform}.yaml</code>
+                                        </span>
+                                      </div>
+                                    </>
+                                  ) : null}
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-center py-12 text-muted-foreground">
+              <Rocket className="w-12 h-12 mx-auto mb-4 opacity-50" />
+              <p>No growth prompts loaded</p>
+              <button
+                onClick={fetchGrowthPrompts}
+                className="mt-4 text-sm text-orange-500 hover:underline"
+              >
+                Load Growth Prompts
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Regular Prompts List */}
+      {typeFilter !== 'growth' && (
       <div className="space-y-3">
         {filteredPrompts.length === 0 ? (
           <div className="text-center py-12 text-muted-foreground">
@@ -578,6 +880,7 @@ export function PromptsManager() {
           ))
         )}
       </div>
+      )}
 
       {/* Edit Modal */}
       <AnimatePresence>

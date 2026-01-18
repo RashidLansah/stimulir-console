@@ -14,6 +14,11 @@ TASK_DOMAIN_MAP = {
     'invoice': ['.xero.com', '.quickbooks.com', '.google.com'],
     'expense': ['.xero.com', '.quickbooks.com', '.google.com'],
     'reconciliation': ['.xero.com', '.quickbooks.com'],
+    # Growth Engine research tasks
+    'growth_research': ['.linkedin.com', '.twitter.com', '.x.com', '.reddit.com'],
+    'linkedin_research': ['.linkedin.com'],
+    'twitter_research': ['.twitter.com', '.x.com'],
+    'reddit_research': ['.reddit.com'],
 }
 
 # Task types that benefit from tabs/history context

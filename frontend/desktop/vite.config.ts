@@ -14,6 +14,21 @@ export default defineConfig({
     // Prefer 5174 to avoid conflicts with other local Vite apps using the default 5173.
     port: 5174,
     host: '127.0.0.1',
+    // HMR configuration to prevent unnecessary full page reloads
+    hmr: {
+      overlay: true,
+    },
+    // Only watch frontend files, ignore backend changes
+    watch: {
+      ignored: [
+        '**/backend/**',
+        '**/node_modules/**',
+        '**/.git/**',
+        '**/venv/**',
+        '**/__pycache__/**',
+        '**/dist/**',
+      ],
+    },
   },
   optimizeDeps: {
     include: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'framer-motion'],

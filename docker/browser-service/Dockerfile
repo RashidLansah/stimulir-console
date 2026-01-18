@@ -80,6 +80,12 @@ RUN playwright install chromium
 # Switch back to root for any remaining setup
 USER root
 
+# Copy custom noVNC CSS and inject it into both vnc.html and vnc_lite.html (as root)
+COPY novnc-custom.css /usr/share/novnc/novnc-custom.css
+RUN sed -i 's|</head>|<link rel="stylesheet" href="novnc-custom.css"></head>|' /usr/share/novnc/vnc.html && \
+    sed -i 's|</head>|<link rel="stylesheet" href="/novnc-custom.css"></head>|' /usr/share/novnc/vnc_lite.html && \
+    echo "Custom CSS injected into noVNC vnc.html and vnc_lite.html"
+
 # Copy and make entrypoint executable
 COPY --chmod=755 docker-entrypoint.sh /docker-entrypoint.sh
 

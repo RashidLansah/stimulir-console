@@ -1,0 +1,58 @@
+# Product Hunt Research Prompts
+# Browser-use templates for competitive intelligence from Product Hunt
+#
+# Variables available:
+#   {keyword} - Search keyword
+#   {category} - Product Hunt category (e.g., fintech, productivity)
+
+signal_search:
+  name: "producthunt_search_{keyword}"
+  description: "Search Product Hunt for '{keyword}' with all comments and discussions"
+  platform: "producthunt"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://www.producthunt.com/search?q={keyword}
+    
+    Click FIRST relevant product to open it.
+    
+    SCROLL DOWN 4 TIMES to load all comments. Wait 1 second between scrolls.
+    
+    Extract from the product page:
+    - source_id: product slug from URL (e.g. "notion-ai")
+    - title (product name)
+    - author (maker name if shown)
+    - posted_ago (launch date like "Launched 2 days ago" or "Jan 2024")
+    - content (product tagline + description)
+    - score (upvotes count)
+    - num_comments (total comments/discussions)
+    
+    Extract ALL VISIBLE comments after scrolling:
+    - author (commenter name)
+    - text (full comment - questions, feedback, feature requests)
+    - posted_ago (e.g. "2d ago", "1w ago")
+    
+    done([{{"source":"producthunt","source_id":"notion-ai","title":"Notion AI","author":"Ivan Zhao","posted_ago":"Launched 2 days ago","content":"AI writing assistant built into Notion...","score":1500,"num_comments":200,"comments":[{{"author":"John D","text":"Does this work with...","posted_ago":"1d ago"}}]}}])
+
+category_trends:
+  name: "producthunt_category_{category}"
+  description: "Analyze Product Hunt {category} category for recent launches and trends"
+  platform: "producthunt"
+  estimated_duration_seconds: 180
+  prompt: |
+    Go to https://www.producthunt.com/topics/{category}
+    
+    SCROLL DOWN 3 TIMES to see more products.
+    
+    Click the TOP product (most upvotes) to open it.
+    
+    SCROLL DOWN 4 TIMES to load all comments.
+    
+    Extract product details and ALL comments.
+    
+    Focus on comments that reveal:
+    - Feature requests (unmet needs)
+    - Complaints (pain points)
+    - Comparisons to other tools
+    - Questions about capabilities
+    
+    done([{{"source":"producthunt","source_id":"...","title":"...","author":"...","posted_ago":"...","content":"...","score":0,"num_comments":0,"comments":[{{"author":"...","text":"...","posted_ago":"..."}}]}}])

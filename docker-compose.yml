@@ -2,7 +2,8 @@
 #
 # Services:
 # - backend: FastAPI backend server
-# - browser-service: Browser-use with noVNC for live view
+# - browser-service: Browser-use with noVNC for live view (verification tasks)
+# - growth-browser-service: Browser-use for Growth Engine research (separate container)
 # - db: PostgreSQL database (optional, for local dev)
 
 services:
@@ -21,6 +22,7 @@ services:
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - BROWSER_SERVICE_URL=http://browser-service:8888
+      - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
     volumes:
       - ./backend:/app
     depends_on:
@@ -33,7 +35,7 @@ services:
       timeout: 10s
       retries: 3
 
-  # Browser-Use Service (with noVNC)
+  # Browser-Use Service (with noVNC) - for verification tasks
   browser-service:
     build:
       context: ./docker/browser-service
@@ -51,6 +53,34 @@ services:
     networks:
       - stimulir-network
     # Resource limits for browser instances
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Growth Engine Browser Service (separate from verification)
+  # Handles demand radar, lead enrichment, and experiment simulations
+  growth-browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - SERVICE_NAME=growth-engine
+    ports:
+      - "6081:6080"  # noVNC web client (different port from main browser-service)
+      - "5902:5900"  # VNC server
+      - "8889:8888"  # browser-use API
+    volumes:
+      - /tmp/growth-browser-sessions:/tmp/browser-sessions
+    networks:
+      - stimulir-network
     deploy:
       resources:
         limits:

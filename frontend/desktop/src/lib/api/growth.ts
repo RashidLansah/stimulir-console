@@ -1,0 +1,1364 @@
+/**
+ * Growth Engine API Client
+ * Provides typed API calls for all Growth Engine endpoints
+ */
+
+import apiClient from './client';
+import type {
+  GrowthProject,
+  ProjectCreate,
+  ProjectUpdate,
+  GrowthTopic,
+  TopicCreate,
+  TopicUpdate,
+  DemandSignal,
+  SignalCreate,
+  GrowthICP,
+  ICPCreate,
+  ICPUpdate,
+  GrowthLead,
+  LeadCreate,
+  LeadUpdate,
+  LeadStageUpdate,
+  LeadAssignUpdate,
+  GrowthPlaybook,
+  PlaybookCreate,
+  PlaybookUpdate,
+  GrowthArtifact,
+  ArtifactCreate,
+  ArtifactUpdate,
+  ArtifactGenerateRequest,
+  PipelineView,
+  PipelineStats,
+  BulkMoveRequest,
+  GrowthMetric,
+  MetricTrends,
+  GrowthBottleneck,
+  GrowthRecommendation,
+  GrowthPersona,
+  PersonaCreate,
+  PersonaUpdate,
+  GrowthExperiment,
+  ExperimentCreate,
+  ExperimentUpdate,
+  ExperimentResults,
+  NotionConfig,
+  NotionSetupRequest,
+  NotionStatus,
+  NotionSyncResult,
+  SignalSource,
+  PipelineStage,
+  ArtifactType,
+  ArtifactStatus,
+  ExperimentStatus,
+} from '../types/growth';
+
+const GROWTH_BASE = '/api/v1/growth';
+
+// =============================================================================
+// PROJECTS API
+// =============================================================================
+
+export const projectsApi = {
+  list: async (activeOnly = true): Promise<GrowthProject[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/projects`, {
+      params: { active_only: activeOnly },
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthProject> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/projects/${id}`);
+    return res.data;
+  },
+
+  create: async (data: ProjectCreate): Promise<GrowthProject> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/projects`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: ProjectUpdate): Promise<GrowthProject> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/projects/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/projects/${id}`);
+  },
+
+  assignTopics: async (projectId: string, topicIds: string[]): Promise<{ success: boolean; updated_count: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/projects/${projectId}/assign-topics`, topicIds);
+    return res.data;
+  },
+
+  assignSignals: async (projectId: string, signalIds: string[]): Promise<{ success: boolean; updated_count: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/projects/${projectId}/assign-signals`, signalIds);
+    return res.data;
+  },
+};
+
+export const topicProjectApi = {
+  moveToProject: async (topicId: string, projectId: string, moveSignals = true): Promise<{
+    success: boolean;
+    topic_id: string;
+    old_project_id: string | null;
+    new_project_id: string;
+    signals_moved: number;
+  }> => {
+    const res = await apiClient.put(
+      `${GROWTH_BASE}/topics/${topicId}/move-to-project/${projectId}`,
+      null,
+      { params: { move_signals: moveSignals } }
+    );
+    return res.data;
+  },
+};
+
+// =============================================================================
+// TOPICS API
+// =============================================================================
+
+export const topicsApi = {
+  list: async (activeOnly = true, projectId?: string): Promise<GrowthTopic[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/topics`, {
+      params: { active_only: activeOnly, project_id: projectId },
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthTopic> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/topics/${id}`);
+    return res.data;
+  },
+
+  create: async (data: TopicCreate): Promise<GrowthTopic> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/topics`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: TopicUpdate): Promise<GrowthTopic> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/topics/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/topics/${id}`);
+  },
+
+  runRadar: async (topicIds?: string[]): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, {
+      topic_ids: topicIds,
+    });
+    return res.data;
+  },
+};
+
+// =============================================================================
+// RADAR SEARCH API (Direct Platform Searches)
+// =============================================================================
+
+export interface PlatformSearchRequest {
+  platform: 'reddit' | 'linkedin' | 'twitter' | 'hackernews' | 'instagram' | 'producthunt' | 'substack';
+  keywords: string[];
+  subreddits?: string[];
+  hashtags?: string[];
+  publications?: string[];  // For Substack
+  use_auth?: boolean;
+  max_results?: number;
+}
+
+export interface PlatformContextStatus {
+  has_context: boolean;
+  cookie_count: number;
+  domains: string[];
+}
+
+export interface ContextStatusResponse {
+  success: boolean;
+  has_any_context: boolean;
+  platforms: Record<string, PlatformContextStatus>;
+  last_updated?: string;
+  message?: string;
+}
+
+export interface CommunityDiscoveryRequest {
+  platform: 'reddit' | 'linkedin' | 'twitter' | 'instagram';
+  keywords: string[];
+  seed_communities?: string[];
+  use_auth?: boolean;
+  max_results?: number;
+}
+
+export interface DiscoveredCommunity {
+  name: string;
+  platform: string;
+  url?: string;
+  description?: string;
+  member_count?: number;
+  relevance_score?: number;
+  type?: string;
+  discovery_method: 'browser' | 'graph';
+}
+
+export interface CommunityDiscoveryResponse {
+  success: boolean;
+  platform: string;
+  keywords: string[];
+  communities: DiscoveredCommunity[];
+  count: number;
+  error?: string;
+  message?: string;
+}
+
+export const radarApi = {
+  /**
+   * Search a specific platform with custom keywords
+   */
+  searchPlatform: async (request: PlatformSearchRequest): Promise<{ 
+    success: boolean; 
+    message: string;
+    platform: string;
+    keywords: string[];
+  }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/search`, request);
+    return res.data;
+  },
+
+  /**
+   * Check browser context availability for platforms
+   */
+  getContextStatus: async (platform?: string): Promise<ContextStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/radar/context-status`, {
+      params: platform ? { platform } : undefined,
+    });
+    return res.data;
+  },
+
+  /**
+   * Discover communities using browser agent
+   * Alternative to Map-of-Reddit, works for any platform
+   */
+  discoverCommunities: async (request: CommunityDiscoveryRequest): Promise<CommunityDiscoveryResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/discover-communities`, request);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// WORKER API - Task queue management for Growth Engine
+// =============================================================================
+
+export interface WorkerStatus {
+  running: boolean;
+  heartbeat: string | null;
+  last_error: string | null;
+  tasks_processed: number;
+  tasks_failed: number;
+}
+
+export interface QueueStats {
+  by_status: Record<string, number>;
+  pending_by_type: Record<string, number>;
+  total_pending: number;
+  total_running: number;
+}
+
+export interface WorkerStatusResponse {
+  success: boolean;
+  worker: WorkerStatus;
+  queue: QueueStats;
+}
+
+export interface GrowthWorkerTask {
+  id: string;
+  task_type: string;
+  status: string;
+  platform?: string;
+  prompt_name?: string;
+  topic_id?: string;
+  lead_id?: string;
+  attempt_count: number;
+  max_attempts: number;
+  last_error?: string;
+  signals_captured?: number;
+  created_at?: string;
+  started_at?: string;
+  completed_at?: string;
+  leased_by?: string;
+}
+
+export interface TaskListResponse {
+  success: boolean;
+  count: number;
+  tasks: GrowthWorkerTask[];
+}
+
+export const workerApi = {
+  /**
+   * Get the status of the growth worker and task queue
+   */
+  getStatus: async (): Promise<WorkerStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/status`);
+    return res.data;
+  },
+
+  /**
+   * Start the growth worker if not already running
+   */
+  start: async (): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/start`);
+    return res.data;
+  },
+
+  /**
+   * Stop the growth worker gracefully
+   */
+  stop: async (): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/stop`);
+    return res.data;
+  },
+
+  /**
+   * List growth worker tasks with optional filtering
+   */
+  listTasks: async (params?: {
+    status?: string;
+    task_type?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<TaskListResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/tasks`, { params });
+    return res.data;
+  },
+
+  /**
+   * Retry a failed task
+   */
+  retryTask: async (taskId: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/${taskId}/retry`);
+    return res.data;
+  },
+
+  /**
+   * Cancel a pending task
+   */
+  cancelTask: async (taskId: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// SIGNALS API
+// =============================================================================
+
+export interface SignalAutoConvertResponse {
+  success: boolean;
+  message?: string;
+  signal_id: string;
+  lead_id?: string;
+  enrichment_source?: string;
+  icp_score?: number;
+  icp_id?: string;
+  error?: string;
+}
+
+export interface BatchConvertResponse {
+  success: boolean;
+  message?: string;
+  converted: number;
+  failed: number;
+  results?: SignalAutoConvertResponse[];
+  errors?: SignalAutoConvertResponse[];
+}
+
+export interface SignalFetchContentResponse {
+  success: boolean;
+  signal_id: string;
+  content?: string;
+  author?: string;
+  fetched_data?: {
+    content?: string;
+    author?: string;
+    subreddit?: string;
+    score?: number;
+    num_comments?: number;
+    top_comments?: Array<{
+      author: string;
+      text: string;
+      score?: number;
+    }>;
+  };
+}
+
+export const signalsApi = {
+  list: async (params?: {
+    project_id?: string;
+    topic_id?: string;
+    source?: SignalSource;
+    stage?: string;
+    dismissed?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<DemandSignal[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/signals`, { params });
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/signals/${id}`);
+  },
+
+  deleteAll: async (): Promise<{ success: boolean; deleted_count: number }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/signals`);
+    return res.data;
+  },
+
+  create: async (data: SignalCreate): Promise<DemandSignal> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals`, data);
+    return res.data;
+  },
+
+  qualify: async (id: string, leadData?: Partial<LeadCreate>): Promise<GrowthLead> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/qualify`, leadData || {});
+    return res.data;
+  },
+
+  dismiss: async (id: string, reason?: string): Promise<void> => {
+    await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason });
+  },
+
+  /**
+   * Auto-convert a signal to an enriched lead.
+   * Extracts author info, searches LinkedIn, creates lead with ICP scoring.
+   */
+  autoConvert: async (id: string, useBrowser = true): Promise<SignalAutoConvertResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/auto-convert`, null, {
+      params: { use_browser: useBrowser },
+    });
+    return res.data;
+  },
+
+  /**
+   * Batch convert high-intent signals to leads.
+   */
+  batchConvert: async (minUrgencyScore = 0.7, limit = 10): Promise<BatchConvertResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/batch-convert`, null, {
+      params: { min_urgency_score: minUrgencyScore, limit },
+    });
+    return res.data;
+  },
+
+  /**
+   * Fetch full content for a signal on-demand.
+   * Uses the browser agent to navigate to the source URL and extract content.
+   * This can take 30-90 seconds as it requires browser automation.
+   */
+  fetchContent: async (id: string): Promise<SignalFetchContentResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/fetch-content`, null, {
+      timeout: 120000, // 2 minute timeout for browser automation
+    });
+    return res.data;
+  },
+};
+
+// =============================================================================
+// ICP API
+// =============================================================================
+
+export const icpsApi = {
+  list: async (activeOnly = true): Promise<GrowthICP[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/icps`, {
+      params: { active_only: activeOnly },
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthICP> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/icps/${id}`);
+    return res.data;
+  },
+
+  create: async (data: ICPCreate): Promise<GrowthICP> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/icps`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: ICPUpdate): Promise<GrowthICP> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/icps/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/icps/${id}`);
+  },
+};
+
+// =============================================================================
+// LEADS API
+// =============================================================================
+
+export const leadsApi = {
+  list: async (params?: {
+    stage?: PipelineStage;
+    icp_id?: string;
+    assigned_to?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<GrowthLead[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/leads`, { params });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthLead> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/leads/${id}`);
+    return res.data;
+  },
+
+  create: async (data: LeadCreate): Promise<GrowthLead> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: LeadUpdate): Promise<GrowthLead> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/leads/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/leads/${id}`);
+  },
+
+  updateStage: async (id: string, data: LeadStageUpdate): Promise<GrowthLead> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/stage`, data);
+    return res.data;
+  },
+
+  assign: async (id: string, data: LeadAssignUpdate): Promise<GrowthLead> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/assign`, data);
+    return res.data;
+  },
+
+  enrich: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/enrich`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// PLAYBOOKS API
+// =============================================================================
+
+export interface PlaybookGenerateRequest {
+  icp_id: string;
+  name?: string;
+  competitors?: string[];
+  sections?: ('value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning')[];
+}
+
+export interface PlaybookRegenerateSectionResponse {
+  success: boolean;
+  section: string;
+  playbook_id: string;
+  message: string;
+}
+
+export const playbooksApi = {
+  list: async (icpId?: string): Promise<GrowthPlaybook[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/playbooks`, {
+      params: icpId ? { icp_id: icpId } : undefined,
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthPlaybook> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/playbooks/${id}`);
+    return res.data;
+  },
+
+  create: async (data: PlaybookCreate): Promise<GrowthPlaybook> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/playbooks`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: PlaybookUpdate): Promise<GrowthPlaybook> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/playbooks/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/playbooks/${id}`);
+  },
+
+  /**
+   * Generate a playbook using LLM (Nebius Kimi K2).
+   * Creates value props, objection handlers, discovery questions, and competitive positioning.
+   */
+  generate: async (data: PlaybookGenerateRequest): Promise<GrowthPlaybook> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/playbooks/generate`, data);
+    return res.data;
+  },
+
+  /**
+   * Regenerate a specific section of a playbook using LLM.
+   */
+  regenerateSection: async (
+    id: string, 
+    section: 'value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning'
+  ): Promise<PlaybookRegenerateSectionResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/playbooks/${id}/regenerate-section`, null, {
+      params: { section },
+    });
+    return res.data;
+  },
+};
+
+// =============================================================================
+// ARTIFACTS API
+// =============================================================================
+
+export const artifactsApi = {
+  list: async (params?: {
+    playbook_id?: string;
+    icp_id?: string;
+    artifact_type?: ArtifactType;
+    status?: ArtifactStatus;
+    limit?: number;
+    offset?: number;
+  }): Promise<GrowthArtifact[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, { params });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthArtifact> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts/${id}`);
+    return res.data;
+  },
+
+  create: async (data: ArtifactCreate): Promise<GrowthArtifact> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: ArtifactUpdate): Promise<GrowthArtifact> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/artifacts/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/artifacts/${id}`);
+  },
+
+  generate: async (data: ArtifactGenerateRequest): Promise<GrowthArtifact> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/generate`, data);
+    return res.data;
+  },
+
+  publish: async (id: string): Promise<{ success: boolean; notion_page_id?: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/artifacts/${id}/publish`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// PIPELINE API
+// =============================================================================
+
+export const pipelineApi = {
+  getKanban: async (): Promise<PipelineView> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/pipeline`);
+    return res.data;
+  },
+
+  getStats: async (): Promise<PipelineStats> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/pipeline/stats`);
+    return res.data;
+  },
+
+  bulkMove: async (data: BulkMoveRequest): Promise<{ success: boolean; moved: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/pipeline/bulk-move`, data);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// METRICS API
+// =============================================================================
+
+export const metricsApi = {
+  list: async (days = 7): Promise<GrowthMetric[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics`, {
+      params: { days },
+    });
+    return res.data;
+  },
+
+  getCurrent: async (): Promise<GrowthMetric> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics/current`);
+    return res.data;
+  },
+
+  getTrends: async (): Promise<MetricTrends> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/metrics/trends`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// BOTTLENECKS & RECOMMENDATIONS API
+// =============================================================================
+
+export const bottlenecksApi = {
+  list: async (includeResolved = false): Promise<GrowthBottleneck[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/bottlenecks`, {
+      params: { include_resolved: includeResolved },
+    });
+    return res.data;
+  },
+
+  resolve: async (id: string): Promise<void> => {
+    await apiClient.post(`${GROWTH_BASE}/bottlenecks/${id}/resolve`);
+  },
+};
+
+export const recommendationsApi = {
+  list: async (): Promise<GrowthRecommendation[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/recommendations`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// PERSONAS API
+// =============================================================================
+
+export const personasApi = {
+  list: async (includeDefaults = true): Promise<GrowthPersona[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/personas`, {
+      params: { include_defaults: includeDefaults },
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthPersona> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/personas/${id}`);
+    return res.data;
+  },
+
+  create: async (data: PersonaCreate): Promise<GrowthPersona> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/personas`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: PersonaUpdate): Promise<GrowthPersona> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/personas/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/personas/${id}`);
+  },
+
+  getDefaults: async (): Promise<GrowthPersona[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/personas/defaults`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// EXPERIMENTS API
+// =============================================================================
+
+export const experimentsApi = {
+  list: async (status?: ExperimentStatus): Promise<GrowthExperiment[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/experiments`, {
+      params: status ? { status } : undefined,
+    });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<GrowthExperiment> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}`);
+    return res.data;
+  },
+
+  create: async (data: ExperimentCreate): Promise<GrowthExperiment> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: ExperimentUpdate): Promise<GrowthExperiment> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/experiments/${id}`, data);
+    return res.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await apiClient.delete(`${GROWTH_BASE}/experiments/${id}`);
+  },
+
+  run: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments/${id}/run`);
+    return res.data;
+  },
+
+  getResults: async (id: string): Promise<{
+    status: ExperimentStatus;
+    progress?: number;
+    results?: ExperimentResults;
+    error_message?: string;
+  }> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// NOTION API
+// =============================================================================
+
+export const notionApi = {
+  setup: async (data: NotionSetupRequest): Promise<NotionConfig> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/notion/setup`, data);
+    return res.data;
+  },
+
+  getStatus: async (): Promise<NotionStatus> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/notion/status`);
+    return res.data;
+  },
+
+  sync: async (options?: {
+    sync_leads?: boolean;
+    sync_artifacts?: boolean;
+    sync_playbooks?: boolean;
+  }): Promise<NotionSyncResult> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/notion/sync`, options || {});
+    return res.data;
+  },
+};
+
+// =============================================================================
+// SUBREDDIT DISCOVERY API (Map of Reddit Integration)
+// =============================================================================
+
+export interface SubredditResult {
+  name: string;
+  score: number;
+  connection_count: number;
+  via?: string[];  // For discover - shows which seeds led here
+  total_weight?: number;  // For popular
+}
+
+export interface SubredditDiscoverResponse {
+  success: boolean;
+  seeds: string[];
+  count: number;
+  subreddits: SubredditResult[];
+}
+
+export interface SubredditSuggestResponse {
+  success: boolean;
+  keywords: string[];
+  existing: string[];
+  count: number;
+  subreddits: SubredditResult[];
+}
+
+export interface SubredditSearchResponse {
+  success: boolean;
+  query: string;
+  count: number;
+  subreddits: SubredditResult[];
+}
+
+export interface GraphStatusResponse {
+  success: boolean;
+  loaded: boolean;
+  node_count?: number;
+  source?: string;
+  error?: string;
+}
+
+// =============================================================================
+// BROWSER SERVICE API
+// =============================================================================
+
+export interface BrowserServiceStatus {
+  success: boolean;
+  configured: boolean;
+  running?: boolean;
+  browser_url: string | null;
+  novnc_url: string | null;
+  message: string;
+}
+
+export const browserServiceApi = {
+  /**
+   * Check if the growth browser service is running and reachable.
+   */
+  getStatus: async (): Promise<BrowserServiceStatus> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/browser-service/status`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// SUBREDDIT DISCOVERY API (Map of Reddit Integration)
+// =============================================================================
+
+// =============================================================================
+// MAP OF LINKEDIN API (LinkedIn Community Discovery)
+// =============================================================================
+
+export interface LinkedInDiscoveryRequest {
+  keywords: string[];
+  seed_companies?: string[];
+  seed_groups?: string[];
+  industry_filter?: string;
+  max_results?: number;
+}
+
+export interface LinkedInCommunity {
+  name: string;
+  type: 'group' | 'company' | 'influencer' | 'hashtag';
+  url?: string;
+  description?: string;
+  member_count?: number;
+  follower_count?: number;
+  relevance_score?: number;
+  industry?: string;
+}
+
+export interface LinkedInDiscoveryResponse {
+  success: boolean;
+  keywords: string[];
+  communities: LinkedInCommunity[];
+  count: number;
+  breakdown?: {
+    groups: number;
+    companies: number;
+    influencers: number;
+    hashtags: number;
+  };
+  error?: string;
+  message?: string;
+}
+
+export interface LinkedInGraphStatus {
+  success: boolean;
+  platform: string;
+  discovery_method: string;
+  has_auth: boolean;
+  cookie_count: number;
+  status: 'ready' | 'needs_auth';
+  message: string;
+  capabilities: string[];
+}
+
+export const linkedinApi = {
+  /**
+   * Discover LinkedIn communities, groups, companies, and influencers.
+   * Map of LinkedIn - similar to Map of Reddit but uses browser agent.
+   */
+  discoverCommunities: async (request: LinkedInDiscoveryRequest): Promise<LinkedInDiscoveryResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/linkedin-discover`, request);
+    return res.data;
+  },
+
+  /**
+   * Check if LinkedIn discovery is ready (browser auth status).
+   */
+  getGraphStatus: async (): Promise<LinkedInGraphStatus> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/radar/linkedin-graph-status`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// SUBREDDIT DISCOVERY API (Map of Reddit Integration)
+// =============================================================================
+
+export const subredditsApi = {
+  /**
+   * Discover related subreddits from seed subreddits using the Map of Reddit graph.
+   * Uses data from ~115K subreddits with relationships based on user overlap.
+   */
+  discover: async (params: {
+    seeds: string[];
+    depth?: number;
+    min_weight?: number;
+    max_results?: number;
+  }): Promise<SubredditDiscoverResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/discover`, {
+      params: {
+        seeds: params.seeds.join(','),
+        depth: params.depth ?? 2,
+        min_weight: params.min_weight ?? 10.0,
+        max_results: params.max_results ?? 30,
+      },
+    });
+    return res.data;
+  },
+
+  /**
+   * Discover related subreddits (POST version with request body).
+   */
+  discoverPost: async (params: {
+    seed_subreddits: string[];
+    depth?: number;
+    min_weight?: number;
+    max_results?: number;
+  }): Promise<SubredditDiscoverResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/subreddits/discover`, {
+      seed_subreddits: params.seed_subreddits,
+      depth: params.depth ?? 2,
+      min_weight: params.min_weight ?? 10.0,
+      max_results: params.max_results ?? 30,
+    });
+    return res.data;
+  },
+
+  /**
+   * Suggest subreddits for a topic based on keywords and existing selections.
+   * Combines keyword search with graph traversal for intelligent suggestions.
+   */
+  suggest: async (params: {
+    keywords: string[];
+    existing_subreddits?: string[];
+    max_results?: number;
+  }): Promise<SubredditSuggestResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/subreddits/suggest`, {
+      keywords: params.keywords,
+      existing_subreddits: params.existing_subreddits ?? [],
+      max_results: params.max_results ?? 20,
+    });
+    return res.data;
+  },
+
+  /**
+   * Search subreddits by name (partial match).
+   */
+  search: async (query: string, maxResults = 20): Promise<SubredditSearchResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/search`, {
+      params: { q: query, max_results: maxResults },
+    });
+    return res.data;
+  },
+
+  /**
+   * Get the most connected (popular) subreddits in the graph.
+   */
+  getPopular: async (maxResults = 50): Promise<{
+    success: boolean;
+    count: number;
+    total_subreddits: number;
+    subreddits: SubredditResult[];
+  }> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/popular`, {
+      params: { max_results: maxResults },
+    });
+    return res.data;
+  },
+
+  /**
+   * Get the status of the Reddit graph (loaded, node count, etc.)
+   */
+  getGraphStatus: async (): Promise<GraphStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/subreddits/graph-status`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// AGENT ACTIONS API (Human-in-the-Loop Workflow)
+// =============================================================================
+
+export type ActionType =
+  | 'send_email'
+  | 'send_linkedin_message'
+  | 'send_twitter_dm'
+  | 'schedule_call'
+  | 'post_linkedin'
+  | 'post_twitter'
+  | 'post_reddit'
+  | 'reply_to_thread'
+  | 'update_lead_stage'
+  | 'assign_lead'
+  | 'create_lead'
+  | 'enrich_lead'
+  | 'qualify_signal'
+  | 'dismiss_signal'
+  | 'generate_artifact'
+  | 'update_playbook';
+
+export type ActionStatus = 'pending' | 'approved' | 'rejected' | 'executed' | 'failed' | 'expired';
+export type ActionPriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export interface AgentAction {
+  id: string;
+  action_type: ActionType;
+  title: string;
+  description?: string;
+  target_type?: 'lead' | 'signal' | 'playbook' | 'artifact';
+  target_id?: string;
+  payload: Record<string, unknown>;
+  reasoning?: string;
+  confidence: number;
+  context: Record<string, unknown>;
+  status: ActionStatus;
+  reviewed_by?: string;
+  reviewed_at?: string;
+  review_notes?: string;
+  executed_at?: string;
+  execution_result?: Record<string, unknown>;
+  error_message?: string;
+  priority: ActionPriority;
+  expires_at?: string;
+  batch_id?: string;
+  sequence: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ActionBatch {
+  id: string;
+  name: string;
+  description?: string;
+  action_count: number;
+  pending_count: number;
+  approved_count: number;
+  rejected_count: number;
+  status: 'pending' | 'partial' | 'approved' | 'rejected' | 'executed';
+  reviewed_by?: string;
+  reviewed_at?: string;
+  created_at: string;
+  updated_at: string;
+  actions?: AgentAction[];
+}
+
+export interface SuggestedAction {
+  action_type: ActionType;
+  title: string;
+  description: string;
+  payload: Record<string, unknown>;
+  reasoning: string;
+  confidence: number;
+  priority: ActionPriority;
+}
+
+export interface AgentActionsListResponse {
+  actions: AgentAction[];
+  total: number;
+  pending_count: number;
+}
+
+export interface ApproveActionResponse {
+  success: boolean;
+  action_id: string;
+  status: ActionStatus;
+  message: string;
+}
+
+export interface RejectActionResponse {
+  success: boolean;
+  action_id: string;
+  status: ActionStatus;
+  message: string;
+}
+
+export interface ExecuteActionsResponse {
+  success: boolean;
+  executed: number;
+  failed: number;
+  results: Array<{
+    action_id: string;
+    success: boolean;
+    error?: string;
+  }>;
+}
+
+export interface SuggestActionsResponse {
+  success: boolean;
+  signal_id: string;
+  suggestions: SuggestedAction[];
+  count: number;
+}
+
+export interface CreateProposedActionsResponse {
+  success: boolean;
+  signal_id: string;
+  actions_created: number;
+  action_ids: string[];
+}
+
+export const agentActionsApi = {
+  /**
+   * List agent actions (pending by default).
+   */
+  list: async (params?: {
+    status?: ActionStatus;
+    action_type?: ActionType;
+    priority?: ActionPriority;
+    target_type?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<AgentActionsListResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions`, { params });
+    return res.data;
+  },
+
+  /**
+   * Get a single agent action by ID.
+   */
+  get: async (id: string): Promise<AgentAction> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/agent-actions/${id}`);
+    return res.data;
+  },
+
+  /**
+   * Approve an agent action.
+   */
+  approve: async (id: string, notes?: string): Promise<ApproveActionResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/approve`, { notes });
+    return res.data;
+  },
+
+  /**
+   * Reject an agent action.
+   */
+  reject: async (id: string, reason?: string): Promise<RejectActionResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/${id}/reject`, { reason });
+    return res.data;
+  },
+
+  /**
+   * Execute all approved actions.
+   */
+  executeApproved: async (): Promise<ExecuteActionsResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/execute-approved`);
+    return res.data;
+  },
+
+  /**
+   * Get AI-suggested actions for a signal.
+   */
+  suggestForSignal: async (signalId: string): Promise<SuggestActionsResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/suggest-actions`);
+    return res.data;
+  },
+
+  /**
+   * Create proposed actions from AI suggestions for a signal.
+   */
+  createProposedForSignal: async (signalId: string): Promise<CreateProposedActionsResponse> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${signalId}/create-proposed-actions`);
+    return res.data;
+  },
+
+  /**
+   * Batch approve multiple actions.
+   */
+  batchApprove: async (actionIds: string[], notes?: string): Promise<{
+    success: boolean;
+    approved: number;
+    failed: number;
+  }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/batch-approve`, {
+      action_ids: actionIds,
+      notes,
+    });
+    return res.data;
+  },
+
+  /**
+   * Batch reject multiple actions.
+   */
+  batchReject: async (actionIds: string[], reason?: string): Promise<{
+    success: boolean;
+    rejected: number;
+    failed: number;
+  }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/agent-actions/batch-reject`, {
+      action_ids: actionIds,
+      reason,
+    });
+    return res.data;
+  },
+};
+
+// =============================================================================
+// ACTION BATCHES API
+// =============================================================================
+
+export const actionBatchesApi = {
+  /**
+   * List action batches.
+   */
+  list: async (status?: string): Promise<ActionBatch[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/action-batches`, {
+      params: status ? { status } : undefined,
+    });
+    return res.data;
+  },
+
+  /**
+   * Get a single batch with its actions.
+   */
+  get: async (id: string): Promise<ActionBatch> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/action-batches/${id}`);
+    return res.data;
+  },
+
+  /**
+   * Approve entire batch.
+   */
+  approve: async (id: string, notes?: string): Promise<{
+    success: boolean;
+    batch_id: string;
+    approved_count: number;
+  }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/approve`, { notes });
+    return res.data;
+  },
+
+  /**
+   * Reject entire batch.
+   */
+  reject: async (id: string, reason?: string): Promise<{
+    success: boolean;
+    batch_id: string;
+    rejected_count: number;
+  }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/action-batches/${id}/reject`, { reason });
+    return res.data;
+  },
+};
+
+// =============================================================================
+// COMBINED EXPORT
+// =============================================================================
+
+export const growthApi = {
+  projects: projectsApi,
+  topics: topicsApi,
+  signals: signalsApi,
+  icps: icpsApi,
+  leads: leadsApi,
+  playbooks: playbooksApi,
+  artifacts: artifactsApi,
+  pipeline: pipelineApi,
+  metrics: metricsApi,
+  bottlenecks: bottlenecksApi,
+  recommendations: recommendationsApi,
+  personas: personasApi,
+  experiments: experimentsApi,
+  notion: notionApi,
+  subreddits: subredditsApi,
+  linkedin: linkedinApi,
+  radar: radarApi,
+  browserService: browserServiceApi,
+  agentActions: agentActionsApi,
+  actionBatches: actionBatchesApi,
+};
+
+export default growthApi;
