@@ -126,13 +126,13 @@ async def execute_growth_browser_task(
     platform: Optional[str] = None,
     use_auth: bool = False,
     business_profile_id: Optional[UUID] = None,
-    record_session: bool = True,
+    record_session: bool = False,  # Disabled for headless growth workers
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
     
     Uses the dedicated growth browser service to avoid conflicts with
-    verification tasks. Now supports parallel workers and always-on recording.
+    verification tasks. Supports parallel headless workers.
     
     Args:
         prompt: The browser-use prompt/instructions
@@ -140,13 +140,13 @@ async def execute_growth_browser_task(
         platform: Target platform for auth context ('linkedin', 'twitter', 'reddit')
         use_auth: Whether to use stored browser context for authentication
         business_profile_id: Business profile to get auth context for
-        record_session: Whether to record the session (default True)
+        record_session: Whether to record the session (default False for headless)
     
     The browser-service API expects:
     - task_description: The prompt/instructions
     - storage_state: Playwright storage_state dict (cookies + localStorage)
-    - task_id: Optional identifier for recordings
-    - record_session: Whether to record (default True)
+    - task_id: Optional identifier
+    - record_session: Whether to record (default False)
     - include_branding: Whether to show browser-use branding
     - platform: Platform hint for worker routing
     
@@ -156,9 +156,6 @@ async def execute_growth_browser_task(
         - output: task output
         - history: execution history
         - worker_id: which worker executed the task (multi-worker mode)
-        - recording_path: path to video recording (if recorded)
-        - trace_path: path to Playwright trace (if recorded)
-        - recording_urls: dict with video_url and trace_url after upload
     """
     from app.services.supabase_storage import supabase_storage_service
     
@@ -198,16 +195,6 @@ async def execute_growth_browser_task(
             if response.status_code == 200:
                 result = response.json()
                 logger.info(f"Browser task completed: success={result.get('success')}, worker={result.get('worker_id')}")
-                
-                # Upload recordings to Supabase if recording was enabled and paths are returned
-                if record_session and (result.get("recording_path") or result.get("trace_path")):
-                    recording_urls = await _upload_growth_recordings(
-                        task_id=task_name,
-                        browser_service_url=browser_service_url,
-                    )
-                    result["recording_urls"] = recording_urls
-                    logger.info(f"Recording uploaded: video={recording_urls.get('video_url') is not None}, trace={recording_urls.get('trace_url') is not None}")
-                
                 return result
             else:
                 logger.error(f"Browser service error: {response.status_code} - {response.text}")
@@ -413,7 +400,8 @@ async def process_topic(
         })
     
     # Platforms that require authentication for best results
-    AUTH_PLATFORMS = {'linkedin', 'twitter', 'instagram'}
+    # Reddit added to bypass Cloudflare detection
+    AUTH_PLATFORMS = {'linkedin', 'twitter', 'instagram', 'reddit'}
     
     # Execute each prompt
     for prompt in prompts:

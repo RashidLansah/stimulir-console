@@ -15,3 +15,4 @@ export { SignalDetailModal } from './SignalDetailModal';
 export { LeadCard } from './LeadCard';
 export { MetricCard } from './MetricCard';
 export { BottleneckAlert } from './BottleneckAlert';
+export { WorkerStatusBar } from './WorkerStatusBar';

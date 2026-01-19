@@ -97,7 +97,7 @@ class ExecuteRequest:
     storage_state: dict[str, Any]
     extension_context: dict[str, Any] = field(default_factory=dict)
     task_id: str | None = None
-    record_session: bool = True
+    record_session: bool = False  # Disabled for headless workers
     include_branding: bool = False
     platform: str | None = None
 
@@ -286,6 +286,11 @@ class BrowserWorker:
                     "ignore_https_errors": True,
                 }
                 
+                # Enable Playwright video recording if recording is requested
+                if request.record_session and self.recording_dir:
+                    context_options["record_video_dir"] = str(self.recording_dir)
+                    context_options["record_video_size"] = {"width": 1280, "height": 720}
+                
                 if request.storage_state:
                     # Write storage state to temp file
                     storage_state_path = self.recording_dir / "storage_state.json" if self.recording_dir else Path("/tmp") / f"{self.current_task_id}_storage.json"
@@ -301,7 +306,8 @@ class BrowserWorker:
                         snapshots=True,
                         sources=True,
                     )
-                    await self._start_video_recording()
+                    self.recording_start_time = time.time()
+                    logger.info(f"Worker {self.id} started recording (video + trace)")
                 
                 # Create page
                 self.page = await self.context.new_page()
@@ -444,22 +450,33 @@ class BrowserWorker:
                 with os.fdopen(fd, "w") as f:
                     json_module.dump(request.storage_state, f)
             
-            # Prepare recording directory
-            video_dir = None
-            traces_dir = None
-            if self.recording_dir:
-                video_dir = str(self.recording_dir)
-                traces_dir = str(self.recording_dir)
+            # Stealth browser args to bypass bot detection (Cloudflare, etc.)
+            stealth_args = [
+                '--disable-blink-features=AutomationControlled',
+                '--disable-features=IsolateOrigins,site-per-process',
+                '--disable-site-isolation-trials',
+                '--disable-infobars',
+                '--disable-background-networking',
+                '--disable-background-timer-throttling',
+                '--disable-backgrounding-occluded-windows',
+                '--disable-renderer-backgrounding',
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+                '--window-size=1920,1080',
+                '--start-maximized',
+            ]
             
-            # Create browser-use Browser with native recording support
-            # browser-use 0.11.x+ has built-in video recording
+            # Create browser-use Browser with stealth settings (no recording for headless)
             browser_use_browser = Browser(
                 headless=True,
-                highlight_elements=False,  # Disable red boundary highlighting
+                highlight_elements=False,
                 storage_state=storage_state_path,
-                record_video_dir=video_dir,
-                traces_dir=traces_dir,
                 viewport={"width": 1920, "height": 1080},
+                args=stealth_args,
+                disable_security=True,
+                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             )
             
             agent = Agent(
@@ -509,23 +526,12 @@ class BrowserWorker:
                 except Exception:
                     pass
     
-    async def _start_video_recording(self) -> None:
-        """Start ffmpeg video recording."""
-        if not self.recording_dir:
-            return
-        
-        video_path = self.recording_dir / "video.webm"
-        
-        # For headless browser, we use Playwright's video recording instead of ffmpeg
-        # This is more reliable than trying to capture a virtual display
-        # Note: Video recording is already handled by Playwright's tracing
-        
-        self.recording_start_time = time.time()
-        logger.info(f"Worker {self.id} started recording to {video_path}")
-    
     async def _stop_recording(self) -> tuple[Path | None, Path | None, float | None]:
         """
         Stop recording and return paths to video and trace files.
+        
+        Playwright automatically saves video when the page/context is closed.
+        We need to close the page first to finalize the video, then find it.
         
         Returns:
             (video_path, trace_path, duration_seconds)
@@ -540,7 +546,6 @@ class BrowserWorker:
         
         if self.recording_dir:
             trace_path = self.recording_dir / "trace.zip"
-            video_path = self.recording_dir / "video.webm"
             
             # Stop Playwright tracing and save
             if self.context:
@@ -551,13 +556,38 @@ class BrowserWorker:
                     logger.warning(f"Worker {self.id} failed to save trace: {e}")
                     trace_path = None
             
-            # Create a video from screenshots if we captured any
-            # For now, we'll use the Playwright trace which includes screenshots
-            # A proper video would require ffmpeg with a virtual display
+            # Get video path from page (Playwright saves it when page closes)
+            # The video is saved with a random name, we need to find and rename it
+            if self.page:
+                try:
+                    video = self.page.video
+                    if video:
+                        # Wait for video to be saved (happens on page close)
+                        # We'll get the path after page closes in the finally block
+                        pass
+                except Exception as e:
+                    logger.debug(f"Worker {self.id} video access: {e}")
             
             # Check if trace was saved
             if trace_path and not trace_path.exists():
                 trace_path = None
+            
+            # Look for video file (Playwright saves with random name)
+            # We'll rename it to video.webm
+            await asyncio.sleep(0.5)  # Give Playwright time to save
+            for f in self.recording_dir.glob("*.webm"):
+                if f.name != "video.webm":
+                    target = self.recording_dir / "video.webm"
+                    f.rename(target)
+                    video_path = target
+                    logger.info(f"Worker {self.id} saved video to {video_path}")
+                    break
+            
+            if not video_path:
+                # Check if video.webm already exists
+                potential_video = self.recording_dir / "video.webm"
+                if potential_video.exists():
+                    video_path = potential_video
         
         return video_path, trace_path, duration
     
@@ -800,8 +830,12 @@ class WorkerPoolManager:
                         idle_seconds = (now - worker.last_active_at).total_seconds()
                         
                         if idle_seconds >= self.idle_timeout:
-                            logger.info(f"Worker {worker_id} idle for {idle_seconds}s, despawning")
-                            await self._despawn_worker(worker_id)
+                            logger.info(f"Worker {worker_id} idle for {idle_seconds:.1f}s, attempting despawn")
+                            success = await self._despawn_worker(worker_id)
+                            if success:
+                                logger.info(f"Worker {worker_id} despawned successfully")
+                            else:
+                                logger.debug(f"Worker {worker_id} despawn skipped (min workers reached or busy)")
                             
             except asyncio.CancelledError:
                 break

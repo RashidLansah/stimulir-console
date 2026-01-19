@@ -3,6 +3,8 @@
  * 
  * Connects to the browser-service WebSocket endpoint and receives
  * periodic updates with thumbnails of all active workers.
+ * 
+ * Features auto-reconnection to handle transient disconnections.
  */
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { workersApi } from '../api/growth';
@@ -11,6 +13,10 @@ import type { WorkerThumbnail, ThumbnailsMessage } from '../types/growth';
 interface UseThumbnailStreamOptions {
   /** Whether to automatically connect on mount */
   autoConnect?: boolean;
+  /** Enable auto-reconnection on disconnect (default: true) */
+  autoReconnect?: boolean;
+  /** Max reconnection attempts (default: 5) */
+  maxReconnectAttempts?: number;
   /** Callback when connection status changes */
   onConnectionChange?: (connected: boolean) => void;
   /** Callback when thumbnails are received */
@@ -33,30 +39,68 @@ interface UseThumbnailStreamReturn {
 export function useThumbnailStream(
   options: UseThumbnailStreamOptions = {}
 ): UseThumbnailStreamReturn {
-  const { autoConnect = true, onConnectionChange, onThumbnails } = options;
+  const { 
+    autoConnect = true, 
+    autoReconnect = true,
+    maxReconnectAttempts = 5,
+    onConnectionChange, 
+    onThumbnails 
+  } = options;
   
   const wsRef = useRef<WebSocket | null>(null);
   const [thumbnails, setThumbnails] = useState<WorkerThumbnail[]>([]);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const handleConnectionChange = useCallback((isConnected: boolean) => {
-    setConnected(isConnected);
-    onConnectionChange?.(isConnected);
+  
+  // Reconnection state
+  const reconnectAttemptsRef = useRef(0);
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const isIntentionalCloseRef = useRef(false);
+  
+  // Store callbacks in refs to avoid re-creating functions
+  const onConnectionChangeRef = useRef(onConnectionChange);
+  const onThumbnailsRef = useRef(onThumbnails);
+  
+  useEffect(() => {
+    onConnectionChangeRef.current = onConnectionChange;
   }, [onConnectionChange]);
+  
+  useEffect(() => {
+    onThumbnailsRef.current = onThumbnails;
+  }, [onThumbnails]);
+
+  const clearReconnectTimeout = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+  }, []);
 
   const disconnect = useCallback(() => {
+    isIntentionalCloseRef.current = true;
+    clearReconnectTimeout();
+    if (wsRef.current) {
+      wsRef.current.close(1000, 'Client disconnect');
+      wsRef.current = null;
+    }
+    setConnected(false);
+  }, [clearReconnectTimeout]);
+
+  const connect = useCallback(() => {
+    // Don't reconnect if already connected or connecting
+    if (wsRef.current?.readyState === WebSocket.OPEN || 
+        wsRef.current?.readyState === WebSocket.CONNECTING) {
+      return;
+    }
+    
+    // Close existing connection if in closing state
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
-    handleConnectionChange(false);
-  }, [handleConnectionChange]);
-
-  const connect = useCallback(() => {
-    // Disconnect existing connection
-    disconnect();
     
+    isIntentionalCloseRef.current = false;
     setError(null);
     
     try {
@@ -66,25 +110,42 @@ export function useThumbnailStream(
       
       ws.onopen = () => {
         console.log('[ThumbnailStream] Connected');
-        handleConnectionChange(true);
+        reconnectAttemptsRef.current = 0; // Reset on successful connection
+        setConnected(true);
+        onConnectionChangeRef.current?.(true);
       };
       
       ws.onclose = (event) => {
         console.log('[ThumbnailStream] Disconnected:', event.code, event.reason);
-        handleConnectionChange(false);
+        wsRef.current = null;
+        setConnected(false);
+        onConnectionChangeRef.current?.(false);
         
-        if (event.code !== 1000) {
-          setError(`Connection closed: ${event.reason || 'Unknown reason'}`);
+        // Auto-reconnect if not intentionally closed and still mounted
+        if (!isIntentionalCloseRef.current && 
+            autoReconnect && 
+            isMountedRef.current && 
+            reconnectAttemptsRef.current < maxReconnectAttempts) {
+          reconnectAttemptsRef.current++;
+          const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current - 1), 10000);
+          console.log(`[ThumbnailStream] Reconnecting in ${delay}ms (attempt ${reconnectAttemptsRef.current}/${maxReconnectAttempts})`);
+          
+          reconnectTimeoutRef.current = setTimeout(() => {
+            if (isMountedRef.current && !isIntentionalCloseRef.current) {
+              connect();
+            }
+          }, delay);
+        } else if (reconnectAttemptsRef.current >= maxReconnectAttempts) {
+          setError('Max reconnection attempts reached');
         }
       };
       
-      ws.onerror = (event) => {
-        console.error('[ThumbnailStream] Error:', event);
-        setError('WebSocket connection error');
+      ws.onerror = () => {
+        // Error will be followed by close event, don't set error here
+        console.error('[ThumbnailStream] WebSocket error');
       };
       
       ws.onmessage = (event) => {
-        // Handle ping messages
         if (event.data === 'ping') {
           ws.send('pong');
           return;
@@ -92,10 +153,9 @@ export function useThumbnailStream(
         
         try {
           const message: ThumbnailsMessage = JSON.parse(event.data);
-          
           if (message.workers) {
             setThumbnails(message.workers);
-            onThumbnails?.(message.workers);
+            onThumbnailsRef.current?.(message.workers);
           }
         } catch (err) {
           console.error('[ThumbnailStream] Parse error:', err);
@@ -105,18 +165,42 @@ export function useThumbnailStream(
       console.error('[ThumbnailStream] Failed to create WebSocket:', err);
       setError(`Failed to connect: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [disconnect, handleConnectionChange, onThumbnails]);
+  }, [autoReconnect, maxReconnectAttempts]);
 
-  // Auto-connect on mount
+  // Auto-connect on mount, disconnect on unmount
   useEffect(() => {
+    isMountedRef.current = true;
+    
     if (autoConnect) {
-      connect();
+      // Small delay to allow component to fully mount
+      const timeoutId = setTimeout(() => {
+        if (isMountedRef.current) {
+          connect();
+        }
+      }, 50);
+      
+      return () => {
+        clearTimeout(timeoutId);
+        isMountedRef.current = false;
+        isIntentionalCloseRef.current = true;
+        clearReconnectTimeout();
+        if (wsRef.current) {
+          wsRef.current.close(1000, 'Component unmount');
+          wsRef.current = null;
+        }
+      };
     }
     
     return () => {
-      disconnect();
+      isMountedRef.current = false;
+      isIntentionalCloseRef.current = true;
+      clearReconnectTimeout();
+      if (wsRef.current) {
+        wsRef.current.close(1000, 'Component unmount');
+        wsRef.current = null;
+      }
     };
-  }, [autoConnect, connect, disconnect]);
+  }, [autoConnect, connect, clearReconnectTimeout]);
 
   return {
     thumbnails,

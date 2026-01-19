@@ -12,6 +12,7 @@ import {
   UserPlus,
   Loader2,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 
 // Platform icons mapping with colors for fallback
@@ -80,6 +81,7 @@ interface SignalCardProps {
   onQualify?: (id: string) => void;
   onDismiss?: (id: string) => void;
   onConvert?: (id: string) => void;
+  onDelete?: (id: string) => void;
   onAutoConvert?: (id: string) => Promise<{ success: boolean; lead_id?: string; error?: string }>;
   onClick?: () => void;
   className?: string;
@@ -109,6 +111,7 @@ export function SignalCard({
   onQualify,
   onDismiss,
   onConvert,
+  onDelete,
   onAutoConvert,
   onClick,
   className,
@@ -266,10 +269,19 @@ export function SignalCard({
         <div className="flex items-center gap-2">
           {status === 'new' && (
             <>
+              {onDelete && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onDelete(id); }}
+                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600"
+                  title="Delete permanently"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
               {onDismiss && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onDismiss(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600"
+                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-orange-600"
                   title="Dismiss"
                 >
                   <XCircle className="w-4 h-4" />

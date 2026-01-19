@@ -13,20 +13,15 @@ import {
   X,
   Check,
   Loader2,
-  Eye,
-  EyeOff,
-  Maximize2,
-  Minimize2,
   FolderKanban,
-  Video,
   ChevronDown,
   Settings,
   Trash2,
+  Globe,
 } from 'lucide-react';
 import { SignalCard } from './SignalCard';
 import { SignalDetailModal } from './SignalDetailModal';
-import { MultiWorkerLiveView } from './MultiWorkerLiveView';
-import { RecordingsBrowser } from './RecordingsBrowser';
+import { WorkerStatusBar } from './WorkerStatusBar';
 import { useToast } from '@/components/ui/toaster';
 import { 
   projectsApi,
@@ -134,12 +129,8 @@ export function DemandRadar() {
   // Browser service status
   const [browserStatus, setBrowserStatus] = useState<BrowserServiceStatus | null>(null);
   
-  // Live view state
-  const [showLiveView, setShowLiveView] = useState(false);
-  const [liveViewExpanded, setLiveViewExpanded] = useState(false);
-  
   // Recordings browser modal state
-  const [showRecordings, setShowRecordings] = useState(false);
+
   
   // Platform filtering and direct search
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('all');
@@ -193,8 +184,7 @@ export function DemandRadar() {
     const interval = setInterval(async () => {
       const status = await fetchWorkerStatus();
       
-      // Refresh signals periodically
-      fetchTopics();
+      // Refresh signals periodically during scan
       if (selectedTopic) {
         await fetchSignals(selectedTopic);
       }
@@ -204,9 +194,17 @@ export function DemandRadar() {
         setIsRunningRadar(false);
         clearInterval(interval);
         setPollIntervalRef(null);
+        
+        // Final refresh of all data after scan completes
+        await Promise.all([
+          fetchTopics(selectedProject || undefined),
+          fetchProjects(),
+          selectedTopic ? fetchSignals(selectedTopic) : Promise.resolve(),
+        ]);
+        
         addToast('Radar scan completed. Check signals below for new findings.', 'success');
       }
-    }, 10000); // Poll every 10 seconds
+    }, 5000); // Poll every 5 seconds (faster feedback)
     
     setPollIntervalRef(interval);
   };
@@ -259,19 +257,18 @@ export function DemandRadar() {
     }
   };
   
-  // Re-fetch topics when project changes
+  // Re-fetch topics when project changes and clear signals
   useEffect(() => {
     if (selectedProject) {
       fetchTopics(selectedProject);
+      // Clear signals when project changes - they'll be re-fetched when a topic is selected
+      setSignals([]);
+      setSelectedTopic(null);
     }
   }, [selectedProject]);
   
   // Auto-show live view when radar starts running
-  useEffect(() => {
-    if (isRunningRadar && browserStatus?.novnc_url) {
-      setShowLiveView(true);
-    }
-  }, [isRunningRadar, browserStatus?.novnc_url]);
+  // Worker status bar is automatically shown when isRunningRadar is true
   
   const fetchBrowserStatus = async () => {
     try {
@@ -341,6 +338,10 @@ export function DemandRadar() {
     setLoadingSignals(true);
     try {
       const params: any = { topic_id: topicId };
+      // Also filter by project for extra safety
+      if (selectedProject) {
+        params.project_id = selectedProject;
+      }
       if (statusFilter === 'qualified') params.stage = 'qualified';
       if (statusFilter === 'dismissed') params.dismissed = true;
       
@@ -368,7 +369,6 @@ export function DemandRadar() {
     }
     
     setIsRunningRadar(true);
-    setShowLiveView(true);
     
     try {
       const result = await topicsApi.runRadar(selectedTopic ? [selectedTopic] : undefined);
@@ -435,7 +435,6 @@ export function DemandRadar() {
     }
     
     setIsSearching(true);
-    setShowLiveView(true);
     
     try {
       const keywords = directSearchKeywords.split(',').map(k => k.trim()).filter(Boolean);
@@ -571,8 +570,6 @@ export function DemandRadar() {
           addToast('LinkedIn authentication needed. Login to LinkedIn and sync cookies via stimulir-browser extension.', 'warning');
         }
         
-        setShowLiveView(true);
-        
         const response = await linkedinApi.discoverCommunities({
           keywords: searchKeywords,
           max_results: 25,
@@ -615,8 +612,6 @@ export function DemandRadar() {
           setIsDiscovering(false);
           return;
         }
-        
-        setShowLiveView(true);
         
         const hasAuth = contextStatus?.platforms?.[platform]?.has_context ?? false;
         
@@ -770,6 +765,16 @@ export function DemandRadar() {
     }
   };
 
+  const handleDeleteSignal = async (signalId: string) => {
+    try {
+      await signalsApi.delete(signalId);
+      setSignals(prev => prev.filter(s => s.id !== signalId));
+      addToast('Signal deleted', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to delete signal', 'error');
+    }
+  };
+
   const handleCreateProject = async () => {
     if (!newProjectName.trim()) {
       addToast('Please enter a project name', 'error');
@@ -903,33 +908,6 @@ export function DemandRadar() {
             </span>
           </div>
           
-          {/* Live View Toggle */}
-          {browserStatus?.novnc_url && (
-            <button
-              onClick={() => setShowLiveView(!showLiveView)}
-              className={cn(
-                "flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors",
-                showLiveView
-                  ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-                  : "bg-secondary text-muted-foreground hover:text-foreground"
-              )}
-              title={showLiveView ? 'Hide live view' : 'Show live view'}
-            >
-              {showLiveView ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              {showLiveView ? 'Hide' : 'Live'}
-            </button>
-          )}
-          
-          {/* Recordings Button */}
-          <button
-            onClick={() => setShowRecordings(true)}
-            className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium bg-secondary text-muted-foreground hover:text-foreground transition-colors"
-            title="View session recordings"
-          >
-            <Video className="w-4 h-4" />
-            Recordings
-          </button>
-          
           <button
             onClick={handleRunRadar}
             disabled={isRunningRadar || !browserReady}
@@ -951,18 +929,9 @@ export function DemandRadar() {
         </div>
       </div>
 
-      {/* Live View Panel - Multi-Worker View */}
-      {showLiveView && browserStatus?.novnc_url && (
-        <MultiWorkerLiveView
-          isRunning={isRunningRadar || isSearching}
-          expanded={liveViewExpanded}
-          onExpandedChange={setLiveViewExpanded}
-          onClose={() => {
-            setShowLiveView(false);
-            setLiveViewExpanded(false);
-          }}
-          fallbackNoVncUrl={browserStatus.novnc_url}
-        />
+      {/* Worker Status Bar - Shows active workers */}
+      {browserStatus?.running && (isRunningRadar || isSearching) && (
+        <WorkerStatusBar isRunning={isRunningRadar || isSearching} />
       )}
 
       {/* Platform Tabs & Direct Search */}
@@ -1254,7 +1223,7 @@ export function DemandRadar() {
                   )}
                   title="Live search using browser agent (works for all platforms)"
                 >
-                  <Eye className="w-3 h-3 inline mr-1" />
+                  <Globe className="w-3 h-3 inline mr-1" />
                   Browser
                 </button>
               </div>
@@ -1332,7 +1301,7 @@ export function DemandRadar() {
               )}
               {discoveryMethod === 'browser' && (
                 <p className="text-xs text-muted-foreground flex items-center gap-1">
-                  <Eye className="w-3 h-3" />
+                  <Globe className="w-3 h-3" />
                   Live search via browser agent - works for any platform
                 </p>
               )}
@@ -1651,6 +1620,7 @@ export function DemandRadar() {
                   leadId={signal.lead_id}
                   onQualify={handleQualifySignal}
                   onDismiss={handleDismissSignal}
+                  onDelete={handleDeleteSignal}
                   onClick={() => setSelectedSignal(signal)}
                 />
               );
@@ -1705,32 +1675,6 @@ export function DemandRadar() {
         />
       )}
 
-      {/* Recordings Browser Modal */}
-      {showRecordings && (
-        <>
-          <div 
-            className="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm"
-            onClick={() => setShowRecordings(false)}
-          />
-          <div className="fixed inset-4 z-50 bg-card border border-border rounded-xl overflow-hidden flex flex-col">
-            <div className="flex items-center justify-between px-4 py-3 bg-secondary/30 border-b border-border">
-              <div className="flex items-center gap-2">
-                <Video className="w-5 h-5 text-primary" />
-                <h3 className="font-semibold">Session Recordings</h3>
-              </div>
-              <button
-                onClick={() => setShowRecordings(false)}
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-auto p-4">
-              <RecordingsBrowser />
-            </div>
-          </div>
-        </>
-      )}
     </div>
   );
 }
