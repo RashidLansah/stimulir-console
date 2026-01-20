@@ -5072,9 +5072,11 @@ async def chat_completion(
 ):
     """
     Simple chat completion endpoint for the Growth Agent Chat.
-    Uses the Nebius AI (Kimi K2) model.
+    Uses the Nebius AI (Qwen) model for fast responses.
     """
     from app.services.growth_llm import get_growth_llm
+    
+    logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     
     llm = get_growth_llm()
     
@@ -5087,18 +5089,20 @@ You help users with:
 - Understanding their pipeline
 - Providing GTM strategy advice
 
-Be concise, practical, and data-driven in your responses.""",
+Be concise, practical, and data-driven in your responses. Keep responses under 500 words.""",
         
         "browser": """You are a Browser Agent for Growth Engine. 
 You help users with web research, data extraction, and web automation tasks.
-When asked to do browser tasks, describe what you would do step by step.""",
+When asked to do browser tasks, describe what you would do step by step.
+Keep responses concise.""",
         
         "code": """You are a Code Agent for Growth Engine.
 You help users with code-related tasks, automation scripts, and technical implementations.
-Provide clear, working code examples when asked.""",
+Provide clear, working code examples when asked. Keep explanations brief.""",
         
         "auto": """You are a Smart Agent for Growth Engine that automatically chooses the best approach.
-Analyze the user's request and respond appropriately - whether that's conversation, research, or code.""",
+Analyze the user's request and respond appropriately - whether that's conversation, research, or code.
+Be concise and helpful.""",
     }
     
     system_prompt = system_prompts.get(request.mode, system_prompts["chat"])
@@ -5116,24 +5120,35 @@ Analyze the user's request and respond appropriately - whether that's conversati
         return ChatResponse(success=False, error="No user message provided")
     
     # Build conversation for the LLM (simple approach - just system + last user message)
-    # For a more complete solution, we'd send the full conversation history
     last_user_message = user_messages[-1].content
+    logger.info(f"Sending to LLM: {last_user_message[:100]}...")
     
-    result = await llm.generate(
-        prompt=last_user_message,
-        system_prompt=system_prompt,
-        temperature=0.7,
-        max_tokens=2048,
-    )
-    
-    if result.get("success"):
-        return ChatResponse(
-            success=True,
-            content=result.get("content"),
-            model=result.get("model"),
+    try:
+        result = await llm.generate(
+            prompt=last_user_message,
+            system_prompt=system_prompt,
+            temperature=0.7,
+            max_tokens=1024,  # Reduced for faster responses
         )
-    else:
+        
+        logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
+        
+        if result.get("success"):
+            return ChatResponse(
+                success=True,
+                content=result.get("content"),
+                model=result.get("model"),
+            )
+        else:
+            error_msg = result.get("message", "LLM generation failed")
+            logger.error(f"LLM failed: {error_msg}")
+            return ChatResponse(
+                success=False,
+                error=error_msg,
+            )
+    except Exception as e:
+        logger.exception(f"Chat completion error: {e}")
         return ChatResponse(
             success=False,
-            error=result.get("message", "LLM generation failed"),
+            error=f"Server error: {str(e)}",
         )

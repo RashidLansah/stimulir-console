@@ -21,12 +21,13 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "moonshotai/Kimi-K2-Thinking"
+# Use Qwen for faster responses - Kimi K2 is too slow for chat
+NEBIUS_MODEL = "Qwen/Qwen2.5-72B-Instruct"
 
 # Alternative models available on Nebius:
 # - "Qwen/Qwen3-Coder-480B-A35B-Instruct" - Best for code generation
-# - "Qwen/Qwen2.5-72B-Instruct" - Good for general tasks
-# - "moonshotai/Kimi-K2-Thinking" - Best for reasoning/planning
+# - "Qwen/Qwen2.5-72B-Instruct" - Good for general tasks (FAST)
+# - "moonshotai/Kimi-K2-Thinking" - Best for reasoning/planning (SLOW)
 
 
 # =============================================================================
@@ -103,7 +104,7 @@ class GrowthLLMClient:
         }
         
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=60.0) as client:  # 60s timeout
                 response = await client.post(
                     f"{self.base_url}/chat/completions",
                     json=payload,
