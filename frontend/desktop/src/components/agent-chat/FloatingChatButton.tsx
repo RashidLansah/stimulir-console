@@ -6,10 +6,6 @@
 import React, { useState } from 'react';
 import { cn } from '@/lib/utils';
 import {
-  MessageSquare,
-  X,
-  Globe,
-  Code,
   Sparkles,
 } from 'lucide-react';
 import { AgentChat } from './AgentChat';
@@ -50,12 +46,12 @@ export function FloatingChatButton({
         {isHovered && !isOpen && (
           <div
             className={cn(
-              "absolute bottom-full mb-2 px-3 py-1.5 bg-card border border-border rounded-lg shadow-lg text-sm whitespace-nowrap",
+              "absolute bottom-full mb-2 px-3 py-2 bg-card border border-purple-200 dark:border-purple-800 rounded-lg shadow-lg text-sm whitespace-nowrap",
               position === 'bottom-right' ? "right-0" : "left-0"
             )}
           >
-            <div className="font-medium">Agent Chat</div>
-            <div className="text-xs text-muted-foreground">Browser & Code AI Agents</div>
+            <div className="font-medium text-purple-700 dark:text-purple-300">AI Agent Chat</div>
+            <div className="text-xs text-muted-foreground">Browser & Code Agents</div>
           </div>
         )}
 
@@ -66,22 +62,16 @@ export function FloatingChatButton({
           onMouseLeave={() => setIsHovered(false)}
           className={cn(
             "group relative w-14 h-14 rounded-full shadow-lg transition-all duration-300",
-            "bg-gradient-to-br from-primary to-primary/80 hover:from-primary/90 hover:to-primary/70",
+            "bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600",
             "flex items-center justify-center",
             "hover:scale-110 hover:shadow-xl",
-            "focus:outline-none focus:ring-4 focus:ring-primary/30"
+            "focus:outline-none focus:ring-4 focus:ring-purple-500/30"
           )}
         >
-          <MessageSquare className="w-6 h-6 text-primary-foreground" />
+          <Sparkles className="w-6 h-6 text-white" />
           
           {/* Pulse animation */}
-          <span className="absolute inset-0 rounded-full bg-primary/30 animate-ping" />
-          
-          {/* Mode indicators */}
-          <div className="absolute -top-1 -right-1 flex gap-0.5">
-            <div className="w-3 h-3 rounded-full bg-blue-500 border-2 border-background" title="Browser Agent" />
-            <div className="w-3 h-3 rounded-full bg-green-500 border-2 border-background" title="Code Agent" />
-          </div>
+          <span className="absolute inset-0 rounded-full bg-purple-500/30 animate-ping" />
         </button>
       </div>
 
