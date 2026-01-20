@@ -5042,3 +5042,98 @@ async def list_analysis_tasks(
     query = query.order_by(desc(GrowthAnalysisTask.created_at)).offset(offset).limit(limit)
     result = await db.execute(query)
     return result.scalars().all()
+
+
+# =============================================================================
+# AGENT CHAT ENDPOINTS
+# =============================================================================
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., description="Message role: user, assistant, system")
+    content: str = Field(..., description="Message content")
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage] = Field(..., description="Conversation history")
+    mode: str = Field("chat", description="Agent mode: chat, browser, code, auto")
+    context: Optional[Dict[str, Any]] = Field(None, description="Additional context (lead_id, signal_id, etc)")
+
+class ChatResponse(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    content: Optional[str] = None
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat_completion(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Simple chat completion endpoint for the Growth Agent Chat.
+    Uses the Nebius AI (Kimi K2) model.
+    """
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    
+    # Build system prompt based on mode
+    system_prompts = {
+        "chat": """You are a helpful AI assistant for Growth Engine, a B2B sales and marketing platform.
+You help users with:
+- Analyzing demand signals and leads
+- Creating outreach content
+- Understanding their pipeline
+- Providing GTM strategy advice
+
+Be concise, practical, and data-driven in your responses.""",
+        
+        "browser": """You are a Browser Agent for Growth Engine. 
+You help users with web research, data extraction, and web automation tasks.
+When asked to do browser tasks, describe what you would do step by step.""",
+        
+        "code": """You are a Code Agent for Growth Engine.
+You help users with code-related tasks, automation scripts, and technical implementations.
+Provide clear, working code examples when asked.""",
+        
+        "auto": """You are a Smart Agent for Growth Engine that automatically chooses the best approach.
+Analyze the user's request and respond appropriately - whether that's conversation, research, or code.""",
+    }
+    
+    system_prompt = system_prompts.get(request.mode, system_prompts["chat"])
+    
+    # Add context to system prompt if provided
+    if request.context:
+        context_str = "\n\nContext provided:\n"
+        for key, value in request.context.items():
+            context_str += f"- {key}: {value}\n"
+        system_prompt += context_str
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        return ChatResponse(success=False, error="No user message provided")
+    
+    # Build conversation for the LLM (simple approach - just system + last user message)
+    # For a more complete solution, we'd send the full conversation history
+    last_user_message = user_messages[-1].content
+    
+    result = await llm.generate(
+        prompt=last_user_message,
+        system_prompt=system_prompt,
+        temperature=0.7,
+        max_tokens=2048,
+    )
+    
+    if result.get("success"):
+        return ChatResponse(
+            success=True,
+            content=result.get("content"),
+            model=result.get("model"),
+        )
+    else:
+        return ChatResponse(
+            success=False,
+            error=result.get("message", "LLM generation failed"),
+        )

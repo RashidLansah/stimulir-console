@@ -18,6 +18,39 @@ import type {
 } from '../types/agent-chat';
 
 const AGENT_CHAT_BASE = '/api/v1/agent-chat';
+const GROWTH_CHAT_BASE = '/api/v1/growth';
+
+// =============================================================================
+// SIMPLE CHAT API (uses /api/v1/growth/chat)
+// =============================================================================
+
+export interface SimpleChatMessage {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+}
+
+export interface SimpleChatRequest {
+  messages: SimpleChatMessage[];
+  mode: AgentMode;
+  context?: Record<string, any>;
+}
+
+export interface SimpleChatResponse {
+  success: boolean;
+  content?: string;
+  error?: string;
+  model?: string;
+}
+
+export const simpleChatApi = {
+  /**
+   * Send a chat message and get a response (non-streaming)
+   */
+  chat: async (request: SimpleChatRequest): Promise<SimpleChatResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat`, request);
+    return res.data;
+  },
+};
 
 // =============================================================================
 // SESSIONS API
