@@ -7,7 +7,7 @@
 // ENUMS
 // =============================================================================
 
-export type AgentMode = 'browser' | 'code' | 'auto';
+export type AgentMode = 'chat' | 'browser' | 'code' | 'auto';
 
 export type MessageRole = 'user' | 'assistant' | 'system' | 'tool';
 

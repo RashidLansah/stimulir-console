@@ -12,7 +12,7 @@ import {
   Globe,
   Code,
   Sparkles,
-  Mic,
+  MessageCircle,
   StopCircle,
   Image,
   Link,
@@ -35,24 +35,34 @@ interface ChatInputProps {
   onCancel?: () => void;
 }
 
-const AGENT_MODES: { value: AgentMode; label: string; icon: React.ReactNode; description: string }[] = [
+const AGENT_MODES: { value: AgentMode; label: string; icon: React.ReactNode; description: string; color: string }[] = [
+  {
+    value: 'chat',
+    label: 'Chat',
+    icon: <MessageCircle className="w-4 h-4" />,
+    description: 'General conversation and questions',
+    color: 'purple',
+  },
   {
     value: 'browser',
-    label: 'Browser Agent',
+    label: 'Browser',
     icon: <Globe className="w-4 h-4" />,
     description: 'Web automation, research, data extraction',
+    color: 'blue',
   },
   {
     value: 'code',
-    label: 'Code Agent',
+    label: 'Code',
     icon: <Code className="w-4 h-4" />,
     description: 'Write code, run commands, file operations',
+    color: 'green',
   },
   {
     value: 'auto',
-    label: 'Auto Select',
+    label: 'Auto',
     icon: <Sparkles className="w-4 h-4" />,
-    description: 'AI chooses the best agent for the task',
+    description: 'AI chooses the best approach',
+    color: 'amber',
   },
 ];
 
@@ -199,59 +209,31 @@ export function ChatInput({
 
       {/* Main input area */}
       <div className="flex items-end gap-2">
-        {/* Mode selector */}
+        {/* Mode selector - inline tabs */}
         {showModeSelector && onModeChange && (
-          <div className="relative">
-            <button
-              onClick={() => setShowModeDropdown(!showModeDropdown)}
-              className={cn(
-                "flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-colors",
-                mode === 'browser' && "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400",
-                mode === 'code' && "bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400",
-                mode === 'auto' && "bg-purple-100 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400"
-              )}
-              title={selectedMode.description}
-            >
-              {selectedMode.icon}
-              <span className="hidden sm:inline">{selectedMode.label}</span>
-            </button>
-
-            {showModeDropdown && (
-              <>
-                <div
-                  className="fixed inset-0 z-10"
-                  onClick={() => setShowModeDropdown(false)}
-                />
-                <div className="absolute bottom-full left-0 mb-2 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-20 min-w-48">
-                  {AGENT_MODES.map((m) => (
-                    <button
-                      key={m.value}
-                      onClick={() => {
-                        onModeChange(m.value);
-                        setShowModeDropdown(false);
-                      }}
-                      className={cn(
-                        "w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-secondary transition-colors",
-                        mode === m.value && "bg-secondary"
-                      )}
-                    >
-                      <div className={cn(
-                        "p-1.5 rounded",
-                        m.value === 'browser' && "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400",
-                        m.value === 'code' && "bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400",
-                        m.value === 'auto' && "bg-purple-100 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400"
-                      )}>
-                        {m.icon}
-                      </div>
-                      <div>
-                        <div className="font-medium text-sm">{m.label}</div>
-                        <div className="text-xs text-muted-foreground">{m.description}</div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
+          <div className="flex items-center bg-secondary/50 rounded-lg p-0.5">
+            {AGENT_MODES.map((m) => (
+              <button
+                key={m.value}
+                onClick={() => onModeChange(m.value)}
+                className={cn(
+                  "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all",
+                  mode === m.value
+                    ? cn(
+                        "bg-background shadow-sm",
+                        m.color === 'purple' && "text-purple-600 dark:text-purple-400",
+                        m.color === 'blue' && "text-blue-600 dark:text-blue-400",
+                        m.color === 'green' && "text-green-600 dark:text-green-400",
+                        m.color === 'amber' && "text-amber-600 dark:text-amber-400"
+                      )
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                title={m.description}
+              >
+                {m.icon}
+                <span className="hidden sm:inline">{m.label}</span>
+              </button>
+            ))}
           </div>
         )}
 
@@ -356,11 +338,17 @@ export function ChatInput({
       {/* Keyboard hint */}
       <div className="flex items-center justify-between mt-2 text-xs text-muted-foreground">
         <span>Press <kbd className="px-1 py-0.5 bg-secondary rounded">Enter</kbd> to send, <kbd className="px-1 py-0.5 bg-secondary rounded">Shift+Enter</kbd> for new line</span>
+        {mode === 'chat' && (
+          <span className="text-purple-500">General AI assistant for conversations</span>
+        )}
         {mode === 'browser' && (
-          <span className="text-blue-500">Browser agent will navigate and interact with websites</span>
+          <span className="text-blue-500">Browser agent navigates and interacts with websites</span>
         )}
         {mode === 'code' && (
-          <span className="text-green-500">Code agent will write and execute code</span>
+          <span className="text-green-500">Code agent writes and executes code</span>
+        )}
+        {mode === 'auto' && (
+          <span className="text-amber-500">AI will choose the best approach</span>
         )}
       </div>
     </div>
