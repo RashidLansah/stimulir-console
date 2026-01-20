@@ -296,6 +296,10 @@ class BrowserWorker:
                     storage_state_path = self.recording_dir / "storage_state.json" if self.recording_dir else Path("/tmp") / f"{self.current_task_id}_storage.json"
                     storage_state_path.write_text(json.dumps(request.storage_state))
                     context_options["storage_state"] = str(storage_state_path)
+                    cookie_count = len(request.storage_state.get("cookies", []))
+                    logger.info(f"Worker {self.id} loading storage_state with {cookie_count} cookies from {storage_state_path}")
+                else:
+                    logger.warning(f"Worker {self.id} executing WITHOUT storage_state - no cookies provided!")
                 
                 self.context = await self.browser.new_context(**context_options)
                 
@@ -449,6 +453,10 @@ class BrowserWorker:
                 fd, storage_state_path = tempfile.mkstemp(suffix=".json")
                 with os.fdopen(fd, "w") as f:
                     json_module.dump(request.storage_state, f)
+                cookie_count = len(request.storage_state.get("cookies", []))
+                logger.info(f"Worker {self.id} browser-use: wrote {cookie_count} cookies to {storage_state_path}")
+            else:
+                logger.warning(f"Worker {self.id} browser-use: NO storage_state provided!")
             
             # Stealth browser args to bypass bot detection (Cloudflare, etc.)
             stealth_args = [
@@ -468,16 +476,22 @@ class BrowserWorker:
                 '--start-maximized',
             ]
             
+            # Use desktop user-agent (mobile UA causes cookie mismatch issues)
+            user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            viewport = {"width": 1920, "height": 1080}
+            
             # Create browser-use Browser with stealth settings (no recording for headless)
+            logger.info(f"Worker {self.id} browser-use: creating Browser with storage_state={storage_state_path}")
             browser_use_browser = Browser(
                 headless=True,
                 highlight_elements=False,
                 storage_state=storage_state_path,
-                viewport={"width": 1920, "height": 1080},
+                viewport=viewport,
                 args=stealth_args,
                 disable_security=True,
-                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                user_agent=user_agent,
             )
+            logger.info(f"Worker {self.id} browser-use: Browser created successfully")
             
             agent = Agent(
                 task=full_task,

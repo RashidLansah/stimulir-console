@@ -102,11 +102,13 @@ export interface GrowthTopic {
   project_id?: string;
   name: string;
   description?: string;
+  platform?: string;  // reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
   keywords: string[];
   subreddits: string[];
   hn_tags: string[];
   twitter_hashtags: string[];
   linkedin_keywords: string[];
+  linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   is_active: boolean;
   signal_count?: number;
@@ -118,12 +120,14 @@ export interface GrowthTopic {
 export interface TopicCreate {
   project_id?: string;
   name: string;
+  platform: string;  // Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
   description?: string;
   keywords?: string[];
   subreddits?: string[];
   hn_tags?: string[];
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
+  linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   is_active?: boolean;
 }
@@ -178,6 +182,9 @@ export interface DemandSignal {
   lead_id?: string;  // Backend uses 'lead_id', not 'converted_lead_id'
   captured_at?: string;
   created_at: string;
+  // Analysis insight
+  has_insight?: boolean;  // True if AI analysis exists for this signal
+  insight_id?: string;    // ID of the insight if exists
 }
 
 export interface SignalCreate {

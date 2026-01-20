@@ -145,9 +145,10 @@ export const topicsApi = {
     await apiClient.delete(`${GROWTH_BASE}/topics/${id}`);
   },
 
-  runRadar: async (topicIds?: string[]): Promise<{ success: boolean; message: string }> => {
+  runRadar: async (topicIds?: string[], platforms?: string[]): Promise<{ success: boolean; message: string }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, {
       topic_ids: topicIds,
+      platforms: platforms,
     });
     return res.data;
   },
@@ -342,8 +343,16 @@ export const workerApi = {
   /**
    * Cancel a pending task
    */
-  cancelTask: async (taskId: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`);
+  cancelTask: async (taskId: string, force: boolean = false): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`, { params: { force } });
+    return res.data;
+  },
+
+  /**
+   * Cancel all pending and running tasks
+   */
+  cancelAllTasks: async (): Promise<{ success: boolean; message: string; cancelled_count: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/cancel-all`);
     return res.data;
   },
 };
@@ -426,6 +435,11 @@ export const signalsApi = {
 
   dismiss: async (id: string, reason?: string): Promise<void> => {
     await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason });
+  },
+
+  unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/unqualify`);
+    return res.data;
   },
 
   /**
@@ -541,6 +555,11 @@ export const leadsApi = {
 
   enrich: async (id: string): Promise<{ success: boolean; message: string }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/enrich`);
+    return res.data;
+  },
+
+  unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/unqualify`);
     return res.data;
   },
 };

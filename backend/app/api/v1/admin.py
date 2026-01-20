@@ -2339,26 +2339,32 @@ async def admin_list_traces(
         ))
 
     # 2. Query DurableSessionEvent traces - ONE TRACE PER TASK (grouped by session_id)
+    # Skip DurableSessionEvent traces when filtering by growth context types
+    # (growth traces are stored in AgentChat, not DurableSessionEvent)
     from sqlalchemy import func
 
-    # Get distinct session_ids with their event stats
-    session_stats_query = (
-        select(
-            DurableSessionEvent.session_id,
-            func.min(DurableSessionEvent.created_at).label("started_at"),
-            func.max(DurableSessionEvent.created_at).label("completed_at"),
-            func.count(DurableSessionEvent.id).label("event_count"),
+    session_stats = []
+    
+    # Only query DurableSessionEvent if NOT filtering by growth context types
+    if not context_type and not context_type_prefix:
+        # Get distinct session_ids with their event stats
+        session_stats_query = (
+            select(
+                DurableSessionEvent.session_id,
+                func.min(DurableSessionEvent.created_at).label("started_at"),
+                func.max(DurableSessionEvent.created_at).label("completed_at"),
+                func.count(DurableSessionEvent.id).label("event_count"),
+            )
+            .group_by(DurableSessionEvent.session_id)
+            .order_by(desc(func.max(DurableSessionEvent.created_at)))
         )
-        .group_by(DurableSessionEvent.session_id)
-        .order_by(desc(func.max(DurableSessionEvent.created_at)))
-    )
 
-    if task_id:
-        session_stats_query = session_stats_query.where(DurableSessionEvent.session_id == task_id)
+        if task_id:
+            session_stats_query = session_stats_query.where(DurableSessionEvent.session_id == task_id)
 
-    session_stats_query = session_stats_query.limit(limit)
-    session_stats_result = await db.execute(session_stats_query)
-    session_stats = session_stats_result.all()
+        session_stats_query = session_stats_query.limit(limit)
+        session_stats_result = await db.execute(session_stats_query)
+        session_stats = session_stats_result.all()
 
     if session_stats:
         session_ids = [s.session_id for s in session_stats]

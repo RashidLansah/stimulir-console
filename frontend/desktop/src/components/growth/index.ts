@@ -16,3 +16,5 @@ export { LeadCard } from './LeadCard';
 export { MetricCard } from './MetricCard';
 export { BottleneckAlert } from './BottleneckAlert';
 export { WorkerStatusBar } from './WorkerStatusBar';
+export { InsightsPanel } from './InsightsPanel';
+export { AnalysisConfigPanel } from './AnalysisConfigPanel';

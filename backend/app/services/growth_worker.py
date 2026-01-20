@@ -109,7 +109,19 @@ async def get_stored_browser_context(
                 logger.info(f"No cookies found for {platform} domains: {domains}")
                 return {}
             
-            logger.info(f"Found {len(filtered_cookies)} cookies for {platform}")
+            # For LinkedIn, only keep essential auth cookies to avoid redirect loops
+            # Many tracking/analytics cookies can cause ERR_TOO_MANY_REDIRECTS
+            if platform == 'linkedin':
+                ESSENTIAL_COOKIES = {'li_at', 'JSESSIONID', 'liap', 'li_mc', 'li_rm', 'li_gc'}
+                original_count = len(filtered_cookies)
+                filtered_cookies = [c for c in filtered_cookies if c.get('name') in ESSENTIAL_COOKIES]
+                logger.info(f"LinkedIn: kept {len(filtered_cookies)} essential cookies from {original_count}")
+            else:
+                # For other platforms, just exclude known problematic cookies
+                EXCLUDE_COOKIES = {'lang', 'bcookie', 'bscookie', 'lidc', 'UserMatchHistory', 'AnalyticsSyncHistory'}
+                original_count = len(filtered_cookies)
+                filtered_cookies = [c for c in filtered_cookies if c.get('name') not in EXCLUDE_COOKIES]
+                logger.info(f"Found {len(filtered_cookies)} cookies for {platform} (filtered {original_count - len(filtered_cookies)} redirect-prone cookies)")
             
             # Convert to Playwright storage_state format
             storage_state = convert_to_storage_state(filtered_cookies, [])
@@ -470,7 +482,12 @@ def _build_source_url(source: str, source_id: str) -> Optional[str]:
     elif source == "twitter":
         return f"https://twitter.com/i/status/{clean_id}"
     elif source == "linkedin":
-        return f"https://www.linkedin.com/feed/update/{clean_id}"
+        # LinkedIn activity URLs need the urn:li:activity: format
+        # Example: https://www.linkedin.com/feed/update/urn:li:activity:7418998298314776577
+        if clean_id.startswith("urn:"):
+            return f"https://www.linkedin.com/feed/update/{clean_id}"
+        else:
+            return f"https://www.linkedin.com/feed/update/urn:li:activity:{clean_id}"
     
     return None
 
@@ -596,6 +613,12 @@ async def parse_and_store_signals(
                 except:
                     num_comments = None
             
+            # Generate title from content if not provided (LinkedIn posts don't have titles)
+            title = signal_data.get("title")
+            if not title and post_content:
+                # Use first 80 chars of content as title, truncate at word boundary
+                title = post_content[:80].rsplit(' ', 1)[0] + ('...' if len(post_content) > 80 else '')
+            
             # Create signal with structured data
             signal = DemandSignal(
                 project_id=topic.project_id,  # Inherit project from topic
@@ -603,7 +626,7 @@ async def parse_and_store_signals(
                 source=source,
                 source_url=source_url,
                 source_id=source_id,
-                title=signal_data.get("title"),
+                title=title,
                 content=post_content,
                 author=signal_data.get("author"),
                 author_profile_url=signal_data.get("author_profile_url"),
@@ -626,7 +649,39 @@ async def parse_and_store_signals(
             continue
     
     await session.commit()
+    
+    # Trigger real-time analysis for new signals
+    if signals:
+        await _trigger_analysis_for_signals(session, signals)
+    
     return signals
+
+
+async def _trigger_analysis_for_signals(
+    session: AsyncSession,
+    signals: List[DemandSignal],
+) -> None:
+    """
+    Trigger analysis worker for newly captured signals.
+    
+    Runs analysis in background for each signal that passes config rules.
+    """
+    from app.services.growth_analysis_worker import trigger_realtime_analysis
+    
+    logger.info(f"Triggering analysis for {len(signals)} new signals")
+    
+    analyzed_count = 0
+    for signal in signals:
+        try:
+            insight = await trigger_realtime_analysis(signal, session)
+            if insight:
+                analyzed_count += 1
+                logger.info(f"Created insight {insight.id} for signal {signal.id} (intent: {insight.intent_score})")
+        except Exception as e:
+            logger.error(f"Failed to analyze signal {signal.id}: {e}")
+            continue
+    
+    logger.info(f"Analysis complete: {analyzed_count}/{len(signals)} signals analyzed")
 
 
 # =============================================================================

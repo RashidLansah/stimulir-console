@@ -18,8 +18,10 @@ import {
   UserPlus,
   FileText,
   RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { signalsApi, SignalFetchContentResponse } from '@/lib/api/growth';
+import { InsightsPanel } from './InsightsPanel';
 
 // Platform icons mapping with colors for fallback
 const PLATFORM_CONFIG: Record<string, { icon: string; color: string; bg: string }> = {
@@ -92,6 +94,7 @@ interface SignalDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   onQualify?: (id: string) => void;
+  onUnqualify?: (id: string) => void;
   onDismiss?: (id: string) => void;
   onAutoConvert?: (id: string) => Promise<{ success: boolean; lead_id?: string; error?: string }>;
 }
@@ -101,6 +104,7 @@ export function SignalDetailModal({
   isOpen,
   onClose,
   onQualify,
+  onUnqualify,
   onDismiss,
   onAutoConvert,
 }: SignalDetailModalProps) {
@@ -502,6 +506,11 @@ export function SignalDetailModal({
             </div>
           )}
 
+          {/* AI Analysis Insights */}
+          <div className="mb-6">
+            <InsightsPanel signalId={signal.id} />
+          </div>
+
           {/* Lead status */}
           {signal.lead_id && (
             <div className="mb-6 p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg">
@@ -560,7 +569,7 @@ export function SignalDetailModal({
                     Dismiss
                   </button>
                 )}
-                {onQualify && (
+                {onQualify && signal.stage !== 'qualified' && (
                   <button
                     onClick={() => {
                       onQualify(signal.id);
@@ -570,6 +579,18 @@ export function SignalDetailModal({
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     Qualify
+                  </button>
+                )}
+                {onUnqualify && signal.stage === 'qualified' && (
+                  <button
+                    onClick={() => {
+                      onUnqualify(signal.id);
+                      onClose();
+                    }}
+                    className="flex items-center gap-2 px-4 py-2 hover:bg-amber-100 dark:hover:bg-amber-900/30 text-amber-600 rounded-lg text-sm font-medium transition-colors"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Unqualify
                   </button>
                 )}
                 {canAutoConvert && onAutoConvert && (

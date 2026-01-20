@@ -567,6 +567,13 @@ async def execute_task(request: ExecuteRequest) -> ExecuteResponse:
     In multi-worker mode, routes to an available worker.
     In single-worker mode, uses the legacy execution lock.
     """
+    # Log incoming request storage_state info
+    if request.storage_state:
+        cookie_count = len(request.storage_state.get("cookies", []))
+        logger.info(f"Execute request received with storage_state: {cookie_count} cookies, platform={request.platform}")
+    else:
+        logger.warning(f"Execute request received WITHOUT storage_state, platform={request.platform}")
+    
     # Multi-worker mode
     if _pool_manager:
         from worker_manager import ExecuteRequest as WMExecuteRequest

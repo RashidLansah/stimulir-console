@@ -66,6 +66,7 @@ GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
 
 POLL_INTERVAL_SECONDS = 3  # How often to check for new tasks (faster for parallel)
 LEASE_DURATION_SECONDS = 300  # 5 minutes - browser tasks can be slow
+RUNNING_TIMEOUT_SECONDS = 600  # 10 minutes - max time a task can be in RUNNING state
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
 MAX_PARALLEL_TASKS = 5  # Maximum concurrent browser tasks
 
@@ -183,7 +184,7 @@ class GrowthWorkerExecutor:
     
     async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
         """Lease multiple pending tasks atomically."""
-        # Release any expired leases first
+        # Release any expired leases first (LEASED tasks that timed out)
         await db.execute(
             update(GrowthWorkerTask)
             .where(
@@ -201,6 +202,28 @@ class GrowthWorkerExecutor:
                 updated_at=datetime.utcnow(),
             )
         )
+        
+        # Also handle stuck RUNNING tasks (started but never completed)
+        # These are tasks where the worker crashed mid-execution
+        running_timeout = datetime.utcnow() - timedelta(seconds=RUNNING_TIMEOUT_SECONDS)
+        stuck_result = await db.execute(
+            update(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.RUNNING,
+                    GrowthWorkerTask.started_at < running_timeout
+                )
+            )
+            .values(
+                status=GrowthTaskStatus.FAILED,
+                last_error=f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state",
+                completed_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
+            )
+        )
+        if stuck_result.rowcount > 0:
+            logger.warning(f"Marked {stuck_result.rowcount} stuck RUNNING tasks as FAILED (timeout)")
+        
         await db.commit()
         
         # Select and lock multiple pending tasks
@@ -876,7 +899,7 @@ async def create_radar_scan_tasks(
                 # For HN: create one task per keyword
                 if platform == "reddit":
                     for subreddit in subreddits:
-                        for keyword in keywords[:3]:  # Limit to 3 keywords per subreddit
+                        for keyword in keywords:  # Use all keywords
                             prompt_obj = loader.get_prompt('reddit', 'signal_search', 
                                                           subreddit=subreddit, keyword=keyword)
                             if not prompt_obj:
@@ -900,7 +923,7 @@ async def create_radar_scan_tasks(
                             created_task_ids.append(task.id)
                             
                 elif platform == "hackernews":
-                    for keyword in keywords[:3]:  # Limit to 3 keywords
+                    for keyword in keywords:  # Use all keywords
                         prompt_obj = loader.get_prompt('hackernews', 'signal_search', keyword=keyword)
                         if not prompt_obj:
                             continue
@@ -920,6 +943,59 @@ async def create_radar_scan_tasks(
                         )
                         db.add(task)
                         created_task_ids.append(task.id)
+                        
+                elif platform == "linkedin":
+                    # LinkedIn signal search - requires auth
+                    linkedin_groups = topic.linkedin_groups or []
+                    
+                    # If topic has LinkedIn groups, search in those groups
+                    if linkedin_groups:
+                        for group in linkedin_groups:  # Use all groups
+                            for keyword in keywords:  # Use all keywords
+                                prompt_obj = loader.get_prompt('linkedin', 'signal_search', 
+                                                              group_name=group.get('name', ''),
+                                                              keyword=keyword)
+                                if not prompt_obj:
+                                    continue
+                                
+                                task = GrowthWorkerTask(
+                                    task_type=GrowthTaskType.RADAR_SCAN.value,
+                                    topic_id=topic.id,
+                                    platform=platform,
+                                    prompt_name=f"radar_li_{group.get('name', 'group')[:15]}_{keyword[:10]}",
+                                    config={
+                                        "prompt": prompt_obj.prompt,
+                                        "use_auth": True,  # LinkedIn always requires auth
+                                        "group": group,
+                                        "keyword": keyword,
+                                    },
+                                    priority=1,
+                                    max_attempts=3,
+                                )
+                                db.add(task)
+                                created_task_ids.append(task.id)
+                    else:
+                        # General LinkedIn search by keywords
+                        for keyword in keywords:  # Use all keywords
+                            prompt_obj = loader.get_prompt('linkedin', 'signal_search', keyword=keyword)
+                            if not prompt_obj:
+                                continue
+                            
+                            task = GrowthWorkerTask(
+                                task_type=GrowthTaskType.RADAR_SCAN.value,
+                                topic_id=topic.id,
+                                platform=platform,
+                                prompt_name=f"radar_li_{keyword[:20]}",
+                                config={
+                                    "prompt": prompt_obj.prompt,
+                                    "use_auth": True,
+                                    "keyword": keyword,
+                                },
+                                priority=1,
+                                max_attempts=3,
+                            )
+                            db.add(task)
+                            created_task_ids.append(task.id)
         
         await db.commit()
         logger.info(f"Created {len(created_task_ids)} radar scan tasks for {len(topics)} topics")

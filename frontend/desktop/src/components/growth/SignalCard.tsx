@@ -13,7 +13,10 @@ import {
   Loader2,
   Sparkles,
   Trash2,
+  Brain,
+  RotateCcw,
 } from 'lucide-react';
+import apiClient from '@/lib/api/client';
 
 // Platform icons mapping with colors for fallback
 const PLATFORM_CONFIG: Record<string, { icon: string; color: string; bg: string }> = {
@@ -79,10 +82,13 @@ interface SignalCardProps {
   status?: 'new' | 'qualified' | 'converted' | 'dismissed';
   leadId?: string;
   onQualify?: (id: string) => void;
+  onUnqualify?: (id: string) => void;
   onDismiss?: (id: string) => void;
   onConvert?: (id: string) => void;
   onDelete?: (id: string) => void;
   onAutoConvert?: (id: string) => Promise<{ success: boolean; lead_id?: string; error?: string }>;
+  onAnalyze?: (id: string) => void;
+  hasInsight?: boolean;
   onClick?: () => void;
   className?: string;
 }
@@ -109,15 +115,19 @@ export function SignalCard({
   status = 'new',
   leadId,
   onQualify,
+  onUnqualify,
   onDismiss,
   onConvert,
   onDelete,
   onAutoConvert,
+  onAnalyze,
+  hasInsight,
   onClick,
   className,
 }: SignalCardProps) {
   const [isAutoConverting, setIsAutoConverting] = useState(false);
   const [autoConvertError, setAutoConvertError] = useState<string | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
   
   const handleAutoConvert = async () => {
     if (!onAutoConvert) return;
@@ -139,6 +149,20 @@ export function SignalCard({
   
   // Check if signal has author info for auto-conversion
   const canAutoConvert = !!(author || authorProfileUrl) && !leadId && status !== 'dismissed';
+  
+  const handleAnalyze = async () => {
+    setIsAnalyzing(true);
+    try {
+      await apiClient.post('/api/v1/growth/insights/analyze', {
+        signal_ids: [id],
+      });
+      onAnalyze?.(id);
+    } catch (err) {
+      console.error('Analysis trigger failed:', err);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
   
   // Build source URL from sourceId if url not provided
   const getSourceUrl = () => {
@@ -287,7 +311,7 @@ export function SignalCard({
                   <XCircle className="w-4 h-4" />
                 </button>
               )}
-              {onQualify && (
+              {onQualify && (status as string) !== 'qualified' && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onQualify(id); }}
                   className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600"
@@ -295,6 +319,40 @@ export function SignalCard({
                 >
                   <CheckCircle2 className="w-4 h-4" />
                 </button>
+              )}
+              {onUnqualify && (status as string) === 'qualified' && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onUnqualify(id); }}
+                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-amber-600"
+                  title="Unqualify (revert to signal)"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              )}
+              {/* Analyze button - trigger AI analysis */}
+              {!hasInsight && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); handleAnalyze(); }}
+                  disabled={isAnalyzing}
+                  className={cn(
+                    "p-1.5 rounded-lg transition-colors",
+                    isAnalyzing
+                      ? "bg-amber-100 text-amber-600 dark:bg-amber-900/30"
+                      : "hover:bg-secondary text-muted-foreground hover:text-amber-600"
+                  )}
+                  title="Analyze with AI"
+                >
+                  {isAnalyzing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Brain className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+              {hasInsight && (
+                <span className="p-1.5 text-amber-500" title="AI analysis available">
+                  <Brain className="w-4 h-4" />
+                </span>
               )}
               {/* Auto-convert button - searches LinkedIn and creates enriched lead */}
               {canAutoConvert && onAutoConvert && (

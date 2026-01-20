@@ -40,6 +40,9 @@ from app.models.growth import (
     GrowthExperiment,
     GrowthNotionConfig,
     GrowthWorkerTask,
+    GrowthInsight,
+    GrowthAnalysisConfig,
+    GrowthAnalysisTask,
     SignalSource,
     PipelineStage,
     ArtifactType,
@@ -48,6 +51,8 @@ from app.models.growth import (
     PersonaType,
     NetworkRegion,
     SocialPlatform,
+    AnalysisAction,
+    AnalysisStep,
 )
 
 router = APIRouter()
@@ -112,24 +117,28 @@ class ProjectResponse(BaseModel):
 class TopicCreate(BaseModel):
     project_id: Optional[UUID] = None
     name: str
+    platform: str  # Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
     description: Optional[str] = None
     keywords: List[str] = []
     subreddits: List[str] = []
     hn_tags: List[str] = []
     twitter_hashtags: List[str] = []
     linkedin_keywords: List[str] = []
+    linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool = True
 
 class TopicUpdate(BaseModel):
     project_id: Optional[UUID] = None
     name: Optional[str] = None
+    platform: Optional[str] = None
     description: Optional[str] = None
     keywords: Optional[List[str]] = None
     subreddits: Optional[List[str]] = None
     hn_tags: Optional[List[str]] = None
     twitter_hashtags: Optional[List[str]] = None
     linkedin_keywords: Optional[List[str]] = None
+    linkedin_groups: Optional[List[dict]] = None
     substack_publications: Optional[List[str]] = None
     is_active: Optional[bool] = None
 
@@ -138,15 +147,19 @@ class TopicResponse(BaseModel):
     project_id: Optional[UUID]
     name: str
     description: Optional[str]
+    platform: Optional[str] = None  # reddit, linkedin, twitter, hackernews, etc.
     keywords: List[str]
     subreddits: List[str]
     hn_tags: List[str]
     twitter_hashtags: List[str]
     linkedin_keywords: List[str]
+    linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool
+    signal_count: int = 0  # Number of signals for this topic
     last_run_at: Optional[datetime]
     created_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True
@@ -154,6 +167,7 @@ class TopicResponse(BaseModel):
 # --- Radar Run ---
 class RadarRunRequest(BaseModel):
     topic_ids: Optional[List[UUID]] = None
+    platforms: Optional[List[str]] = None  # Filter by platforms: reddit, linkedin, twitter, etc.
 
 class PlatformSearchRequest(BaseModel):
     """Request for direct platform search without pre-defined topics."""
@@ -214,6 +228,9 @@ class SignalResponse(BaseModel):
     lead_id: Optional[UUID]
     captured_at: Optional[datetime]
     created_at: datetime
+    # Analysis insight info
+    has_insight: bool = False
+    insight_id: Optional[UUID] = None
     
     class Config:
         from_attributes = True
@@ -567,6 +584,134 @@ class PipelineStatsResponse(BaseModel):
     by_icp: dict
     avg_time_in_stage: dict
 
+# --- Analysis Worker / Insights ---
+class AnalysisConfigCreate(BaseModel):
+    enabled: bool = True
+    min_engagement_score: int = 0
+    required_keywords: List[str] = []
+    excluded_keywords: List[str] = []
+    analyze_pain_points: bool = True
+    analyze_competitors: bool = True
+    analyze_trends: bool = True
+    generate_responses: bool = True
+    use_playbook: bool = True
+    playbook_id: Optional[UUID] = None
+    model_name: str = "anthropic/claude-sonnet-4-5"
+    temperature: float = 0.7
+    max_tokens: int = 4096
+
+class AnalysisConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    min_engagement_score: Optional[int] = None
+    required_keywords: Optional[List[str]] = None
+    excluded_keywords: Optional[List[str]] = None
+    analyze_pain_points: Optional[bool] = None
+    analyze_competitors: Optional[bool] = None
+    analyze_trends: Optional[bool] = None
+    generate_responses: Optional[bool] = None
+    use_playbook: Optional[bool] = None
+    playbook_id: Optional[UUID] = None
+    model_name: Optional[str] = None
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+
+class AnalysisConfigResponse(BaseModel):
+    id: UUID
+    project_id: UUID
+    enabled: bool
+    min_engagement_score: int
+    required_keywords: List[str]
+    excluded_keywords: List[str]
+    analyze_pain_points: bool
+    analyze_competitors: bool
+    analyze_trends: bool
+    generate_responses: bool
+    use_playbook: bool
+    playbook_id: Optional[UUID]
+    model_name: str
+    temperature: float
+    max_tokens: int
+    created_at: datetime
+    updated_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class PainPointResponse(BaseModel):
+    pain: str
+    matched_trigger: Optional[str] = None
+    severity: str = "medium"
+    icp_match: bool = False
+
+class CompetitorMentionResponse(BaseModel):
+    competitor: str
+    sentiment: str = "neutral"
+    context: Optional[str] = None
+    positioning_advice: Optional[str] = None
+
+class ContentOpportunityResponse(BaseModel):
+    topic: str
+    format: str = "blog_post"
+    urgency: str = "medium"
+    seed_content: Optional[str] = None
+    target_keywords: List[str] = []
+
+class InsightResponse(BaseModel):
+    id: UUID
+    signal_id: UUID
+    project_id: Optional[UUID]
+    intent_score: int
+    recommended_action: str
+    action_rationale: Optional[str]
+    pain_points: List[PainPointResponse]
+    suggested_response: Optional[str]
+    response_platform: Optional[str]
+    response_rationale: Optional[str]
+    competitor_mentions: List[CompetitorMentionResponse]
+    content_opportunities: List[ContentOpportunityResponse]
+    trend_tags: List[str]
+    playbook_used: bool
+    playbook_id: Optional[UUID]
+    model_used: Optional[str]
+    tokens_used: Optional[int]
+    analysis_duration_ms: Optional[int]
+    status: str
+    created_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class AnalysisTaskResponse(BaseModel):
+    id: UUID
+    signal_id: UUID
+    project_id: Optional[UUID]
+    current_step: str
+    step_progress: int
+    step_message: Optional[str]
+    completed_steps: List[str]
+    total_steps: int
+    insight_id: Optional[UUID]
+    error_message: Optional[str]
+    created_at: datetime
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+    
+    class Config:
+        from_attributes = True
+
+class AnalyzeSignalsRequest(BaseModel):
+    signal_ids: List[UUID]
+
+class AnalysisWorkerStatusResponse(BaseModel):
+    """Status of the analysis worker for UI display."""
+    is_running: bool
+    current_step: Optional[str]
+    step_message: Optional[str]
+    queued_count: int
+    processing_count: int
+    completed_count: int
+    failed_count: int
+
 
 # =============================================================================
 # PROJECT ENDPOINTS
@@ -853,7 +998,7 @@ async def list_topics(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all growth topics, optionally filtered by project."""
+    """List all growth topics, optionally filtered by project, with signal counts."""
     query = select(GrowthTopic)
     if active_only:
         query = query.where(GrowthTopic.is_active == True)
@@ -861,7 +1006,36 @@ async def list_topics(
         query = query.where(GrowthTopic.project_id == project_id)
     query = query.order_by(desc(GrowthTopic.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    topics = result.scalars().all()
+    
+    # Add signal count for each topic
+    response = []
+    for topic in topics:
+        signal_count_result = await db.execute(
+            select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic.id)
+        )
+        topic_dict = {
+            "id": topic.id,
+            "project_id": topic.project_id,
+            "name": topic.name,
+            "description": topic.description,
+            "platform": topic.platform,
+            "keywords": topic.keywords or [],
+            "subreddits": topic.subreddits or [],
+            "hn_tags": topic.hn_tags or [],
+            "twitter_hashtags": topic.twitter_hashtags or [],
+            "linkedin_keywords": topic.linkedin_keywords or [],
+            "linkedin_groups": topic.linkedin_groups or [],
+            "substack_publications": topic.substack_publications or [],
+            "is_active": topic.is_active,
+            "signal_count": signal_count_result.scalar() or 0,
+            "last_run_at": topic.last_run_at,
+            "created_at": topic.created_at,
+            "updated_at": topic.updated_at,
+        }
+        response.append(topic_dict)
+    
+    return response
 
 
 @router.get("/topics/{topic_id}", response_model=TopicResponse)
@@ -920,15 +1094,47 @@ async def delete_topic(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete a growth topic."""
+    """Delete a growth topic and all related data."""
+    from sqlalchemy import delete as sql_delete
+    
     result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
     db_topic = result.scalar_one_or_none()
     if not db_topic:
         raise HTTPException(status_code=404, detail="Topic not found")
     
+    # Get all signal IDs for this topic (needed for cascading deletes)
+    signal_result = await db.execute(
+        select(DemandSignal.id).where(DemandSignal.topic_id == topic_id)
+    )
+    signal_ids = [row[0] for row in signal_result.fetchall()]
+    
+    # Delete in correct FK order:
+    # 1. Analysis tasks (have FK to insights and signals)
+    if signal_ids:
+        await db.execute(
+            sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id.in_(signal_ids))
+        )
+    
+    # 2. Insights (have FK to signals)
+    if signal_ids:
+        await db.execute(
+            sql_delete(GrowthInsight).where(GrowthInsight.signal_id.in_(signal_ids))
+        )
+    
+    # 3. Signals (have FK to topic)
+    await db.execute(
+        sql_delete(DemandSignal).where(DemandSignal.topic_id == topic_id)
+    )
+    
+    # 4. Worker tasks (have FK to topic)
+    await db.execute(
+        sql_delete(GrowthWorkerTask).where(GrowthWorkerTask.topic_id == topic_id)
+    )
+    
+    # 5. Finally delete the topic
     await db.delete(db_topic)
     await db.commit()
-    return {"success": True}
+    return {"success": True, "deleted_signals": len(signal_ids)}
 
 
 @router.post("/radar/run")
@@ -1459,8 +1665,12 @@ async def list_signals(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List demand signals with filters."""
-    query = select(DemandSignal)
+    """List demand signals with filters, including insight status."""
+    # Query signals with insight info via left join
+    query = (
+        select(DemandSignal, GrowthInsight.id.label("insight_id"))
+        .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
+    )
     
     conditions = []
     if project_id:
@@ -1479,7 +1689,45 @@ async def list_signals(
     
     query = query.order_by(desc(DemandSignal.created_at)).offset(offset).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    rows = result.all()
+    
+    # Convert to response with has_insight flag
+    signals = []
+    for row in rows:
+        signal = row[0]  # DemandSignal object
+        insight_id = row[1]  # insight_id or None
+        
+        # Convert to dict and add insight info
+        signal_dict = {
+            "id": signal.id,
+            "project_id": signal.project_id,
+            "topic_id": signal.topic_id,
+            "source": signal.source,
+            "source_url": signal.source_url,
+            "source_id": signal.source_id,
+            "title": signal.title,
+            "content": signal.content,
+            "author": signal.author,
+            "author_profile_url": signal.author_profile_url,
+            "comments": signal.comments or [],
+            "score": signal.score,
+            "num_comments": signal.num_comments,
+            "posted_ago": signal.posted_ago,
+            "pain_points": signal.pain_points or [],
+            "buying_triggers": signal.buying_triggers or [],
+            "sentiment": signal.sentiment,
+            "urgency_score": signal.urgency_score,
+            "stage": signal.stage,
+            "dismissed": signal.dismissed,
+            "lead_id": signal.lead_id,
+            "captured_at": signal.captured_at,
+            "created_at": signal.created_at,
+            "has_insight": insight_id is not None,
+            "insight_id": insight_id,
+        }
+        signals.append(signal_dict)
+    
+    return signals
 
 
 @router.post("/signals", response_model=SignalResponse)
@@ -1543,18 +1791,95 @@ async def dismiss_signal(
     return {"success": True}
 
 
+@router.post("/signals/{signal_id}/unqualify")
+async def unqualify_signal(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unqualify a signal - revert it from qualified back to signal stage.
+    Optionally deletes the associated lead.
+    """
+    result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+    signal = result.scalar_one_or_none()
+    if not signal:
+        raise HTTPException(status_code=404, detail="Signal not found")
+    
+    if signal.stage != PipelineStage.QUALIFIED.value:
+        raise HTTPException(status_code=400, detail="Signal is not qualified")
+    
+    # Delete the associated lead if exists
+    lead_id = signal.lead_id
+    if lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            await db.delete(lead)
+    
+    # Revert signal to signal stage
+    signal.stage = PipelineStage.SIGNAL.value
+    signal.lead_id = None
+    
+    await db.commit()
+    return {"success": True, "message": "Signal unqualified and lead removed"}
+
+
+@router.post("/leads/{lead_id}/unqualify")
+async def unqualify_lead(
+    lead_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unqualify a lead - delete the lead and revert associated signal to signal stage.
+    """
+    # Find the lead
+    lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    lead = lead_result.scalar_one_or_none()
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    
+    # Find and update associated signal
+    signal_result = await db.execute(select(DemandSignal).where(DemandSignal.lead_id == lead_id))
+    signal = signal_result.scalar_one_or_none()
+    if signal:
+        signal.stage = PipelineStage.SIGNAL.value
+        signal.lead_id = None
+    
+    # Delete the lead
+    await db.delete(lead)
+    await db.commit()
+    
+    return {"success": True, "message": "Lead deleted and signal reverted"}
+
+
 @router.delete("/signals/{signal_id}")
 async def delete_signal(
     signal_id: UUID,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete a single signal."""
+    """Delete a single signal and its related data (analysis tasks, insights)."""
+    from sqlalchemy import delete as sql_delete
+    
     result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
     signal = result.scalar_one_or_none()
     if not signal:
         raise HTTPException(status_code=404, detail="Signal not found")
     
+    # Delete in correct order due to foreign key constraints:
+    # 1. Analysis tasks (have insight_id FK to insights, signal_id FK to signals)
+    await db.execute(
+        sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id == signal_id)
+    )
+    
+    # 2. Insights (have signal_id FK to signals)
+    await db.execute(
+        sql_delete(GrowthInsight).where(GrowthInsight.signal_id == signal_id)
+    )
+    
+    # 3. Now delete the signal
     await db.delete(signal)
     await db.commit()
     return {"success": True, "deleted_id": str(signal_id)}
@@ -1565,8 +1890,17 @@ async def delete_all_signals(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete all demand signals. Use with caution."""
+    """Delete all demand signals and related data. Use with caution."""
     from sqlalchemy import delete as sql_delete
+    
+    # Delete in correct order due to foreign key constraints:
+    # 1. Analysis tasks first (reference insights and signals)
+    await db.execute(sql_delete(GrowthAnalysisTask))
+    
+    # 2. Insights (reference signals)
+    await db.execute(sql_delete(GrowthInsight))
+    
+    # 3. Signals
     result = await db.execute(sql_delete(DemandSignal))
     await db.commit()
     return {"success": True, "deleted_count": result.rowcount}
@@ -1937,64 +2271,24 @@ async def discover_linkedin_communities(
     prompt = f"""You are mapping the LinkedIn ecosystem for B2B market research.
 
 <task>
-Discover LinkedIn communities, groups, companies, and influencers related to: {keywords_str}
-{f"Starting from these seed companies: {seeds_str}" if request.seed_companies else ""}
-{f"Industry focus: {industry}" if request.industry_filter else ""}
+Find LinkedIn groups related to: {keywords_str}
 </task>
 
 <instructions>
-You will search LinkedIn in multiple phases to build a community map:
-
-PHASE 1: Groups
 1. Go to https://www.linkedin.com/search/results/groups/?keywords={request.keywords[0].replace(' ', '%20')}
-2. Find relevant groups, noting:
-   - Group name
-   - Member count
-   - Description
-   - Activity level (recent posts?)
+2. Extract the first {min(request.max_results, 10)} groups you see on the page
+3. For each group, note: name, URL, member count
+4. Return the results as JSON immediately - do NOT navigate to multiple pages
 
-PHASE 2: Companies  
-3. Go to https://www.linkedin.com/search/results/companies/?keywords={request.keywords[0].replace(' ', '%20')}
-4. Find relevant companies, noting:
-   - Company name
-   - Follower count
-   - Industry
-   - Company size
-
-PHASE 3: People/Influencers
-5. Go to https://www.linkedin.com/search/results/people/?keywords={request.keywords[0].replace(' ', '%20')}
-6. Find thought leaders (high follower count, relevant content), noting:
-   - Name and title
-   - Follower count
-   - Company
-   - Recent post topics
-
-PHASE 4: Content/Hashtags
-7. Go to https://www.linkedin.com/search/results/content/?keywords={request.keywords[0].replace(' ', '%20')}
-8. Identify popular hashtags used in relevant content
-
-Return up to {request.max_results} results per category.
+IMPORTANT: Complete this task quickly. Just extract what's visible on the first page.
 </instructions>
 
 <output_format>
-Return JSON:
+Return ONLY valid JSON (no markdown, no explanation):
 {{
   "groups": [
-    {{"name": "Finance Automation Professionals", "url": "...", "members": 15000, "description": "...", "relevance": 0.9}},
-    ...
-  ],
-  "companies": [
-    {{"name": "Xero", "url": "...", "followers": 500000, "industry": "Accounting Software", "size": "1000-5000", "relevance": 0.85}},
-    ...
-  ],
-  "influencers": [
-    {{"name": "Jane Doe", "title": "CFO", "company": "Acme Corp", "url": "...", "followers": 50000, "topics": ["finance", "automation"], "relevance": 0.8}},
-    ...
-  ],
-  "hashtags": [
-    {{"tag": "#FinanceAutomation", "post_count": 5000, "relevance": 0.9}},
-    {{"tag": "#CFOLife", "post_count": 12000, "relevance": 0.7}},
-    ...
+    {{"name": "Group Name", "url": "https://linkedin.com/groups/...", "members": 15000}},
+    {{"name": "Another Group", "url": "https://linkedin.com/groups/...", "members": 8000}}
   ]
 }}
 </output_format>
@@ -3558,11 +3852,13 @@ async def retry_growth_worker_task(
 @router.delete("/worker/tasks/{task_id}")
 async def cancel_growth_worker_task(
     task_id: UUID,
+    force: bool = Query(False, description="Force cancel even if running"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
     """
-    Cancel a pending or failed task.
+    Cancel a pending, failed, or running task.
+    Use force=true to cancel running tasks.
     """
     from app.models.growth import GrowthWorkerTask, GrowthTaskStatus
     
@@ -3574,13 +3870,45 @@ async def cancel_growth_worker_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     
-    if task.status in [GrowthTaskStatus.LEASED.value, GrowthTaskStatus.RUNNING.value]:
-        raise HTTPException(status_code=400, detail="Cannot cancel a running task")
+    if task.status in [GrowthTaskStatus.LEASED.value, GrowthTaskStatus.RUNNING.value] and not force:
+        raise HTTPException(status_code=400, detail="Cannot cancel a running task. Use force=true to override.")
     
     task.status = GrowthTaskStatus.CANCELLED.value
     await db.commit()
     
     return {"success": True, "message": f"Task {task_id} cancelled"}
+
+
+@router.post("/worker/tasks/cancel-all")
+async def cancel_all_growth_worker_tasks(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Cancel all pending and running radar tasks.
+    """
+    from app.models.growth import GrowthWorkerTask, GrowthTaskStatus
+    from sqlalchemy import update
+    
+    # Cancel all pending and running tasks
+    result = await db.execute(
+        update(GrowthWorkerTask)
+        .where(GrowthWorkerTask.status.in_([
+            GrowthTaskStatus.PENDING.value,
+            GrowthTaskStatus.RUNNING.value,
+            GrowthTaskStatus.LEASED.value,
+        ]))
+        .values(status=GrowthTaskStatus.CANCELLED.value)
+        .returning(GrowthWorkerTask.id)
+    )
+    cancelled_ids = result.scalars().all()
+    await db.commit()
+    
+    return {
+        "success": True, 
+        "message": f"Cancelled {len(cancelled_ids)} tasks",
+        "cancelled_count": len(cancelled_ids)
+    }
 
 
 # =============================================================================
@@ -4384,3 +4712,333 @@ async def get_active_growth_tasks(
         ],
         "count": len(GROWTH_ACTIVE_TASK_WORKERS),
     }
+
+
+# =============================================================================
+# ANALYSIS WORKER / INSIGHTS ENDPOINTS
+# =============================================================================
+
+@router.get("/analysis/status", response_model=AnalysisWorkerStatusResponse)
+async def get_analysis_worker_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Get the current status of the analysis worker.
+    Used by the frontend to display real-time worker status.
+    """
+    # Count tasks by status - extract scalar values immediately (can only be consumed once)
+    queued_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.QUEUED.value)
+    )
+    queued_count = queued_result.scalar() or 0
+    
+    processing_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step.in_([
+            AnalysisStep.LOADING_CONTEXT.value,
+            AnalysisStep.LOADING_PLAYBOOK.value,
+            AnalysisStep.ANALYZING.value,
+            AnalysisStep.GENERATING_RESPONSE.value,
+            AnalysisStep.STORING.value,
+        ]))
+    )
+    processing_count = processing_result.scalar() or 0
+    
+    completed_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.COMPLETED.value)
+    )
+    completed_count = completed_result.scalar() or 0
+    
+    failed_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.FAILED.value)
+    )
+    failed_count = failed_result.scalar() or 0
+    
+    # Get latest active task for current step info
+    latest_active = await db.execute(
+        select(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step.notin_([
+            AnalysisStep.QUEUED.value,
+            AnalysisStep.COMPLETED.value,
+            AnalysisStep.FAILED.value,
+        ]))
+        .order_by(desc(GrowthAnalysisTask.started_at))
+        .limit(1)
+    )
+    active_task = latest_active.scalar_one_or_none()
+    
+    return {
+        "is_running": processing_count > 0,
+        "current_step": active_task.current_step if active_task else None,
+        "step_message": active_task.step_message if active_task else None,
+        "queued_count": queued_count,
+        "processing_count": processing_count,
+        "completed_count": completed_count,
+        "failed_count": failed_count,
+    }
+
+
+@router.get("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def get_analysis_config(
+    project_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get analysis configuration for a project."""
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if not config:
+        # Return default config (not yet created)
+        return {
+            "id": uuid.uuid4(),  # Placeholder
+            "project_id": project_id,
+            "enabled": True,
+            "min_engagement_score": 0,
+            "required_keywords": [],
+            "excluded_keywords": [],
+            "analyze_pain_points": True,
+            "analyze_competitors": True,
+            "analyze_trends": True,
+            "generate_responses": True,
+            "use_playbook": True,
+            "playbook_id": None,
+            "model_name": "anthropic/claude-sonnet-4-5",
+            "temperature": 0.7,
+            "max_tokens": 4096,
+            "created_at": datetime.utcnow(),
+            "updated_at": datetime.utcnow(),
+        }
+    
+    return config
+
+
+@router.post("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def create_or_update_analysis_config(
+    project_id: UUID,
+    config_data: AnalysisConfigCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Create or update analysis configuration for a project."""
+    # Check project exists
+    project_result = await db.execute(
+        select(GrowthProject).where(GrowthProject.id == project_id)
+    )
+    if not project_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check for existing config
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if config:
+        # Update existing
+        for field, value in config_data.model_dump().items():
+            setattr(config, field, value)
+        config.updated_at = datetime.utcnow()
+    else:
+        # Create new
+        config = GrowthAnalysisConfig(
+            project_id=project_id,
+            **config_data.model_dump()
+        )
+        db.add(config)
+    
+    await db.commit()
+    await db.refresh(config)
+    return config
+
+
+@router.patch("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def patch_analysis_config(
+    project_id: UUID,
+    config_data: AnalysisConfigUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Partially update analysis configuration for a project."""
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if not config:
+        raise HTTPException(status_code=404, detail="Analysis config not found. Create it first with POST.")
+    
+    for field, value in config_data.model_dump(exclude_unset=True).items():
+        setattr(config, field, value)
+    
+    config.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(config)
+    return config
+
+
+@router.get("/insights", response_model=List[InsightResponse])
+async def list_insights(
+    project_id: Optional[UUID] = Query(None, description="Filter by project"),
+    signal_id: Optional[UUID] = Query(None, description="Filter by signal"),
+    recommended_action: Optional[str] = Query(None, description="Filter by action: respond, qualify, monitor, ignore"),
+    min_intent_score: Optional[int] = Query(None, description="Minimum intent score (0-100)"),
+    limit: int = Query(50, le=200),
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """List insights with filters."""
+    query = select(GrowthInsight)
+    
+    conditions = []
+    if project_id:
+        conditions.append(GrowthInsight.project_id == project_id)
+    if signal_id:
+        conditions.append(GrowthInsight.signal_id == signal_id)
+    if recommended_action:
+        conditions.append(GrowthInsight.recommended_action == recommended_action)
+    if min_intent_score is not None:
+        conditions.append(GrowthInsight.intent_score >= min_intent_score)
+    
+    if conditions:
+        query = query.where(and_(*conditions))
+    
+    query = query.order_by(desc(GrowthInsight.created_at)).offset(offset).limit(limit)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/insights/{insight_id}", response_model=InsightResponse)
+async def get_insight(
+    insight_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single insight by ID."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.id == insight_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    return insight
+
+
+@router.get("/signals/{signal_id}/insight", response_model=InsightResponse)
+async def get_signal_insight(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get the insight for a specific signal."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.signal_id == signal_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="No insight found for this signal")
+    return insight
+
+
+@router.post("/insights/analyze", response_model=Dict[str, Any])
+async def analyze_signals(
+    request: AnalyzeSignalsRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Enqueue signals for analysis.
+    
+    Uses a DB-based queue for reliable processing:
+    - Creates GrowthAnalysisTask with status='pending'
+    - Separate worker process polls and processes tasks
+    - More reliable than background tasks
+    """
+    from app.services.analysis_queue_worker import enqueue_analysis
+    from app.models.growth import GrowthAnalysisTask, QueueStatus
+    
+    # Validate signals exist
+    result = await db.execute(
+        select(DemandSignal).where(DemandSignal.id.in_(request.signal_ids))
+    )
+    signals = result.scalars().all()
+    
+    if not signals:
+        raise HTTPException(status_code=404, detail="No signals found")
+    
+    # Check for existing pending/processing tasks to avoid duplicates
+    existing_result = await db.execute(
+        select(GrowthAnalysisTask.signal_id)
+        .where(
+            GrowthAnalysisTask.signal_id.in_([s.id for s in signals]),
+            GrowthAnalysisTask.status.in_([QueueStatus.PENDING.value, QueueStatus.PROCESSING.value])
+        )
+    )
+    existing_signal_ids = {row[0] for row in existing_result}
+    
+    # Enqueue tasks for signals not already queued
+    tasks_created = []
+    for signal in signals:
+        if signal.id not in existing_signal_ids:
+            task = enqueue_analysis(
+                db,
+                signal_id=signal.id,
+                project_id=signal.project_id,
+                priority=0,
+            )
+            tasks_created.append(task)
+    
+    await db.commit()
+    
+    return {
+        "success": True,
+        "message": f"Enqueued {len(tasks_created)} signals for analysis",
+        "signal_count": len(signals),
+        "tasks_created": len(tasks_created),
+        "already_queued": len(existing_signal_ids),
+    }
+
+
+@router.delete("/insights/{insight_id}")
+async def delete_insight(
+    insight_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete an insight."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.id == insight_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    
+    await db.delete(insight)
+    await db.commit()
+    return {"success": True}
+
+
+@router.get("/analysis/tasks", response_model=List[AnalysisTaskResponse])
+async def list_analysis_tasks(
+    status: Optional[str] = Query(None, description="Filter by step: queued, analyzing, completed, failed"),
+    limit: int = Query(50, le=200),
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """List analysis tasks for monitoring."""
+    query = select(GrowthAnalysisTask)
+    
+    if status:
+        query = query.where(GrowthAnalysisTask.current_step == status)
+    
+    query = query.order_by(desc(GrowthAnalysisTask.created_at)).offset(offset).limit(limit)
+    result = await db.execute(query)
+    return result.scalars().all()

@@ -230,6 +230,7 @@ export function AdminDashboard() {
   const [searchParams, setSearchParams] = useSearchParams();
   const growthView = searchParams.get('view') || 'overview';
   const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
+  const [growthRefreshKey, setGrowthRefreshKey] = useState(0);
   
   const GROWTH_VIEWS = [
     { id: 'overview', label: 'Overview', icon: BarChart3, description: 'Growth Scorecard' },
@@ -883,16 +884,6 @@ export function AdminDashboard() {
             </div>
             
             <div className="flex items-center gap-4">
-              <button 
-                onClick={() => {
-                  fetchAdminData();
-                  if (activeTab === 'integrations') fetchIntegrationData();
-                  if (activeTab === 'workers') fetchWorkerOverview();
-                }}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground"
-              >
-                <RefreshCw className="w-5 h-5" />
-              </button>
               <div className="h-8 w-px bg-border" />
               <Link 
                 to="/"
@@ -1701,7 +1692,7 @@ export function AdminDashboard() {
                 transition={{ duration: 0.2 }}
               >
                 {growthView === 'overview' && <GrowthOverview />}
-                {growthView === 'radar' && <DemandRadar />}
+                {growthView === 'radar' && <DemandRadar key={growthRefreshKey} />}
                 {growthView === 'leads' && <LeadDiscovery />}
                 {growthView === 'playbooks' && <PlaybookBuilder />}
                 {growthView === 'artifacts' && <ArtifactFactory />}

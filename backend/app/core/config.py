@@ -79,6 +79,14 @@ class Settings(BaseSettings):
     WORKER_MAX_CONCURRENT: int = 1
     WORKER_LEASE_LOCK_KEY: int = 438721
     
+    # ============================================
+    # OpenCode Execution Configuration
+    # ============================================
+    # Execution mode: "subprocess" (default) or "docker" for containerized execution
+    OPENCODE_EXECUTION_MODE: str = "subprocess"
+    # Docker image for containerized execution (when mode=docker)
+    OPENCODE_DOCKER_IMAGE: str = "node:22-slim"
+    
     # Environment
     ENVIRONMENT: str = "development"
     SECRET_KEY: str

@@ -14,8 +14,8 @@ import {
 import { LeadCard } from './LeadCard';
 import { useToast } from '@/components/ui/toaster';
 
+// Pipeline stages for leads - signals are handled separately in Demand Radar
 const PIPELINE_STAGES: { id: PipelineStage; label: string; color: string }[] = [
-  { id: 'signal', label: 'Signal', color: 'bg-blue-500' },
   { id: 'qualified', label: 'Qualified', color: 'bg-cyan-500' },
   { id: 'contacted', label: 'Contacted', color: 'bg-indigo-500' },
   { id: 'engaged', label: 'Engaged', color: 'bg-green-500' },
@@ -112,6 +112,16 @@ export function PipelineKanban() {
   }, [draggedLead, addToast]);
 
   const currency = useCurrency();
+
+  const handleUnqualifyLead = async (leadId: string) => {
+    try {
+      await leadsApi.unqualify(leadId);
+      addToast('Lead unqualified and reverted to signal', 'success');
+      fetchPipelineData();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to unqualify lead', 'error');
+    }
+  };
 
   const getLeadsByStage = useCallback((stageId: PipelineStage) => {
     return leads.filter(lead => {
@@ -240,6 +250,7 @@ export function PipelineKanban() {
                         assignees={lead.assignees || []}
                         createdAt={lead.created_at}
                         draggable={false}
+                        onUnqualify={handleUnqualifyLead}
                       />
                       {lead.deal_value && (
                         <div className="mt-1 px-3 py-1 bg-card border border-border rounded-b-lg text-xs text-muted-foreground">

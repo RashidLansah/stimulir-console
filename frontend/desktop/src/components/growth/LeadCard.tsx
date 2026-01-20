@@ -30,6 +30,7 @@ interface LeadCardProps {
   onStageChange?: (id: string, newStage: string) => void;
   onAssign?: (id: string) => void;
   onEnrich?: (id: string) => void;
+  onUnqualify?: (id: string) => void;
   onClick?: (id: string) => void;
   className?: string;
   draggable?: boolean;
@@ -53,6 +54,7 @@ export function LeadCard({
   onStageChange,
   onAssign,
   onEnrich,
+  onUnqualify,
   onClick,
   className,
   draggable = false,
@@ -228,6 +230,18 @@ export function LeadCard({
               className="px-2 py-1 text-xs bg-secondary hover:bg-secondary/80 rounded transition-colors"
             >
               Enrich
+            </button>
+          )}
+          {onUnqualify && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onUnqualify(id);
+              }}
+              className="px-2 py-1 text-xs text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/30 rounded transition-colors"
+              title="Revert to signal"
+            >
+              Unqualify
             </button>
           )}
         </div>

@@ -144,6 +144,16 @@ export function LeadDiscovery() {
     }
   };
 
+  const handleUnqualifyLead = async (leadId: string) => {
+    try {
+      await leadsApi.unqualify(leadId);
+      addToast('Lead unqualified and reverted to signal', 'success');
+      fetchLeads();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to unqualify lead', 'error');
+    }
+  };
+
   const filteredLeads = leads.filter(lead => {
     if (searchQuery) {
       const query = searchQuery.toLowerCase();
@@ -431,6 +441,7 @@ export function LeadDiscovery() {
                 enrichedData={lead.enrichment_data}
                 createdAt={lead.created_at}
                 onEnrich={handleEnrichLead}
+                onUnqualify={handleUnqualifyLead}
               />
             ))}
           </div>
