@@ -201,8 +201,8 @@ export function AgentChat({
         </h1>
 
         {/* Input Box */}
-        <div className="relative mb-4">
-          <div className="relative bg-secondary/50 border border-border rounded-2xl overflow-hidden focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+        <div className="relative mb-6">
+          <div className="relative bg-card border border-border rounded-2xl shadow-sm overflow-hidden focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
             <textarea
               ref={textareaRef}
               value={message}
@@ -211,27 +211,28 @@ export function AgentChat({
               placeholder="Ask anything..."
               rows={1}
               className={cn(
-                "w-full pl-14 pr-14 py-4 bg-transparent text-sm resize-none",
+                "w-full px-4 py-4 bg-transparent text-base resize-none",
                 "focus:outline-none",
-                "placeholder:text-muted-foreground",
+                "placeholder:text-muted-foreground/60",
                 "max-h-48"
               )}
             />
             
-            {/* Left: Plus button */}
-            <div className="absolute left-2 bottom-2">
+            {/* Bottom toolbar inside input */}
+            <div className="flex items-center justify-between px-3 pb-3">
+              {/* Left: Plus button */}
               <div className="relative">
                 <button
                   onClick={() => setShowPlusMenu(!showPlusMenu)}
                   className={cn(
-                    "p-2 rounded-lg transition-colors",
+                    "flex items-center justify-center w-8 h-8 rounded-lg border transition-colors",
                     showPlusMenu 
-                      ? "bg-secondary text-foreground" 
-                      : "text-muted-foreground hover:text-foreground hover:bg-secondary"
+                      ? "bg-secondary border-border text-foreground" 
+                      : "border-border/50 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-border"
                   )}
                   title="Add content"
                 >
-                  <Plus className="w-5 h-5" />
+                  <Plus className="w-4 h-4" />
                 </button>
 
                 {/* Plus dropdown menu */}
@@ -240,103 +241,102 @@ export function AgentChat({
                     <div className="fixed inset-0 z-10" onClick={() => setShowPlusMenu(false)} />
                     <div className="absolute bottom-full left-0 mb-2 bg-card border border-border rounded-xl shadow-xl overflow-hidden z-20 min-w-52">
                       <div className="py-1">
-                        <PlusMenuItem 
-                          icon={Upload} 
-                          label="Upload file" 
-                          onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} 
-                        />
-                        <PlusMenuItem 
-                          icon={Image} 
-                          label="Add image" 
-                          onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} 
-                        />
-                        <PlusMenuItem 
-                          icon={Link} 
-                          label="Add URL" 
-                          onClick={() => { setShowPlusMenu(false); addToast('URL attachment coming soon', 'info'); }} 
-                        />
+                        <PlusMenuItem icon={Upload} label="Upload file" onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} />
+                        <PlusMenuItem icon={Image} label="Add image" onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} />
+                        <PlusMenuItem icon={Link} label="Add URL" onClick={() => { setShowPlusMenu(false); addToast('URL attachment coming soon', 'info'); }} />
                         <div className="h-px bg-border my-1" />
-                        <PlusMenuItem 
-                          icon={Users} 
-                          label="Attach lead" 
-                          onClick={() => { setShowPlusMenu(false); addToast('Lead attachment coming soon', 'info'); }} 
-                        />
-                        <PlusMenuItem 
-                          icon={Target} 
-                          label="Attach signal" 
-                          onClick={() => { setShowPlusMenu(false); addToast('Signal attachment coming soon', 'info'); }} 
-                        />
-                        <PlusMenuItem 
-                          icon={BookOpen} 
-                          label="Attach playbook" 
-                          onClick={() => { setShowPlusMenu(false); addToast('Playbook attachment coming soon', 'info'); }} 
-                        />
+                        <PlusMenuItem icon={Users} label="Attach lead" onClick={() => { setShowPlusMenu(false); addToast('Lead attachment coming soon', 'info'); }} />
+                        <PlusMenuItem icon={Target} label="Attach signal" onClick={() => { setShowPlusMenu(false); addToast('Signal attachment coming soon', 'info'); }} />
+                        <PlusMenuItem icon={BookOpen} label="Attach playbook" onClick={() => { setShowPlusMenu(false); addToast('Playbook attachment coming soon', 'info'); }} />
                       </div>
                     </div>
                   </>
                 )}
               </div>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  // Handle file upload
-                  addToast('File upload coming soon', 'info');
-                }}
-              />
-            </div>
 
-            {/* Right: Send button */}
-            <div className="absolute right-2 bottom-2">
-              <button
-                onClick={handleSend}
-                disabled={!message.trim() || isLoading}
-                className={cn(
-                  "p-2 rounded-lg transition-all",
-                  message.trim() 
-                    ? "bg-primary text-primary-foreground hover:bg-primary/90" 
-                    : "bg-secondary text-muted-foreground"
-                )}
-              >
-                <Send className="w-5 h-5" />
-              </button>
+              {/* Right: Mode selector + Send */}
+              <div className="flex items-center gap-2">
+                {/* Mode dropdown */}
+                <div className="relative">
+                  <button
+                    onClick={() => setShowModeMenu(!showModeMenu)}
+                    className={cn(
+                      "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-sm font-medium transition-colors border",
+                      currentMode.color === 'purple' && "text-purple-600 dark:text-purple-400 border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-900/20",
+                      currentMode.color === 'blue' && "text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20",
+                      currentMode.color === 'green' && "text-green-600 dark:text-green-400 border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20",
+                      currentMode.color === 'amber' && "text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20"
+                    )}
+                  >
+                    <ModeIcon className="w-4 h-4" />
+                    <span>{currentMode.label}</span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+                  </button>
+
+                  {showModeMenu && (
+                    <>
+                      <div className="fixed inset-0 z-10" onClick={() => setShowModeMenu(false)} />
+                      <div className="absolute bottom-full right-0 mb-2 bg-card border border-border rounded-xl shadow-xl overflow-hidden z-20 min-w-44">
+                        {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat][]).map(([key, config]) => {
+                          const Icon = config.icon;
+                          return (
+                            <button
+                              key={key}
+                              onClick={() => handleModeChange(key)}
+                              className={cn(
+                                "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-secondary transition-colors",
+                                mode === key && "bg-secondary"
+                              )}
+                            >
+                              <Icon className={cn(
+                                "w-4 h-4",
+                                config.color === 'purple' && "text-purple-500",
+                                config.color === 'blue' && "text-blue-500",
+                                config.color === 'green' && "text-green-500",
+                                config.color === 'amber' && "text-amber-500"
+                              )} />
+                              <div className="text-left">
+                                <div className="font-medium">{config.label}</div>
+                                <div className="text-xs text-muted-foreground">{config.description}</div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Send button */}
+                <button
+                  onClick={handleSend}
+                  disabled={!message.trim() || isLoading}
+                  className={cn(
+                    "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
+                    message.trim() 
+                      ? "bg-primary text-primary-foreground hover:bg-primary/90" 
+                      : "bg-secondary text-muted-foreground"
+                  )}
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-
-        {/* Mode Pills */}
-        <div className="flex items-center justify-center gap-2 flex-wrap">
-          {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat][]).map(([key, config]) => {
-            const Icon = config.icon;
-            const isActive = mode === key;
-            return (
-              <button
-                key={key}
-                onClick={() => handleModeChange(key)}
-                className={cn(
-                  "flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm transition-all border",
-                  isActive 
-                    ? cn(
-                        "border-current",
-                        config.color === 'purple' && "bg-purple-100 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400 border-purple-300 dark:border-purple-700",
-                        config.color === 'blue' && "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-700",
-                        config.color === 'green' && "bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400 border-green-300 dark:border-green-700",
-                        config.color === 'amber' && "bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400 border-amber-300 dark:border-amber-700"
-                      )
-                    : "border-border text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-              >
-                <Icon className="w-4 h-4" />
-                <span>{config.label}</span>
-              </button>
-            );
-          })}
+          
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              addToast('File upload coming soon', 'info');
+            }}
+          />
         </div>
 
         {/* Quick suggestions based on mode */}
-        <div className="mt-8 grid grid-cols-2 gap-2 max-w-lg mx-auto">
+        <div className="grid grid-cols-2 gap-2 max-w-md mx-auto">
           {mode === 'chat' && (
             <>
               <QuickSuggestion icon={TrendingUp} label="Analyze my signals" onClick={() => handleQuickAction('Help me analyze my recent demand signals')} />
@@ -402,9 +402,9 @@ export function AgentChat({
       )}
 
       {/* Input at bottom */}
-      <div className="border-t border-border bg-background/80 backdrop-blur-sm">
+      <div className="border-t border-border bg-background/95 backdrop-blur-sm">
         <div className="max-w-3xl mx-auto p-4">
-          <div className="relative bg-secondary/50 border border-border rounded-2xl overflow-hidden focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+          <div className="relative bg-card border border-border rounded-2xl shadow-sm overflow-hidden focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
             <textarea
               value={message}
               onChange={(e) => setMessage(e.target.value)}
@@ -413,24 +413,25 @@ export function AgentChat({
               disabled={isStreaming}
               rows={1}
               className={cn(
-                "w-full pl-14 pr-28 py-3 bg-transparent text-sm resize-none",
+                "w-full px-4 py-3 bg-transparent text-sm resize-none",
                 "focus:outline-none",
-                "placeholder:text-muted-foreground",
+                "placeholder:text-muted-foreground/60",
                 "disabled:opacity-50",
                 "max-h-48"
               )}
             />
             
-            {/* Left: Plus button */}
-            <div className="absolute left-2 bottom-1.5">
+            {/* Bottom toolbar */}
+            <div className="flex items-center justify-between px-3 pb-3">
+              {/* Left: Plus button */}
               <div className="relative">
                 <button
                   onClick={() => setShowPlusMenu(!showPlusMenu)}
                   className={cn(
-                    "p-2 rounded-lg transition-colors",
+                    "flex items-center justify-center w-8 h-8 rounded-lg border transition-colors",
                     showPlusMenu 
-                      ? "bg-secondary text-foreground" 
-                      : "text-muted-foreground hover:text-foreground hover:bg-secondary"
+                      ? "bg-secondary border-border text-foreground" 
+                      : "border-border/50 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-border"
                   )}
                   title="Add content"
                 >
@@ -455,53 +456,56 @@ export function AgentChat({
                   </>
                 )}
               </div>
-            </div>
 
-            {/* Right: Mode selector + Send */}
-            <div className="absolute right-2 bottom-1.5 flex items-center gap-1">
-              {/* Mode indicator */}
-              <button
-                onClick={() => setShowModeMenu(!showModeMenu)}
-                className={cn(
-                  "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs transition-colors hover:bg-secondary",
-                  currentMode.color === 'purple' && "text-purple-600 dark:text-purple-400",
-                  currentMode.color === 'blue' && "text-blue-600 dark:text-blue-400",
-                  currentMode.color === 'green' && "text-green-600 dark:text-green-400",
-                  currentMode.color === 'amber' && "text-amber-600 dark:text-amber-400"
+              {/* Right: Mode selector + Send */}
+              <div className="flex items-center gap-2">
+                {/* Mode dropdown button */}
+                <div className="relative">
+                  <button
+                    onClick={() => setShowModeMenu(!showModeMenu)}
+                    className={cn(
+                      "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors border",
+                      currentMode.color === 'purple' && "text-purple-600 dark:text-purple-400 border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-900/20",
+                      currentMode.color === 'blue' && "text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20",
+                      currentMode.color === 'green' && "text-green-600 dark:text-green-400 border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20",
+                      currentMode.color === 'amber' && "text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20"
+                    )}
+                  >
+                    <ModeIcon className="w-3.5 h-3.5" />
+                    <span>{currentMode.label}</span>
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </button>
+                </div>
+
+                {isStreaming ? (
+                  <button
+                    onClick={cancelStreaming}
+                    className="flex items-center justify-center w-8 h-8 bg-red-500 text-white rounded-lg hover:bg-red-600 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleSend}
+                    disabled={!message.trim() || isLoading}
+                    className={cn(
+                      "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
+                      message.trim() 
+                        ? "bg-primary text-primary-foreground hover:bg-primary/90" 
+                        : "bg-secondary text-muted-foreground"
+                    )}
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
                 )}
-              >
-                <ModeIcon className="w-3.5 h-3.5" />
-                <ChevronDown className="w-3 h-3" />
-              </button>
-
-              {isStreaming ? (
-                <button
-                  onClick={cancelStreaming}
-                  className="p-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              ) : (
-                <button
-                  onClick={handleSend}
-                  disabled={!message.trim() || isLoading}
-                  className={cn(
-                    "p-2 rounded-lg transition-all",
-                    message.trim() 
-                      ? "bg-primary text-primary-foreground hover:bg-primary/90" 
-                      : "bg-secondary text-muted-foreground"
-                  )}
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              )}
+              </div>
             </div>
 
-            {/* Mode dropdown */}
+            {/* Mode dropdown - positioned outside the button */}
             {showModeMenu && (
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setShowModeMenu(false)} />
-                <div className="absolute bottom-full right-2 mb-2 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-20 min-w-40">
+                <div className="absolute bottom-full right-3 mb-2 bg-card border border-border rounded-xl shadow-xl overflow-hidden z-20 min-w-48">
                   {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat][]).map(([key, config]) => {
                     const Icon = config.icon;
                     return (
@@ -509,7 +513,7 @@ export function AgentChat({
                         key={key}
                         onClick={() => handleModeChange(key)}
                         className={cn(
-                          "w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary transition-colors",
+                          "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-secondary transition-colors",
                           mode === key && "bg-secondary"
                         )}
                       >
@@ -520,17 +524,16 @@ export function AgentChat({
                           config.color === 'green' && "text-green-500",
                           config.color === 'amber' && "text-amber-500"
                         )} />
-                        <span>{config.label}</span>
+                        <div className="text-left">
+                          <div className="font-medium">{config.label}</div>
+                          <div className="text-xs text-muted-foreground">{config.description}</div>
+                        </div>
                       </button>
                     );
                   })}
                 </div>
               </>
             )}
-          </div>
-          
-          <div className="flex items-center justify-center mt-2 text-xs text-muted-foreground">
-            <span>Press <kbd className="px-1 py-0.5 bg-secondary rounded text-[10px]">Enter</kbd> to send</span>
           </div>
         </div>
       </div>
