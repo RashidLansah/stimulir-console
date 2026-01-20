@@ -18,6 +18,7 @@ import {
   Settings,
   Trash2,
   Globe,
+  Pencil,
 } from 'lucide-react';
 import { SignalCard } from './SignalCard';
 import { SignalDetailModal } from './SignalDetailModal';
@@ -109,6 +110,9 @@ export function DemandRadar() {
     twitter_hashtags: '',
     linkedin_keywords: '',
   });
+  
+  // Topic edit mode
+  const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
 
   // Discovery method: 'reddit-graph' (Map of Reddit), 'linkedin-graph' (Map of LinkedIn), or 'browser' (Browser Agent)
   type DiscoveryMethod = 'reddit-graph' | 'linkedin-graph' | 'browser';
@@ -559,6 +563,81 @@ export function DemandRadar() {
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to create topic', 'error');
     }
+  };
+
+  const handleEditTopic = (topic: GrowthTopic) => {
+    // Prefill form with topic data
+    setNewTopic({
+      name: topic.name,
+      platform: topic.platform || '',
+      keywords: (topic.keywords || []).join(', '),
+      subreddits: (topic.subreddits || []).join(', '),
+      twitter_hashtags: (topic.twitter_hashtags || []).join(', '),
+      linkedin_keywords: (topic.linkedin_keywords || []).join(', '),
+    });
+    setEditingTopicId(topic.id);
+    setShowTopicForm(true);
+    
+    // Set discovery method based on platform
+    if (topic.platform === 'linkedin') {
+      setDiscoveryMethod('linkedin-graph');
+    } else if (topic.platform === 'reddit') {
+      setDiscoveryMethod('reddit-graph');
+    } else {
+      setDiscoveryMethod('browser');
+    }
+  };
+
+  const handleUpdateTopic = async () => {
+    if (!editingTopicId) return;
+    
+    if (!newTopic.name || !newTopic.keywords) {
+      addToast('Please fill in topic name and keywords', 'warning');
+      return;
+    }
+
+    try {
+      await topicsApi.update(editingTopicId, {
+        name: newTopic.name,
+        // Platform is locked, don't update
+        keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
+        subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+        twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
+        linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+      });
+      
+      // Update local state immediately
+      setTopics(prev => prev.map(t => 
+        t.id === editingTopicId 
+          ? { 
+              ...t, 
+              name: newTopic.name,
+              keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
+              subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
+              twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
+              linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+            }
+          : t
+      ));
+      
+      addToast('Topic updated successfully', 'success');
+      setShowTopicForm(false);
+      setEditingTopicId(null);
+      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+      setDiscoveredSubreddits([]);
+      setSelectedSuggestions(new Set());
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to update topic', 'error');
+    }
+  };
+
+  const handleCancelTopicForm = () => {
+    setShowTopicForm(false);
+    setEditingTopicId(null);
+    setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+    setDiscoveredSubreddits([]);
+    setSelectedSuggestions(new Set());
+    setShowSubredditDiscovery(false);
   };
 
   // Discover communities - supports Map of Reddit, Map of LinkedIn, and browser-based methods
@@ -1282,14 +1361,17 @@ export function DemandRadar() {
         {/* Topic Form */}
         {showTopicForm && (
           <div className="mb-4 p-4 bg-secondary/30 rounded-lg space-y-3">
-            {/* Platform Selection - Required */}
+            {/* Platform Selection - Required (Locked when editing) */}
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">Platform *</label>
+              <label className="text-xs font-medium text-muted-foreground">
+                Platform *{editingTopicId && <span className="text-amber-500 ml-1">(locked)</span>}
+              </label>
               <div className="flex flex-wrap gap-2">
                 {PLATFORMS.filter(p => p.id !== 'all').map((platform) => (
                   <button
                     key={platform.id}
                     onClick={() => {
+                      if (editingTopicId) return; // Locked when editing
                       setNewTopic({ ...newTopic, platform: platform.id });
                       // Auto-set discovery method based on platform
                       if (platform.id === 'linkedin') {
@@ -1300,6 +1382,7 @@ export function DemandRadar() {
                         setDiscoveryMethod('browser');
                       }
                     }}
+                    disabled={!!editingTopicId}
                     className={cn(
                       "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm border transition-all",
                       newTopic.platform === platform.id
@@ -1308,7 +1391,8 @@ export function DemandRadar() {
                           : platform.id === 'reddit'
                           ? "bg-orange-500 text-white border-orange-500"
                           : "bg-primary text-primary-foreground border-primary"
-                        : "bg-background border-border hover:border-primary/50"
+                        : "bg-background border-border hover:border-primary/50",
+                      editingTopicId && "opacity-60 cursor-not-allowed"
                     )}
                   >
                     <PlatformFilterIcon platform={platform} />
@@ -1641,21 +1725,16 @@ export function DemandRadar() {
             />
             <div className="flex justify-end gap-2">
               <button
-                onClick={() => {
-                  setShowTopicForm(false);
-                  setShowSubredditDiscovery(false);
-                  setDiscoveredSubreddits([]);
-                  setSelectedSuggestions(new Set());
-                }}
+                onClick={handleCancelTopicForm}
                 className="px-3 py-1.5 text-sm hover:bg-secondary rounded-lg transition-colors"
               >
                 Cancel
               </button>
               <button
-                onClick={handleCreateTopic}
+                onClick={editingTopicId ? handleUpdateTopic : handleCreateTopic}
                 className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
               >
-                Create
+                {editingTopicId ? 'Save' : 'Create'}
               </button>
             </div>
           </div>
@@ -1685,7 +1764,7 @@ export function DemandRadar() {
           </button>
           
           {topics.map((topic) => (
-            <div key={topic.id} className="relative" data-topic-menu>
+            <div key={topic.id} className="relative group" data-topic-menu>
               <button
                 onClick={() => setSelectedTopic(topic.id)}
                 onContextMenu={(e) => {
@@ -1709,6 +1788,17 @@ export function DemandRadar() {
                 )}>
                   {topic.signal_count || 0}
                 </span>
+                {/* Edit icon - visible on hover */}
+                <Pencil 
+                  className={cn(
+                    "w-3 h-3 opacity-0 group-hover:opacity-50 hover:!opacity-100 transition-opacity",
+                    selectedTopic === topic.id && "text-primary-foreground"
+                  )}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleEditTopic(topic);
+                  }}
+                />
                 {/* Dropdown trigger */}
                 <ChevronDown 
                   className="w-3 h-3 opacity-50 hover:opacity-100" 
@@ -1746,6 +1836,16 @@ export function DemandRadar() {
                     </button>
                   ))}
                   <div className="border-t border-border">
+                    <button
+                      onClick={() => {
+                        handleEditTopic(topic);
+                        setTopicMenuOpen(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary/50 transition-colors"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Edit Topic
+                    </button>
                     <button
                       onClick={async () => {
                         try {

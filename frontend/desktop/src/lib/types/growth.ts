@@ -264,12 +264,19 @@ export interface GrowthLead {
   assigned_to: string[];
   assignees?: LeadAssignee[];
   enrichment_data?: Record<string, any>;
+  enrichment_status?: 'pending' | 'in_progress' | 'completed' | 'failed';
   activity_log?: Array<{
     action: string;
     timestamp: string;
     user_id?: string;
     details?: any;
+    notes?: string;
   }>;
+  notes?: string;
+  tags?: string[];
+  last_contacted_at?: string;
+  next_action?: string;
+  next_action_at?: string;
   last_activity_at?: string;
   created_at: string;
   updated_at: string;
@@ -288,6 +295,9 @@ export interface LeadCreate {
   icp_id?: string;
   stage?: PipelineStage;
   deal_value?: number;
+  notes?: string;
+  tags?: string[];
+  assigned_to?: string[];
 }
 
 export interface LeadUpdate extends Partial<LeadCreate> {}
@@ -299,6 +309,7 @@ export interface LeadStageUpdate {
 
 export interface LeadAssignUpdate {
   assigned_to: string[];
+  assigned_by: string;
 }
 
 // =============================================================================
@@ -311,11 +322,11 @@ export interface GrowthPlaybook {
   description?: string;
   icp_id?: string;
   icp_name?: string;
-  stages: string[];
-  value_props: string[];
-  objection_handlers: Record<string, string>;
-  proof_points: string[];
-  discovery_questions: string[];
+  stages?: string[];
+  value_props?: any[];
+  objection_handlers?: Record<string, string>;
+  proof_points?: any[];
+  discovery_questions?: string[];
   status: 'draft' | 'active' | 'archived';
   conversion_rate?: number;
   artifacts_count?: number;
@@ -347,6 +358,8 @@ export interface GrowthArtifact {
   playbook_name?: string;
   icp_id?: string;
   icp_name?: string;
+  lead_id?: string;
+  lead_name?: string;
   status: ArtifactStatus;
   metrics?: {
     views?: number;
@@ -366,6 +379,8 @@ export interface ArtifactCreate {
   content?: string | Record<string, any>;
   playbook_id?: string;
   icp_id?: string;
+  lead_id?: string;
+  status?: ArtifactStatus;
 }
 
 export interface ArtifactUpdate extends Partial<ArtifactCreate> {
@@ -376,9 +391,19 @@ export interface ArtifactGenerateRequest {
   artifact_type: ArtifactType;
   icp_id?: string;
   playbook_id?: string;
+  lead_id?: string;
   context?: string;
-  tone?: string;
+  tone?: 'formal' | 'casual' | 'friendly' | 'professional';
   length?: 'short' | 'medium' | 'long';
+  // Lead context for personalization (auto-populated from lead)
+  lead_context?: {
+    name?: string;
+    title?: string;
+    company?: string;
+    notes?: string;
+    tags?: string[];
+    signal_content?: string;
+  };
 }
 
 // =============================================================================

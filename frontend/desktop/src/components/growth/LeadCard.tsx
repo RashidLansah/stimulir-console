@@ -9,7 +9,9 @@ import {
   MoreVertical,
   Star,
   UserPlus,
-  ArrowRight
+  ArrowRight,
+  FileText,
+  Sparkles,
 } from 'lucide-react';
 
 interface LeadCardProps {
@@ -27,10 +29,16 @@ interface LeadCardProps {
   assignees?: Array<{ id: string; name: string; avatar?: string }>;
   enrichedData?: Record<string, any>;
   createdAt: string;
+  /** Number of artifacts associated with this lead */
+  artifactCount?: number;
   onStageChange?: (id: string, newStage: string) => void;
   onAssign?: (id: string) => void;
   onEnrich?: (id: string) => void;
   onUnqualify?: (id: string) => void;
+  /** Callback to generate artifact for this lead */
+  onGenerateArtifact?: (id: string) => void;
+  /** Callback to view artifacts for this lead */
+  onViewArtifacts?: (id: string) => void;
   onClick?: (id: string) => void;
   className?: string;
   draggable?: boolean;
@@ -51,10 +59,13 @@ export function LeadCard({
   assignees = [],
   enrichedData,
   createdAt,
+  artifactCount = 0,
   onStageChange,
   onAssign,
   onEnrich,
   onUnqualify,
+  onGenerateArtifact,
+  onViewArtifacts,
   onClick,
   className,
   draggable = false,
@@ -92,6 +103,23 @@ export function LeadCard({
         </div>
         
         <div className="flex items-center gap-1">
+          {/* Artifact count badge */}
+          {artifactCount > 0 && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onViewArtifacts?.(id);
+              }}
+              className={cn(
+                "flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium",
+                "text-purple-600 bg-purple-100 dark:bg-purple-900/30 hover:bg-purple-200 dark:hover:bg-purple-900/50 transition-colors"
+              )}
+              title={`${artifactCount} artifact${artifactCount > 1 ? 's' : ''}`}
+            >
+              <FileText className="w-3 h-3" />
+              {artifactCount}
+            </button>
+          )}
           {score !== undefined && (
             <div className={cn(
               "flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium",
@@ -219,6 +247,18 @@ export function LeadCard({
               title="Assign"
             >
               <UserPlus className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {onGenerateArtifact && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onGenerateArtifact(id);
+              }}
+              className="p-1.5 hover:bg-purple-100 dark:hover:bg-purple-900/30 rounded transition-colors text-muted-foreground hover:text-purple-600 text-xs flex items-center gap-1"
+              title="Generate artifact"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
             </button>
           )}
           {onEnrich && !enrichedData && (

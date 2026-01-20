@@ -480,6 +480,12 @@ export const signalsApi = {
 // ICP API
 // =============================================================================
 
+export interface ICPGenerateRequest {
+  description: string;
+  product_context?: string;
+  industry_focus?: string;
+}
+
 export const icpsApi = {
   list: async (activeOnly = true): Promise<GrowthICP[]> => {
     const res = await apiClient.get(`${GROWTH_BASE}/icps`, {
@@ -505,6 +511,15 @@ export const icpsApi = {
 
   delete: async (id: string): Promise<void> => {
     await apiClient.delete(`${GROWTH_BASE}/icps/${id}`);
+  },
+
+  /**
+   * Generate an ICP using AI based on a description.
+   * The AI will suggest industries, company sizes, titles, regions, and pain points.
+   */
+  generate: async (data: ICPGenerateRequest): Promise<GrowthICP> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/icps/generate`, data);
+    return res.data;
   },
 };
 
@@ -573,6 +588,8 @@ export interface PlaybookGenerateRequest {
   name?: string;
   competitors?: string[];
   sections?: ('value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning')[];
+  context?: string;  // Additional context from prompt template or user input
+  prompt_template_key?: string;  // Key of the prompt template to use
 }
 
 export interface PlaybookRegenerateSectionResponse {
@@ -640,12 +657,23 @@ export const artifactsApi = {
   list: async (params?: {
     playbook_id?: string;
     icp_id?: string;
+    lead_id?: string;
     artifact_type?: ArtifactType;
     status?: ArtifactStatus;
     limit?: number;
     offset?: number;
   }): Promise<GrowthArtifact[]> => {
     const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, { params });
+    return res.data;
+  },
+
+  /**
+   * List artifacts for a specific lead
+   */
+  listForLead: async (leadId: string): Promise<GrowthArtifact[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, {
+      params: { lead_id: leadId },
+    });
     return res.data;
   },
 
@@ -1497,6 +1525,59 @@ export const growthApi = {
   actionBatches: actionBatchesApi,
   workers: workersApi,
   recordings: recordingsApi,
+};
+
+// =============================================================================
+// PROMPT TEMPLATES API (for Playbook Generation)
+// =============================================================================
+
+export interface PromptTemplate {
+  id: string;
+  key: string;
+  name: string;
+  content: string;
+  prompt_type: string | null;
+  variables: Record<string, any>;
+  version: number;
+  label: string | null;
+  active: boolean;
+  change_notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const promptTemplatesApi = {
+  /**
+   * List all prompt templates, optionally filtered by type
+   * Uses type=playbook-template to get playbook generation templates
+   */
+  list: async (promptType?: string): Promise<PromptTemplate[]> => {
+    const res = await apiClient.get('/api/v1/admin/prompts', {
+      params: promptType ? { prompt_type: promptType } : undefined,
+    });
+    // Filter by prompt_type if specified (in case backend doesn't filter)
+    const templates = res.data as PromptTemplate[];
+    if (promptType) {
+      return templates.filter(t => t.prompt_type === promptType);
+    }
+    return templates;
+  },
+
+  /**
+   * Get playbook prompt templates specifically
+   */
+  listPlaybookTemplates: async (): Promise<PromptTemplate[]> => {
+    return promptTemplatesApi.list('playbook-template');
+  },
+
+  /**
+   * Get a specific prompt template by key
+   */
+  get: async (key: string): Promise<PromptTemplate | null> => {
+    const res = await apiClient.get('/api/v1/admin/prompts');
+    const templates = res.data as PromptTemplate[];
+    return templates.find(t => t.key === key) || null;
+  },
 };
 
 export default growthApi;

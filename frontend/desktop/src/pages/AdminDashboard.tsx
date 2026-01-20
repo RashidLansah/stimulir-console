@@ -55,8 +55,8 @@ import {
   ArtifactFactory, 
   PipelineKanban, 
   ExperimentLab,
-  AgentActionsReview,
 } from '@/components/growth';
+import { AgentChat } from '@/components/agent-chat';
 
 interface AdminStats {
   total_users: number;
@@ -240,7 +240,7 @@ export function AdminDashboard() {
     { id: 'artifacts', label: 'Artifacts', icon: Package, description: 'Content Factory' },
     { id: 'pipeline', label: 'Pipeline', icon: KanbanSquare, description: 'Deal Flow' },
     { id: 'lab', label: 'Experiment Lab', icon: FlaskConical, description: 'Market Simulation' },
-    { id: 'actions', label: 'Agent Actions', icon: Bot, description: 'Human-in-the-Loop' },
+    { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'AI Assistant' },
   ] as const;
   
   const currentGrowthView = GROWTH_VIEWS.find(v => v.id === growthView) || GROWTH_VIEWS[0];
@@ -1698,7 +1698,7 @@ export function AdminDashboard() {
                 {growthView === 'artifacts' && <ArtifactFactory />}
                 {growthView === 'pipeline' && <PipelineKanban />}
                 {growthView === 'lab' && <ExperimentLab />}
-                {growthView === 'actions' && <AgentActionsReview />}
+                {growthView === 'chat' && <AgentChat embedded />}
               </motion.div>
             </AnimatePresence>
           </div>

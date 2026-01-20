@@ -9,8 +9,12 @@ import {
   Filter,
   RefreshCw,
   Target,
+  Sparkles,
+  X,
+  Wand2,
 } from 'lucide-react';
 import { LeadCard } from './LeadCard';
+import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
 
 export function LeadDiscovery() {
@@ -23,6 +27,9 @@ export function LeadDiscovery() {
   const [stageFilter, setStageFilter] = useState<string>('all');
   const [showICPForm, setShowICPForm] = useState(false);
   const [showLeadForm, setShowLeadForm] = useState(false);
+  const [showAIGenerateModal, setShowAIGenerateModal] = useState(false);
+  const [generatingICP, setGeneratingICP] = useState(false);
+  const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const { addToast } = useToast();
 
   // New ICP form state
@@ -32,6 +39,13 @@ export function LeadDiscovery() {
     company_size: [] as string[],
     industries: '',
     job_titles: '',
+  });
+
+  // AI Generate ICP form state
+  const [aiGenerateForm, setAIGenerateForm] = useState({
+    description: '',
+    product_context: '',
+    industry_focus: '',
   });
 
   // New Lead form state
@@ -107,6 +121,32 @@ export function LeadDiscovery() {
     }
   };
 
+  const handleGenerateICP = async () => {
+    if (!aiGenerateForm.description.trim()) {
+      addToast('Please describe your ideal customer', 'warning');
+      return;
+    }
+
+    setGeneratingICP(true);
+    try {
+      const icp = await icpsApi.generate({
+        description: aiGenerateForm.description,
+        product_context: aiGenerateForm.product_context || undefined,
+        industry_focus: aiGenerateForm.industry_focus || undefined,
+      });
+      addToast('ICP generated successfully!', 'success');
+      setShowAIGenerateModal(false);
+      setAIGenerateForm({ description: '', product_context: '', industry_focus: '' });
+      fetchICPs();
+      // Select the newly created ICP
+      setSelectedICP(icp.id);
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to generate ICP', 'error');
+    } finally {
+      setGeneratingICP(false);
+    }
+  };
+
   const handleCreateLead = async () => {
     if (!newLead.name) {
       addToast('Please provide a lead name', 'warning');
@@ -148,10 +188,19 @@ export function LeadDiscovery() {
     try {
       await leadsApi.unqualify(leadId);
       addToast('Lead unqualified and reverted to signal', 'success');
+      setSelectedLeadId(null);
       fetchLeads();
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to unqualify lead', 'error');
     }
+  };
+
+  const handleLeadUpdated = (updatedLead: GrowthLead) => {
+    setLeads(prev => prev.map(l => l.id === updatedLead.id ? updatedLead : l));
+  };
+
+  const handleLeadDeleted = (leadId: string) => {
+    setLeads(prev => prev.filter(l => l.id !== leadId));
   };
 
   const filteredLeads = leads.filter(lead => {
@@ -204,13 +253,22 @@ export function LeadDiscovery() {
             <Target className="w-5 h-5 text-primary" />
             <h3 className="font-semibold">Ideal Customer Profiles</h3>
           </div>
-          <button
-            onClick={() => setShowICPForm(!showICPForm)}
-            className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            New ICP
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowAIGenerateModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg text-sm font-medium hover:from-purple-600 hover:to-pink-600 transition-colors"
+            >
+              <Sparkles className="w-4 h-4" />
+              Generate with AI
+            </button>
+            <button
+              onClick={() => setShowICPForm(!showICPForm)}
+              className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              Manual
+            </button>
+          </div>
         </div>
 
         {/* ICP Form */}
@@ -442,6 +500,7 @@ export function LeadDiscovery() {
                 createdAt={lead.created_at}
                 onEnrich={handleEnrichLead}
                 onUnqualify={handleUnqualifyLead}
+                onClick={(id) => setSelectedLeadId(id)}
               />
             ))}
           </div>
@@ -455,6 +514,127 @@ export function LeadDiscovery() {
           </div>
         )}
       </div>
+
+      {/* Lead Side Panel */}
+      <LeadSidePanel
+        leadId={selectedLeadId}
+        isOpen={!!selectedLeadId}
+        onClose={() => setSelectedLeadId(null)}
+        onLeadUpdated={handleLeadUpdated}
+        onLeadDeleted={handleLeadDeleted}
+        onUnqualify={handleUnqualifyLead}
+      />
+
+      {/* AI Generate ICP Modal */}
+      {showAIGenerateModal && (
+        <>
+          <div
+            className="fixed inset-0 bg-black/50 z-50"
+            onClick={() => setShowAIGenerateModal(false)}
+          />
+          <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl z-50 p-6">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <div className="p-2 bg-gradient-to-r from-purple-500 to-pink-500 rounded-lg">
+                  <Wand2 className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-semibold">Generate ICP with AI</h3>
+                  <p className="text-sm text-muted-foreground">Describe your ideal customer and let AI fill in the details</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowAIGenerateModal(false)}
+                className="p-1 hover:bg-secondary rounded-lg transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {/* Description - Main input */}
+              <div>
+                <label className="block text-sm font-medium mb-2">
+                  Describe your ideal customer <span className="text-red-500">*</span>
+                </label>
+                <textarea
+                  value={aiGenerateForm.description}
+                  onChange={(e) => setAIGenerateForm({ ...aiGenerateForm, description: e.target.value })}
+                  placeholder="E.g., Finance leaders at mid-market B2B SaaS companies who are struggling with manual revenue recognition and compliance reporting. They need to close books faster and reduce audit risk."
+                  rows={4}
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                  autoFocus
+                />
+                <p className="text-xs text-muted-foreground mt-1">
+                  Be specific about role, company type, pain points, and goals
+                </p>
+              </div>
+
+              {/* Product Context */}
+              <div>
+                <label className="block text-sm font-medium mb-2">
+                  What does your product/service do? (optional)
+                </label>
+                <textarea
+                  value={aiGenerateForm.product_context}
+                  onChange={(e) => setAIGenerateForm({ ...aiGenerateForm, product_context: e.target.value })}
+                  placeholder="E.g., AI-powered accounting automation platform that automates revenue recognition, intercompany transactions, and financial close processes."
+                  rows={2}
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                />
+              </div>
+
+              {/* Industry Focus */}
+              <div>
+                <label className="block text-sm font-medium mb-2">
+                  Industry focus (optional)
+                </label>
+                <input
+                  type="text"
+                  value={aiGenerateForm.industry_focus}
+                  onChange={(e) => setAIGenerateForm({ ...aiGenerateForm, industry_focus: e.target.value })}
+                  placeholder="E.g., SaaS, FinTech, Healthcare Tech"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* What AI will generate */}
+              <div className="p-3 bg-secondary/50 rounded-lg">
+                <p className="text-xs font-medium text-muted-foreground mb-2">AI will generate:</p>
+                <div className="flex flex-wrap gap-2">
+                  {['ICP Name', 'Industries', 'Company Sizes', 'Job Titles', 'Regions', 'Pain Points', 'Tech Stack'].map((item) => (
+                    <span
+                      key={item}
+                      className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-medium"
+                    >
+                      {item}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Generate button */}
+              <button
+                onClick={handleGenerateICP}
+                disabled={generatingICP || !aiGenerateForm.description.trim()}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-pink-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {generatingICP ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Generating ICP...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Generate ICP
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }
