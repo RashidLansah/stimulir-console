@@ -56,7 +56,7 @@ import {
   PipelineKanban, 
   ExperimentLab,
 } from '@/components/growth';
-import { AgentChat } from '@/components/agent-chat';
+import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
 
 interface AdminStats {
   total_users: number;
@@ -1701,6 +1701,9 @@ export function AdminDashboard() {
                 {growthView === 'chat' && <AgentChat embedded />}
               </motion.div>
             </AnimatePresence>
+
+            {/* Floating AI Chat Button - only show when not on chat view */}
+            {growthView !== 'chat' && <FloatingChatButton />}
           </div>
         )}
       </main>
