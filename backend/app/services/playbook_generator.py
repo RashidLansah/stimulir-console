@@ -550,7 +550,7 @@ async def create_or_update_playbook(
         playbook = GrowthPlaybook(
             icp_id=icp_id,
             name=name or f"{icp.name} Playbook v{new_version}",
-            description=f"AI-generated playbook for {icp.name} using Kimi K2",
+            description=f"AI-generated playbook for {icp.name}",
             value_props=content.get("value_props", []),
             objection_handlers=content.get("objection_handlers", {}),
             discovery_questions=content.get("discovery_questions", {}).get("initial", []),

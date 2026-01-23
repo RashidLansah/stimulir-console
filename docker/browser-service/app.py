@@ -651,7 +651,12 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
                 disable_browser_use_branding()
                 logger.info("Browser-use branding disabled via monkey-patch")
 
-            # browser-use 0.11.x API - pass params directly to Browser
+            # browser-use API - create headed browser for noVNC visibility
+            # The DISPLAY env var must be set to :99 (Xvfb) for noVNC visibility
+            display = os.environ.get("DISPLAY", ":99")
+            logger.info(f"Creating headed browser on DISPLAY={display}")
+
+            # Pass parameters directly to Browser() - same as working main branch
             browser = Browser(
                 storage_state=storage_state_path,
                 headless=False,  # Must be headed for noVNC
@@ -710,14 +715,56 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
 
             history: list[dict[str, Any]] = []
             if hasattr(result, "history") and result.history:
-                for step in result.history:
-                    history.append(
-                        {
-                            "type": getattr(step, "type", "action"),
-                            "description": getattr(step, "description", str(step)),
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
+                for idx, step in enumerate(result.history):
+                    # Extract meaningful data from browser-use history items
+                    step_data = {
+                        "type": "action",
+                        "description": "",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "step_number": idx + 1,
+                    }
+
+                    # Handle AgentHistory or similar objects
+                    if hasattr(step, "model_output") and step.model_output:
+                        model_out = step.model_output
+                        # Extract action from model output
+                        if hasattr(model_out, "current_state"):
+                            state = model_out.current_state
+                            if hasattr(state, "url"):
+                                step_data["url"] = state.url
+                            if hasattr(state, "title"):
+                                step_data["description"] = f"On page: {state.title}"
+                        if hasattr(model_out, "action"):
+                            action = model_out.action
+                            if action:
+                                action_name = type(action).__name__ if hasattr(action, "__class__") else str(action)
+                                step_data["action"] = action_name.lower().replace("action", "")
+                                # Try to get action details
+                                if hasattr(action, "url"):
+                                    step_data["url"] = action.url
+                                    step_data["description"] = f"Navigate to {action.url}"
+                                elif hasattr(action, "text"):
+                                    step_data["description"] = f"Type: {action.text[:50]}..."
+                                elif hasattr(action, "index"):
+                                    step_data["description"] = f"Click element #{action.index}"
+
+                    # Handle result data
+                    if hasattr(step, "result") and step.result:
+                        results = step.result if isinstance(step.result, list) else [step.result]
+                        for res in results:
+                            if hasattr(res, "extracted_content") and res.extracted_content:
+                                step_data["extracted_content"] = str(res.extracted_content)[:500]
+                            if hasattr(res, "is_done"):
+                                step_data["is_done"] = res.is_done
+                            if hasattr(res, "error") and res.error:
+                                step_data["error"] = str(res.error)
+                                step_data["success"] = False
+
+                    # Fallback description
+                    if not step_data["description"]:
+                        step_data["description"] = f"Step {idx + 1}"
+
+                    history.append(step_data)
 
             # Stop recording and get path
             if recorder:

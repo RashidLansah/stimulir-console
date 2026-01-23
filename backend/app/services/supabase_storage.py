@@ -239,7 +239,14 @@ class SupabaseStorageService:
 
                     if response.status_code == 404:
                         logger.warning(f"Recording not found for task {task_id} (attempt {attempt + 1}/{MAX_RETRIES})")
-                        # Don't retry 404 - recording doesn't exist
+                        # Try growth-style recording path (multi-worker mode)
+                        growth_url = f"{browser_service_url.rstrip('/')}/recordings/growth/{task_id}/video"
+                        growth_response = await client.get(growth_url, timeout=120.0)
+                        if growth_response.status_code == 200:
+                            logger.info(
+                                f"Downloaded growth recording for task {task_id} ({len(growth_response.content)} bytes)"
+                            )
+                            return growth_response.content
                         return None
 
                     logger.warning(
@@ -322,6 +329,13 @@ class SupabaseStorageService:
                 if response.status_code in (200, 204):
                     logger.debug(f"Deleted recording from browser-service for task {task_id}")
                     return True
+
+                if response.status_code == 404:
+                    growth_delete_url = f"{browser_service_url.rstrip('/')}/recordings/growth/{task_id}"
+                    growth_response = await client.delete(growth_delete_url)
+                    if growth_response.status_code in (200, 204, 404):
+                        logger.debug(f"Deleted growth recording for task {task_id}")
+                        return True
 
                 logger.warning(f"Failed to delete from browser-service: {response.status_code}")
                 return False

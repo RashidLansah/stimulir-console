@@ -77,6 +77,9 @@ async def get_stored_browser_context(
         'hackernews': ['.ycombinator.com', '.news.ycombinator.com'],
         'instagram': ['.instagram.com'],
         'producthunt': ['.producthunt.com'],
+        'gmail': ['.google.com', '.gmail.com', 'mail.google.com', 'accounts.google.com'],
+        'google': ['.google.com', 'accounts.google.com'],
+        'calendar': ['.google.com', 'calendar.google.com', 'accounts.google.com'],
     }
     
     domains = PLATFORM_DOMAINS.get(platform, [])
@@ -116,6 +119,22 @@ async def get_stored_browser_context(
                 original_count = len(filtered_cookies)
                 filtered_cookies = [c for c in filtered_cookies if c.get('name') in ESSENTIAL_COOKIES]
                 logger.info(f"LinkedIn: kept {len(filtered_cookies)} essential cookies from {original_count}")
+            elif platform in ('gmail', 'google', 'calendar'):
+                # Google auth cookies - keep essential ones for session maintenance
+                GOOGLE_ESSENTIAL = {
+                    'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LSID',  # Core Google auth
+                    '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PAPISID', '__Secure-3PAPISID',  # Secure auth
+                    'NID', 'SIDCC', '__Secure-1PSIDCC', '__Secure-3PSIDCC',  # Session/security
+                    'GMAIL_AT', 'COMPASS',  # Gmail-specific
+                }
+                original_count = len(filtered_cookies)
+                # Keep essential cookies, but also keep any cookies we haven't explicitly excluded
+                GOOGLE_EXCLUDE = {'CONSENT', 'SOCS', '1P_JAR', 'AEC', 'OTZ', 'SEARCH_SAMESITE'}
+                filtered_cookies = [
+                    c for c in filtered_cookies
+                    if c.get('name') in GOOGLE_ESSENTIAL or c.get('name') not in GOOGLE_EXCLUDE
+                ]
+                logger.info(f"Google: kept {len(filtered_cookies)} cookies from {original_count}")
             else:
                 # For other platforms, just exclude known problematic cookies
                 EXCLUDE_COOKIES = {'lang', 'bcookie', 'bscookie', 'lidc', 'UserMatchHistory', 'AnalyticsSyncHistory'}
@@ -139,6 +158,7 @@ async def execute_growth_browser_task(
     use_auth: bool = False,
     business_profile_id: Optional[UUID] = None,
     record_session: bool = False,  # Disabled for headless growth workers
+    service_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
@@ -153,6 +173,7 @@ async def execute_growth_browser_task(
         use_auth: Whether to use stored browser context for authentication
         business_profile_id: Business profile to get auth context for
         record_session: Whether to record the session (default False for headless)
+        service_url: Override for browser service URL
     
     The browser-service API expects:
     - task_description: The prompt/instructions
@@ -171,11 +192,14 @@ async def execute_growth_browser_task(
     """
     from app.services.supabase_storage import supabase_storage_service
     
-    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    browser_service_url = service_url or settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
     
     if not browser_service_url:
         logger.warning("No browser service URL configured for growth tasks")
-        return {"error": "browser_service_not_configured", "message": "Set GROWTH_BROWSER_SERVICE_URL or BROWSER_SERVICE_URL"}
+        return {
+            "error": "browser_service_not_configured",
+            "message": "Set GROWTH_BROWSER_SERVICE_URL, BROWSER_SERVICE_URL, or AGENT_BROWSER_SERVICE_URL",
+        }
     
     execute_url = f"{browser_service_url.rstrip('/')}/execute"
     
@@ -619,6 +643,15 @@ async def parse_and_store_signals(
                 # Use first 80 chars of content as title, truncate at word boundary
                 title = post_content[:80].rsplit(' ', 1)[0] + ('...' if len(post_content) > 80 else '')
             
+            # Build author_data with extra metadata
+            author_data = {}
+            if signal_data.get("author_followers"):
+                author_data["followers"] = signal_data.get("author_followers")
+            if signal_data.get("author_connections"):
+                author_data["connections"] = signal_data.get("author_connections")
+            if signal_data.get("author_location"):
+                author_data["location"] = signal_data.get("author_location")
+            
             # Create signal with structured data
             signal = DemandSignal(
                 project_id=topic.project_id,  # Inherit project from topic
@@ -630,6 +663,10 @@ async def parse_and_store_signals(
                 content=post_content,
                 author=signal_data.get("author"),
                 author_profile_url=signal_data.get("author_profile_url"),
+                author_title=signal_data.get("author_title"),
+                author_company=signal_data.get("author_company"),
+                author_bio=signal_data.get("author_bio"),
+                author_data=author_data if author_data else None,
                 comments=structured_comments,
                 score=score,
                 num_comments=num_comments,
@@ -850,31 +887,71 @@ async def _update_lead_from_enrichment(lead: GrowthLead, enrichment_data: Dict[s
 # =============================================================================
 
 async def generate_artifact_content(
-    playbook: GrowthPlaybook,
+    playbook: Optional[GrowthPlaybook],
     artifact_type: str,
     context: Optional[str] = None,
+    lead_context: Optional[Dict[str, Any]] = None,
     session: Optional[AsyncSession] = None,
 ) -> Dict[str, Any]:
     """
-    Generate artifact content using LLM based on playbook.
+    Generate artifact content using LLM based on playbook and/or lead context.
     
-    Uses Nebius AI Studio (Kimi K2 Thinking model) for content generation.
+    Uses Nebius AI Studio for content generation.
     Falls back to template-based generation if LLM is unavailable.
+    
+    Args:
+        playbook: Optional GrowthPlaybook for messaging context
+        artifact_type: Type of artifact to generate
+        context: Additional text context for generation
+        lead_context: Dict with lead personalization data (name, company, title, etc.)
+        session: Optional DB session for tracing
     """
-    # Build playbook context for LLM
-    playbook_context = {
-        "name": playbook.name,
-        "positioning_statement": playbook.positioning_statement,
-        "tagline": playbook.tagline,
-        "value_props": playbook.value_props or [],
-        "proof_points": playbook.proof_points or [],
-        "pain_points": [],  # Extract from ICP if available
-        "objection_handlers": playbook.objection_handlers or {},
-        "discovery_questions": playbook.discovery_questions or [],
+    # Normalize frontend artifact types to backend enum values
+    frontend_to_backend = {
+        "cold_email": ArtifactType.EMAIL_SEQUENCE.value,
+        "linkedin_message": ArtifactType.LINKEDIN_SEQUENCE.value,
+        "linkedin_outreach": ArtifactType.LINKEDIN_SEQUENCE.value,
+        "battlecard": ArtifactType.OBJECTION_HANDLER.value,
+        "case_study": ArtifactType.CASE_STUDY.value,
+        "one_pager": ArtifactType.ONE_PAGER.value,
     }
+    if artifact_type in frontend_to_backend:
+        artifact_type = frontend_to_backend[artifact_type]
+    
+    # Build playbook context for LLM
+    playbook_context = {}
+    if playbook:
+        playbook_context = {
+            "name": playbook.name,
+            "positioning_statement": playbook.positioning_statement,
+            "tagline": playbook.tagline,
+            "value_props": playbook.value_props or [],
+            "proof_points": playbook.proof_points or [],
+            "pain_points": [],  # Extract from ICP if available
+            "objection_handlers": playbook.objection_handlers or {},
+            "discovery_questions": playbook.discovery_questions or [],
+        }
+    else:
+        # Minimal context if no playbook
+        playbook_context = {
+            "name": "Generic",
+            "positioning_statement": "",
+            "tagline": "",
+            "value_props": [],
+            "proof_points": [],
+            "pain_points": [],
+            "objection_handlers": {},
+            "discovery_questions": [],
+        }
     
     # Create trace for LLM generation if session provided
     trace = None
+    trace_title = f"Generate {artifact_type}"
+    if playbook:
+        trace_title += f": {playbook.name}"
+    if lead_context:
+        trace_title += f" for {lead_context.get('name', 'Lead')}"
+        
     if session:
         trace = ChatTraceLogger(
             session,
@@ -882,11 +959,12 @@ async def generate_artifact_content(
             prompt_key=f"generate_{artifact_type}",
         )
         await trace.start()
-        trace.set_title(f"Generate {artifact_type}: {playbook.name}")
+        trace.set_title(trace_title)
         await trace.log_info(f"Starting artifact generation", {
-            "playbook_id": str(playbook.id),
-            "playbook_name": playbook.name,
+            "playbook_id": str(playbook.id) if playbook else None,
+            "playbook_name": playbook.name if playbook else None,
             "artifact_type": artifact_type,
+            "lead_name": lead_context.get("name") if lead_context else None,
         })
     
     # Check if LLM is available
@@ -916,13 +994,15 @@ async def generate_artifact_content(
         if trace:
             await trace.log_info(f"Calling LLM for {llm_artifact_type}", {
                 "llm_artifact_type": llm_artifact_type,
-                "model": "moonshotai/Kimi-K2-Instruct",
+                "model": "MiniMaxAI/MiniMax-M2.1",
+                "has_lead_context": lead_context is not None,
             })
         
         result = await generate_artifact_with_llm(
             artifact_type=llm_artifact_type,
             playbook_context=playbook_context,
             user_context=context,
+            lead_context=lead_context,
             llm_client=llm_client,
         )
         

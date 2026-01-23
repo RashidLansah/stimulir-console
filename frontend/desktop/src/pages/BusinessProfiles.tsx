@@ -34,11 +34,23 @@ interface ProfileStats {
   verification_rate: number;
 }
 
+interface BrowserContextRequestItem {
+  id: string;
+  task_id: string;
+  status: string;
+  domains: string[];
+  expires_at: string;
+  needs_reauth: boolean;
+  reauth_message?: string | null;
+}
+
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedProfile, setSelectedProfile] = useState<BusinessProfile | null>(null);
   const [selectedStats, setSelectedStats] = useState<ProfileStats | null>(null);
+  const [contextRequests, setContextRequests] = useState<BrowserContextRequestItem[]>([]);
+  const [contextLoading, setContextLoading] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -70,9 +82,25 @@ export function BusinessProfiles() {
     }
   };
 
+  const fetchBrowserContextRequests = async (profileId: string) => {
+    setContextLoading(true);
+    try {
+      const response = await apiClient.get('/api/v1/browser-context/pending', {
+        params: { business_profile_id: profileId },
+      });
+      setContextRequests(response.data.requests || []);
+    } catch (error) {
+      console.error('Failed to fetch browser context requests:', error);
+      setContextRequests([]);
+    } finally {
+      setContextLoading(false);
+    }
+  };
+
   const handleProfileSelect = async (profile: BusinessProfile) => {
     setSelectedProfile(profile);
     await fetchProfileStats(profile.id);
+    await fetchBrowserContextRequests(profile.id);
   };
 
   const handleCreateProfile = async (data: Partial<BusinessProfile>) => {
@@ -99,6 +127,19 @@ export function BusinessProfiles() {
       console.error('Failed to update profile:', error);
       addToast('Failed to update profile', 'error');
       throw error;
+    }
+  };
+
+  const handleMarkReauth = async (requestId: string) => {
+    try {
+      await apiClient.post(`/api/v1/browser-context/${requestId}/mark-needs-reauth`);
+      addToast('Browser context marked for reauth', 'success');
+      if (selectedProfile) {
+        await fetchBrowserContextRequests(selectedProfile.id);
+      }
+    } catch (error) {
+      console.error('Failed to mark reauth:', error);
+      addToast('Failed to mark reauth', 'error');
     }
   };
 
@@ -374,6 +415,52 @@ export function BusinessProfiles() {
                     </div>
                   )}
                 </div>
+
+                {/* Browser Context */}
+                <div className="mt-6 pt-6 border-t border-border">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                      Browser Context
+                    </h3>
+                    <button
+                      onClick={() => selectedProfile && fetchBrowserContextRequests(selectedProfile.id)}
+                      className="text-xs text-primary hover:underline"
+                    >
+                      Refresh →
+                    </button>
+                  </div>
+
+                  {contextLoading ? (
+                    <p className="text-sm text-muted-foreground">Loading browser context…</p>
+                  ) : contextRequests.length > 0 ? (
+                    <div className="space-y-3">
+                      {contextRequests.map((req) => (
+                        <div key={req.id} className="p-3 border border-border rounded-lg bg-secondary/30">
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <p className="text-sm font-medium">{req.needs_reauth ? 'Needs reauth' : 'Pending context'}</p>
+                              <p className="text-xs text-muted-foreground">Domains: {req.domains.join(', ')}</p>
+                            </div>
+                            <button
+                              onClick={() => handleMarkReauth(req.id)}
+                              className="px-3 py-1.5 text-xs border border-border rounded-lg hover:bg-secondary transition-colors"
+                            >
+                              Mark reauth
+                            </button>
+                          </div>
+                          <div className="text-xs text-muted-foreground mt-2">
+                            Expires: {new Date(req.expires_at).toLocaleString()}
+                          </div>
+                          {req.reauth_message && (
+                            <div className="text-xs text-amber-600 mt-1">{req.reauth_message}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">No active context requests.</p>
+                  )}
+                </div>
               </motion.div>
             ) : (
               <div className="bg-card border border-border rounded-xl p-12 text-center">
@@ -421,4 +508,3 @@ function StatCard({ label, value, icon, color }: { label: string; value: string 
     </div>
   );
 }
-

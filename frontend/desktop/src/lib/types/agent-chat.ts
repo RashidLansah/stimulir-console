@@ -40,6 +40,47 @@ export interface ChatAttachment {
   mimeType?: string;
 }
 
+// =============================================================================
+// ACTION PROPOSAL TYPES
+// =============================================================================
+
+export type ActionType = 
+  | 'send_email'
+  | 'send_linkedin_message'
+  | 'send_twitter_dm'
+  | 'schedule_call'
+  | 'post_linkedin'
+  | 'post_twitter'
+  | 'post_reddit'
+  | 'reply_to_thread'
+  | 'update_lead_stage'
+  | 'assign_lead'
+  | 'create_lead'
+  | 'enrich_lead'
+  | 'qualify_signal'
+  | 'dismiss_signal'
+  | 'generate_artifact'
+  | 'update_playbook';
+
+export interface ActionProposal {
+  action_type: ActionType;
+  title: string;
+  description: string;
+  target_type?: string;
+  target_id?: string;
+  payload: Record<string, any>;
+  confidence: number;
+  reasoning: string;
+}
+
+export interface ActionChatResponse {
+  success: boolean;
+  content?: string;
+  proposed_actions?: ActionProposal[];
+  error?: string;
+  model?: string;
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -48,6 +89,17 @@ export interface ToolCall {
   output?: any;
   error?: string;
   durationMs?: number;
+}
+
+export interface BrowserExecutionStep {
+  action: string;
+  description: string;
+  url?: string;
+  element?: string;
+  duration_ms?: number;
+  screenshot?: string;
+  success: boolean;
+  error?: string;
 }
 
 export interface ChatMessage {
@@ -67,6 +119,12 @@ export interface ChatMessage {
   };
   createdAt: string;
   completedAt?: string;
+
+  // Browser execution fields (for browser mode)
+  thinking?: string;
+  thinkingDurationMs?: number;
+  browserSteps?: BrowserExecutionStep[];
+  traceId?: string;
 }
 
 // =============================================================================
@@ -202,6 +260,9 @@ export interface UseAgentChatOptions {
   onSessionChange?: (session: ChatSession) => void;
 }
 
+// Import Auto mode types from API
+import type { AutoModeActionProposal, BrowserVncUrlResponse } from '../api/agent-chat';
+
 export interface UseAgentChatReturn {
   // State
   session: ChatSession | null;
@@ -210,7 +271,19 @@ export interface UseAgentChatReturn {
   isLoading: boolean;
   isStreaming: boolean;
   error: string | null;
-  
+  pendingActions: ActionProposal[]; // Proposed actions awaiting confirmation
+
+  // Auto mode state
+  autoModeAction: AutoModeActionProposal | null;
+  autoExecuteEnabled: boolean;
+  lastIntentType: string | null;
+
+  // Browser mode state
+  isBrowserExecuting: boolean;
+  browserExecutionId: string | null;
+  browserVncUrl: string | null;
+  browserVncInfo: BrowserVncUrlResponse | null;
+
   // Actions
   sendMessage: (content: string, attachments?: ChatAttachment[]) => Promise<void>;
   createSession: (mode: AgentMode, context?: SendMessageRequest['context']) => Promise<ChatSession>;
@@ -218,7 +291,18 @@ export interface UseAgentChatReturn {
   clearMessages: () => void;
   retryLastMessage: () => Promise<void>;
   cancelStreaming: () => void;
-  
+
+  // Action execution
+  executeAction: (action: ActionProposal) => Promise<{ success: boolean; message?: string; error?: string }>;
+  dismissAction: (action: ActionProposal) => void;
+  clearPendingActions: () => void;
+
+  // Auto mode actions
+  executeAutoModeAction: (action: AutoModeActionProposal, autoExecuted?: boolean) => Promise<{ success: boolean; message?: string; error?: string }>;
+  cancelAutoModeAction: (action: AutoModeActionProposal) => Promise<void>;
+  toggleAutoExecute: (enabled: boolean) => Promise<void>;
+  clearAutoModeAction: () => void;
+
   // Session management
   loadSession: (sessionId: string) => Promise<void>;
   listSessions: () => Promise<ChatSessionSummary[]>;

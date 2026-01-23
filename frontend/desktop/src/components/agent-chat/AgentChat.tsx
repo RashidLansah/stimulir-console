@@ -31,11 +31,19 @@ import {
   Upload,
   Target,
   BookOpen,
+  Package,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { ChatMessage } from './ChatMessage';
 import type { AgentMode, ChatSessionSummary, ChatAttachment } from '@/lib/types/agent-chat';
 import { useToast } from '@/components/ui/toaster';
+import { AttachmentSelector, AttachmentChip } from './AttachmentSelector';
+import { ActionProposalCard } from './ActionProposalCard';
+import { AutoModeActionCard } from './AutoModeActionCard';
+import { AutoExecuteToggle } from './AutoExecuteToggle';
+import { BrowserViewPopover } from './BrowserViewPopover';
 
 interface AgentChatProps {
   isOpen?: boolean;
@@ -92,9 +100,13 @@ export function AgentChat({
   const [message, setMessage] = useState('');
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [showPlusMenu, setShowPlusMenu] = useState(false);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachmentSelectorType, setAttachmentSelectorType] = useState<'lead' | 'signal' | 'playbook' | 'artifact' | null>(null);
+  const [showBrowserPopover, setShowBrowserPopover] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const browserEyeButtonRef = useRef<HTMLButtonElement>(null);
   const { addToast } = useToast();
 
   const {
@@ -104,12 +116,31 @@ export function AgentChat({
     isLoading,
     isStreaming,
     error,
+    pendingActions,
+    // Auto mode state
+    autoModeAction,
+    autoExecuteEnabled,
+    lastIntentType,
+    // Browser mode state
+    isBrowserExecuting,
+    browserExecutionId,
+    browserVncUrl,
+    browserVncInfo,
+    // Actions
     sendMessage,
     createSession,
     switchMode,
     clearMessages,
     retryLastMessage,
     cancelStreaming,
+    executeAction,
+    dismissAction,
+    // Auto mode actions
+    executeAutoModeAction,
+    cancelAutoModeAction,
+    toggleAutoExecute,
+    clearAutoModeAction,
+    // Session management
     loadSession,
     listSessions,
     deleteSession,
@@ -141,13 +172,30 @@ export function AgentChat({
   };
 
   const handleSend = async () => {
-    if (!message.trim() || isLoading) return;
+    if ((!message.trim() && attachments.length === 0) || isLoading) return;
     const content = message;
+    const currentAttachments = attachments.length > 0 ? [...attachments] : undefined;
     setMessage('');
+    setAttachments([]);
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
-    await sendMessage(content);
+    await sendMessage(content, currentAttachments);
+    // Refresh sessions list after sending (to update history with new title)
+    setTimeout(() => loadSessionsList(), 1500);
+  };
+
+  const handleAddAttachment = (attachment: ChatAttachment) => {
+    // Don't add duplicates
+    if (attachments.some(a => a.id === attachment.id && a.type === attachment.type)) {
+      addToast('Already attached', 'info');
+      return;
+    }
+    setAttachments(prev => [...prev, attachment]);
+  };
+
+  const handleRemoveAttachment = (attachmentId: string) => {
+    setAttachments(prev => prev.filter(a => a.id !== attachmentId));
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -203,15 +251,28 @@ export function AgentChat({
         {/* Input Box */}
         <div className="relative mb-6">
           <div className="relative bg-card border border-border rounded-2xl shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20 transition-all">
+            {/* Attachment chips */}
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 px-4 pt-3">
+                {attachments.map((attachment) => (
+                  <AttachmentChip
+                    key={`${attachment.type}-${attachment.id}`}
+                    attachment={attachment}
+                    onRemove={() => handleRemoveAttachment(attachment.id)}
+                  />
+                ))}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask anything..."
+              placeholder={attachments.length > 0 ? "Ask about the attached context..." : "Ask anything..."}
               rows={1}
               className={cn(
-                "w-full px-4 py-4 bg-transparent text-base resize-none rounded-t-2xl",
+                "w-full px-4 py-4 bg-transparent text-base resize-none",
+                attachments.length > 0 ? "rounded-none" : "rounded-t-2xl",
                 "focus:outline-none",
                 "placeholder:text-muted-foreground/60",
                 "max-h-48"
@@ -255,10 +316,10 @@ export function AgentChat({
                 {/* Send button */}
                 <button
                   onClick={handleSend}
-                  disabled={!message.trim() || isLoading}
+                  disabled={(!message.trim() && attachments.length === 0) || isLoading}
                   className={cn(
                     "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
-                    message.trim() 
+                    (message.trim() || attachments.length > 0)
                       ? "bg-primary text-primary-foreground hover:bg-primary/90" 
                       : "bg-secondary text-muted-foreground"
                   )}
@@ -279,9 +340,10 @@ export function AgentChat({
                   <PlusMenuItem icon={Image} label="Add image" onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} />
                   <PlusMenuItem icon={Link} label="Add URL" onClick={() => { setShowPlusMenu(false); addToast('URL attachment coming soon', 'info'); }} />
                   <div className="h-px bg-border my-1" />
-                  <PlusMenuItem icon={Users} label="Attach lead" onClick={() => { setShowPlusMenu(false); addToast('Lead attachment coming soon', 'info'); }} />
-                  <PlusMenuItem icon={Target} label="Attach signal" onClick={() => { setShowPlusMenu(false); addToast('Signal attachment coming soon', 'info'); }} />
-                  <PlusMenuItem icon={BookOpen} label="Attach playbook" onClick={() => { setShowPlusMenu(false); addToast('Playbook attachment coming soon', 'info'); }} />
+                  <PlusMenuItem icon={Users} label="Attach lead" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('lead'); }} />
+                  <PlusMenuItem icon={Target} label="Attach signal" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('signal'); }} />
+                  <PlusMenuItem icon={BookOpen} label="Attach playbook" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('playbook'); }} />
+                  <PlusMenuItem icon={Package} label="Attach artifact" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('artifact'); }} />
                 </div>
               </div>
             </>
@@ -385,6 +447,59 @@ export function AgentChat({
               onRetry={msg.status === 'error' ? retryLastMessage : undefined}
             />
           ))}
+          
+          {/* Auto Mode Action Proposal */}
+          {mode === 'auto' && autoModeAction && (
+            <div className="px-4 py-3">
+              <AutoModeActionCard
+                action={autoModeAction}
+                autoExecuteEnabled={autoExecuteEnabled}
+                autoExecuteDelay={3000}
+                onApprove={async (action, autoExecuted) => {
+                  const result = await executeAutoModeAction(action, autoExecuted);
+                  if (result.success) {
+                    addToast(
+                      autoExecuted 
+                        ? `Auto-executed: ${action.title}` 
+                        : result.message || 'Action executed successfully', 
+                      'success'
+                    );
+                  } else {
+                    addToast(result.error || 'Action failed', 'error');
+                  }
+                }}
+                onCancel={(action) => cancelAutoModeAction(action)}
+                onStopAutoExecute={() => toggleAutoExecute(false)}
+                disabled={isLoading}
+              />
+            </div>
+          )}
+          
+          {/* Pending Actions (for non-auto modes) */}
+          {mode !== 'auto' && pendingActions && pendingActions.length > 0 && (
+            <div className="px-4 py-3 space-y-3">
+              <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+                Proposed Actions
+              </div>
+              {pendingActions.map((action, idx) => (
+                <ActionProposalCard
+                  key={`${action.action_type}-${action.target_id || idx}`}
+                  action={action}
+                  onConfirm={async (a) => {
+                    const result = await executeAction(a);
+                    if (result.success) {
+                      addToast(result.message || 'Action executed successfully', 'success');
+                    } else {
+                      addToast(result.error || 'Action failed', 'error');
+                    }
+                  }}
+                  onCancel={() => dismissAction(action)}
+                  disabled={isLoading}
+                />
+              ))}
+            </div>
+          )}
+          
           <div ref={messagesEndRef} />
         </div>
       </div>
@@ -434,8 +549,17 @@ export function AgentChat({
                 <Plus className="w-4 h-4" />
               </button>
 
-              {/* Right: Mode selector + Send */}
+              {/* Right: Auto-execute toggle (when in Auto mode) + Mode selector + Send */}
               <div className="flex items-center gap-2">
+                {/* Auto-execute toggle - only show in Auto mode */}
+                {mode === 'auto' && (
+                  <AutoExecuteToggle
+                    enabled={autoExecuteEnabled}
+                    onToggle={toggleAutoExecute}
+                    disabled={isLoading || isStreaming}
+                  />
+                )}
+                
                 {/* Mode dropdown button */}
                 <button
                   onClick={() => setShowModeMenu(!showModeMenu)}
@@ -487,9 +611,10 @@ export function AgentChat({
                   <PlusMenuItem icon={Image} label="Add image" onClick={() => { fileInputRef.current?.click(); setShowPlusMenu(false); }} />
                   <PlusMenuItem icon={Link} label="Add URL" onClick={() => { setShowPlusMenu(false); addToast('URL attachment coming soon', 'info'); }} />
                   <div className="h-px bg-border my-1" />
-                  <PlusMenuItem icon={Users} label="Attach lead" onClick={() => { setShowPlusMenu(false); addToast('Lead attachment coming soon', 'info'); }} />
-                  <PlusMenuItem icon={Target} label="Attach signal" onClick={() => { setShowPlusMenu(false); addToast('Signal attachment coming soon', 'info'); }} />
-                  <PlusMenuItem icon={BookOpen} label="Attach playbook" onClick={() => { setShowPlusMenu(false); addToast('Playbook attachment coming soon', 'info'); }} />
+                  <PlusMenuItem icon={Users} label="Attach lead" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('lead'); }} />
+                  <PlusMenuItem icon={Target} label="Attach signal" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('signal'); }} />
+                  <PlusMenuItem icon={BookOpen} label="Attach playbook" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('playbook'); }} />
+                  <PlusMenuItem icon={Package} label="Attach artifact" onClick={() => { setShowPlusMenu(false); setAttachmentSelectorType('artifact'); }} />
                 </div>
               </div>
             </>
@@ -534,10 +659,7 @@ export function AgentChat({
   );
 
   const mainContent = (
-    <div className={cn(
-      "flex h-full bg-background",
-      embedded && "rounded-xl border border-border overflow-hidden"
-    )}>
+    <div className="flex h-full bg-background overflow-hidden">
       {/* Sidebar */}
       {showSidebar && (
         <div className="w-60 border-r border-border flex flex-col bg-card/50">
@@ -638,6 +760,26 @@ export function AgentChat({
           </div>
 
           <div className="flex items-center gap-1">
+            {/* Browser View Toggle - only show in browser mode */}
+            {mode === 'browser' && (
+              <button
+                ref={browserEyeButtonRef}
+                onClick={() => setShowBrowserPopover(!showBrowserPopover)}
+                className={cn(
+                  "relative p-1.5 rounded-md transition-colors",
+                  showBrowserPopover
+                    ? "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400"
+                    : "hover:bg-secondary text-muted-foreground hover:text-foreground",
+                  isBrowserExecuting && !showBrowserPopover && "text-blue-500"
+                )}
+                title={showBrowserPopover ? 'Hide browser view' : 'Watch browser agent'}
+              >
+                {showBrowserPopover ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {isBrowserExecuting && !showBrowserPopover && (
+                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                )}
+              </button>
+            )}
             {!embedded && (
               <>
                 <button
@@ -659,6 +801,17 @@ export function AgentChat({
           </div>
         </div>
 
+        {/* Browser View Popover - shows live noVNC view when eye icon clicked */}
+        {mode === 'browser' && (
+          <BrowserViewPopover
+            isOpen={showBrowserPopover}
+            onClose={() => setShowBrowserPopover(false)}
+            isExecuting={isBrowserExecuting}
+            executionId={browserExecutionId || undefined}
+            anchorRef={browserEyeButtonRef}
+          />
+        )}
+
         {/* Content */}
         {messages.length === 0 ? emptyState : messagesView}
 
@@ -675,21 +828,51 @@ export function AgentChat({
   // Floating panel mode
   if (!embedded) {
     return (
-      <div
-        className={cn(
-          "fixed z-50 bg-background border border-border shadow-2xl rounded-xl overflow-hidden transition-all duration-300",
-          isMaximized
-            ? "inset-4"
-            : "bottom-4 right-4 w-[500px] h-[650px]"
+      <>
+        <div
+          className={cn(
+            "fixed z-50 bg-background border border-border shadow-2xl rounded-xl overflow-hidden transition-all duration-300",
+            isMaximized
+              ? "inset-4"
+              : "bottom-4 right-4 w-[500px] h-[650px]"
+          )}
+        >
+          {mainContent}
+        </div>
+        {/* Attachment Selector Modal */}
+        {attachmentSelectorType && (
+          <AttachmentSelector
+            type={attachmentSelectorType}
+            isOpen={true}
+            onClose={() => setAttachmentSelectorType(null)}
+            onSelect={handleAddAttachment}
+          />
         )}
-      >
-        {mainContent}
-      </div>
+      </>
     );
   }
 
-  // Embedded mode
-  return <div className="h-[600px]">{mainContent}</div>;
+  // Embedded mode - fit within viewport, no outer scroll
+  // Account for: header(64) + nav(48) + main py-8(32) + dropdown(60) + gap(24) + pb-4(16) ≈ 244px
+  return (
+    <>
+      <div 
+        className="w-full rounded-xl border border-border overflow-hidden"
+        style={{ height: 'calc(100vh - 250px)' }}
+      >
+        {mainContent}
+      </div>
+      {/* Attachment Selector Modal */}
+      {attachmentSelectorType && (
+        <AttachmentSelector
+          type={attachmentSelectorType}
+          isOpen={true}
+          onClose={() => setAttachmentSelectorType(null)}
+          onSelect={handleAddAttachment}
+        />
+      )}
+    </>
+  );
 }
 
 // Quick suggestion button

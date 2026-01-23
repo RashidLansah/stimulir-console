@@ -14,11 +14,12 @@ logger = logging.getLogger(__name__)
 # Background worker tasks
 worker_task: asyncio.Task | None = None
 growth_worker_task: asyncio.Task | None = None
+experiment_scheduler_task: asyncio.Task | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task
+    global worker_task, experiment_scheduler_task
 
     # Sync prompts from seed files to database
     logger.info("Syncing prompts from seed files...")
@@ -45,6 +46,13 @@ async def lifespan(app: FastAPI):
     growth_worker_task = asyncio.create_task(growth_worker.run_loop())
     logger.info("Growth worker started")
 
+    # Start experiment scheduler (for scheduled simulations)
+    logger.info("Starting experiment scheduler...")
+    from app.services.experiment_scheduler import ExperimentScheduler
+    experiment_scheduler = ExperimentScheduler()
+    experiment_scheduler_task = asyncio.create_task(experiment_scheduler.run_loop())
+    logger.info("Experiment scheduler started")
+
     yield
 
     # Shutdown: stop the workers
@@ -62,6 +70,14 @@ async def lifespan(app: FastAPI):
             await growth_worker_task
         except asyncio.CancelledError:
             pass
+
+    if experiment_scheduler_task:
+        experiment_scheduler_task.cancel()
+        try:
+            await experiment_scheduler_task
+        except asyncio.CancelledError:
+            pass
+
     logger.info("Workers stopped")
 
 app = FastAPI(

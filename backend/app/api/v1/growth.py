@@ -10,6 +10,7 @@ Provides endpoints for:
 - Experiment Lab (personas, experiments)
 - Notion Integration
 """
+import json
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +25,7 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 from app.api import deps
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import User
 from app.models.growth import (
@@ -77,6 +79,62 @@ async def superadmin_only(
             detail="Requires Superadmin privileges"
         )
     return db_user
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+def build_topic_response(db_topic, signal_count: int = 0) -> dict:
+    """Build a properly formatted topic response with defaults for list fields."""
+    return {
+        "id": db_topic.id,
+        "project_id": db_topic.project_id,
+        "name": db_topic.name,
+        "description": db_topic.description,
+        "platform": db_topic.platform,
+        "keywords": db_topic.keywords or [],
+        "subreddits": db_topic.subreddits or [],
+        "hn_tags": db_topic.hn_tags or [],
+        "twitter_hashtags": db_topic.twitter_hashtags or [],
+        "linkedin_keywords": db_topic.linkedin_keywords or [],
+        "linkedin_groups": db_topic.linkedin_groups or [],
+        "substack_publications": db_topic.substack_publications or [],
+        "is_active": db_topic.is_active,
+        "last_run_at": db_topic.last_run_at,
+        "created_at": db_topic.created_at,
+        "updated_at": db_topic.updated_at,
+        "signal_count": signal_count,
+    }
+
+
+def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
+    """Build a properly formatted lead response with defaults for list/dict fields."""
+    return {
+        "id": db_lead.id,
+        "email": db_lead.email,
+        "name": db_lead.name,
+        "linkedin_url": db_lead.linkedin_url,
+        "twitter_handle": db_lead.twitter_handle,
+        "company_name": db_lead.company_name,
+        "company_url": db_lead.company_domain,
+        "title": db_lead.job_title,
+        "icp_id": db_lead.icp_id,
+        "icp_name": icp_name,
+        "icp_score": db_lead.icp_score or 0.0,
+        "icp_match_reasons": db_lead.icp_match_reasons or [],
+        "enrichment_data": db_lead.enrichment_data or {},
+        "enrichment_status": db_lead.enrichment_status or "pending",
+        "stage": db_lead.stage or "qualified",
+        "assigned_to": db_lead.assigned_to or [],
+        "last_contacted_at": db_lead.last_contacted_at,
+        "next_action": db_lead.next_action,
+        "next_action_at": db_lead.next_action_at,
+        "notes": db_lead.notes,
+        "tags": db_lead.tags or [],
+        "created_at": db_lead.created_at,
+        "updated_at": db_lead.updated_at,
+    }
 
 
 # =============================================================================
@@ -215,6 +273,10 @@ class SignalResponse(BaseModel):
     content: Optional[str]
     author: Optional[str]
     author_profile_url: Optional[str]
+    author_title: Optional[str] = None  # Job title from profile
+    author_company: Optional[str] = None  # Company from profile
+    author_bio: Optional[str] = None  # Bio/headline from profile
+    author_data: Optional[dict] = None  # Additional profile metadata
     comments: List[CommentResponse] = []
     score: Optional[int] = None
     num_comments: Optional[int] = None
@@ -247,6 +309,12 @@ class ICPCreate(BaseModel):
     regions: List[str] = []
     scoring_weights: dict = {}
     is_active: bool = True
+
+class ICPGenerateRequest(BaseModel):
+    """Request to generate an ICP using AI based on a description."""
+    description: str
+    product_context: Optional[str] = None
+    industry_focus: Optional[str] = None
 
 class ICPUpdate(BaseModel):
     name: Optional[str] = None
@@ -284,13 +352,23 @@ class LeadCreate(BaseModel):
     linkedin_url: Optional[str] = None
     twitter_handle: Optional[str] = None
     company_name: Optional[str] = None
-    company_domain: Optional[str] = None
-    job_title: Optional[str] = None
+    company_url: Optional[str] = None  # Frontend uses company_url
+    company_domain: Optional[str] = None  # Alias for company_url
+    title: Optional[str] = None  # Frontend uses title
+    job_title: Optional[str] = None  # Alias for title
     icp_id: Optional[UUID] = None
     stage: str = PipelineStage.QUALIFIED.value
     assigned_to: List[str] = []
     notes: Optional[str] = None
     tags: List[str] = []
+    
+    def get_title(self) -> Optional[str]:
+        """Get title from either field."""
+        return self.title or self.job_title
+    
+    def get_company_url(self) -> Optional[str]:
+        """Get company URL from either field."""
+        return self.company_url or self.company_domain
 
 class LeadUpdate(BaseModel):
     email: Optional[str] = None
@@ -314,30 +392,32 @@ class LeadAssignUpdate(BaseModel):
 
 class LeadResponse(BaseModel):
     id: UUID
-    email: Optional[str]
-    name: Optional[str]
-    linkedin_url: Optional[str]
-    twitter_handle: Optional[str]
-    company_name: Optional[str]
-    company_domain: Optional[str]
-    job_title: Optional[str]
-    icp_id: Optional[UUID]
-    icp_score: float
-    icp_match_reasons: List[str]
-    enrichment_data: dict
-    enrichment_status: str
-    stage: str
-    assigned_to: List[str]
-    last_contacted_at: Optional[datetime]
-    next_action: Optional[str]
-    next_action_at: Optional[datetime]
-    notes: Optional[str]
-    tags: List[str]
+    email: Optional[str] = None
+    name: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    twitter_handle: Optional[str] = None
+    company_name: Optional[str] = None
+    company_url: Optional[str] = None  # Alias for frontend (same as company_domain)
+    title: Optional[str] = Field(default=None, validation_alias="job_title")  # Maps from job_title
+    icp_id: Optional[UUID] = None
+    icp_name: Optional[str] = None  # For display
+    icp_score: float = 0.0
+    icp_match_reasons: List[str] = []
+    enrichment_data: dict = {}
+    enrichment_status: str = "pending"
+    stage: str = "qualified"
+    assigned_to: List[str] = []
+    last_contacted_at: Optional[datetime] = None
+    next_action: Optional[str] = None
+    next_action_at: Optional[datetime] = None
+    notes: Optional[str] = None
+    tags: List[str] = []
     created_at: datetime
     updated_at: datetime
     
     class Config:
         from_attributes = True
+        populate_by_name = True  # Allow both field name and alias
 
 # --- Playbooks ---
 class PlaybookCreate(BaseModel):
@@ -361,18 +441,21 @@ class PlaybookUpdate(BaseModel):
     objection_handlers: Optional[dict] = None
     proof_points: Optional[List[dict]] = None
     discovery_questions: Optional[List[str]] = None
+    status: Optional[str] = None  # draft, active, archived
 
 class PlaybookResponse(BaseModel):
     id: UUID
     name: str
     description: Optional[str]
     icp_id: Optional[UUID]
+    icp_name: Optional[str] = None  # For display
     positioning_statement: Optional[str]
     tagline: Optional[str]
     value_props: List[dict]
     objection_handlers: dict
     proof_points: List[dict]
     discovery_questions: List[str]
+    status: str = "active"  # draft, active, archived
     version: float
     notion_page_id: Optional[str]
     created_at: datetime
@@ -387,19 +470,26 @@ class ArtifactCreate(BaseModel):
     artifact_type: str = ArtifactType.EMAIL_SEQUENCE.value
     description: Optional[str] = None
     playbook_id: Optional[UUID] = None
+    lead_id: Optional[UUID] = None
+    icp_id: Optional[UUID] = None
     content: dict = {}
 
 class ArtifactGenerateRequest(BaseModel):
-    playbook_id: UUID
+    playbook_id: Optional[UUID] = None  # Optional - can use lead context instead
+    lead_id: Optional[UUID] = None  # Generate personalized content for this lead
+    icp_id: Optional[UUID] = None  # Use ICP for messaging context
     artifact_type: str
     name: Optional[str] = None
     context: Optional[str] = None  # Additional context for generation
+    lead_context: Optional[dict] = None  # Snapshot of lead data at generation time
 
 class ArtifactUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     content: Optional[dict] = None
     status: Optional[str] = None
+    lead_id: Optional[UUID] = None
+    icp_id: Optional[UUID] = None
 
 class ArtifactResponse(BaseModel):
     id: UUID
@@ -407,6 +497,11 @@ class ArtifactResponse(BaseModel):
     artifact_type: str
     description: Optional[str]
     playbook_id: Optional[UUID]
+    lead_id: Optional[UUID] = None
+    lead_name: Optional[str] = None  # Denormalized for display
+    icp_id: Optional[UUID] = None
+    icp_name: Optional[str] = None  # Denormalized for display
+    lead_context: Optional[dict] = None  # Snapshot at generation time
     content: dict
     status: str
     version: float
@@ -531,6 +626,18 @@ class ExperimentCreate(BaseModel):
         "rounds": 5,
         "regions": ["us_west"],
         "platforms": ["linkedin"],
+        "simulation_mode": "manual",
+        "schedule": None,
+        "platform_weights": {},
+        "persona_distribution": {},
+        "scenario_templates": [],
+        "lead_outcomes": {},
+        "playbook_variants": [],
+        "artifact_variants": [],
+        "platform_scan_enabled": True,
+        "platform_scan_mode": "browser",
+        "platform_scan_lookback_days": 30,
+        "society_node_count": 120,
     })
 
 class ExperimentUpdate(BaseModel):
@@ -540,6 +647,16 @@ class ExperimentUpdate(BaseModel):
     artifact_ids: Optional[List[UUID]] = None
     persona_ids: Optional[List[UUID]] = None
     config: Optional[dict] = None
+
+
+class SocietyGenerateRequest(BaseModel):
+    name: str
+    description: Optional[str] = None
+    hypothesis: Optional[str] = None
+    artifact_ids: Optional[List[UUID]] = None
+    persona_ids: Optional[List[UUID]] = None
+    platforms: Optional[List[str]] = None
+    regions: Optional[List[str]] = None
 
 class ExperimentResponse(BaseModel):
     id: UUID
@@ -1014,26 +1131,7 @@ async def list_topics(
         signal_count_result = await db.execute(
             select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic.id)
         )
-        topic_dict = {
-            "id": topic.id,
-            "project_id": topic.project_id,
-            "name": topic.name,
-            "description": topic.description,
-            "platform": topic.platform,
-            "keywords": topic.keywords or [],
-            "subreddits": topic.subreddits or [],
-            "hn_tags": topic.hn_tags or [],
-            "twitter_hashtags": topic.twitter_hashtags or [],
-            "linkedin_keywords": topic.linkedin_keywords or [],
-            "linkedin_groups": topic.linkedin_groups or [],
-            "substack_publications": topic.substack_publications or [],
-            "is_active": topic.is_active,
-            "signal_count": signal_count_result.scalar() or 0,
-            "last_run_at": topic.last_run_at,
-            "created_at": topic.created_at,
-            "updated_at": topic.updated_at,
-        }
-        response.append(topic_dict)
+        response.append(build_topic_response(topic, signal_count_result.scalar() or 0))
     
     return response
 
@@ -1049,7 +1147,13 @@ async def get_topic(
     db_topic = result.scalar_one_or_none()
     if not db_topic:
         raise HTTPException(status_code=404, detail="Topic not found")
-    return db_topic
+    
+    # Get signal count
+    signal_count_result = await db.execute(
+        select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic_id)
+    )
+    
+    return build_topic_response(db_topic, signal_count_result.scalar() or 0)
 
 
 @router.post("/topics", response_model=TopicResponse)
@@ -1063,7 +1167,7 @@ async def create_topic(
     db.add(db_topic)
     await db.commit()
     await db.refresh(db_topic)
-    return db_topic
+    return build_topic_response(db_topic, 0)
 
 
 @router.put("/topics/{topic_id}", response_model=TopicResponse)
@@ -1074,18 +1178,33 @@ async def update_topic(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a growth topic."""
-    result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
-    db_topic = result.scalar_one_or_none()
-    if not db_topic:
-        raise HTTPException(status_code=404, detail="Topic not found")
-    
-    for field, value in topic.model_dump(exclude_unset=True).items():
-        setattr(db_topic, field, value)
-    
-    db_topic.updated_at = datetime.utcnow()
-    await db.commit()
-    await db.refresh(db_topic)
-    return db_topic
+    try:
+        logger.info(f"Updating topic {topic_id} with data: {topic.model_dump(exclude_unset=True)}")
+        
+        result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
+        db_topic = result.scalar_one_or_none()
+        if not db_topic:
+            raise HTTPException(status_code=404, detail="Topic not found")
+        
+        for field, value in topic.model_dump(exclude_unset=True).items():
+            setattr(db_topic, field, value)
+        
+        db_topic.updated_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(db_topic)
+        
+        # Get signal count for response
+        signal_count_result = await db.execute(
+            select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic_id)
+        )
+        
+        logger.info(f"Successfully updated topic {topic_id}")
+        return build_topic_response(db_topic, signal_count_result.scalar() or 0)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating topic {topic_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to update topic: {str(e)}")
 
 
 @router.delete("/topics/{topic_id}")
@@ -1709,6 +1828,10 @@ async def list_signals(
             "content": signal.content,
             "author": signal.author,
             "author_profile_url": signal.author_profile_url,
+            "author_title": signal.author_title,
+            "author_company": signal.author_company,
+            "author_bio": signal.author_bio,
+            "author_data": signal.author_data,
             "comments": signal.comments or [],
             "score": signal.score,
             "num_comments": signal.num_comments,
@@ -1728,6 +1851,62 @@ async def list_signals(
         signals.append(signal_dict)
     
     return signals
+
+
+@router.get("/signals/{signal_id}", response_model=SignalResponse)
+async def get_signal(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single signal by ID with insight status."""
+    # Query signal with insight info via left join
+    query = (
+        select(DemandSignal, GrowthInsight.id.label("insight_id"))
+        .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
+        .where(DemandSignal.id == signal_id)
+    )
+    result = await db.execute(query)
+    row = result.one_or_none()
+    
+    if not row:
+        raise HTTPException(status_code=404, detail="Signal not found")
+    
+    signal = row[0]
+    insight_id = row[1]
+    
+    # Convert to dict and add insight info
+    return {
+        "id": signal.id,
+        "project_id": signal.project_id,
+        "topic_id": signal.topic_id,
+        "source": signal.source,
+        "source_url": signal.source_url,
+        "source_id": signal.source_id,
+        "title": signal.title,
+        "content": signal.content,
+        "author": signal.author,
+        "author_profile_url": signal.author_profile_url,
+        "author_title": signal.author_title,
+        "author_company": signal.author_company,
+        "author_bio": signal.author_bio,
+        "author_data": signal.author_data,
+        "comments": signal.comments or [],
+        "score": signal.score,
+        "num_comments": signal.num_comments,
+        "posted_ago": signal.posted_ago,
+        "pain_points": signal.pain_points or [],
+        "buying_triggers": signal.buying_triggers or [],
+        "sentiment": signal.sentiment,
+        "urgency_score": signal.urgency_score,
+        "stage": signal.stage,
+        "dismissed": signal.dismissed,
+        "lead_id": signal.lead_id,
+        "captured_at": signal.captured_at,
+        "created_at": signal.created_at,
+        "has_insight": insight_id is not None,
+        "insight_id": insight_id,
+    }
 
 
 @router.post("/signals", response_model=SignalResponse)
@@ -1753,23 +1932,61 @@ async def qualify_signal(
     current_user: dict = Depends(superadmin_only),
 ):
     """Qualify a signal into a lead."""
-    result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
-    signal = result.scalar_one_or_none()
-    if not signal:
-        raise HTTPException(status_code=404, detail="Signal not found")
-    
-    # Create lead
-    db_lead = GrowthLead(**lead_data.model_dump())
-    db.add(db_lead)
-    await db.flush()
-    
-    # Update signal
-    signal.stage = PipelineStage.QUALIFIED.value
-    signal.lead_id = db_lead.id
-    
-    await db.commit()
-    await db.refresh(db_lead)
-    return db_lead
+    try:
+        result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+        signal = result.scalar_one_or_none()
+        if not signal:
+            raise HTTPException(status_code=404, detail="Signal not found")
+        
+        # Create lead - map frontend field names to model field names
+        lead_dict = lead_data.model_dump(exclude={'company_url', 'title'})
+        lead_dict['company_domain'] = lead_data.company_url or lead_data.company_domain
+        lead_dict['job_title'] = lead_data.title or lead_data.job_title
+        
+        # Auto-populate from signal's author profile data if not provided
+        if not lead_dict.get('name') and signal.author:
+            lead_dict['name'] = signal.author
+        if not lead_dict.get('job_title') and signal.author_title:
+            lead_dict['job_title'] = signal.author_title
+        if not lead_dict.get('company_name') and signal.author_company:
+            lead_dict['company_name'] = signal.author_company
+        
+        # Extract LinkedIn URL from signal if available
+        if not lead_dict.get('linkedin_url') and signal.author_profile_url:
+            lead_dict['linkedin_url'] = signal.author_profile_url
+        
+        # Store signal's author data in enrichment_data for reference
+        enrichment_data = lead_dict.get('enrichment_data') or {}
+        enrichment_data['source_signal'] = {
+            'id': str(signal.id),
+            'platform': signal.source,
+            'source_url': signal.source_url,
+            'author': signal.author,
+            'author_profile_url': signal.author_profile_url,
+            'author_title': signal.author_title,
+            'author_company': signal.author_company,
+            'author_bio': signal.author_bio,
+            'author_data': signal.author_data,
+        }
+        lead_dict['enrichment_data'] = enrichment_data
+        
+        db_lead = GrowthLead(**lead_dict)
+        db.add(db_lead)
+        await db.flush()
+        
+        # Update signal
+        signal.stage = PipelineStage.QUALIFIED.value
+        signal.lead_id = db_lead.id
+        
+        await db.commit()
+        await db.refresh(db_lead)
+        
+        return build_lead_response(db_lead)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error qualifying signal {signal_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to qualify signal: {str(e)}")
 
 
 @router.post("/signals/{signal_id}/dismiss")
@@ -2487,6 +2704,102 @@ async def update_icp(
     return db_icp
 
 
+@router.post("/icps/generate", response_model=ICPResponse)
+async def generate_icp(
+    request: ICPGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Generate an ICP using AI based on a description.
+    
+    The AI will suggest:
+    - ICP Name
+    - Industries
+    - Company Sizes  
+    - Job Titles
+    - Regions
+    - Pain Points (as trigger signals)
+    - Tech Stack
+    """
+    from app.services.growth_llm import get_growth_llm
+    
+    llm_client = get_growth_llm()
+    if not llm_client.api_key:
+        raise HTTPException(status_code=503, detail="LLM service not configured")
+    
+    # Build the prompt for ICP generation
+    prompt = f"""Generate an Ideal Customer Profile (ICP) based on the following description:
+
+**Customer Description:**
+{request.description}
+
+**Product/Service Context:**
+{request.product_context or 'Not specified'}
+
+**Industry Focus:**
+{request.industry_focus or 'Open to suggestions'}
+
+Based on this, create a detailed ICP with the following fields:
+- name: A concise name for this ICP (e.g., "Mid-Market SaaS CFO", "Enterprise Finance Leader")
+- description: A 2-3 sentence description of this ideal customer
+- industries: List of 3-5 relevant industries
+- company_sizes: List of company size ranges (e.g., "51-200", "201-500", "501-1000", "1000+")
+- titles: List of 5-8 job titles that match this ICP
+- regions: List of geographic regions (e.g., "US", "Europe", "APAC")
+- tech_stack: List of 3-5 technologies they likely use
+- trigger_signals: List of 3-5 pain points or buying signals
+
+Return as JSON with this exact structure:
+{{
+  "name": "string",
+  "description": "string",
+  "industries": ["string"],
+  "company_sizes": ["string"],
+  "titles": ["string"],
+  "regions": ["string"],
+  "tech_stack": ["string"],
+  "trigger_signals": ["string"]
+}}"""
+
+    try:
+        result = await llm_client.generate(
+            prompt=prompt,
+            system_prompt="You are an expert B2B sales strategist who creates detailed Ideal Customer Profiles. Always respond with valid JSON.",
+            temperature=0.7,
+            max_tokens=2048,
+            response_format="json",
+        )
+        
+        if not result.get("success"):
+            raise HTTPException(status_code=500, detail=f"LLM generation failed: {result.get('error')}")
+        
+        icp_data = result.get("content", {})
+        
+        # Create the ICP in the database
+        db_icp = GrowthICP(
+            name=icp_data.get("name", "Generated ICP"),
+            description=icp_data.get("description"),
+            industries=icp_data.get("industries", []),
+            company_sizes=icp_data.get("company_sizes", []),
+            titles=icp_data.get("titles", []),
+            regions=icp_data.get("regions", []),
+            tech_stack=icp_data.get("tech_stack", []),
+            trigger_signals=icp_data.get("trigger_signals", []),
+            scoring_weights={},
+            is_active=True,
+        )
+        db.add(db_icp)
+        await db.commit()
+        await db.refresh(db_icp)
+        
+        logger.info(f"Generated ICP: {db_icp.name} (id={db_icp.id})")
+        return db_icp
+        
+    except Exception as e:
+        logger.error(f"ICP generation failed: {e}")
+        raise HTTPException(status_code=500, detail=f"ICP generation failed: {str(e)}")
+
+
 @router.get("/leads", response_model=List[LeadResponse])
 async def list_leads(
     stage: Optional[str] = None,
@@ -2513,7 +2826,37 @@ async def list_leads(
     
     query = query.order_by(desc(GrowthLead.created_at)).offset(offset).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    leads = result.scalars().all()
+    
+    # Get ICP names for all leads with ICP
+    icp_ids = [lead.icp_id for lead in leads if lead.icp_id]
+    icp_names = {}
+    if icp_ids:
+        icp_result = await db.execute(select(GrowthICP.id, GrowthICP.name).where(GrowthICP.id.in_(icp_ids)))
+        icp_names = {row[0]: row[1] for row in icp_result.fetchall()}
+    
+    return [build_lead_response(lead, icp_names.get(lead.icp_id)) for lead in leads]
+
+
+@router.get("/leads/{lead_id}", response_model=LeadResponse)
+async def get_lead(
+    lead_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single lead by ID."""
+    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    lead = result.scalar_one_or_none()
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    
+    # Get ICP name if available
+    icp_name = None
+    if lead.icp_id:
+        icp_result = await db.execute(select(GrowthICP.name).where(GrowthICP.id == lead.icp_id))
+        icp_name = icp_result.scalar_one_or_none()
+    
+    return build_lead_response(lead, icp_name)
 
 
 @router.post("/leads", response_model=LeadResponse)
@@ -2523,11 +2866,16 @@ async def create_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new lead."""
-    db_lead = GrowthLead(**lead.model_dump())
+    # Map frontend field names to model field names
+    lead_dict = lead.model_dump(exclude={'company_url', 'title'})
+    lead_dict['company_domain'] = lead.company_url or lead.company_domain
+    lead_dict['job_title'] = lead.title or lead.job_title
+    
+    db_lead = GrowthLead(**lead_dict)
     db.add(db_lead)
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.put("/leads/{lead_id}", response_model=LeadResponse)
@@ -2549,7 +2897,7 @@ async def update_lead(
     db_lead.updated_at = datetime.utcnow()
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/stage", response_model=LeadResponse)
@@ -2575,7 +2923,7 @@ async def update_lead_stage(
         "from": old_stage,
         "to": stage_update.stage,
         "timestamp": datetime.utcnow().isoformat(),
-        "by": current_user.get("email", "unknown"),
+        "by": getattr(current_user, 'email', 'unknown'),
         "notes": stage_update.notes,
     }
     db_lead.activity_log = (db_lead.activity_log or []) + [activity]
@@ -2588,7 +2936,7 @@ async def update_lead_stage(
     
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/assign", response_model=LeadResponse)
@@ -2617,7 +2965,7 @@ async def assign_lead(
     
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/enrich")
@@ -2651,16 +2999,54 @@ async def enrich_lead(
 @router.get("/playbooks", response_model=List[PlaybookResponse])
 async def list_playbooks(
     icp_id: Optional[UUID] = None,
+    status: Optional[str] = Query(None, description="Filter by status: draft, active, archived"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all playbooks."""
-    query = select(GrowthPlaybook)
+    """List all playbooks with optional filters."""
+    query = select(GrowthPlaybook, GrowthICP.name.label("icp_name")).outerjoin(
+        GrowthICP, GrowthPlaybook.icp_id == GrowthICP.id
+    )
+    
+    conditions = []
     if icp_id:
-        query = query.where(GrowthPlaybook.icp_id == icp_id)
+        conditions.append(GrowthPlaybook.icp_id == icp_id)
+    if status:
+        conditions.append(GrowthPlaybook.status == status)
+    
+    if conditions:
+        query = query.where(and_(*conditions))
+    
     query = query.order_by(desc(GrowthPlaybook.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    rows = result.all()
+    
+    # Build response with icp_name
+    playbooks = []
+    for row in rows:
+        playbook = row[0]
+        icp_name = row[1]
+        playbook_dict = {
+            "id": playbook.id,
+            "name": playbook.name,
+            "description": playbook.description,
+            "icp_id": playbook.icp_id,
+            "icp_name": icp_name,
+            "positioning_statement": playbook.positioning_statement,
+            "tagline": playbook.tagline,
+            "value_props": playbook.value_props or [],
+            "objection_handlers": playbook.objection_handlers or {},
+            "proof_points": playbook.proof_points or [],
+            "discovery_questions": playbook.discovery_questions or [],
+            "status": playbook.status or "active",
+            "version": playbook.version,
+            "notion_page_id": playbook.notion_page_id,
+            "created_at": playbook.created_at,
+            "updated_at": playbook.updated_at,
+        }
+        playbooks.append(playbook_dict)
+    
+    return playbooks
 
 
 @router.post("/playbooks", response_model=PlaybookResponse)
@@ -2697,6 +3083,30 @@ async def update_playbook(
     await db.commit()
     await db.refresh(db_playbook)
     return db_playbook
+
+
+@router.delete("/playbooks/{playbook_id}")
+async def delete_playbook(
+    playbook_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete a playbook. Only archived playbooks can be deleted."""
+    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == playbook_id))
+    db_playbook = result.scalar_one_or_none()
+    if not db_playbook:
+        raise HTTPException(status_code=404, detail="Playbook not found")
+    
+    # Only allow deletion of archived playbooks
+    if db_playbook.status != "archived":
+        raise HTTPException(
+            status_code=400, 
+            detail="Only archived playbooks can be deleted. Archive the playbook first."
+        )
+    
+    await db.delete(db_playbook)
+    await db.commit()
+    return {"success": True, "message": "Playbook deleted"}
 
 
 # =============================================================================
@@ -2826,17 +3236,23 @@ async def regenerate_playbook_section(
 @router.get("/artifacts", response_model=List[ArtifactResponse])
 async def list_artifacts(
     playbook_id: Optional[UUID] = None,
+    lead_id: Optional[UUID] = None,
+    icp_id: Optional[UUID] = None,
     artifact_type: Optional[str] = None,
     status: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all artifacts."""
+    """List all artifacts with optional filtering by lead, ICP, playbook, type, or status."""
     query = select(GrowthArtifact)
     
     conditions = []
     if playbook_id:
         conditions.append(GrowthArtifact.playbook_id == playbook_id)
+    if lead_id:
+        conditions.append(GrowthArtifact.lead_id == lead_id)
+    if icp_id:
+        conditions.append(GrowthArtifact.icp_id == icp_id)
     if artifact_type:
         conditions.append(GrowthArtifact.artifact_type == artifact_type)
     if status:
@@ -2847,7 +3263,49 @@ async def list_artifacts(
     
     query = query.order_by(desc(GrowthArtifact.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    artifacts = result.scalars().all()
+    
+    # Enrich with lead/ICP names for display
+    enriched = []
+    for artifact in artifacts:
+        artifact_dict = {
+            "id": artifact.id,
+            "name": artifact.name,
+            "artifact_type": artifact.artifact_type,
+            "description": artifact.description,
+            "playbook_id": artifact.playbook_id,
+            "lead_id": artifact.lead_id,
+            "lead_name": None,
+            "icp_id": artifact.icp_id,
+            "icp_name": None,
+            "lead_context": artifact.lead_context,
+            "content": artifact.content,
+            "status": artifact.status,
+            "version": artifact.version,
+            "notion_page_id": artifact.notion_page_id,
+            "published_at": artifact.published_at,
+            "metrics": artifact.metrics,
+            "created_at": artifact.created_at,
+            "updated_at": artifact.updated_at,
+        }
+        
+        # Get lead name if present
+        if artifact.lead_id:
+            lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == artifact.lead_id))
+            lead = lead_result.scalar_one_or_none()
+            if lead:
+                artifact_dict["lead_name"] = lead.name
+        
+        # Get ICP name if present
+        if artifact.icp_id:
+            icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == artifact.icp_id))
+            icp = icp_result.scalar_one_or_none()
+            if icp:
+                artifact_dict["icp_name"] = icp.name
+        
+        enriched.append(artifact_dict)
+    
+    return enriched
 
 
 @router.post("/artifacts", response_model=ArtifactResponse)
@@ -2862,7 +3320,42 @@ async def create_artifact(
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
-    return db_artifact
+    
+    # Build response with lead/ICP names
+    response = {
+        "id": db_artifact.id,
+        "name": db_artifact.name,
+        "artifact_type": db_artifact.artifact_type,
+        "description": db_artifact.description,
+        "playbook_id": db_artifact.playbook_id,
+        "lead_id": db_artifact.lead_id,
+        "lead_name": None,
+        "icp_id": db_artifact.icp_id,
+        "icp_name": None,
+        "lead_context": db_artifact.lead_context,
+        "content": db_artifact.content,
+        "status": db_artifact.status,
+        "version": db_artifact.version,
+        "notion_page_id": db_artifact.notion_page_id,
+        "published_at": db_artifact.published_at,
+        "metrics": db_artifact.metrics,
+        "created_at": db_artifact.created_at,
+        "updated_at": db_artifact.updated_at,
+    }
+    
+    if db_artifact.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            response["lead_name"] = lead.name
+    
+    if db_artifact.icp_id:
+        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == db_artifact.icp_id))
+        icp = icp_result.scalar_one_or_none()
+        if icp:
+            response["icp_name"] = icp.name
+    
+    return response
 
 
 @router.post("/artifacts/generate", response_model=ArtifactResponse)
@@ -2871,29 +3364,144 @@ async def generate_artifact(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Generate an artifact using LLM based on playbook."""
-    # Get playbook
-    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == request.playbook_id))
-    playbook = result.scalar_one_or_none()
-    if not playbook:
-        raise HTTPException(status_code=404, detail="Playbook not found")
+    """Generate an artifact using LLM based on playbook and/or lead context.
+    
+    Can be called with:
+    - playbook_id only: Generic artifact for ICP
+    - lead_id only: Personalized artifact using lead's ICP
+    - playbook_id + lead_id: Personalized artifact using specific playbook
+    """
+    playbook = None
+    lead = None
+    icp = None
+    lead_context_snapshot = request.lead_context or {}
+    
+    # Get lead if provided
+    if request.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == request.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if not lead:
+            raise HTTPException(status_code=404, detail="Lead not found")
+        
+        # Build lead context snapshot if not provided
+        if not lead_context_snapshot:
+            # Get enrichment data for additional context
+            enrichment = lead.enrichment_data or {}
+            source_signal = enrichment.get('source_signal', {})
+            
+            lead_context_snapshot = {
+                "name": lead.name,
+                "company": lead.company_name,
+                "title": lead.job_title,
+                "email": lead.email,
+                "linkedin_url": lead.linkedin_url,
+                "company_domain": lead.company_domain,
+                "notes": lead.notes,
+                "source_signal": source_signal,
+                "enrichment_data": enrichment,
+            }
+        
+        # Get lead's ICP if no explicit ICP provided
+        if not request.icp_id and lead.icp_id:
+            request.icp_id = lead.icp_id
+    
+    # Get ICP if provided
+    if request.icp_id:
+        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == request.icp_id))
+        icp = icp_result.scalar_one_or_none()
+    
+    # Get playbook if provided
+    if request.playbook_id:
+        playbook_result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == request.playbook_id))
+        playbook = playbook_result.scalar_one_or_none()
+        if not playbook:
+            raise HTTPException(status_code=404, detail="Playbook not found")
+    elif request.icp_id:
+        # Try to find a playbook for this ICP
+        playbook_result = await db.execute(
+            select(GrowthPlaybook).where(GrowthPlaybook.icp_id == request.icp_id).limit(1)
+        )
+        playbook = playbook_result.scalar_one_or_none()
+    
+    # Must have either playbook or lead context to generate
+    if not playbook and not lead:
+        raise HTTPException(
+            status_code=400, 
+            detail="Must provide either playbook_id or lead_id for artifact generation"
+        )
     
     # Generate artifact content using LLM
     from app.services.growth_worker import generate_artifact_content
-    content = await generate_artifact_content(playbook, request.artifact_type, request.context)
+    
+    # Build generation context string
+    generation_context = request.context or ""
+    if lead:
+        lead_info = f"\n\nLead Context:\n- Name: {lead.name}\n- Company: {lead.company_name}\n- Title: {lead.job_title}"
+        if lead.company_domain:
+            lead_info += f"\n- Company Domain: {lead.company_domain}"
+        if lead.linkedin_url:
+            lead_info += f"\n- LinkedIn: {lead.linkedin_url}"
+        # Get source signal info from enrichment data
+        enrichment = lead.enrichment_data or {}
+        source_signal = enrichment.get('source_signal', {})
+        if source_signal:
+            lead_info += f"\n- Source Platform: {source_signal.get('platform', 'unknown')}"
+            if source_signal.get('author_bio'):
+                lead_info += f"\n- Bio: {source_signal.get('author_bio')}"
+        if lead.notes:
+            lead_info += f"\n- Notes: {lead.notes}"
+        generation_context += lead_info
+    
+    content = await generate_artifact_content(playbook, request.artifact_type, generation_context, lead_context_snapshot)
+    
+    # Determine artifact name
+    if request.name:
+        artifact_name = request.name
+    elif lead:
+        artifact_name = f"{lead.name} - {request.artifact_type}"
+    elif playbook:
+        artifact_name = f"{playbook.name} - {request.artifact_type}"
+    else:
+        artifact_name = f"Artifact - {request.artifact_type}"
     
     # Create artifact
     db_artifact = GrowthArtifact(
-        name=request.name or f"{playbook.name} - {request.artifact_type}",
+        name=artifact_name,
         artifact_type=request.artifact_type,
         playbook_id=request.playbook_id,
+        lead_id=request.lead_id,
+        icp_id=request.icp_id,
+        lead_context=lead_context_snapshot,
         content=content,
-        created_by=current_user.get("email"),
+        created_by=getattr(current_user, 'email', 'unknown'),
     )
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
-    return db_artifact
+    
+    # Build response with lead/ICP names
+    response = {
+        "id": db_artifact.id,
+        "name": db_artifact.name,
+        "artifact_type": db_artifact.artifact_type,
+        "description": db_artifact.description,
+        "playbook_id": db_artifact.playbook_id,
+        "lead_id": db_artifact.lead_id,
+        "lead_name": lead.name if lead else None,
+        "icp_id": db_artifact.icp_id,
+        "icp_name": icp.name if icp else None,
+        "lead_context": db_artifact.lead_context,
+        "content": db_artifact.content,
+        "status": db_artifact.status,
+        "version": db_artifact.version,
+        "notion_page_id": db_artifact.notion_page_id,
+        "published_at": db_artifact.published_at,
+        "metrics": db_artifact.metrics,
+        "created_at": db_artifact.created_at,
+        "updated_at": db_artifact.updated_at,
+    }
+    
+    return response
 
 
 @router.put("/artifacts/{artifact_id}", response_model=ArtifactResponse)
@@ -2941,6 +3549,24 @@ async def publish_artifact(
     await db.commit()
     
     return {"success": True, "notion_page_id": notion_page_id}
+
+
+@router.delete("/artifacts/{artifact_id}")
+async def delete_artifact(
+    artifact_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete an artifact."""
+    result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id == artifact_id))
+    db_artifact = result.scalar_one_or_none()
+    if not db_artifact:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    
+    await db.delete(db_artifact)
+    await db.commit()
+    
+    return {"success": True, "message": "Artifact deleted"}
 
 
 # =============================================================================
@@ -3252,9 +3878,10 @@ async def create_experiment(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new experiment."""
+    user_email = current_user.get("email") if isinstance(current_user, dict) else getattr(current_user, "email", None)
     db_experiment = GrowthExperiment(
         **experiment.model_dump(),
-        created_by=current_user.get("email"),
+        created_by=user_email,
     )
     db.add(db_experiment)
     await db.commit()
@@ -3307,12 +3934,59 @@ async def run_experiment(
     db_experiment.status = ExperimentStatus.RUNNING.value
     db_experiment.started_at = datetime.utcnow()
     await db.commit()
-    
+
     # Run in background
     from app.services.experiment_simulation import run_experiment_simulation
     background_tasks.add_task(run_experiment_simulation, experiment_id)
-    
+
     return {"success": True, "message": "Experiment started"}
+
+
+@router.post("/experiments/generate-society")
+async def generate_society_profile(
+    request: SocietyGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    from app.models.growth import GrowthArtifact, GrowthPersona, DemandSignal, GrowthLead
+    from app.services.society_generator import generate_society_profile
+
+    personas: List[GrowthPersona] = []
+    if request.persona_ids:
+        result = await db.execute(select(GrowthPersona).where(GrowthPersona.id.in_(request.persona_ids)))
+        personas = list(result.scalars().all())
+
+    artifacts: List[GrowthArtifact] = []
+    if request.artifact_ids:
+        result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id.in_(request.artifact_ids)))
+        artifacts = list(result.scalars().all())
+
+    signals_result = await db.execute(
+        select(DemandSignal).order_by(DemandSignal.created_at.desc()).limit(10)
+    )
+    signals = list(signals_result.scalars().all())
+
+    leads_result = await db.execute(
+        select(GrowthLead).order_by(GrowthLead.created_at.desc()).limit(10)
+    )
+    leads = list(leads_result.scalars().all())
+
+    platforms = request.platforms or []
+    regions = request.regions or []
+
+    profile = await generate_society_profile(
+        name=request.name,
+        description=request.description or "",
+        hypothesis=request.hypothesis or "",
+        platforms=platforms,
+        regions=regions,
+        personas=personas,
+        artifacts=artifacts,
+        signals=signals,
+        leads=leads,
+    )
+
+    return profile
 
 
 @router.get("/experiments/{experiment_id}/results")
@@ -3331,6 +4005,7 @@ async def get_experiment_results(
         "status": db_experiment.status,
         "progress": db_experiment.progress,
         "results": db_experiment.results,
+        "raw_results": db_experiment.raw_results,
         "started_at": db_experiment.started_at,
         "completed_at": db_experiment.completed_at,
     }
@@ -5064,23 +5739,8 @@ class ChatResponse(BaseModel):
     error: Optional[str] = None
     model: Optional[str] = None
 
-@router.post("/chat", response_model=ChatResponse)
-async def chat_completion(
-    request: ChatRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(deps.get_current_user),
-):
-    """
-    Simple chat completion endpoint for the Growth Agent Chat.
-    Uses the Nebius AI (Qwen) model for fast responses.
-    """
-    from app.services.growth_llm import get_growth_llm
-    
-    logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
-    
-    llm = get_growth_llm()
-    
-    # Build system prompt based on mode
+def get_chat_system_prompt(mode: str, context: Optional[Dict[str, Any]] = None) -> str:
+    """Get the system prompt for a chat mode."""
     system_prompts = {
         "chat": """You are a helpful AI assistant for Growth Engine, a B2B sales and marketing platform.
 You help users with:
@@ -5105,30 +5765,63 @@ Analyze the user's request and respond appropriately - whether that's conversati
 Be concise and helpful.""",
     }
     
-    system_prompt = system_prompts.get(request.mode, system_prompts["chat"])
+    system_prompt = system_prompts.get(mode, system_prompts["chat"])
     
     # Add context to system prompt if provided
-    if request.context:
+    if context:
         context_str = "\n\nContext provided:\n"
-        for key, value in request.context.items():
+        for key, value in context.items():
             context_str += f"- {key}: {value}\n"
         system_prompt += context_str
+    
+    return system_prompt
+
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat_completion(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Simple chat completion endpoint for the Growth Agent Chat.
+    Uses the Nebius AI (Qwen) model for fast responses.
+    Falls back to a helpful message if LLM is unavailable.
+    """
+    import os
+    
+    logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]
     if not user_messages:
         return ChatResponse(success=False, error="No user message provided")
     
-    # Build conversation for the LLM (simple approach - just system + last user message)
     last_user_message = user_messages[-1].content
-    logger.info(f"Sending to LLM: {last_user_message[:100]}...")
+    logger.info(f"User message: {last_user_message[:100]}...")
+    
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        logger.warning("No NEBIUS_API_KEY configured, returning fallback response")
+        return ChatResponse(
+            success=True,
+            content=f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses.",
+            model="fallback",
+        )
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_chat_system_prompt(request.mode, request.context)
     
     try:
+        logger.info(f"Calling Nebius LLM...")
         result = await llm.generate(
             prompt=last_user_message,
             system_prompt=system_prompt,
             temperature=0.7,
-            max_tokens=1024,  # Reduced for faster responses
+            max_tokens=1024,
         )
         
         logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
@@ -5142,13 +5835,1098 @@ Be concise and helpful.""",
         else:
             error_msg = result.get("message", "LLM generation failed")
             logger.error(f"LLM failed: {error_msg}")
+            # Return a helpful fallback
             return ChatResponse(
-                success=False,
-                error=error_msg,
+                success=True,
+                content=f"I'm having trouble connecting to the AI service right now.\n\nYour message: \"{last_user_message}\"\n\nError: {error_msg}\n\nPlease try again in a moment.",
+                model="fallback",
             )
     except Exception as e:
         logger.exception(f"Chat completion error: {e}")
         return ChatResponse(
-            success=False,
-            error=f"Server error: {str(e)}",
+            success=True,
+            content=f"I encountered an error while processing your request.\n\nYour message: \"{last_user_message}\"\n\nError: {str(e)}\n\nPlease try again.",
+            model="fallback",
         )
+
+
+@router.post("/chat/stream")
+async def chat_completion_stream(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Streaming chat completion endpoint using Server-Sent Events (SSE).
+    Tokens are streamed as they're generated for real-time display.
+    """
+    from fastapi.responses import StreamingResponse
+    import os
+    
+    logger.info(f"Streaming chat request: mode={request.mode}, messages={len(request.messages)}")
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        async def error_stream():
+            yield f"data: {json.dumps({'type': 'error', 'error': 'No user message provided'})}\n\n"
+        return StreamingResponse(error_stream(), media_type="text/event-stream")
+    
+    last_user_message = user_messages[-1].content
+    logger.info(f"User message (stream): {last_user_message[:100]}...")
+    
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        async def fallback_stream():
+            fallback_msg = f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses."
+            # Stream word by word for demo effect
+            for word in fallback_msg.split(' '):
+                yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        return StreamingResponse(fallback_stream(), media_type="text/event-stream")
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_chat_system_prompt(request.mode, request.context)
+    
+    async def generate_stream():
+        """Generator that yields SSE events."""
+        try:
+            async for chunk in llm.generate_stream(
+                prompt=last_user_message,
+                system_prompt=system_prompt,
+                temperature=0.7,
+                max_tokens=1024,
+            ):
+                # Format as SSE
+                yield f"data: {json.dumps(chunk)}\n\n"
+        except Exception as e:
+            logger.exception(f"Streaming error: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+    
+    return StreamingResponse(
+        generate_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable buffering in nginx
+        },
+    )
+
+
+# =============================================================================
+# ACTION-AWARE CHAT ENDPOINTS
+# =============================================================================
+
+class ChatAttachment(BaseModel):
+    """Attachment in chat message"""
+    id: str
+    type: str  # lead, signal, playbook, artifact
+    name: str
+    content: Optional[str] = None  # JSON-serialized data
+
+class ActionProposal(BaseModel):
+    """Proposed action from the AI"""
+    action_type: str  # send_email, send_linkedin_message, etc.
+    title: str
+    description: str
+    target_type: Optional[str] = None  # lead, signal, etc.
+    target_id: Optional[str] = None
+    payload: Dict[str, Any]  # Action-specific data
+    confidence: float = 0.8
+    reasoning: str
+
+class ActionChatRequest(BaseModel):
+    """Request for action-aware chat"""
+    messages: List[ChatMessage]
+    mode: str = "chat"
+    attachments: Optional[List[ChatAttachment]] = None
+    context: Optional[Dict[str, Any]] = None
+
+class ActionChatResponse(BaseModel):
+    """Response that may include proposed actions"""
+    success: bool
+    content: Optional[str] = None  # Text response
+    proposed_actions: Optional[List[ActionProposal]] = None  # Actions to confirm
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+# Action intent keywords for detection
+ACTION_INTENTS = {
+    "send_email": ["send email", "email them", "send an email", "compose email", "draft email", "email this lead"],
+    "send_linkedin_message": ["send linkedin", "linkedin message", "dm on linkedin", "message on linkedin", "reach out on linkedin"],
+    "send_twitter_dm": ["twitter dm", "tweet them", "dm on twitter"],
+    "update_lead_stage": ["move to", "update stage", "change stage", "move lead", "advance lead"],
+    "qualify_signal": ["qualify", "mark as qualified", "this is qualified"],
+    "dismiss_signal": ["dismiss", "ignore", "not relevant", "mark as irrelevant"],
+    "generate_artifact": ["generate", "create content", "write email", "draft outreach", "create sequence"],
+}
+
+def detect_action_intent(message: str, attachments: List[ChatAttachment] = None) -> Optional[Dict[str, Any]]:
+    """
+    Detect if the user wants to perform an action based on their message and attachments.
+    Returns action type and extracted parameters if detected.
+    """
+    message_lower = message.lower()
+    
+    for action_type, keywords in ACTION_INTENTS.items():
+        for keyword in keywords:
+            if keyword in message_lower:
+                # Found an intent - extract context from attachments
+                return {
+                    "action_type": action_type,
+                    "keyword_matched": keyword,
+                    "has_attachments": bool(attachments and len(attachments) > 0),
+                }
+    
+    return None
+
+
+def get_action_system_prompt(mode: str, attachments: List[ChatAttachment] = None) -> str:
+    """Get system prompt for action-aware chat."""
+    
+    base_prompt = """You are a Growth Engine AI assistant that can both answer questions AND propose actions.
+
+When the user asks you to DO something (send email, reach out, move a lead, etc.), you should:
+1. Analyze the attached data (if any)
+2. Determine the specific action needed
+3. Return a JSON action proposal in your response
+
+IMPORTANT: When proposing an action, include a JSON block in your response like this:
+```json
+{
+  "action_type": "send_email|send_linkedin_message|update_lead_stage|qualify_signal|dismiss_signal|generate_artifact",
+  "title": "Brief action title",
+  "description": "What this action will do",
+  "target_type": "lead|signal|playbook|artifact",
+  "target_id": "id from attachment if available",
+  "payload": {
+    "to": "recipient email or name",
+    "subject": "email subject if applicable",
+    "body": "message content",
+    ... other relevant fields
+  },
+  "confidence": 0.8,
+  "reasoning": "Why this action is appropriate"
+}
+```
+
+If the user is just asking a question (not requesting an action), respond normally without a JSON block.
+
+Keep non-action responses concise (under 300 words)."""
+
+    # Add mode-specific instructions
+    mode_instructions = {
+        "chat": "\n\nYou are in Chat mode - focus on answering questions and proposing simple actions.",
+        "browser": "\n\nYou are in Browser mode - you can propose web actions like sending LinkedIn messages, researching profiles, etc.",
+        "code": "\n\nYou are in Code mode - you can propose generating scripts, automation code, or data transformations.",
+        "auto": "\n\nYou are in Auto mode - intelligently determine whether to answer questions or propose actions based on context.",
+    }
+    
+    prompt = base_prompt + mode_instructions.get(mode, mode_instructions["chat"])
+    
+    # Add attachment context
+    if attachments:
+        prompt += "\n\n--- ATTACHED DATA ---\n"
+        for att in attachments:
+            prompt += f"\n[{att.type.upper()}: {att.name}]\n"
+            if att.content:
+                try:
+                    parsed = json.loads(att.content)
+                    # Extract key fields based on type
+                    if att.type == "lead":
+                        prompt += f"Email: {parsed.get('email', 'N/A')}\n"
+                        prompt += f"LinkedIn: {parsed.get('linkedin_url', 'N/A')}\n"
+                        prompt += f"Company: {parsed.get('company_name', 'N/A')}\n"
+                        prompt += f"Title: {parsed.get('job_title', 'N/A')}\n"
+                        prompt += f"Stage: {parsed.get('stage', 'N/A')}\n"
+                    elif att.type == "signal":
+                        prompt += f"Platform: {parsed.get('platform', 'N/A')}\n"
+                        prompt += f"Content: {parsed.get('content', parsed.get('original_content', 'N/A'))[:500]}\n"
+                        prompt += f"Author: {parsed.get('author_name', 'N/A')}\n"
+                    elif att.type == "playbook":
+                        prompt += f"Description: {parsed.get('description', 'N/A')}\n"
+                        prompt += f"ICP: {parsed.get('icp', 'N/A')}\n"
+                        prompt += f"Trigger: {parsed.get('trigger_source', 'N/A')}\n"
+                    elif att.type == "artifact":
+                        prompt += f"Type: {parsed.get('artifact_type', 'N/A')}\n"
+                        content = parsed.get('content', {})
+                        if isinstance(content, dict) and 'emails' in content:
+                            prompt += f"Email count: {len(content.get('emails', []))}\n"
+                        prompt += f"Content preview: {str(content)[:300]}...\n"
+                    prompt += f"ID: {att.id}\n"
+                except:
+                    prompt += f"Content: {att.content[:500] if att.content else 'N/A'}\n"
+        prompt += "--- END ATTACHED DATA ---\n"
+    
+    return prompt
+
+
+def extract_action_from_response(content: str) -> Optional[ActionProposal]:
+    """Extract action proposal from LLM response if present."""
+    import re
+    
+    # Look for JSON block in response
+    json_pattern = r'```json\s*([\s\S]*?)\s*```'
+    matches = re.findall(json_pattern, content)
+    
+    for match in matches:
+        try:
+            data = json.loads(match)
+            if "action_type" in data:
+                return ActionProposal(
+                    action_type=data.get("action_type"),
+                    title=data.get("title", "Proposed Action"),
+                    description=data.get("description", ""),
+                    target_type=data.get("target_type"),
+                    target_id=data.get("target_id"),
+                    payload=data.get("payload", {}),
+                    confidence=data.get("confidence", 0.8),
+                    reasoning=data.get("reasoning", ""),
+                )
+        except json.JSONDecodeError:
+            continue
+    
+    return None
+
+
+def clean_response_content(content: str) -> str:
+    """Remove JSON action blocks from response for cleaner display."""
+    import re
+    # Remove JSON blocks that contain action_type
+    pattern = r'```json\s*\{[^}]*"action_type"[^}]*\}[\s\S]*?```'
+    cleaned = re.sub(pattern, '', content)
+    # Clean up extra whitespace
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+    return cleaned.strip()
+
+
+@router.post("/chat/action", response_model=ActionChatResponse)
+async def action_aware_chat(
+    request: ActionChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Action-aware chat endpoint.
+    Detects action intents from user messages and attachments,
+    returns text responses AND/OR proposed actions for confirmation.
+    """
+    import os
+    
+    logger.info(f"Action chat request: mode={request.mode}, attachments={len(request.attachments or [])}")
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        return ActionChatResponse(success=False, error="No user message provided")
+    
+    last_user_message = user_messages[-1].content
+    
+    # Detect if this looks like an action request
+    intent = detect_action_intent(last_user_message, request.attachments)
+    logger.info(f"Detected intent: {intent}")
+    
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        return ActionChatResponse(
+            success=True,
+            content="AI assistant not configured (missing NEBIUS_API_KEY). Cannot process action requests.",
+            model="fallback",
+        )
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_action_system_prompt(request.mode, request.attachments)
+    
+    try:
+        result = await llm.generate(
+            prompt=last_user_message,
+            system_prompt=system_prompt,
+            temperature=0.5,  # Lower temperature for more consistent action extraction
+            max_tokens=1500,
+        )
+        
+        if result.get("success"):
+            raw_content = result.get("content", "")
+            
+            # Try to extract action proposal
+            proposed_action = extract_action_from_response(raw_content)
+            
+            # Clean the response content (remove JSON blocks)
+            display_content = clean_response_content(raw_content)
+            
+            response = ActionChatResponse(
+                success=True,
+                content=display_content if display_content else None,
+                proposed_actions=[proposed_action] if proposed_action else None,
+                model=result.get("model"),
+            )
+            
+            logger.info(f"Action chat response: has_content={bool(display_content)}, has_actions={bool(proposed_action)}")
+            return response
+        else:
+            return ActionChatResponse(
+                success=False,
+                error=result.get("message", "LLM generation failed"),
+            )
+    except Exception as e:
+        logger.exception(f"Action chat error: {e}")
+        return ActionChatResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+class ExecuteActionRequest(BaseModel):
+    """Request to execute a proposed action"""
+    action: ActionProposal
+    confirmed: bool = True  # User confirmed the action
+
+
+class ExecuteActionResponse(BaseModel):
+    """Response from action execution"""
+    success: bool
+    message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/action/execute", response_model=ExecuteActionResponse)
+async def execute_chat_action(
+    request: ExecuteActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a confirmed action from the chat interface.
+    Creates an AgentAction record and executes it.
+    """
+    from app.models.agent_actions import AgentAction, ActionStatus
+    from app.services.agent_collaboration import execute_action
+    from uuid import UUID
+    
+    if not request.confirmed:
+        return ExecuteActionResponse(
+            success=False,
+            error="Action not confirmed by user",
+        )
+    
+    action = request.action
+    logger.info(f"Executing action: {action.action_type} - {action.title}")
+    
+    try:
+        # Create an AgentAction record for audit trail
+        agent_action = AgentAction(
+            action_type=action.action_type,
+            title=action.title,
+            description=action.description,
+            target_type=action.target_type,
+            target_id=UUID(action.target_id) if action.target_id else None,
+            payload=action.payload,
+            reasoning=action.reasoning,
+            confidence=action.confidence,
+            status=ActionStatus.APPROVED.value,
+            reviewed_by=current_user.get("email", "unknown"),
+            reviewed_at=datetime.utcnow(),
+            context={"source": "chat_action"},
+        )
+        db.add(agent_action)
+        await db.flush()
+        
+        # Execute the action
+        try:
+            result = await execute_action(db, agent_action)
+            
+            # Update status to executed
+            agent_action.status = ActionStatus.EXECUTED.value
+            agent_action.executed_at = datetime.utcnow()
+            agent_action.execution_result = result
+            await db.commit()
+            
+            return ExecuteActionResponse(
+                success=True,
+                message=f"Action '{action.title}' executed successfully",
+                result=result,
+            )
+        except Exception as exec_error:
+            # Update status to failed
+            agent_action.status = ActionStatus.FAILED.value
+            agent_action.error_message = str(exec_error)
+            await db.commit()
+            
+            logger.exception(f"Action execution failed: {exec_error}")
+            return ExecuteActionResponse(
+                success=False,
+                error=f"Action execution failed: {str(exec_error)}",
+            )
+    
+    except Exception as e:
+        await db.rollback()
+        logger.exception(f"Execute action error: {e}")
+        return ExecuteActionResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+# =============================================================================
+# AUTO MODE ENDPOINTS
+# =============================================================================
+
+class AutoModeAttachment(BaseModel):
+    """Attachment for auto mode messages."""
+    id: str
+    type: str  # lead, signal, playbook, artifact
+    name: str
+    content: Optional[str] = None  # JSON serialized data
+
+
+class AutoModeRequest(BaseModel):
+    """Request for auto mode processing."""
+    chat_session_id: str
+    message: str
+    attachments: Optional[List[AutoModeAttachment]] = None
+    conversation_history: Optional[List[ChatMessage]] = None
+
+
+class AutoModeActionProposal(BaseModel):
+    """Action proposal from auto mode."""
+    id: str
+    action_type: str
+    title: str
+    description: str
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
+    target_name: Optional[str] = None
+    payload: Dict[str, Any] = {}
+    confidence: float = 0.0
+    reasoning: str = ""
+    requires_confirmation: bool = True
+    auto_execute_eligible: bool = False
+
+
+class AutoModeResponse(BaseModel):
+    """Response from auto mode processing."""
+    success: bool
+    intent_type: str  # question, browser_action, code_action, data_action
+    content: Optional[str] = None  # For questions - the answer
+    action_proposal: Optional[AutoModeActionProposal] = None  # For actions
+    session_id: Optional[str] = None
+    auto_execute_enabled: bool = False
+    error: Optional[str] = None
+    model: Optional[str] = None
+    intent_confidence: float = 0.0
+
+
+@router.post("/chat/auto", response_model=AutoModeResponse)
+async def auto_mode_chat(
+    request: AutoModeRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Process a message in Auto mode with intelligent intent routing.
+    
+    Auto mode:
+    - Classifies user intent (question, browser_action, code_action, data_action)
+    - For questions: Returns a helpful answer
+    - For actions: Returns an action proposal for confirmation
+    
+    Supports attachments (leads, signals, playbooks, artifacts) for context.
+    """
+    from app.services.auto_mode import process_auto_mode_message
+    
+    logger.info(f"Auto mode request: session={request.chat_session_id}, attachments={len(request.attachments or [])}")
+    
+    # Convert attachments to dict format
+    attachments = None
+    if request.attachments:
+        attachments = [
+            {
+                "id": att.id,
+                "type": att.type,
+                "name": att.name,
+                "content": att.content,
+            }
+            for att in request.attachments
+        ]
+    
+    # Convert conversation history
+    conversation_history = None
+    if request.conversation_history:
+        conversation_history = [
+            {"role": msg.role, "content": msg.content}
+            for msg in request.conversation_history
+        ]
+    
+    # Process with Auto mode orchestrator
+    result = await process_auto_mode_message(
+        db=db,
+        chat_session_id=request.chat_session_id,
+        message=request.message,
+        attachments=attachments,
+        conversation_history=conversation_history,
+        user_id=current_user.get("email"),
+    )
+
+    await db.commit()
+
+    # Convert response
+    action_proposal = None
+    if result.action_proposal:
+        action_proposal = AutoModeActionProposal(
+            id=result.action_proposal.id,
+            action_type=result.action_proposal.action_type,
+            title=result.action_proposal.title,
+            description=result.action_proposal.description,
+            target_type=result.action_proposal.target_type,
+            target_id=result.action_proposal.target_id,
+            target_name=result.action_proposal.target_name,
+            payload=result.action_proposal.payload,
+            confidence=result.action_proposal.confidence,
+            reasoning=result.action_proposal.reasoning,
+            requires_confirmation=result.action_proposal.requires_confirmation,
+            auto_execute_eligible=result.action_proposal.auto_execute_eligible,
+        )
+    
+    return AutoModeResponse(
+        success=result.success,
+        intent_type=result.intent_type,
+        content=result.content,
+        action_proposal=action_proposal,
+        session_id=result.session_id,
+        auto_execute_enabled=result.auto_execute_enabled,
+        error=result.error,
+        model=result.model,
+        intent_confidence=result.intent_confidence,
+    )
+
+
+class ExecuteAutoActionRequest(BaseModel):
+    """Request to execute an auto mode action."""
+    action_id: str
+    auto_executed: bool = False  # Was this auto-executed?
+
+
+class ExecuteAutoActionResponse(BaseModel):
+    """Response from auto action execution."""
+    success: bool
+    message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/auto/execute", response_model=ExecuteAutoActionResponse)
+async def execute_auto_action(
+    request: ExecuteAutoActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a confirmed action from auto mode.
+    
+    Called when user clicks "Approve" on an action proposal,
+    or automatically if auto-execute is enabled.
+    """
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Execute auto action: {request.action_id}, auto_executed={request.auto_executed}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.execute_action(
+        action_log_id=request.action_id,
+        auto_executed=request.auto_executed,
+    )
+    
+    await db.commit()
+    
+    return ExecuteAutoActionResponse(
+        success=result.get("success", False),
+        message=result.get("summary") or result.get("message"),
+        result=result if result.get("success") else None,
+        error=result.get("error"),
+    )
+
+
+class CancelAutoActionRequest(BaseModel):
+    """Request to cancel an auto mode action."""
+    action_id: str
+
+
+@router.post("/chat/auto/cancel", response_model=ExecuteAutoActionResponse)
+async def cancel_auto_action(
+    request: CancelAutoActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Cancel a proposed action from auto mode."""
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Cancel auto action: {request.action_id}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.cancel_action(request.action_id)
+    
+    await db.commit()
+    
+    return ExecuteAutoActionResponse(
+        success=result.get("success", False),
+        message=result.get("message"),
+        error=result.get("error"),
+    )
+
+
+class ToggleAutoExecuteRequest(BaseModel):
+    """Request to toggle auto-execute."""
+    chat_session_id: str
+    enabled: bool
+
+
+class ToggleAutoExecuteResponse(BaseModel):
+    """Response from toggle auto-execute."""
+    success: bool
+    auto_execute: bool = False
+    error: Optional[str] = None
+
+
+@router.post("/chat/auto/toggle-auto-execute", response_model=ToggleAutoExecuteResponse)
+async def toggle_auto_execute(
+    request: ToggleAutoExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Toggle auto-execute mode for a chat session."""
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Toggle auto-execute: session={request.chat_session_id}, enabled={request.enabled}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.toggle_auto_execute(
+        chat_session_id=request.chat_session_id,
+        enabled=request.enabled,
+    )
+    
+    await db.commit()
+    
+    return ToggleAutoExecuteResponse(
+        success=result.get("success", False),
+        auto_execute=result.get("auto_execute", False),
+        error=result.get("error"),
+    )
+
+
+# =============================================================================
+# AGENT CHAT BROWSER MODE ENDPOINTS
+# =============================================================================
+
+class BrowserExecuteRequest(BaseModel):
+    """Request for agent chat browser execution."""
+    chat_session_id: str
+    message: str  # User's browser task request
+    platform: Optional[str] = None  # Target platform for auth (linkedin, twitter, etc.)
+    target_url: Optional[str] = None  # Specific URL to navigate to
+    business_profile_id: Optional[str] = None  # For fetching stored browser context
+    conversation_history: Optional[List[ChatMessage]] = None
+
+
+class BrowserExecutionStep(BaseModel):
+    """A single step in browser execution."""
+    action: str  # navigate, click, type, extract, etc.
+    description: str  # Human-readable description
+    url: Optional[str] = None
+    element: Optional[str] = None
+    duration_ms: Optional[int] = None
+    screenshot: Optional[str] = None  # base64 if captured
+    success: bool = True
+    error: Optional[str] = None
+
+
+class BrowserExecuteResponse(BaseModel):
+    """Response from agent chat browser execution."""
+    success: bool
+    status: str  # pending, running, completed, failed
+    execution_id: Optional[str] = None
+    vnc_url: Optional[str] = None  # noVNC URL for live viewing
+
+    # Structured response fields
+    content: Optional[str] = None  # Clean summary for display (no raw logs)
+    thinking: Optional[str] = None  # LLM reasoning (collapsible)
+    thinking_duration_ms: Optional[int] = None  # How long thinking took
+    steps: Optional[List[BrowserExecutionStep]] = None  # Navigation steps (collapsible)
+
+    # Trace integration
+    trace_id: Optional[str] = None  # Link to full trace in Traces tab
+
+    # Additional data
+    extracted_data: Optional[Dict[str, Any]] = None  # Data extracted from browser
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+
+class BrowserStatusResponse(BaseModel):
+    """Browser execution status response."""
+    success: bool
+    status: str  # pending, running, completed, failed
+    execution_id: str
+    vnc_url: Optional[str] = None
+    progress: Optional[Dict[str, Any]] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/browser/execute", response_model=BrowserExecuteResponse)
+async def execute_browser_task(
+    request: BrowserExecuteRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a browser automation task from Agent Chat.
+
+    This endpoint:
+    1. Loads the browser agent prompt from PromptManager
+    2. Injects stored browser context (cookies) for authenticated access
+    3. Routes to AGENT_BROWSER_SERVICE_URL (headed, with noVNC)
+    4. Returns vnc_url for live viewing via Eye icon toggle
+
+    The browser container runs in headed mode with noVNC for visibility.
+    """
+    import os
+    import uuid
+    from app.services.growth_worker import execute_growth_browser_task, get_stored_browser_context
+
+    logger.info(f"Browser execute request: session={request.chat_session_id}, platform={request.platform}")
+
+    execution_id = f"browser-{uuid.uuid4().hex[:12]}"
+
+    # Get browser service URL - use AGENT service for agent chat (headed with noVNC)
+    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+
+    if not agent_browser_url:
+        return BrowserExecuteResponse(
+            success=False,
+            status="failed",
+            error="Browser service not configured. Set AGENT_BROWSER_SERVICE_URL in environment.",
+        )
+
+    # Get noVNC URL for live viewing - use AGENT_NOVNC_URL for agent browser service
+    vnc_url = settings.AGENT_NOVNC_URL or settings.GROWTH_NOVNC_URL
+    if not vnc_url and agent_browser_url:
+        # Try to derive noVNC URL from browser service URL
+        # Default noVNC runs on port 6081
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(agent_browser_url)
+            vnc_url = f"http://{parsed.hostname}:6081/vnc_lite.html?autoconnect=true"
+        except:
+            pass
+
+    # Load browser agent prompt from PromptManager (if synced) or use default
+    from app.services.prompt_manager import render_prompt
+
+    system_prompt = None
+    try:
+        system_prompt = await render_prompt(
+            db,
+            "agent_chat_browser_system",
+            {
+                "user_request": request.message,
+                "context_info": f"Platform: {request.platform}" if request.platform else "General web task",
+            }
+        )
+    except Exception as e:
+        logger.warning(f"Failed to load browser prompt from PromptManager: {e}")
+
+    if not system_prompt:
+        # Default prompt when PromptManager doesn't have the prompt yet
+        system_prompt = """You are a Browser Agent with full automation capabilities.
+You have access to stored browser authentication (cookies/sessions) for platforms like LinkedIn, Twitter, Gmail, and Reddit.
+
+When asked to access accounts or perform actions:
+1. Use the provided authentication context to log into accounts
+2. Navigate to the requested pages
+3. Perform the requested actions (read emails, send messages, etc.)
+4. Extract and report relevant data
+
+You can:
+- Access authenticated sessions on social platforms
+- Read and compose emails in Gmail
+- Browse LinkedIn profiles and messages
+- Post and interact on Twitter/X
+- Browse Reddit discussions
+
+Execute the user's request step by step and report results clearly."""
+
+    # Build the task prompt
+    task_prompt = f"""{system_prompt}
+
+User Request: {request.message}
+"""
+    if request.target_url:
+        task_prompt += f"\nTarget URL: {request.target_url}"
+    if request.platform:
+        task_prompt += f"\nPlatform: {request.platform}"
+
+    # Determine platform for auth context
+    platform = request.platform
+
+    # Try to detect platform from URL first
+    if not platform and request.target_url:
+        url_lower = (request.target_url or "").lower()
+        if "linkedin" in url_lower:
+            platform = "linkedin"
+        elif "twitter" in url_lower or "x.com" in url_lower:
+            platform = "twitter"
+        elif "reddit" in url_lower:
+            platform = "reddit"
+        elif "gmail" in url_lower or "mail.google" in url_lower or "google.com" in url_lower:
+            platform = "gmail"
+
+    # If still no platform, try to detect from message content
+    if not platform:
+        message_lower = request.message.lower()
+        if any(kw in message_lower for kw in ['email', 'gmail', 'inbox', 'mail']):
+            platform = "gmail"
+        elif any(kw in message_lower for kw in ['linkedin', 'profile', 'connection']):
+            platform = "linkedin"
+        elif any(kw in message_lower for kw in ['twitter', 'tweet', 'x.com']):
+            platform = "twitter"
+        elif any(kw in message_lower for kw in ['reddit', 'subreddit', 'r/']):
+            platform = "reddit"
+        elif any(kw in message_lower for kw in ['calendar', 'schedule', 'meeting', 'event']):
+            platform = "calendar"
+
+    logger.info(f"Browser task platform detection: platform={platform}, message_preview={request.message[:50]}...")
+
+    # Execute browser task with auth context
+    business_profile_uuid = None
+    if request.business_profile_id:
+        try:
+            business_profile_uuid = UUID(request.business_profile_id)
+        except:
+            pass
+
+    # Create trace for this execution
+    from app.services.trace_logger import ChatTraceLogger
+    import time
+
+    trace_id = None
+    start_time = time.time()
+
+    try:
+        # Start trace logging
+        async with ChatTraceLogger(
+            db,
+            business_profile_id=business_profile_uuid,
+            context_type="agent_chat_browser",
+        ) as trace:
+            trace.set_model("browser-agent", "browser-use")
+            await trace.log_user_message(request.message)
+
+            trace_id = str(trace.chat.id) if trace.chat else None
+
+            # Execute with the agent browser service (headed mode with noVNC)
+            result = await execute_growth_browser_task(
+                prompt=task_prompt,
+                task_name=execution_id,
+                platform=platform,
+                use_auth=True,  # Always try to use stored auth
+                business_profile_id=business_profile_uuid,
+                record_session=True,  # Record for agent chat visibility
+                service_url=agent_browser_url,
+            )
+
+            if result.get("error"):
+                await trace.log_error(result.get("message") or result.get("error"))
+                return BrowserExecuteResponse(
+                    success=False,
+                    status="failed",
+                    execution_id=execution_id,
+                    vnc_url=vnc_url,
+                    trace_id=trace_id,
+                    error=result.get("message") or result.get("error"),
+                )
+
+            # Parse result - separate thinking from content
+            raw_output = result.get("output", "")
+            history = result.get("history", [])
+
+            # Extract thinking and clean content
+            thinking = None
+            content = raw_output
+
+            # Parse thinking from model_output if present
+            if isinstance(raw_output, str):
+                # Look for thinking patterns: "thinking=..." or "<thinking>..." blocks
+                import re
+                thinking_match = re.search(
+                    r'(?:thinking[=:"\']|<thinking>)(.*?)(?:["\']|</thinking>|(?=\n\n|\nUser Request:))',
+                    raw_output,
+                    re.DOTALL | re.IGNORECASE
+                )
+                if thinking_match:
+                    thinking = thinking_match.group(1).strip()
+
+                # Clean content: remove raw execution logs, keep summary
+                # Look for clean summary patterns
+                summary_patterns = [
+                    r'(?:I attempted|I navigated|Current status|To complete|Summary)[:\s]+(.*?)(?=\n\nExecution Steps:|$)',
+                    r'^(.*?)(?=\n\n(?:Execution Steps|1\. model_output|<step_info>))',
+                ]
+                for pattern in summary_patterns:
+                    match = re.search(pattern, raw_output, re.DOTALL)
+                    if match:
+                        content = match.group(1).strip()
+                        break
+                else:
+                    # If no pattern matched, just take first 500 chars and truncate
+                    if len(raw_output) > 500:
+                        content = raw_output[:500] + "..."
+
+            # Build structured steps from history
+            # browser-use returns history in different formats depending on version
+            steps = []
+            for entry in history:
+                if isinstance(entry, dict):
+                    # Extract action from various possible formats
+                    action = entry.get("action") or entry.get("type") or "navigate"
+                    description = entry.get("description", "")
+
+                    # Handle browser-use ActionResult format
+                    if not description:
+                        # Try to build description from result data
+                        if "result" in entry:
+                            result_data = entry.get("result")
+                            if isinstance(result_data, str):
+                                description = result_data[:200]
+                            elif isinstance(result_data, list) and result_data:
+                                # ActionResult list
+                                first_result = result_data[0] if result_data else {}
+                                if isinstance(first_result, dict):
+                                    description = first_result.get("extracted_content", "") or str(first_result)[:200]
+                        elif "model_output" in entry:
+                            model_out = entry.get("model_output")
+                            if model_out:
+                                description = str(model_out)[:200]
+
+                    # Try to extract URL from various sources
+                    url = entry.get("url")
+                    if not url and "state" in entry:
+                        state = entry.get("state", {})
+                        if isinstance(state, dict):
+                            url = state.get("url")
+
+                    # Determine success from result
+                    success = entry.get("success", True)
+                    if "result" in entry:
+                        result_data = entry.get("result")
+                        if isinstance(result_data, list) and result_data:
+                            first_result = result_data[0] if result_data else {}
+                            if isinstance(first_result, dict):
+                                success = first_result.get("is_done", True) or first_result.get("success", True)
+
+                    steps.append(BrowserExecutionStep(
+                        action=action if action != "unknown" else "navigate",
+                        description=description or f"Step {len(steps) + 1}",
+                        url=url,
+                        element=entry.get("element"),
+                        duration_ms=entry.get("duration_ms"),
+                        success=success if success is not None else True,
+                        error=entry.get("error"),
+                    ))
+
+            # Log to trace
+            await trace.log_assistant_message(content)
+            for step in steps:
+                await trace.log_info(f"Step: {step.action} - {step.description}")
+
+            thinking_duration = int((time.time() - start_time) * 1000)
+
+            return BrowserExecuteResponse(
+                success=True,
+                status="completed",
+                execution_id=execution_id,
+                vnc_url=vnc_url,
+                content=content,
+                thinking=thinking,
+                thinking_duration_ms=thinking_duration,
+                steps=steps if steps else None,
+                trace_id=trace_id,
+                extracted_data=result.get("extracted_data"),
+                model="browser-agent",
+            )
+
+    except Exception as e:
+        logger.exception(f"Browser execution error: {e}")
+        return BrowserExecuteResponse(
+            success=False,
+            status="failed",
+            execution_id=execution_id,
+            vnc_url=vnc_url,
+            error=str(e),
+        )
+
+
+@router.get("/chat/browser/status/{execution_id}", response_model=BrowserStatusResponse)
+async def get_browser_status(
+    execution_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Get the status of a browser execution task.
+
+    This allows the frontend to poll for completion and display progress.
+    """
+    # For now, since we execute synchronously above, this is mostly for future async support
+    # In production, you'd store execution state in DB or Redis
+
+    vnc_url = settings.GROWTH_NOVNC_URL
+
+    return BrowserStatusResponse(
+        success=True,
+        status="unknown",  # Would be fetched from state store
+        execution_id=execution_id,
+        vnc_url=vnc_url,
+        progress=None,
+        result=None,
+    )
+
+
+@router.get("/chat/browser/vnc-url")
+async def get_browser_vnc_url(
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Get the noVNC URL for the agent browser service.
+
+    Used by the frontend Eye icon toggle to show/hide live browser view.
+    """
+    # Use AGENT_NOVNC_URL for the agent browser (headed with noVNC on port 6082)
+    vnc_url = settings.AGENT_NOVNC_URL or settings.GROWTH_NOVNC_URL
+    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL
+
+    # Try to check if browser service is available
+    browser_ok = False
+    if agent_browser_url:
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(f"{agent_browser_url.rstrip('/')}/status")
+                browser_ok = response.status_code == 200
+        except:
+            pass
+
+    return {
+        "vnc_url": vnc_url,
+        "browser_service_url": agent_browser_url,
+        "browser_service_available": browser_ok,
+        "live_view_enabled": bool(vnc_url and browser_ok),
+    }

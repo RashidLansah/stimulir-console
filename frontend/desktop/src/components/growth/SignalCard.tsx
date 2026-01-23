@@ -211,7 +211,7 @@ export function SignalCard({
   return (
     <div 
       className={cn(
-        "bg-card border border-border rounded-xl p-4 border-l-4 transition-all hover:shadow-md",
+        "bg-card border border-border rounded-xl p-4 border-l-4 transition-all hover:shadow-md flex flex-col",
         onClick && "cursor-pointer",
         statusColors[status],
         className
@@ -220,30 +220,27 @@ export function SignalCard({
     >
       {/* Header */}
       <div className="flex items-start justify-between gap-3 mb-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <PlatformIcon source={source} size="sm" />
           <span className="text-xs text-muted-foreground capitalize">{source}</span>
-          {author && (
-            <>
-              <span className="text-muted-foreground">·</span>
-              <span className="text-xs text-muted-foreground">@{author}</span>
-            </>
-          )}
+          <span className="text-muted-foreground">·</span>
+          <span className="text-xs text-muted-foreground truncate">
+            {author ? `@${author}` : <span className="italic text-muted-foreground/50">Unknown author</span>}
+          </span>
         </div>
         
-        <div className="flex items-center gap-2">
-          {intentScore !== undefined && (
-            <div className={cn(
-              "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
-              intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
-              intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
-              "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
-            )}>
-              <Zap className="w-3 h-3" />
-              {intentScore}
-            </div>
-          )}
-          {/* Only show sentiment if it's not neutral (neutral = no real analysis) */}
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {/* Intent score - always show for consistency */}
+          <div className={cn(
+            "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
+            intentScore !== undefined && intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
+            intentScore !== undefined && intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
+            "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+          )}>
+            <Zap className="w-3 h-3" />
+            {intentScore ?? '-'}
+          </div>
+          {/* Sentiment - show if analyzed */}
           {sentiment && sentiment !== 'neutral' && (
             <span className={cn(
               "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
@@ -265,23 +262,23 @@ export function SignalCard({
         {content}
       </p>
 
-      {/* Engagement metrics - use new score/numComments or fallback to engagement */}
-      {(score !== undefined || numComments !== undefined || commentsCount !== undefined || engagement) && (
-        <div className="flex items-center gap-3 mb-3 text-xs text-muted-foreground">
-          {(score !== undefined || engagement?.likes !== undefined) && (
-            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
-              <ThumbsUp className="w-3 h-3" />
-              {score ?? engagement?.likes}
-            </span>
-          )}
-          {(numComments !== undefined || commentsCount !== undefined || engagement?.comments !== undefined) && (
-            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
-              <MessageSquare className="w-3 h-3" />
-              {numComments ?? commentsCount ?? engagement?.comments}
-            </span>
-          )}
-        </div>
-      )}
+      {/* Engagement metrics - always show for consistent height */}
+      <div className="flex items-center gap-3 mb-3 text-xs text-muted-foreground min-h-[24px]">
+        <span className={cn(
+          "flex items-center gap-1 px-2 py-0.5 rounded",
+          (score !== undefined || engagement?.likes !== undefined) ? "bg-secondary/50" : "bg-secondary/20 text-muted-foreground/50"
+        )}>
+          <ThumbsUp className="w-3 h-3" />
+          {score ?? engagement?.likes ?? 0}
+        </span>
+        <span className={cn(
+          "flex items-center gap-1 px-2 py-0.5 rounded",
+          (numComments !== undefined || commentsCount !== undefined || engagement?.comments !== undefined) ? "bg-secondary/50" : "bg-secondary/20 text-muted-foreground/50"
+        )}>
+          <MessageSquare className="w-3 h-3" />
+          {numComments ?? commentsCount ?? engagement?.comments ?? 0}
+        </span>
+      </div>
 
       {/* Footer */}
       <div className="flex items-center justify-between pt-3 border-t border-border">

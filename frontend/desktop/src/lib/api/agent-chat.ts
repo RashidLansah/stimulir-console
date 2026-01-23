@@ -4,17 +4,21 @@
  */
 
 import apiClient from './client';
+import { supabase } from '../supabase';
 import type {
   AgentMode,
   ChatSession,
   ChatSessionSummary,
   ChatMessage,
+  ChatAttachment,
   SendMessageRequest,
   SendMessageResponse,
   CreateSessionRequest,
   CreateSessionResponse,
   StreamEvent,
   AgentInfo,
+  ActionProposal,
+  ActionChatResponse,
 } from '../types/agent-chat';
 
 const AGENT_CHAT_BASE = '/api/v1/agent-chat';
@@ -45,10 +49,112 @@ export interface SimpleChatResponse {
 export const simpleChatApi = {
   /**
    * Send a chat message and get a response (non-streaming)
+   * @param request - The chat request
+   * @param signal - Optional AbortSignal for cancellation
    */
-  chat: async (request: SimpleChatRequest): Promise<SimpleChatResponse> => {
-    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat`, request);
+  chat: async (request: SimpleChatRequest, signal?: AbortSignal): Promise<SimpleChatResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat`, request, { signal });
     return res.data;
+  },
+
+  /**
+   * Send a chat message and stream the response using SSE
+   * @param request - The chat request
+   * @param onChunk - Callback for each content chunk
+   * @param onDone - Callback when streaming completes
+   * @param onError - Callback for errors
+   * @param signal - Optional AbortSignal for cancellation
+   */
+  chatStream: async (
+    request: SimpleChatRequest,
+    onChunk: (content: string) => void,
+    onDone: () => void,
+    onError: (error: string) => void,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const url = `${baseUrl}${GROWTH_CHAT_BASE}/chat/stream`;
+    
+    // Get auth token from Supabase session (same as apiClient)
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token;
+    
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(request),
+        signal,
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        onError(`HTTP ${response.status}: ${errorText}`);
+        return;
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        onError('No response body');
+        return;
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        
+        if (done) {
+          onDone();
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true });
+        
+        // Process complete SSE messages
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || ''; // Keep incomplete line in buffer
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const dataStr = line.slice(6); // Remove "data: " prefix
+            
+            if (dataStr.trim() === '[DONE]') {
+              onDone();
+              return;
+            }
+
+            try {
+              const data = JSON.parse(dataStr);
+              
+              if (data.type === 'content' && data.content) {
+                onChunk(data.content);
+              } else if (data.type === 'done') {
+                onDone();
+                return;
+              } else if (data.type === 'error') {
+                onError(data.error || 'Unknown streaming error');
+                return;
+              }
+            } catch (e) {
+              // Skip malformed JSON
+              console.warn('Failed to parse SSE data:', dataStr);
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        // Request was cancelled, not an error
+        onDone();
+      } else {
+        onError(err.message || 'Streaming request failed');
+      }
+    }
   },
 };
 
@@ -291,6 +397,241 @@ export function createChatStream(options: ChatStreamOptions): {
 }
 
 // =============================================================================
+// ACTION-AWARE CHAT API
+// =============================================================================
+
+export interface ActionChatRequest {
+  messages: SimpleChatMessage[];
+  mode: AgentMode;
+  attachments?: Array<{
+    id: string;
+    type: string;
+    name: string;
+    content?: string;
+  }>;
+  context?: Record<string, any>;
+}
+
+export interface ExecuteActionRequest {
+  action: ActionProposal;
+  confirmed: boolean;
+}
+
+export interface ExecuteActionResponse {
+  success: boolean;
+  message?: string;
+  result?: Record<string, any>;
+  error?: string;
+}
+
+export const actionChatApi = {
+  /**
+   * Send a message with attachments that may result in action proposals
+   */
+  chat: async (request: ActionChatRequest): Promise<ActionChatResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/action`, request);
+    return res.data;
+  },
+
+  /**
+   * Execute a confirmed action proposal
+   */
+  executeAction: async (request: ExecuteActionRequest): Promise<ExecuteActionResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/action/execute`, request);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// AUTO MODE API
+// =============================================================================
+
+export interface AutoModeAttachment {
+  id: string;
+  type: string;
+  name: string;
+  content?: string;
+}
+
+export interface AutoModeRequest {
+  chat_session_id: string;
+  message: string;
+  attachments?: AutoModeAttachment[];
+  conversation_history?: SimpleChatMessage[];
+}
+
+export interface AutoModeActionProposal {
+  id: string;
+  action_type: string;
+  title: string;
+  description: string;
+  target_type?: string;
+  target_id?: string;
+  target_name?: string;
+  payload: Record<string, any>;
+  confidence: number;
+  reasoning: string;
+  requires_confirmation: boolean;
+  auto_execute_eligible: boolean;
+}
+
+export interface AutoModeResponse {
+  success: boolean;
+  intent_type: 'question' | 'browser_action' | 'code_action' | 'data_action';
+  content?: string;
+  action_proposal?: AutoModeActionProposal;
+  session_id?: string;
+  auto_execute_enabled: boolean;
+  error?: string;
+  model?: string;
+  intent_confidence: number;
+}
+
+export interface ExecuteAutoActionRequest {
+  action_id: string;
+  auto_executed?: boolean;
+}
+
+export interface ExecuteAutoActionResponse {
+  success: boolean;
+  message?: string;
+  result?: Record<string, any>;
+  error?: string;
+}
+
+export interface ToggleAutoExecuteRequest {
+  chat_session_id: string;
+  enabled: boolean;
+}
+
+export interface ToggleAutoExecuteResponse {
+  success: boolean;
+  auto_execute: boolean;
+  error?: string;
+}
+
+export const autoModeApi = {
+  /**
+   * Process a message in Auto mode with LLM intent routing
+   */
+  chat: async (request: AutoModeRequest): Promise<AutoModeResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/auto`, request);
+    return res.data;
+  },
+
+  /**
+   * Execute an approved action
+   */
+  executeAction: async (request: ExecuteAutoActionRequest): Promise<ExecuteAutoActionResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/auto/execute`, request);
+    return res.data;
+  },
+
+  /**
+   * Cancel a proposed action
+   */
+  cancelAction: async (actionId: string): Promise<ExecuteAutoActionResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/auto/cancel`, { action_id: actionId });
+    return res.data;
+  },
+
+  /**
+   * Toggle auto-execute mode
+   */
+  toggleAutoExecute: async (request: ToggleAutoExecuteRequest): Promise<ToggleAutoExecuteResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/auto/toggle-auto-execute`, request);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// BROWSER MODE API
+// =============================================================================
+
+export interface BrowserExecuteRequest {
+  chat_session_id: string;
+  message: string;
+  platform?: string;
+  target_url?: string;
+  business_profile_id?: string;
+  conversation_history?: SimpleChatMessage[];
+}
+
+export interface BrowserExecutionStep {
+  action: string;
+  description: string;
+  url?: string;
+  element?: string;
+  duration_ms?: number;
+  screenshot?: string;
+  success: boolean;
+  error?: string;
+}
+
+export interface BrowserExecuteResponse {
+  success: boolean;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  execution_id?: string;
+  vnc_url?: string;
+
+  // Structured response fields
+  content?: string;  // Clean summary for display
+  thinking?: string;  // LLM reasoning (collapsible)
+  thinking_duration_ms?: number;  // How long thinking took
+  steps?: BrowserExecutionStep[];  // Navigation steps (collapsible)
+
+  // Trace integration
+  trace_id?: string;  // Link to full trace in Traces tab
+
+  extracted_data?: Record<string, any>;
+  error?: string;
+  model?: string;
+}
+
+export interface BrowserStatusResponse {
+  success: boolean;
+  status: string;
+  execution_id: string;
+  vnc_url?: string;
+  progress?: Record<string, any>;
+  result?: Record<string, any>;
+  error?: string;
+}
+
+export interface BrowserVncUrlResponse {
+  vnc_url?: string;
+  browser_service_url?: string;
+  browser_service_available: boolean;
+  live_view_enabled: boolean;
+}
+
+export const browserModeApi = {
+  /**
+   * Execute a browser automation task
+   */
+  execute: async (request: BrowserExecuteRequest): Promise<BrowserExecuteResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/browser/execute`, request);
+    return res.data;
+  },
+
+  /**
+   * Get status of a browser execution
+   */
+  getStatus: async (executionId: string): Promise<BrowserStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_CHAT_BASE}/chat/browser/status/${executionId}`);
+    return res.data;
+  },
+
+  /**
+   * Get the noVNC URL for live browser view
+   */
+  getVncUrl: async (): Promise<BrowserVncUrlResponse> => {
+    const res = await apiClient.get(`${GROWTH_CHAT_BASE}/chat/browser/vnc-url`);
+    return res.data;
+  },
+};
+
+// =============================================================================
 // COMBINED EXPORT
 // =============================================================================
 
@@ -299,6 +640,9 @@ export const agentChatApi = {
   messages: chatMessagesApi,
   agents: agentsApi,
   createStream: createChatStream,
+  actions: actionChatApi,
+  autoMode: autoModeApi,
+  browser: browserModeApi,
 };
 
 export default agentChatApi;

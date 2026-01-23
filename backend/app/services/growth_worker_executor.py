@@ -65,7 +65,7 @@ GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
 # =============================================================================
 
 POLL_INTERVAL_SECONDS = 3  # How often to check for new tasks (faster for parallel)
-LEASE_DURATION_SECONDS = 300  # 5 minutes - browser tasks can be slow
+LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
 RUNNING_TIMEOUT_SECONDS = 600  # 10 minutes - max time a task can be in RUNNING state
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
 MAX_PARALLEL_TASKS = 5  # Maximum concurrent browser tasks
@@ -211,7 +211,10 @@ class GrowthWorkerExecutor:
             .where(
                 and_(
                     GrowthWorkerTask.status == GrowthTaskStatus.RUNNING,
-                    GrowthWorkerTask.started_at < running_timeout
+                    or_(
+                        GrowthWorkerTask.started_at == None,
+                        GrowthWorkerTask.started_at < running_timeout,
+                    )
                 )
             )
             .values(
@@ -396,6 +399,7 @@ class GrowthWorkerExecutor:
         
         # Update status to RUNNING
         task.status = GrowthTaskStatus.RUNNING.value
+        task.started_at = datetime.utcnow()
         await db.commit()
         
         # Log mode selection to durable session
@@ -777,14 +781,16 @@ class GrowthWorkerExecutor:
     ) -> Dict[str, Any]:
         """Execute OASIS experiment."""
         from app.services.oasis_integration import run_oasis_experiment
-        
+
         if not task.experiment_id:
             return {"success": False, "error": "No experiment_id specified"}
-        
-        await trace.log_info(f"Starting OASIS experiment", {
-            "experiment_id": str(task.experiment_id),
+
+        experiment_id = str(task.experiment_id)
+
+        await trace.log_info("Starting OASIS experiment", {
+            "experiment_id": experiment_id,
         })
-        
+
         # Log to durable session
         if fork:
             await ds.append_event(
@@ -795,17 +801,36 @@ class GrowthWorkerExecutor:
                 actor_type="worker",
                 actor_id=self.worker_id,
                 idempotency_key=f"experiment_start:{task.id}",
-                payload={"experiment_id": str(task.experiment_id)},
+                payload={"experiment_id": experiment_id},
             )
             await db.commit()
-        
-        # Run experiment (this is already async)
-        result = await run_oasis_experiment(task.experiment_id)
-        
-        await trace.log_info(f"Experiment completed", {
+
+        service_url = settings.OASIS_SIMULATION_SERVICE_URL
+        if service_url:
+            try:
+                async with httpx.AsyncClient(timeout=900.0) as client:
+                    response = await client.post(
+                        f"{service_url}/simulate",
+                        json={
+                            "experiment_id": experiment_id,
+                            "trigger_source": "growth_worker",
+                        },
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                result = payload.get("result", {})
+            except Exception as exc:
+                await trace.log_warning("Simulation service failed, falling back", {
+                    "error": str(exc),
+                })
+                result = await run_oasis_experiment(task.experiment_id)
+        else:
+            result = await run_oasis_experiment(task.experiment_id)
+
+        await trace.log_info("Experiment completed", {
             "success": "error" not in result,
         })
-        
+
         return {
             "success": "error" not in result,
             "result": result,

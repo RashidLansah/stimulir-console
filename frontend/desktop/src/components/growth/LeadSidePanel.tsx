@@ -32,7 +32,7 @@ import {
   Eye,
   ChevronDown,
 } from 'lucide-react';
-import { leadsApi, artifactsApi } from '@/lib/api/growth';
+import { leadsApi, artifactsApi, signalsApi } from '@/lib/api/growth';
 import type { 
   GrowthLead, 
   PipelineStage, 
@@ -41,9 +41,11 @@ import type {
   ArtifactType, 
   ArtifactStatus,
   ArtifactGenerateRequest,
+  DemandSignal,
 } from '@/lib/types/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
+import { ArtifactContentEditor } from './ArtifactContentEditor';
 
 interface LeadSidePanelProps {
   leadId: string | null;
@@ -52,6 +54,10 @@ interface LeadSidePanelProps {
   onLeadUpdated?: (lead: GrowthLead) => void;
   onLeadDeleted?: (leadId: string) => void;
   onUnqualify?: (leadId: string) => void;
+  /** Initial tab to open (defaults to 'details') */
+  initialTab?: 'details' | 'activity' | 'notes' | 'artifacts';
+  /** Callback when an artifact is created (for updating counts) */
+  onArtifactCreated?: () => void;
 }
 
 // Pipeline stages for dropdown
@@ -91,13 +97,15 @@ export function LeadSidePanel({
   onLeadUpdated,
   onLeadDeleted,
   onUnqualify,
+  initialTab = 'details',
+  onArtifactCreated,
 }: LeadSidePanelProps) {
   const [lead, setLead] = useState<GrowthLead | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [showStageDropdown, setShowStageDropdown] = useState(false);
-  const [activeTab, setActiveTab] = useState<'details' | 'activity' | 'notes' | 'artifacts'>('details');
+  const [activeTab, setActiveTab] = useState<'details' | 'activity' | 'notes' | 'artifacts'>(initialTab);
   const [newNote, setNewNote] = useState('');
   const [newTag, setNewTag] = useState('');
   const [showTagInput, setShowTagInput] = useState(false);
@@ -114,6 +122,11 @@ export function LeadSidePanel({
   const [generatingArtifact, setGeneratingArtifact] = useState(false);
   const [selectedArtifact, setSelectedArtifact] = useState<GrowthArtifact | null>(null);
   const [showStatusDropdown, setShowStatusDropdown] = useState<string | null>(null);
+  const [isEditingArtifact, setIsEditingArtifact] = useState(false);
+  
+  // Source signal state
+  const [sourceSignal, setSourceSignal] = useState<DemandSignal | null>(null);
+  const [loadingSourceSignal, setLoadingSourceSignal] = useState(false);
   
   // Generate artifact form
   const [generateForm, setGenerateForm] = useState({
@@ -145,6 +158,38 @@ export function LeadSidePanel({
       fetchArtifacts(leadId);
     }
   }, [leadId, isOpen]);
+
+  // Fetch source signal when lead has one
+  // Source signal ID can be in lead.source_signal_id or lead.enrichment_data.source_signal.id
+  useEffect(() => {
+    const sourceSignalId = lead?.source_signal_id || lead?.enrichment_data?.source_signal?.id;
+    if (sourceSignalId && isOpen) {
+      fetchSourceSignal(sourceSignalId);
+    } else {
+      setSourceSignal(null);
+    }
+  }, [lead?.source_signal_id, lead?.enrichment_data?.source_signal?.id, isOpen]);
+
+  // Update active tab when initialTab prop changes
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, isOpen, leadId]);
+  
+  // Fetch source signal for the lead
+  const fetchSourceSignal = async (signalId: string) => {
+    setLoadingSourceSignal(true);
+    try {
+      const signal = await signalsApi.get(signalId);
+      setSourceSignal(signal);
+    } catch (err: any) {
+      console.error('Failed to fetch source signal:', err);
+      setSourceSignal(null);
+    } finally {
+      setLoadingSourceSignal(false);
+    }
+  };
 
   // Fetch artifacts for the lead
   const fetchArtifacts = async (id: string) => {
@@ -373,15 +418,12 @@ export function LeadSidePanel({
       const request: ArtifactGenerateRequest = {
         artifact_type: generateForm.artifact_type,
         lead_id: lead.id,
-        tone: generateForm.tone,
-        length: generateForm.length,
         context: generateForm.context || undefined,
         lead_context: {
           name: lead.name,
           title: lead.title,
           company: lead.company_name,
           notes: lead.notes,
-          tags: lead.tags,
         },
       };
       const artifact = await artifactsApi.generate(request);
@@ -396,6 +438,8 @@ export function LeadSidePanel({
       addToast('Artifact generated successfully', 'success');
       // Show the artifact detail
       setSelectedArtifact(artifact);
+      // Notify parent to refresh artifact counts
+      onArtifactCreated?.();
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to generate artifact', 'error');
     } finally {
@@ -433,11 +477,46 @@ export function LeadSidePanel({
     }
   };
 
-  // Copy artifact content to clipboard
+  // Update artifact content
+  const handleUpdateArtifactContent = async (artifactId: string, content: any) => {
+    try {
+      const updated = await artifactsApi.update(artifactId, { content });
+      setArtifacts(prev => prev.map(a => a.id === artifactId ? updated : a));
+      setSelectedArtifact(updated);
+      setIsEditingArtifact(false);
+      addToast('Artifact updated', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to update artifact', 'error');
+    }
+  };
+
+  // Copy artifact content to clipboard (without internal metadata)
   const handleCopyArtifact = (artifact: GrowthArtifact) => {
-    const content = typeof artifact.content === 'string' 
-      ? artifact.content 
-      : JSON.stringify(artifact.content, null, 2);
+    // Strip internal metadata fields before copying
+    const stripMetadata = (obj: any): any => {
+      if (!obj || typeof obj !== 'object') return obj;
+      if (Array.isArray(obj)) return obj.map(stripMetadata);
+      
+      const metadataFields = ['model', 'generated_by', 'artifact_type', '_model', 'llm_model', 'provider', 'usage', 'tokens'];
+      const cleaned: Record<string, any> = {};
+      for (const [key, value] of Object.entries(obj)) {
+        if (metadataFields.includes(key)) continue;
+        if (key === 'generated_by' && (value === 'llm' || value === 'template')) continue;
+        cleaned[key] = typeof value === 'object' ? stripMetadata(value) : value;
+      }
+      return cleaned;
+    };
+    
+    // Extract actual content (skip wrapper)
+    let contentToCopy: any = artifact.content;
+    if (contentToCopy && typeof contentToCopy === 'object' && 'content' in contentToCopy && typeof contentToCopy.content === 'object') {
+      contentToCopy = contentToCopy.content;
+    }
+    contentToCopy = stripMetadata(contentToCopy);
+    
+    const content = typeof contentToCopy === 'string' 
+      ? contentToCopy 
+      : JSON.stringify(contentToCopy, null, 2);
     navigator.clipboard.writeText(content);
     addToast('Copied to clipboard', 'success');
   };
@@ -450,6 +529,29 @@ export function LeadSidePanel({
   // Get status config
   const getStatusConfig = (status: ArtifactStatus) => {
     return ARTIFACT_STATUS_CONFIG.find(s => s.value === status) || ARTIFACT_STATUS_CONFIG[0];
+  };
+
+  // Get a human-readable preview of artifact content
+  const getContentPreview = (content: any, artifactType: string): string => {
+    if (!content) return '';
+    
+    // Handle nested content structure
+    const innerContent = content?.content || content;
+    
+    // For email sequences
+    if ((artifactType === 'cold_email' || artifactType === 'email_sequence') && innerContent?.emails?.length) {
+      const count = innerContent.emails.length;
+      const firstSubject = innerContent.emails[0]?.subject || '';
+      return `${count} email${count > 1 ? 's' : ''} - "${firstSubject.substring(0, 40)}${firstSubject.length > 40 ? '...' : ''}"`;
+    }
+    
+    // For LinkedIn sequences
+    if ((artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') && innerContent?.messages?.length) {
+      const count = innerContent.messages.length;
+      return `${count} message${count > 1 ? 's' : ''}`;
+    }
+    
+    return '';
   };
 
   // Get current stage config
@@ -479,12 +581,12 @@ export function LeadSidePanel({
         onClick={onClose}
       />
 
-      {/* Panel - slides from LEFT */}
+      {/* Panel - slides from RIGHT */}
       <div
         className={cn(
-          "fixed top-0 left-0 h-full w-full max-w-lg bg-card border-r border-border shadow-2xl z-50",
+          "fixed top-0 right-0 h-full w-full max-w-lg bg-card border-l border-border shadow-2xl z-50",
           "transform transition-transform duration-300 ease-out",
-          isOpen ? "translate-x-0" : "-translate-x-full"
+          isOpen ? "translate-x-0" : "translate-x-full"
         )}
       >
         {loading ? (
@@ -812,6 +914,89 @@ export function LeadSidePanel({
                     </div>
                   )}
 
+                  {/* Source Signal - Shows the original signal this lead came from */}
+                  {(lead.source_signal_id || lead.enrichment_data?.source_signal?.id) && (
+                    <div className="space-y-2">
+                      <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
+                        Source Signal
+                      </h4>
+                      {loadingSourceSignal ? (
+                        <div className="p-3 bg-secondary/30 rounded-lg flex items-center gap-2 text-sm text-muted-foreground">
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          Loading signal...
+                        </div>
+                      ) : sourceSignal ? (
+                        <div className="p-3 bg-secondary/30 rounded-lg space-y-2">
+                          {/* Platform & Author */}
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs font-medium capitalize">
+                              {sourceSignal.source}
+                            </span>
+                            {sourceSignal.author && (
+                              <span className="text-sm text-muted-foreground">
+                                by {sourceSignal.author}
+                              </span>
+                            )}
+                          </div>
+                          
+                          {/* Title */}
+                          {sourceSignal.title && (
+                            <p className="text-sm font-medium line-clamp-2">{sourceSignal.title}</p>
+                          )}
+                          
+                          {/* Content snippet */}
+                          {sourceSignal.content && (
+                            <p className="text-xs text-muted-foreground line-clamp-3">
+                              {sourceSignal.content}
+                            </p>
+                          )}
+                          
+                          {/* Author profile info if available */}
+                          {(sourceSignal.author_title || sourceSignal.author_company) && (
+                            <div className="flex flex-wrap gap-2 text-xs">
+                              {sourceSignal.author_title && (
+                                <span className="px-2 py-0.5 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded">
+                                  {sourceSignal.author_title}
+                                </span>
+                              )}
+                              {sourceSignal.author_company && (
+                                <span className="px-2 py-0.5 bg-purple-500/10 text-purple-600 dark:text-purple-400 rounded">
+                                  {sourceSignal.author_company}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          
+                          {/* Pain points if captured */}
+                          {sourceSignal.pain_points && sourceSignal.pain_points.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {sourceSignal.pain_points.slice(0, 3).map((point, i) => (
+                                <span key={i} className="px-1.5 py-0.5 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded text-xs">
+                                  {point}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          
+                          {/* Link to source */}
+                          {sourceSignal.source_url && (
+                            <a
+                              href={sourceSignal.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-1 text-xs text-primary hover:underline"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              View original post
+                            </a>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">Signal not found</p>
+                      )}
+                    </div>
+                  )}
+
                   {/* Assignees */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
@@ -1090,7 +1275,10 @@ export function LeadSidePanel({
                     <div className="space-y-3">
                       {/* Back button */}
                       <button
-                        onClick={() => setSelectedArtifact(null)}
+                        onClick={() => {
+                          setSelectedArtifact(null);
+                          setIsEditingArtifact(false);
+                        }}
                         className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition-colors"
                       >
                         <ArrowLeftCircle className="w-4 h-4" />
@@ -1100,12 +1288,22 @@ export function LeadSidePanel({
                       {/* Artifact header */}
                       <div className="flex items-start justify-between">
                         <div>
-                          <h5 className="font-semibold">{selectedArtifact.title}</h5>
+                          <h5 className="font-semibold">{selectedArtifact.name}</h5>
                           <p className="text-sm text-muted-foreground">
                             {getArtifactTypeLabel(selectedArtifact.artifact_type)}
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
+                          {/* Edit button */}
+                          {!isEditingArtifact && (
+                            <button
+                              onClick={() => setIsEditingArtifact(true)}
+                              className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
+                              title="Edit artifact"
+                            >
+                              <Edit2 className="w-4 h-4" />
+                            </button>
+                          )}
                           {/* Status dropdown */}
                           <div className="relative" data-status-dropdown>
                             <button
@@ -1145,32 +1343,36 @@ export function LeadSidePanel({
                         </div>
                       </div>
 
-                      {/* Content */}
-                      <div className="p-3 bg-secondary/50 rounded-lg">
-                        <pre className="text-sm whitespace-pre-wrap font-sans">
-                          {typeof selectedArtifact.content === 'string' 
-                            ? selectedArtifact.content 
-                            : JSON.stringify(selectedArtifact.content, null, 2)}
-                        </pre>
+                      {/* Content - using ArtifactContentEditor */}
+                      <div className="max-h-[400px] overflow-y-auto">
+                        <ArtifactContentEditor
+                          content={selectedArtifact.content}
+                          artifactType={selectedArtifact.artifact_type}
+                          isEditing={isEditingArtifact}
+                          onSave={(content) => handleUpdateArtifactContent(selectedArtifact.id, content)}
+                          onCancel={() => setIsEditingArtifact(false)}
+                        />
                       </div>
 
-                      {/* Actions */}
-                      <div className="flex gap-2">
-                        <button
-                          onClick={() => handleCopyArtifact(selectedArtifact)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 bg-secondary hover:bg-secondary/80 rounded-lg text-sm transition-colors"
-                        >
-                          <Copy className="w-4 h-4" />
-                          Copy
-                        </button>
-                        <button
-                          onClick={() => handleDeleteArtifact(selectedArtifact.id)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30 rounded-lg text-sm transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                          Delete
-                        </button>
-                      </div>
+                      {/* Actions - only show when not editing */}
+                      {!isEditingArtifact && (
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => handleCopyArtifact(selectedArtifact)}
+                            className="flex items-center gap-1.5 px-3 py-1.5 bg-secondary hover:bg-secondary/80 rounded-lg text-sm transition-colors"
+                          >
+                            <Copy className="w-4 h-4" />
+                            Copy
+                          </button>
+                          <button
+                            onClick={() => handleDeleteArtifact(selectedArtifact.id)}
+                            className="flex items-center gap-1.5 px-3 py-1.5 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30 rounded-lg text-sm transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                            Delete
+                          </button>
+                        </div>
+                      )}
 
                       {/* Metadata */}
                       <div className="text-xs text-muted-foreground pt-2 border-t border-border">
@@ -1195,6 +1397,7 @@ export function LeadSidePanel({
                     <div className="space-y-2">
                       {artifacts.map((artifact) => {
                         const statusConfig = getStatusConfig(artifact.status);
+                        const preview = getContentPreview(artifact.content, artifact.artifact_type);
                         return (
                           <div
                             key={artifact.id}
@@ -1204,7 +1407,7 @@ export function LeadSidePanel({
                             <div className="flex items-start justify-between">
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-center gap-2">
-                                  <span className="font-medium truncate">{artifact.title}</span>
+                                  <span className="font-medium truncate">{artifact.name}</span>
                                   <span className={cn(
                                     "flex items-center gap-1 px-1.5 py-0.5 rounded text-xs text-white",
                                     statusConfig.color
@@ -1215,6 +1418,11 @@ export function LeadSidePanel({
                                 <p className="text-xs text-muted-foreground mt-0.5">
                                   {getArtifactTypeLabel(artifact.artifact_type)} | {new Date(artifact.created_at).toLocaleDateString()}
                                 </p>
+                                {preview && (
+                                  <p className="text-xs text-muted-foreground mt-1 truncate">
+                                    {preview}
+                                  </p>
+                                )}
                               </div>
                               <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                                 <button

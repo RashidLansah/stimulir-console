@@ -20,9 +20,11 @@ from app.models.browser_context import (
     PreAuthorizedDomain
 )
 from fastapi import Request
-from app.models.task import Task, BusinessProfile, TaskStatus
+from app.models.task import Task, BusinessProfile, TaskStatus, TaskType
 from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
+from app.services.research_prompts import get_research_prompts_async, get_all_required_domains
+from app.services.worker_executor import TASK_DOMAIN_MAP
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timedelta

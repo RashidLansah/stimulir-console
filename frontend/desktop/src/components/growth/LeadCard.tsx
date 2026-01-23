@@ -85,7 +85,7 @@ export function LeadCard({
   return (
     <div
       className={cn(
-        "bg-card border border-border rounded-lg p-3 transition-all hover:shadow-md cursor-pointer group",
+        "bg-card border border-border rounded-lg p-3 transition-all hover:shadow-md cursor-pointer group flex flex-col",
         draggable && "cursor-grab active:cursor-grabbing",
         className
       )}
@@ -96,15 +96,17 @@ export function LeadCard({
       {/* Header with name and score */}
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="min-w-0 flex-1">
-          <h4 className="font-semibold text-foreground truncate">{name}</h4>
+          <h4 className="font-semibold text-foreground truncate">
+            {name || <span className="text-muted-foreground italic">Unnamed Lead</span>}
+          </h4>
           {title && (
             <p className="text-xs text-muted-foreground truncate">{title}</p>
           )}
         </div>
         
-        <div className="flex items-center gap-1">
-          {/* Artifact count badge */}
-          {artifactCount > 0 && (
+        <div className="flex items-center gap-1 flex-shrink-0">
+          {/* Artifact count badge - always show slot for consistency */}
+          {artifactCount > 0 ? (
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -119,35 +121,23 @@ export function LeadCard({
               <FileText className="w-3 h-3" />
               {artifactCount}
             </button>
-          )}
-          {score !== undefined && (
-            <div className={cn(
-              "flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium",
-              scoreColor
-            )}>
-              <Star className="w-3 h-3" />
-              {score}
-            </div>
-          )}
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              // Show more options menu
-            }}
-            className="p-1 opacity-0 group-hover:opacity-100 hover:bg-secondary rounded transition-all"
-          >
-            <MoreVertical className="w-4 h-4 text-muted-foreground" />
-          </button>
+          ) : null}
+          {/* Score badge - always show for consistency */}
+          <div className={cn(
+            "flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium",
+            score !== undefined ? scoreColor : "text-gray-400 bg-gray-100 dark:bg-gray-900/30"
+          )}>
+            <Star className="w-3 h-3" />
+            {score ?? 0}
+          </div>
         </div>
       </div>
 
-      {/* Company */}
-      {company && (
-        <div className="flex items-center gap-1.5 text-sm text-muted-foreground mb-2">
-          <Building2 className="w-3.5 h-3.5" />
-          <span className="truncate">{company}</span>
-        </div>
-      )}
+      {/* Company - always show row for consistency */}
+      <div className="flex items-center gap-1.5 text-sm text-muted-foreground mb-2 min-h-[20px]">
+        <Building2 className="w-3.5 h-3.5 flex-shrink-0" />
+        <span className="truncate">{company || <span className="italic text-muted-foreground/50">No company</span>}</span>
+      </div>
 
       {/* ICP Match Badge */}
       {icpMatch && (
@@ -158,9 +148,10 @@ export function LeadCard({
         </div>
       )}
 
-      {/* Contact Links */}
-      <div className="flex items-center gap-2 mb-3">
-        {email && (
+      {/* Contact Links - always show for consistent height */}
+      <div className="flex items-center gap-1 mb-3 min-h-[28px]">
+        {/* Email */}
+        {email ? (
           <a
             href={`mailto:${email}`}
             onClick={(e) => e.stopPropagation()}
@@ -169,8 +160,13 @@ export function LeadCard({
           >
             <Mail className="w-3.5 h-3.5" />
           </a>
+        ) : (
+          <span className="p-1.5 text-muted-foreground/30">
+            <Mail className="w-3.5 h-3.5" />
+          </span>
         )}
-        {linkedinUrl && (
+        {/* LinkedIn */}
+        {linkedinUrl ? (
           <a
             href={linkedinUrl}
             target="_blank"
@@ -181,7 +177,12 @@ export function LeadCard({
           >
             <Linkedin className="w-3.5 h-3.5" />
           </a>
+        ) : (
+          <span className="p-1.5 text-muted-foreground/30">
+            <Linkedin className="w-3.5 h-3.5" />
+          </span>
         )}
+        {/* Twitter - only show if present */}
         {twitterHandle && (
           <a
             href={`https://twitter.com/${twitterHandle}`}
@@ -194,6 +195,7 @@ export function LeadCard({
             <Twitter className="w-3.5 h-3.5" />
           </a>
         )}
+        {/* Website - only show if present */}
         {website && (
           <a
             href={website}

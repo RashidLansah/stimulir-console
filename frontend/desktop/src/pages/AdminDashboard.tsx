@@ -240,7 +240,7 @@ export function AdminDashboard() {
     { id: 'artifacts', label: 'Artifacts', icon: Package, description: 'Content Factory' },
     { id: 'pipeline', label: 'Pipeline', icon: KanbanSquare, description: 'Deal Flow' },
     { id: 'lab', label: 'Experiment Lab', icon: FlaskConical, description: 'Market Simulation' },
-    { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'AI Assistant' },
+    { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'Collaborate' },
   ] as const;
   
   const currentGrowthView = GROWTH_VIEWS.find(v => v.id === growthView) || GROWTH_VIEWS[0];
@@ -977,7 +977,10 @@ export function AdminDashboard() {
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-8 py-8 pb-20">
+      <main className={cn(
+        "max-w-7xl mx-auto px-8 py-8",
+        activeTab === 'growth' && growthView === 'chat' ? "pb-4" : "pb-20"
+      )}>
         {activeTab === 'businesses' && (
           <>
             {/* Stats Grid */}

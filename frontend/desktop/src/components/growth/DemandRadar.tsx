@@ -627,7 +627,13 @@ export function DemandRadar() {
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
     } catch (err: any) {
-      addToast(err.response?.data?.detail || 'Failed to update topic', 'error');
+      console.error('Topic update error:', err.response?.status, err.response?.data);
+      const errorMessage = err.response?.data?.detail 
+        || err.response?.data?.message 
+        || (err.response?.status === 403 ? 'Permission denied - superadmin required' : null)
+        || (err.response?.status === 404 ? 'Topic not found' : null)
+        || 'Failed to update topic';
+      addToast(errorMessage, 'error');
     }
   };
 
@@ -910,6 +916,24 @@ export function DemandRadar() {
       addToast('Signal deleted', 'success');
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to delete signal', 'error');
+    }
+  };
+
+  const handleAutoConvertSignal = async (signalId: string): Promise<{ success: boolean; lead_id?: string; error?: string }> => {
+    try {
+      const result = await signalsApi.autoConvert(signalId);
+      if (result.success && result.lead_id) {
+        // Update signal in local state to show it's converted
+        setSignals(prev => prev.map(s => 
+          s.id === signalId ? { ...s, stage: 'qualified' as const, lead_id: result.lead_id } : s
+        ));
+        addToast('Signal auto-converted to lead with profile enrichment', 'success');
+      }
+      return result;
+    } catch (err: any) {
+      const errorMsg = err.response?.data?.detail || 'Failed to auto-convert signal';
+      addToast(errorMsg, 'error');
+      return { success: false, error: errorMsg };
     }
   };
 
@@ -1941,6 +1965,7 @@ export function DemandRadar() {
                   onUnqualify={handleUnqualifySignal}
                   onDismiss={handleDismissSignal}
                   onDelete={handleDeleteSignal}
+                  onAutoConvert={handleAutoConvertSignal}
                   onAnalyze={(id) => selectedTopic && fetchSignals(selectedTopic)}
                   onClick={() => setSelectedSignal(signal)}
                 />

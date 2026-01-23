@@ -161,6 +161,15 @@ export interface DemandSignal {
   source_url?: string;
   author?: string;  // Backend uses 'author', not 'author_handle'
   author_profile_url?: string;
+  author_title?: string;  // Job title extracted from profile (LinkedIn/Twitter)
+  author_company?: string;  // Company extracted from profile
+  author_bio?: string;  // Bio/headline from profile
+  author_data?: {  // Additional profile metadata
+    followers?: number;
+    connections?: number;
+    location?: string;
+    [key: string]: any;
+  };
   title?: string;
   content?: string;
   comments?: SignalComment[];  // Structured comments array
@@ -351,8 +360,9 @@ export interface PlaybookUpdate extends Partial<PlaybookCreate> {
 
 export interface GrowthArtifact {
   id: string;
-  title: string;
+  name: string;  // Backend uses 'name', not 'title'
   artifact_type: ArtifactType;
+  description?: string;
   content?: string | Record<string, any>;
   playbook_id?: string;
   playbook_name?: string;
@@ -360,7 +370,20 @@ export interface GrowthArtifact {
   icp_name?: string;
   lead_id?: string;
   lead_name?: string;
+  lead_context?: {
+    name?: string;
+    company?: string;
+    title?: string;
+    email?: string;
+    linkedin_url?: string;
+    industry?: string;
+    company_size?: string;
+    location?: string;
+    signals?: any[];
+    notes?: string;
+  };
   status: ArtifactStatus;
+  version?: number;
   metrics?: {
     views?: number;
     clicks?: number;
@@ -374,8 +397,9 @@ export interface GrowthArtifact {
 }
 
 export interface ArtifactCreate {
-  title: string;
+  name: string;  // Backend uses 'name', not 'title'
   artifact_type: ArtifactType;
+  description?: string;
   content?: string | Record<string, any>;
   playbook_id?: string;
   icp_id?: string;
@@ -392,17 +416,20 @@ export interface ArtifactGenerateRequest {
   icp_id?: string;
   playbook_id?: string;
   lead_id?: string;
-  context?: string;
-  tone?: 'formal' | 'casual' | 'friendly' | 'professional';
-  length?: 'short' | 'medium' | 'long';
-  // Lead context for personalization (auto-populated from lead)
+  name?: string;  // Optional name for the artifact
+  context?: string;  // Additional text context for LLM
+  // Lead context snapshot for personalization (auto-populated from lead or provided)
   lead_context?: {
     name?: string;
-    title?: string;
     company?: string;
+    title?: string;
+    email?: string;
+    linkedin_url?: string;
+    industry?: string;
+    company_size?: string;
+    location?: string;
+    signals?: any[];
     notes?: string;
-    tags?: string[];
-    signal_content?: string;
   };
 }
 
@@ -536,6 +563,21 @@ export interface ExperimentConfig {
   personas_per_round?: number;
   platforms: SocialPlatform[];
   regions: NetworkRegion[];
+  simulation_mode?: 'manual' | 'scheduled';
+  schedule?: {
+    cron?: string;
+    interval_minutes?: number;
+  } | null;
+  platform_weights?: Partial<Record<SocialPlatform, number>>;
+  persona_distribution?: Record<string, number>;
+  scenario_templates?: string[];
+  lead_outcomes?: Record<string, number>;
+  playbook_variants?: string[];
+  artifact_variants?: string[];
+  platform_scan_enabled?: boolean;
+  platform_scan_mode?: 'signals_db' | 'browser';
+  platform_scan_lookback_days?: number;
+  society_node_count?: number;
 }
 
 export interface ExperimentResults {

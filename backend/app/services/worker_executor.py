@@ -24,7 +24,7 @@ import httpx
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, update, func
 
 from app.core.database import get_async_session
 from app.core.config import settings
@@ -51,7 +51,11 @@ WORKER_LAST_ERROR: Optional[str] = None
 # Configuration
 POLL_INTERVAL_SECONDS = 60
 CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
-LEASE_DURATION_SECONDS = 90
+LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
+
+# Leader election lock ID (PostgreSQL advisory lock)
+# This ensures only ONE WorkerExecutor instance runs across all uvicorn workers
+WORKER_LEADER_LOCK_ID = 123456789  # Arbitrary unique ID for research worker
 
 # Domain mapping by task type - these domains are needed for browser mode execution
 TASK_DOMAIN_MAP = {
@@ -82,40 +86,106 @@ class WorkerExecutor:
         self.business_profile_id = business_profile_id
         self.running = False
         self._current_task: Optional[Task] = None
+        self._last_cleanup_at: Optional[datetime] = None
 
     async def run_loop(self):
         """Main worker loop that continuously processes tasks."""
         global WORKER_RUNNING, WORKER_HEARTBEAT
-        self.running = True
-        WORKER_RUNNING = True
-        WORKER_HEARTBEAT = datetime.utcnow()
-        logger.info(f"Worker {self.worker_id} starting for profile {self.business_profile_id}")
 
-        # Check browser service availability at startup
-        browser_ok = await self._check_browser_service()
-        if not browser_ok:
-            logger.error(
-                "Browser service not available! Research Worker requires the browser-service container.\n"
-                "Start it with: docker-compose up browser-service\n"
-                "Or set BROWSER_SERVICE_URL to a running browser-use instance."
+        # Leader election: acquire and HOLD advisory lock for entire worker lifecycle
+        # pg_advisory_lock is session-level - released when connection closes
+        # So we keep one connection open for the lock while using separate sessions for work
+        from app.core.database import engine
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import sessionmaker
+
+        async_session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        # Create a dedicated session for holding the advisory lock
+        lock_session = async_session_factory()
+        try:
+            # Try to acquire the advisory lock (non-blocking)
+            result = await lock_session.execute(
+                select(func.pg_try_advisory_lock(WORKER_LEADER_LOCK_ID))
             )
-            # Continue anyway - will retry on each task and create proper notifications
-            logger.warning("Worker will continue but browser mode tasks will fail until service is available.")
+            acquired = result.scalar()
 
-        while self.running:
-            try:
-                await self._process_next_task()
-            except Exception as e:
-                global WORKER_LAST_ERROR
-                WORKER_LAST_ERROR = str(e)
-                logger.exception(f"Error in worker loop: {e}")
+            if not acquired:
+                logger.info(f"Worker {self.worker_id} not elected as leader, another instance is running. Exiting.")
+                await lock_session.close()
+                return
 
+            logger.info(f"Worker {self.worker_id} elected as leader, acquired advisory lock")
+
+            # Main worker loop - runs while holding the advisory lock
+            self.running = True
+            WORKER_RUNNING = True
             WORKER_HEARTBEAT = datetime.utcnow()
-            # Wait before polling again
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            logger.info(f"Worker {self.worker_id} starting for profile {self.business_profile_id}")
 
-        WORKER_RUNNING = False
-        logger.info(f"Worker {self.worker_id} stopped")
+            # Check browser service availability at startup
+            browser_ok = await self._check_browser_service()
+            if not browser_ok:
+                logger.error(
+                    "Browser service not available! Research Worker requires the browser-service container.\n"
+                    "Start it with: docker-compose up browser-service\n"
+                    "Or set BROWSER_SERVICE_URL to a running browser-use instance."
+                )
+                # Continue anyway - will retry on each task and create proper notifications
+                logger.warning("Worker will continue but browser mode tasks will fail until service is available.")
+
+            while self.running:
+                try:
+                    await self._cleanup_stale_leases_if_due()
+                    await self._process_next_task()
+                except Exception as e:
+                    global WORKER_LAST_ERROR
+                    WORKER_LAST_ERROR = str(e)
+                    logger.exception(f"Error in worker loop: {e}")
+
+                WORKER_HEARTBEAT = datetime.utcnow()
+                # Wait before polling again
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+            WORKER_RUNNING = False
+            logger.info(f"Worker {self.worker_id} stopped")
+
+        finally:
+            # Release the advisory lock by closing the dedicated session
+            logger.info(f"Worker {self.worker_id} releasing advisory lock")
+            await lock_session.close()
+
+    async def _cleanup_stale_leases_if_due(self):
+        now = datetime.utcnow()
+        if self._last_cleanup_at and (now - self._last_cleanup_at).total_seconds() < 300:
+            return
+        self._last_cleanup_at = now
+
+        async with get_async_session() as db:
+            cutoff = now - timedelta(seconds=LEASE_DURATION_SECONDS * 2)
+            result = await db.execute(
+                update(Task)
+                .where(Task.status == TaskStatus.LEASED.value)
+                .where(
+                    or_(
+                        Task.lease_expires_at == None,
+                        Task.lease_expires_at < now,
+                        Task.leased_at < cutoff,
+                    )
+                )
+                .values(
+                    status=TaskStatus.PENDING.value,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            if result.rowcount:
+                await db.commit()
+                logger.warning(f"Reset {result.rowcount} stale leased tasks")
 
     async def _check_browser_service(self) -> bool:
         """Check if the browser service container is available."""
@@ -349,12 +419,14 @@ class WorkerExecutor:
         )
 
         # Find the oldest runnable task
+        # Only lease low-confidence tasks - high confidence tasks should go to human review
         query = (
             select(Task)
             .where(
                 and_(
                     Task.task_type == TaskType.BANK_TRANSACTION.value,  # MVP: only bank transactions
                     Task.status == TaskStatus.PENDING.value,
+                    Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,  # Only research low-confidence tasks
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
                     or_(
@@ -1625,6 +1697,11 @@ class WorkerExecutor:
         task.lease_id = None
         task.leased_by = None
         task.lease_expires_at = None
+
+        # CRITICAL: Commit all task changes (including recording URL) before graduation
+        # This ensures the recording URL is persisted and inherited by the reconciliation task
+        await db.commit()
+        await db.refresh(task)
 
         # GRADUATION: bank_transaction -> reconciliation
         if task.task_type == 'bank_transaction':

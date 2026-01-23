@@ -4,7 +4,8 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, SimpleChatMessage } from '../api/agent-chat';
+import { agentChatApi, createChatStream, simpleChatApi, actionChatApi, autoModeApi, browserModeApi, SimpleChatMessage } from '../api/agent-chat';
+import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse } from '../api/agent-chat';
 import type {
   AgentMode,
   ChatSession,
@@ -15,7 +16,130 @@ import type {
   UseAgentChatOptions,
   UseAgentChatReturn,
   MessageStatus,
+  ActionProposal,
 } from '../types/agent-chat';
+
+// Local storage keys for chat history
+const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
+const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+
+interface StoredSession {
+  id: string;
+  mode: AgentMode;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+// Helper to get sessions from local storage
+function getStoredSessions(): StoredSession[] {
+  try {
+    const stored = localStorage.getItem(CHAT_SESSIONS_KEY);
+    return stored ? JSON.parse(stored) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Helper to save sessions to local storage
+function saveStoredSessions(sessions: StoredSession[]) {
+  localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+}
+
+// Helper to get messages for a session
+function getStoredMessages(sessionId: string): ChatMessage[] {
+  try {
+    const stored = localStorage.getItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+    return stored ? JSON.parse(stored) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Helper to save messages for a session
+function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
+  localStorage.setItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
+}
+
+// Helper to delete messages for a session
+function deleteStoredMessages(sessionId: string) {
+  localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+}
+
+function sanitizeSessionTitle(title: string): string {
+  return title
+    .replace(/`+/g, '')
+    .replace(/\*\*|__/g, '')
+    .replace(/\*|_/g, '')
+    .replace(/^#+\s+/g, '')
+    .replace(/\[(.*?)\]\([^)]*\)/g, '$1')
+    .replace(/^[-*>\s]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Generate title from first message (fallback)
+function generateSessionTitleFallback(messages: ChatMessage[]): string {
+  const firstUserMsg = messages.find(m => m.role === 'user');
+  if (firstUserMsg?.content) {
+    const title = sanitizeSessionTitle(firstUserMsg.content).slice(0, 40);
+    return title.length < firstUserMsg.content.length ? `${title}...` : title;
+  }
+  return 'New conversation';
+}
+
+// Save conversation to localStorage
+function saveConversationToStorage(
+  sessionId: string, 
+  messages: ChatMessage[], 
+  title?: string
+) {
+  // Save messages
+  saveStoredMessages(sessionId, messages);
+  
+  // Update session metadata
+  const sessions = getStoredSessions();
+  const sessionIndex = sessions.findIndex(s => s.id === sessionId);
+  if (sessionIndex >= 0) {
+    sessions[sessionIndex].messageCount = messages.length;
+    sessions[sessionIndex].updatedAt = new Date().toISOString();
+    if (title) {
+      sessions[sessionIndex].title = title;
+    }
+    saveStoredSessions(sessions);
+  }
+}
+
+async function saveConversationWithGeneratedTitle(
+  sessionId: string,
+  allMessages: ChatMessage[],
+  userContent: string,
+  assistantContent: string,
+  isFirstResponse: boolean
+) {
+  if (!isFirstResponse) {
+    saveConversationToStorage(sessionId, allMessages);
+    return;
+  }
+
+  try {
+    const titleResponse = await simpleChatApi.chat({
+      messages: [
+        { role: 'system', content: 'Generate a very short title (3-6 words) summarizing this conversation topic. Only respond with the title text, no quotes or punctuation.' },
+        { role: 'user', content: `User asked: "${userContent}"\n\nAssistant replied about: ${assistantContent.slice(0, 300)}` },
+      ],
+      mode: 'chat',
+    });
+    const rawTitle = titleResponse.success && titleResponse.content
+      ? titleResponse.content.replace(/^["']|["']$/g, '').replace(/[.!?]$/, '').trim()
+      : generateSessionTitleFallback(allMessages);
+    const title = sanitizeSessionTitle(rawTitle).slice(0, 50);
+    saveConversationToStorage(sessionId, allMessages, title);
+  } catch (err) {
+    saveConversationToStorage(sessionId, allMessages, generateSessionTitleFallback(allMessages));
+  }
+}
 
 export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatReturn {
   const {
@@ -37,11 +161,26 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [error, setError] = useState<string | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
+  const [useStreaming, setUseStreaming] = useState(true); // Enable streaming by default
+  const [pendingActions, setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
+  
+  // Auto mode state
+  const [autoModeSessionId, setAutoModeSessionId] = useState<string | null>(null);
+  const [autoExecuteEnabled, setAutoExecuteEnabled] = useState(false);
+  const [autoModeAction, setAutoModeAction] = useState<AutoModeActionProposal | null>(null);
+  const [lastIntentType, setLastIntentType] = useState<string | null>(null);
+
+  // Browser mode state
+  const [isBrowserExecuting, setIsBrowserExecuting] = useState(false);
+  const [browserExecutionId, setBrowserExecutionId] = useState<string | null>(null);
+  const [browserVncUrl, setBrowserVncUrl] = useState<string | null>(null);
+  const [browserVncInfo, setBrowserVncInfo] = useState<BrowserVncUrlResponse | null>(null);
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
   const lastMessageRef = useRef<{ content: string; attachments?: ChatAttachment[] } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Handle stream events
   const handleStreamEvent = useCallback((event: StreamEvent) => {
@@ -165,17 +304,32 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsLoading(true);
     setError(null);
     
-    // In simple mode, create a local session
+    // In simple mode, create a local session and persist to localStorage
     if (useSimpleMode) {
+      const sessionId = `local-${Date.now()}`;
+      const now = new Date().toISOString();
       const localSession: ChatSession = {
-        id: `local-${Date.now()}`,
+        id: sessionId,
         mode,
         status: 'active',
         messages: [],
         context,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
       };
+      
+      // Save to local storage
+      const sessions = getStoredSessions();
+      sessions.unshift({
+        id: sessionId,
+        mode,
+        title: 'New conversation',
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0,
+      });
+      saveStoredSessions(sessions);
+      
       setSession(localSession);
       setMessages([]);
       conversationRef.current = [];
@@ -210,6 +364,36 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const loadSession = useCallback(async (sessionId: string): Promise<void> => {
     setIsLoading(true);
     setError(null);
+    
+    // In simple mode, load from local storage
+    if (useSimpleMode && sessionId.startsWith('local-')) {
+      const storedSessions = getStoredSessions();
+      const storedSession = storedSessions.find(s => s.id === sessionId);
+      const storedMessages = getStoredMessages(sessionId);
+      
+      if (storedSession) {
+        const localSession: ChatSession = {
+          id: sessionId,
+          mode: storedSession.mode,
+          status: 'active',
+          messages: storedMessages,
+          createdAt: storedSession.createdAt,
+          updatedAt: storedSession.updatedAt,
+        };
+        setSession(localSession);
+        setMessages(storedMessages);
+        // Rebuild conversation ref from messages
+        conversationRef.current = storedMessages.map(m => ({
+          role: m.role as 'user' | 'assistant' | 'system',
+          content: m.content,
+        }));
+        setIsConnected(true);
+        onSessionChange?.(localSession);
+      }
+      setIsLoading(false);
+      return;
+    }
+    
     try {
       const loadedSession = await agentChatApi.sessions.get(sessionId);
       setSession(loadedSession);
@@ -241,10 +425,35 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsLoading(true);
     lastMessageRef.current = { content, attachments };
 
-    // Add user message to state immediately
+    // Create a session if we don't have one (first message)
+    let currentSession = session;
+    if (!currentSession && useSimpleMode) {
+      currentSession = await createSession(initialMode);
+    }
+
+    // Build content with attachment context for the LLM
+    let contentForLLM = content;
+    if (attachments && attachments.length > 0) {
+      const attachmentContextParts = attachments.map(att => {
+        const typeLabel = att.type.charAt(0).toUpperCase() + att.type.slice(1);
+        let contextStr = `[Attached ${typeLabel}: ${att.name}]`;
+        if (att.content) {
+          try {
+            const parsed = JSON.parse(att.content);
+            contextStr += `\n${typeLabel} Data: ${JSON.stringify(parsed, null, 2)}`;
+          } catch {
+            contextStr += `\n${typeLabel} Data: ${att.content}`;
+          }
+        }
+        return contextStr;
+      });
+      contentForLLM = `${attachmentContextParts.join('\n\n')}\n\nUser Question: ${content}`;
+    }
+
+    // Add user message to state immediately (shows original content to user)
     const userMessage: ChatMessage = {
       id: `user-${Date.now()}`,
-      sessionId: session?.id || 'local',
+      sessionId: currentSession?.id || 'local',
       role: 'user',
       content,
       status: 'complete',
@@ -254,57 +463,441 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setMessages(prev => [...prev, userMessage]);
     onMessage?.(userMessage);
 
-    // Add to conversation history
-    conversationRef.current.push({ role: 'user', content });
+    // Add to conversation history WITH attachment context for the LLM
+    conversationRef.current.push({ role: 'user', content: contentForLLM });
 
-    // Use simple chat API (synchronous, non-streaming)
+    // Use simple chat API with streaming
     if (useSimpleMode) {
-      try {
-        // Create a placeholder assistant message
-        const assistantMsgId = `assistant-${Date.now()}`;
-        const assistantMessage: ChatMessage = {
-          id: assistantMsgId,
-          sessionId: session?.id || 'local',
-          role: 'assistant',
-          content: '',
-          status: 'streaming',
-          createdAt: new Date().toISOString(),
-        };
-        setMessages(prev => [...prev, assistantMessage]);
-        setIsStreaming(true);
+      // Create abort controller for cancellation
+      abortControllerRef.current = new AbortController();
+      
+      // Create a placeholder assistant message
+      const assistantMsgId = `assistant-${Date.now()}`;
+      const sessionId = currentSession?.id || 'local';
+      const assistantMessage: ChatMessage = {
+        id: assistantMsgId,
+        sessionId,
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        createdAt: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, assistantMessage]);
+      setIsStreaming(true);
+      setStreamingMessageId(assistantMsgId);
+      
+      // Track accumulated content for conversation history
+      let accumulatedContent = '';
 
-        const response = await simpleChatApi.chat({
-          messages: conversationRef.current,
-          mode: initialMode,
-        });
+      // Check mode and route accordingly
+      const isAutoMode = initialMode === 'auto';
+      const isBrowserMode = initialMode === 'browser';
 
-        if (response.success && response.content) {
-          // Update assistant message with response
+      // Browser mode - use browser execution API with noVNC
+      if (isBrowserMode) {
+        try {
+          setIsBrowserExecuting(true);
+
+          // Get VNC info first
+          try {
+            const vncInfo = await browserModeApi.getVncUrl();
+            setBrowserVncInfo(vncInfo);
+            if (vncInfo.vnc_url) {
+              setBrowserVncUrl(vncInfo.vnc_url);
+            }
+          } catch (e) {
+            console.warn('Failed to get VNC info:', e);
+          }
+
+          // Execute browser task
+          const browserResponse = await browserModeApi.execute({
+            chat_session_id: sessionId,
+            message: content,
+            conversation_history: conversationRef.current.slice(-10),
+          });
+
+          if (browserResponse.success) {
+            // Use clean content (no raw logs)
+            accumulatedContent = browserResponse.content || '';
+
+            // Store execution info
+            if (browserResponse.execution_id) {
+              setBrowserExecutionId(browserResponse.execution_id);
+            }
+            if (browserResponse.vnc_url) {
+              setBrowserVncUrl(browserResponse.vnc_url);
+            }
+
+            // Clean content - only include extracted data if present
+            let responseContent = accumulatedContent;
+            if (browserResponse.extracted_data && Object.keys(browserResponse.extracted_data).length > 0) {
+              responseContent += '\n\n**Extracted Data:**\n```json\n' +
+                JSON.stringify(browserResponse.extracted_data, null, 2) + '\n```';
+            }
+
+            // Update assistant message with structured fields
+            // Steps and thinking go into collapsible ThinkingBlock
+            const completedAssistantMessage: ChatMessage = {
+              ...assistantMessage,
+              content: responseContent,
+              status: 'complete' as MessageStatus,
+              // Browser execution fields for ThinkingBlock
+              thinking: browserResponse.thinking,
+              thinkingDurationMs: browserResponse.thinking_duration_ms,
+              browserSteps: browserResponse.steps,
+              traceId: browserResponse.trace_id,
+            };
+
+            setMessages(prev => {
+              const withoutStreaming = prev.filter(m => m.status !== 'streaming');
+              return [...withoutStreaming, completedAssistantMessage];
+            });
+
+            // Add to conversation history
+            if (accumulatedContent) {
+              conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+            }
+
+            // Save to localStorage
+            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+              const existingMessages = getStoredMessages(sessionId);
+              const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
+              const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+              await saveConversationWithGeneratedTitle(
+                sessionId,
+                allMessagesToSave,
+                content,
+                accumulatedContent,
+                isFirstResponse
+              );
+            }
+          } else {
+            throw new Error(browserResponse.error || 'Browser execution failed');
+          }
+
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          setIsBrowserExecuting(false);
+          abortControllerRef.current = null;
+          return; // Exit early for Browser mode
+        } catch (err: any) {
+          setError(err.message || 'Browser execution failed');
+          onError?.(err.message || 'Browser execution failed');
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMsgId
-              ? { ...msg, content: response.content!, status: 'complete' as MessageStatus }
+              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
               : msg
           ));
-          // Add to conversation history
-          conversationRef.current.push({ role: 'assistant', content: response.content });
-        } else {
-          // Error response
-          const errorMsg = response.error || 'Failed to get response';
-          setError(errorMsg);
-          onError?.(errorMsg);
-          setMessages(prev => prev.map(msg =>
-            msg.id === assistantMsgId
-              ? { ...msg, content: errorMsg, status: 'error' as MessageStatus }
-              : msg
-          ));
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          setIsBrowserExecuting(false);
+          abortControllerRef.current = null;
+          return; // Exit early for Browser mode
         }
-      } catch (err: any) {
-        const errorMsg = err.response?.data?.detail || err.message || 'Failed to send message';
-        setError(errorMsg);
-        onError?.(errorMsg);
-      } finally {
-        setIsLoading(false);
-        setIsStreaming(false);
+      }
+
+      if (isAutoMode) {
+        // Use Auto mode API with LLM intent router
+        try {
+          const autoResponse = await autoModeApi.chat({
+            chat_session_id: sessionId,
+            message: content,
+            attachments: attachments?.map(att => ({
+              id: att.id,
+              type: att.type,
+              name: att.name,
+              content: att.content,
+            })),
+            conversation_history: conversationRef.current.slice(-10), // Last 10 messages for context
+          });
+
+          if (autoResponse.success) {
+            accumulatedContent = autoResponse.content || '';
+            
+            // Store Auto mode session ID
+            if (autoResponse.session_id) {
+              setAutoModeSessionId(autoResponse.session_id);
+            }
+            
+            // Update auto-execute state
+            setAutoExecuteEnabled(autoResponse.auto_execute_enabled);
+            
+            // Store intent type
+            setLastIntentType(autoResponse.intent_type);
+            
+            // Check for action proposal
+            if (autoResponse.action_proposal) {
+              setAutoModeAction(autoResponse.action_proposal);
+            } else {
+              setAutoModeAction(null);
+            }
+
+            // Update assistant message
+            const completedAssistantMessage: ChatMessage = {
+              ...assistantMessage,
+              content: accumulatedContent,
+              status: 'complete' as MessageStatus,
+            };
+
+            setMessages(prev => {
+              const withoutStreaming = prev.filter(m => m.status !== 'streaming');
+              return [...withoutStreaming, completedAssistantMessage];
+            });
+
+            // Add to conversation history
+            if (accumulatedContent) {
+              conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+            }
+
+            // Save to localStorage if we have a session
+            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+              const existingMessages = getStoredMessages(sessionId);
+              const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
+              const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+              await saveConversationWithGeneratedTitle(
+                sessionId,
+                allMessagesToSave,
+                content,
+                accumulatedContent,
+                isFirstResponse
+              );
+            }
+          } else {
+            throw new Error(autoResponse.error || 'Auto mode chat failed');
+          }
+
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+          return; // Exit early for Auto mode
+        } catch (err: any) {
+          setError(err.message || 'Auto mode chat failed');
+          onError?.(err.message || 'Auto mode chat failed');
+          setMessages(prev => prev.map(msg =>
+            msg.id === assistantMsgId
+              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              : msg
+          ));
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+          return; // Exit early for Auto mode
+        }
+      }
+
+      // Check if we have attachments - use action-aware API for potential action execution
+      const hasAttachments = attachments && attachments.length > 0;
+
+      if (hasAttachments) {
+        // Use action-aware chat API (non-streaming) for messages with attachments
+        try {
+          const actionResponse = await actionChatApi.chat({
+            messages: conversationRef.current,
+            mode: initialMode,
+            attachments: attachments.map(att => ({
+              id: att.id,
+              type: att.type,
+              name: att.name,
+              content: att.content,
+            })),
+          });
+
+          if (actionResponse.success) {
+            accumulatedContent = actionResponse.content || '';
+            
+            // Check for proposed actions
+            if (actionResponse.proposed_actions && actionResponse.proposed_actions.length > 0) {
+              setPendingActions(actionResponse.proposed_actions);
+            }
+
+            // Update assistant message
+            const completedAssistantMessage: ChatMessage = {
+              ...assistantMessage,
+              content: accumulatedContent,
+              status: 'complete' as MessageStatus,
+            };
+
+            setMessages(prev => {
+              const withoutStreaming = prev.filter(m => m.status !== 'streaming');
+              return [...withoutStreaming, completedAssistantMessage];
+            });
+
+            // Add to conversation history
+            if (accumulatedContent) {
+              conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+            }
+
+            // Save to localStorage if we have a session
+            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+              const existingMessages = getStoredMessages(sessionId);
+              const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
+              const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+              await saveConversationWithGeneratedTitle(
+                sessionId,
+                allMessagesToSave,
+                content,
+                accumulatedContent,
+                isFirstResponse
+              );
+            }
+          } else {
+            throw new Error(actionResponse.error || 'Action chat failed');
+          }
+
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        } catch (err: any) {
+          setError(err.message || 'Action chat failed');
+          onError?.(err.message || 'Action chat failed');
+          setMessages(prev => prev.map(msg =>
+            msg.id === assistantMsgId
+              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              : msg
+          ));
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        }
+      } else if (useStreaming) {
+        // Use streaming API (no attachments)
+        try {
+          await simpleChatApi.chatStream(
+            {
+              messages: conversationRef.current,
+              mode: initialMode,
+            },
+            // onChunk - append content as it streams
+            (chunk: string) => {
+              accumulatedContent += chunk;
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: accumulatedContent }
+                  : msg
+              ));
+            },
+            // onDone - mark message complete and save to storage
+            async () => {
+              // Build final messages list
+              const completedAssistantMessage: ChatMessage = {
+                ...assistantMessage,
+                content: accumulatedContent,
+                status: 'complete' as MessageStatus,
+              };
+              
+              // Get current messages and update
+              setMessages(prev => {
+                const withoutStreaming = prev.filter(m => m.status !== 'streaming');
+                return [...withoutStreaming, completedAssistantMessage];
+              });
+              
+              // Add to conversation history
+              if (accumulatedContent) {
+                conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+              }
+              
+                // Save to localStorage if we have a session
+                if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+                  const existingMessages = getStoredMessages(sessionId);
+                  const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
+                  const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+                  await saveConversationWithGeneratedTitle(
+                    sessionId,
+                    allMessagesToSave,
+                    content,
+                    accumulatedContent,
+                    isFirstResponse
+                  );
+                }
+
+              
+              setIsLoading(false);
+              setIsStreaming(false);
+              setStreamingMessageId(null);
+              abortControllerRef.current = null;
+            },
+            // onError
+            (error: string) => {
+              setError(error);
+              onError?.(error);
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: error || 'An error occurred', status: 'error' as MessageStatus }
+                  : msg
+              ));
+              setIsLoading(false);
+              setIsStreaming(false);
+              setStreamingMessageId(null);
+              abortControllerRef.current = null;
+            },
+            abortControllerRef.current.signal
+          );
+        } catch (err: any) {
+          // Handle abort
+          if (err.name === 'AbortError') {
+            setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+            conversationRef.current.pop();
+          }
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        }
+      } else {
+        // Use non-streaming API (fallback)
+        try {
+          const response = await simpleChatApi.chat(
+            {
+              messages: conversationRef.current,
+              mode: initialMode,
+            },
+            abortControllerRef.current.signal
+          );
+
+          if (response.success && response.content) {
+            // Update assistant message with response
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId
+                ? { ...msg, content: response.content!, status: 'complete' as MessageStatus }
+                : msg
+            ));
+            // Add to conversation history
+            conversationRef.current.push({ role: 'assistant', content: response.content });
+          } else {
+            // Error response
+            const errorMsg = response.error || 'Failed to get response';
+            setError(errorMsg);
+            onError?.(errorMsg);
+            setMessages(prev => prev.map(msg =>
+              msg.id === assistantMsgId
+                ? { ...msg, content: errorMsg, status: 'error' as MessageStatus }
+                : msg
+            ));
+          }
+        } catch (err: any) {
+          // Check if it was cancelled
+          if (err.name === 'CanceledError' || err.name === 'AbortError') {
+            // Remove the streaming message or mark as cancelled
+            setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+            // Also remove the user message from conversation history since we cancelled
+            conversationRef.current.pop();
+          } else {
+            const errorMsg = err.response?.data?.detail || err.message || 'Failed to send message';
+            setError(errorMsg);
+            onError?.(errorMsg);
+          }
+        } finally {
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          abortControllerRef.current = null;
+        }
       }
       return;
     }
@@ -369,18 +962,40 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Cancel streaming
   const cancelStreaming = useCallback(() => {
+    // In simple mode, abort the fetch request
+    if (useSimpleMode && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+      setIsLoading(false);
+      setStreamingMessageId(null);
+      // Remove the streaming message
+      setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+      return;
+    }
+    
+    // In WebSocket mode, call the cancel API
     if (streamingMessageId) {
       agentChatApi.messages.cancel(streamingMessageId).catch(console.error);
       setIsStreaming(false);
       setStreamingMessageId(null);
     }
-  }, [streamingMessageId]);
+  }, [streamingMessageId, useSimpleMode]);
 
   // List sessions
   const listSessions = useCallback(async (): Promise<ChatSessionSummary[]> => {
-    // In simple mode, we don't have server-side sessions
+    // In simple mode, return sessions from local storage
     if (useSimpleMode) {
-      return [];
+      const stored = getStoredSessions();
+      return stored.map(s => ({
+        id: s.id,
+        mode: s.mode,
+        title: s.title,
+        status: 'active' as const,
+        messageCount: s.messageCount,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      }));
     }
     try {
       return await agentChatApi.sessions.list();
@@ -389,10 +1004,25 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       console.warn('Sessions API not available:', err.message);
       return [];
     }
-  }, [onError, useSimpleMode]);
+  }, [useSimpleMode]);
 
   // Delete session
   const deleteSession = useCallback(async (sessionId: string): Promise<void> => {
+    // In simple mode, delete from local storage
+    if (useSimpleMode && sessionId.startsWith('local-')) {
+      const sessions = getStoredSessions();
+      const filtered = sessions.filter(s => s.id !== sessionId);
+      saveStoredSessions(filtered);
+      deleteStoredMessages(sessionId);
+      
+      if (session?.id === sessionId) {
+        setSession(null);
+        setMessages([]);
+        conversationRef.current = [];
+      }
+      return;
+    }
+    
     try {
       await agentChatApi.sessions.delete(sessionId);
       if (session?.id === sessionId) {
@@ -404,7 +1034,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const errorMsg = err.response?.data?.detail || 'Failed to delete session';
       onError?.(errorMsg);
     }
-  }, [session, onError]);
+  }, [session, onError, useSimpleMode]);
 
   // Initialize with existing session
   useEffect(() => {
@@ -423,6 +1053,154 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     };
   }, []);
 
+  // Execute a confirmed action
+  const executeAction = useCallback(async (action: ActionProposal): Promise<{ success: boolean; message?: string; error?: string }> => {
+    try {
+      const response = await actionChatApi.executeAction({
+        action,
+        confirmed: true,
+      });
+
+      // Add result message to chat
+      const resultMessage: ChatMessage = {
+        id: `action-result-${Date.now()}`,
+        sessionId: session?.id || 'local',
+        role: 'assistant',
+        content: response.success 
+          ? `Action "${action.title}" executed successfully. ${response.message || ''}`
+          : `Action failed: ${response.error || 'Unknown error'}`,
+        status: 'complete',
+        createdAt: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, resultMessage]);
+
+      // Remove from pending actions
+      setPendingActions(prev => prev.filter(a => 
+        !(a.action_type === action.action_type && a.target_id === action.target_id)
+      ));
+
+      return response;
+    } catch (err: any) {
+      const errorMsg = err.message || 'Failed to execute action';
+      setError(errorMsg);
+      return { success: false, error: errorMsg };
+    }
+  }, [session]);
+
+  // Cancel/dismiss a proposed action
+  const dismissAction = useCallback((action: ActionProposal) => {
+    setPendingActions(prev => prev.filter(a => 
+      !(a.action_type === action.action_type && a.target_id === action.target_id)
+    ));
+    
+    // Add cancellation message to chat
+    const cancelMessage: ChatMessage = {
+      id: `action-cancel-${Date.now()}`,
+      sessionId: session?.id || 'local',
+      role: 'assistant',
+      content: `Action "${action.title}" was cancelled.`,
+      status: 'complete',
+      createdAt: new Date().toISOString(),
+    };
+    setMessages(prev => [...prev, cancelMessage]);
+  }, [session]);
+
+  // Clear all pending actions
+  const clearPendingActions = useCallback(() => {
+    setPendingActions([]);
+  }, []);
+
+  // =========================================================================
+  // AUTO MODE FUNCTIONS
+  // =========================================================================
+
+  // Execute an Auto mode action
+  const executeAutoModeAction = useCallback(async (
+    action: AutoModeActionProposal,
+    autoExecuted: boolean = false
+  ): Promise<{ success: boolean; message?: string; error?: string }> => {
+    try {
+      const response = await autoModeApi.executeAction({
+        action_id: action.id,
+        auto_executed: autoExecuted,
+      });
+
+      // Add result message to chat
+      const resultMessage: ChatMessage = {
+        id: `auto-action-result-${Date.now()}`,
+        sessionId: session?.id || 'local',
+        role: 'assistant',
+        content: response.success 
+          ? `${autoExecuted ? '▶▶ Auto-executed: ' : ''}${action.title} completed successfully. ${response.message || ''}`
+          : `Action failed: ${response.error || 'Unknown error'}`,
+        status: 'complete',
+        createdAt: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, resultMessage]);
+
+      // Clear the action proposal
+      setAutoModeAction(null);
+
+      return response;
+    } catch (err: any) {
+      const errorMsg = err.message || 'Failed to execute action';
+      setError(errorMsg);
+      return { success: false, error: errorMsg };
+    }
+  }, [session]);
+
+  // Cancel an Auto mode action
+  const cancelAutoModeAction = useCallback(async (action: AutoModeActionProposal) => {
+    try {
+      await autoModeApi.cancelAction(action.id);
+      
+      // Add cancellation message to chat
+      const cancelMessage: ChatMessage = {
+        id: `auto-action-cancel-${Date.now()}`,
+        sessionId: session?.id || 'local',
+        role: 'assistant',
+        content: `Action "${action.title}" was cancelled.`,
+        status: 'complete',
+        createdAt: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, cancelMessage]);
+      
+      // Clear the action proposal
+      setAutoModeAction(null);
+    } catch (err: any) {
+      console.error('Failed to cancel action:', err);
+    }
+  }, [session]);
+
+  // Toggle auto-execute mode
+  const toggleAutoExecute = useCallback(async (enabled: boolean) => {
+    if (!autoModeSessionId) {
+      // Just update local state if no server session
+      setAutoExecuteEnabled(enabled);
+      return;
+    }
+
+    try {
+      const response = await autoModeApi.toggleAutoExecute({
+        chat_session_id: autoModeSessionId,
+        enabled,
+      });
+      
+      if (response.success) {
+        setAutoExecuteEnabled(response.auto_execute);
+      }
+    } catch (err: any) {
+      console.error('Failed to toggle auto-execute:', err);
+      // Still update local state
+      setAutoExecuteEnabled(enabled);
+    }
+  }, [autoModeSessionId]);
+
+  // Clear Auto mode action
+  const clearAutoModeAction = useCallback(() => {
+    setAutoModeAction(null);
+  }, []);
+
   return {
     // State
     session,
@@ -431,7 +1209,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     isLoading,
     isStreaming,
     error,
-    
+    pendingActions, // Proposed actions awaiting confirmation
+
+    // Auto mode state
+    autoModeAction,
+    autoExecuteEnabled,
+    lastIntentType,
+
+    // Browser mode state
+    isBrowserExecuting,
+    browserExecutionId,
+    browserVncUrl,
+    browserVncInfo,
+
     // Actions
     sendMessage,
     createSession,
@@ -439,7 +1229,18 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     clearMessages,
     retryLastMessage,
     cancelStreaming,
-    
+
+    // Action execution
+    executeAction,
+    dismissAction,
+    clearPendingActions,
+
+    // Auto mode actions
+    executeAutoModeAction,
+    cancelAutoModeAction,
+    toggleAutoExecute,
+    clearAutoModeAction,
+
     // Session management
     loadSession,
     listSessions,

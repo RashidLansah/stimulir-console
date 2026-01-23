@@ -58,6 +58,43 @@ try:
 except ImportError as e:
     OASIS_AVAILABLE = False
     logger.warning(f"OASIS library not available: {e}. Using fallback simulation.")
+    def TextPrompt(text: str) -> str:
+        return text
+    class UserInfo:  # type: ignore
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class AgentGraph:  # type: ignore
+        pass
+
+    class SocialAgent:  # type: ignore
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class ActionType:  # type: ignore
+        LIKE_POST = "like_post"
+        DISLIKE_POST = "dislike_post"
+        CREATE_COMMENT = "create_comment"
+        DO_NOTHING = "do_nothing"
+        CREATE_POST = "create_post"
+        INTERVIEW = "interview"
+
+    class LLMAction:  # type: ignore
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class ManualAction:  # type: ignore
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class ModelFactory:  # type: ignore
+        pass
+
+    class ModelPlatformType:  # type: ignore
+        pass
+
+    class ModelType:  # type: ignore
+        pass
 
 # Nebius AI Studio configuration for Kimi K2
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
@@ -355,6 +392,8 @@ class OASISSimulator:
             "insights": [],
             "raw_reactions": [],
             "interview_responses": [],
+            "artifact_scores": {},
+            "playbook_scores": {},
         }
         
         # Run simulation for each platform
@@ -372,12 +411,22 @@ class OASISSimulator:
             results["interview_responses"].extend(platform_results.get("interviews", []))
         
         # Aggregate results
-        results["aggregate"] = self._aggregate_results(results["raw_reactions"])
-        results["by_region"] = self._aggregate_by_region(results["raw_reactions"], regions)
-        results["by_persona_type"] = self._aggregate_by_persona_type(results["raw_reactions"])
-        results["insights"] = self._generate_insights(results)
-        
-        return results
+            results["aggregate"] = self._aggregate_results(results["raw_reactions"])
+            results["by_region"] = self._aggregate_by_region(results["raw_reactions"], regions)
+            results["by_persona_type"] = self._aggregate_by_persona_type(results["raw_reactions"])
+            results["insights"] = self._generate_insights(results)
+            results["artifact_scores"] = self._score_artifacts(results["by_platform"], artifacts)
+            results["playbook_scores"] = self._score_playbooks(artifacts, results["artifact_scores"])
+
+            from app.services.society_simulation import build_society_snapshot
+            results["society_snapshot"] = build_society_snapshot(
+                experiment=experiment,
+                personas=personas,
+                aggregate=results["aggregate"],
+            )
+            
+            return results
+
     
     async def _run_platform_simulation(
         self,
@@ -741,32 +790,63 @@ class OASISSimulator:
             persona_engagement = {p: data.get("engagement_rate", 0) for p, data in by_persona.items()}
             if persona_engagement:
                 best = max(persona_engagement.items(), key=lambda x: x[1])
-                worst = min(persona_engagement.items(), key=lambda x: x[1])
-                if best[0] != worst[0]:
-                    insights.append(f"{best[0].upper()} personas most receptive ({best[1]*100:.0f}%). Consider tailoring content for {worst[0].upper()} ({worst[1]*100:.0f}%).")
+                insights.append(f"{best[0].replace('_', ' ').title()} personas respond most positively ({best[1]*100:.0f}%).")
         
-        # Extract themes from interview responses
+        # Interview insights
         if interviews:
-            # Look for common themes in responses
-            positive_keywords = ["interesting", "useful", "helpful", "valuable", "relevant"]
-            negative_keywords = ["generic", "salesy", "spam", "irrelevant", "boring"]
-            
-            positive_count = 0
-            negative_count = 0
-            
-            for interview in interviews:
-                response = interview.get("response", "").lower()
-                if any(kw in response for kw in positive_keywords):
-                    positive_count += 1
-                if any(kw in response for kw in negative_keywords):
-                    negative_count += 1
-            
-            if positive_count > negative_count:
-                insights.append(f"Interview feedback generally positive ({positive_count}/{len(interviews)} positive signals).")
-            elif negative_count > positive_count:
-                insights.append(f"Interview feedback suggests content improvement needed ({negative_count}/{len(interviews)} negative signals).")
+            positives = [i for i in interviews if any(kw in i.get("response", "").lower() for kw in ["good", "interesting", "helpful", "useful", "yes"])]
+            negatives = [i for i in interviews if any(kw in i.get("response", "").lower() for kw in ["confusing", "unclear", "not", "no", "skeptical"])]
+            if positives and len(positives) > len(negatives):
+                insights.append(f"Interview feedback generally positive ({len(positives)}/{len(interviews)} positive signals).")
+            elif negatives and len(negatives) > len(positives):
+                insights.append(f"Interview feedback suggests content improvement needed ({len(negatives)}/{len(interviews)} negative signals).")
         
         return insights
+
+    def _score_artifacts(self, platform_results: Dict[str, Any], artifacts: List[GrowthArtifact]) -> Dict[str, Any]:
+        scores = {}
+        if not artifacts:
+            return scores
+
+        for artifact in artifacts:
+            rate = 0.0
+            counts = 0
+            for data in platform_results.values():
+                aggregate = data.get("aggregate", {})
+                if aggregate:
+                    rate += aggregate.get("engagement_rate", 0)
+                    counts += 1
+            avg_rate = rate / counts if counts else 0.0
+            scores[str(artifact.id)] = {
+                "artifact_id": str(artifact.id),
+                "artifact_name": artifact.name,
+                "artifact_type": artifact.artifact_type,
+                "score": round(avg_rate * 100, 1),
+            }
+        return scores
+
+    def _score_playbooks(self, artifacts: List[GrowthArtifact], artifact_scores: Dict[str, Any]) -> Dict[str, Any]:
+        playbook_scores: Dict[str, Any] = {}
+        for artifact in artifacts:
+            if not artifact.playbook_id:
+                continue
+            key = str(artifact.playbook_id)
+            artifact_score = artifact_scores.get(str(artifact.id), {}).get("score", 0)
+            if key not in playbook_scores:
+                playbook_scores[key] = {
+                    "playbook_id": key,
+                    "score": 0.0,
+                    "count": 0,
+                }
+            playbook_scores[key]["score"] += artifact_score
+            playbook_scores[key]["count"] += 1
+
+        for value in playbook_scores.values():
+            count = value.get("count", 1)
+            value["score"] = round(value.get("score", 0.0) / max(count, 1), 1)
+
+        return playbook_scores
+
 
 
 # =============================================================================
@@ -815,6 +895,23 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
                 "config": experiment.config,
             })
             
+            config = experiment.config or {}
+            scan_enabled = config.get("platform_scan_enabled", True)
+            scan_mode = config.get("platform_scan_mode", "signals_db")
+            scan_lookback_days = config.get("platform_scan_lookback_days", 30)
+            if scan_enabled:
+                if scan_mode == "browser":
+                    from app.services.platform_scan_worker import run_platform_scan
+                    try:
+                        await asyncio.wait_for(run_platform_scan(session, experiment), timeout=120.0)
+                    except asyncio.TimeoutError:
+                        logger.warning("Platform scan timed out; falling back to signals snapshot")
+                        from app.services.platform_scan import update_experiment_platform_scan
+                        await update_experiment_platform_scan(session, experiment, scan_lookback_days)
+                else:
+                    from app.services.platform_scan import update_experiment_platform_scan
+                    await update_experiment_platform_scan(session, experiment, scan_lookback_days)
+
             # Update status
             experiment.status = ExperimentStatus.RUNNING.value
             experiment.started_at = datetime.utcnow()
@@ -871,9 +968,31 @@ async def run_oasis_experiment(experiment_id: UUID) -> Dict[str, Any]:
             
             simulator = OASISSimulator(use_oasis=OASIS_AVAILABLE)
             results = await simulator.run_simulation(experiment, artifacts, personas)
+
+            from app.services.society_simulation import predict_lead_outcomes
+            results["lead_outcomes"] = await predict_lead_outcomes(
+                session,
+                aggregate=results.get("aggregate", {}),
+                limit=20,
+            )
             
+            run_history = experiment.results.get("run_history", []) if isinstance(experiment.results, dict) else []
+            run_history.append({
+                "run_id": str(trace.chat.id) if trace.chat else None,
+                "started_at": experiment.started_at.isoformat() if experiment.started_at else None,
+                "completed_at": datetime.utcnow().isoformat(),
+                "status": ExperimentStatus.COMPLETED.value,
+                "summary": results.get("aggregate", {}),
+            })
+
             # Update experiment with results
-            experiment.results = results.get("aggregate", {})
+            experiment.results = {
+                "aggregate": results.get("aggregate", {}),
+                "insights": results.get("insights", []),
+                "run_history": run_history,
+                "society_snapshot": results.get("society_snapshot", {}),
+                "lead_outcomes": results.get("lead_outcomes", []),
+            }
             experiment.raw_results = results
             experiment.status = ExperimentStatus.COMPLETED.value
             experiment.progress = 100.0

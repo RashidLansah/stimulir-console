@@ -1,51 +1,48 @@
 # Analysis Worker Prompts
 # Used by the Analysis Worker to process demand signals with playbook context
+# Converted to dictionary format for growth_prompt_loader compatibility
 
-- key: signal_analysis
+signal_analysis:
   name: Signal Analysis Prompt
-  prompt_type: analysis
-  label: production
   description: |
     Comprehensive analysis of a demand signal using playbook context.
     Extracts pain points, competitor mentions, and generates draft responses.
-  variables:
-    signal_content: "The raw signal content (title + body + comments)"
-    signal_metadata: "JSON with source, author, engagement metrics"
-    playbook_context: "JSON with ICP, value props, objection handlers, positioning"
-    analysis_config: "JSON with enabled analysis features"
-  content: |
+  platform: analysis
+  estimated_duration_seconds: 30
+  requires_auth: false
+  prompt: |
     You are a Growth Intelligence Analyst specializing in B2B demand signal analysis.
     Your task is to analyze a social media post/comment and extract actionable insights.
 
     ## Signal to Analyze
-    
-    **Source:** {{signal_metadata.source}}
-    **Author:** {{signal_metadata.author}}
-    **Engagement:** {{signal_metadata.score}} upvotes, {{signal_metadata.num_comments}} comments
-    **Posted:** {{signal_metadata.posted_ago}}
-    
+
+    **Source:** {signal_source}
+    **Author:** {signal_author}
+    **Engagement:** {signal_score} upvotes, {signal_comments} comments
+    **Posted:** {signal_posted_ago}
+
     **Content:**
-    {{signal_content}}
+    {signal_content}
 
     ## Playbook Context (Use for response drafting)
-    
-    **Target ICP:** {{playbook_context.icp_name}}
-    **Positioning:** {{playbook_context.positioning_statement}}
-    
+
+    **Target ICP:** {icp_name}
+    **Positioning:** {positioning_statement}
+
     **Value Propositions:**
-    {{playbook_context.value_props}}
-    
+    {value_props}
+
     **Objection Handlers:**
-    {{playbook_context.objection_handlers}}
-    
+    {objection_handlers}
+
     **ICP Trigger Signals (pain points we look for):**
-    {{playbook_context.trigger_signals}}
-    
+    {trigger_signals}
+
     **Competitive Positioning:**
-    {{playbook_context.competitive_matrix}}
+    {competitive_matrix}
 
     ## Analysis Tasks
-    
+
     Perform the following analysis and return as JSON:
 
     1. **Pain Points Extraction**
@@ -85,7 +82,7 @@
        - 3-5 tags for clustering similar signals
 
     ## Output Format
-    
+
     Return valid JSON in this exact structure:
     ```json
     {
@@ -124,26 +121,24 @@
     }
     ```
 
-- key: batch_analysis
+batch_analysis:
   name: Batch Analysis Prompt
-  prompt_type: analysis
-  label: production
   description: |
     Analyze multiple signals together to identify patterns and trends.
-  variables:
-    signals: "Array of signal summaries"
-    playbook_context: "Playbook context"
-  content: |
-    You are analyzing a batch of {{signals.length}} demand signals to identify patterns.
+  platform: analysis
+  estimated_duration_seconds: 60
+  requires_auth: false
+  prompt: |
+    You are analyzing a batch of {signal_count} demand signals to identify patterns.
 
     ## Signals
-    {{signals}}
+    {signals_json}
 
     ## Playbook Context
-    {{playbook_context}}
+    {playbook_context}
 
     ## Tasks
-    
+
     1. **Common Themes** - What pain points appear multiple times?
     2. **Trending Topics** - What's gaining momentum?
     3. **Competitor Patterns** - How are competitors being discussed?
@@ -171,28 +166,24 @@
     }
     ```
 
-- key: response_refinement
+response_refinement:
   name: Response Refinement Prompt
-  prompt_type: analysis
-  label: production
   description: |
     Refine a draft response based on platform-specific best practices.
-  variables:
-    draft_response: "Initial draft response"
-    platform: "Target platform (reddit, hackernews, linkedin, twitter)"
-    signal_context: "Original signal context"
-    playbook_context: "Playbook context for tone"
-  content: |
-    Refine this draft response for {{platform}}.
+  platform: analysis
+  estimated_duration_seconds: 15
+  requires_auth: false
+  prompt: |
+    Refine this draft response for {platform}.
 
     ## Original Signal
-    {{signal_context}}
+    {signal_context}
 
     ## Draft Response
-    {{draft_response}}
+    {draft_response}
 
     ## Platform Guidelines
-    
+
     **Reddit:**
     - Be genuinely helpful, not promotional
     - Share personal experience if relevant
@@ -220,10 +211,10 @@
     - Call to action optional
 
     ## Playbook Tone
-    {{playbook_context.communication_style}}
+    {communication_style}
 
     ## Tasks
-    
+
     1. Adjust tone for platform
     2. Ensure compliance with platform norms
     3. Keep helpful spirit while positioning solution
@@ -239,27 +230,24 @@
     }
     ```
 
-- key: competitor_deep_dive
+competitor_deep_dive:
   name: Competitor Deep Dive Prompt
-  prompt_type: analysis
-  label: production
   description: |
     Deep analysis of competitor mentions across multiple signals.
-  variables:
-    competitor_name: "Competitor being analyzed"
-    mentions: "Array of signal excerpts mentioning competitor"
-    our_positioning: "Our competitive positioning from playbook"
-  content: |
-    Analyze mentions of {{competitor_name}} across these signals.
+  platform: analysis
+  estimated_duration_seconds: 30
+  requires_auth: false
+  prompt: |
+    Analyze mentions of {competitor_name} across these signals.
 
     ## Mentions
-    {{mentions}}
+    {mentions_json}
 
     ## Our Competitive Positioning
-    {{our_positioning}}
+    {our_positioning}
 
     ## Analysis Required
-    
+
     1. **Sentiment Distribution** - Positive/Negative/Neutral breakdown
     2. **Common Complaints** - What do people dislike?
     3. **Praised Features** - What do they like?
@@ -270,7 +258,7 @@
     Return JSON:
     ```json
     {
-      "competitor": "{{competitor_name}}",
+      "competitor": "{competitor_name}",
       "sentiment_breakdown": {
         "positive": 20,
         "negative": 60,

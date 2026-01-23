@@ -23,6 +23,9 @@ services:
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - BROWSER_SERVICE_URL=http://browser-service:8888
       - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
+      - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888
+      - AGENT_CODE_SANDBOX_URL=http://agent-code-sandbox:7777
+      - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
     volumes:
       - ./backend:/app
     depends_on:
@@ -44,12 +47,16 @@ services:
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - HEADLESS=false
+      - ENABLE_WORKER_POOL=false
+      - SERVICE_NAME=verification
     ports:
       - "6080:6080"  # noVNC web client
       - "5901:5900"  # VNC server (optional, for native VNC clients) - mapped to 5901 to avoid conflicts
       - "8888:8888"  # browser-use API
     volumes:
       - /tmp/browser-sessions:/tmp/browser-sessions
+      - /tmp/recordings:/tmp/recordings
     networks:
       - stimulir-network
     # Resource limits for browser instances
@@ -98,6 +105,64 @@ services:
         reservations:
           cpus: '1'
           memory: 2G
+
+  # Agent Browser Worker (Auto mode)
+  # Dedicated single-worker container with noVNC for live viewing
+  agent-browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - SERVICE_NAME=agent-worker
+      # CRITICAL: Single-worker mode with headed browser for noVNC live view
+      - HEADLESS=false
+      - ENABLE_WORKER_POOL=false
+    ports:
+      - "8890:8888"  # browser-use API
+      - "6082:6080"  # noVNC web client
+      - "5902:5900"  # VNC server
+    volumes:
+      - /tmp/agent-browser-sessions:/tmp/browser-sessions
+      - /tmp/agent-recordings:/tmp/recordings
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Agent Code Sandbox (Auto mode)
+  agent-code-sandbox:
+    image: node:22-slim
+    working_dir: /workspace
+    command: ["sleep", "infinity"]
+    ports:
+      - "7777:7777"
+    networks:
+      - stimulir-network
+
+  # OASIS Simulation Service (Experiment Lab)
+  oasis-simulation-service:
+    build:
+      context: .
+      dockerfile: ./docker/oasis-simulation-service/Dockerfile
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - OASIS_ENABLED=true
+    volumes:
+      - ./backend:/app
+    ports:
+      - "9010:9010"
+    networks:
+      - stimulir-network
 
   # PostgreSQL Database (for local development)
   # Comment out if using Supabase hosted

@@ -222,6 +222,12 @@ class DemandSignal(Base):
     author = Column(String, nullable=True)
     author_profile_url = Column(String, nullable=True)
     
+    # Extended author info (captured from LinkedIn, Twitter, etc.)
+    author_title = Column(String, nullable=True)  # Job title e.g. "CFO at Acme Corp"
+    author_company = Column(String, nullable=True)  # Company name
+    author_bio = Column(String, nullable=True)  # Profile bio/summary
+    author_data = Column(JSONB, default={})  # Additional author metadata
+    
     # Structured comments - stored as JSON array
     # [{"author": "user1", "text": "comment text", "score": 10, "posted_ago": "2h ago"}, ...]
     comments = Column(JSONB, default=[])
@@ -292,6 +298,7 @@ class GrowthICP(Base):
     # Relationships
     leads = relationship("GrowthLead", back_populates="icp")
     playbooks = relationship("GrowthPlaybook", back_populates="icp")
+    artifacts = relationship("GrowthArtifact", back_populates="icp")
 
 
 class GrowthLead(Base):
@@ -363,6 +370,7 @@ class GrowthLead(Base):
     # Relationships
     icp = relationship("GrowthICP", back_populates="leads")
     signals = relationship("DemandSignal", back_populates="lead")
+    artifacts = relationship("GrowthArtifact", back_populates="lead")
 
 
 # =============================================================================
@@ -420,6 +428,9 @@ class GrowthPlaybook(Base):
     notion_page_id = Column(String, nullable=True)
     notion_synced_at = Column(DateTime, nullable=True)
     
+    # Status: draft, active, archived
+    status = Column(String, default="active")
+    
     # Metadata
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -433,11 +444,14 @@ class GrowthArtifact(Base):
     """
     Generated GTM artifacts (sequences, pages, scripts).
     Versioned and publishable to Notion.
+    Can be linked to a specific lead for personalized outreach.
     """
     __tablename__ = "growth_artifacts"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)
+    lead_id = Column(UUID(as_uuid=True), ForeignKey("growth_leads.id"), nullable=True)
+    icp_id = Column(UUID(as_uuid=True), ForeignKey("growth_icps.id"), nullable=True)
     
     # Basic info
     name = Column(String, nullable=False)
@@ -451,6 +465,10 @@ class GrowthArtifact(Base):
     # landing_page: {"hero": {...}, "features": [...], "testimonials": [...], "cta": {...}}
     # demo_script: {"intro": "...", "discovery": [...], "demo_flow": [...], "close": "..."}
     # linkedin_sequence: {"connection_request": "...", "followups": [...]}
+    
+    # Lead context snapshot (captured at generation time for reference)
+    lead_context = Column(JSONB, default={})
+    # Example: {"name": "John", "title": "VP Sales", "company": "Acme", "signal": "..."}
     
     # Status
     status = Column(String, default=ArtifactStatus.DRAFT.value)
@@ -475,6 +493,8 @@ class GrowthArtifact(Base):
     
     # Relationships
     playbook = relationship("GrowthPlaybook", back_populates="artifacts")
+    lead = relationship("GrowthLead", back_populates="artifacts")
+    icp = relationship("GrowthICP", back_populates="artifacts")
 
 
 # =============================================================================

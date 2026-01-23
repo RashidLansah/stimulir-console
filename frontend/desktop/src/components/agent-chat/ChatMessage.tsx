@@ -3,7 +3,11 @@
  * Renders a single chat message with support for streaming, tool calls, and attachments
  */
 
-import React, { useState } from 'react';
+import React, { useState, memo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { cn } from '@/lib/utils';
 import {
   User,
@@ -18,8 +22,11 @@ import {
   Paperclip,
   ExternalLink,
   Clock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
+import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment, BrowserExecutionStep } from '@/lib/types/agent-chat';
+import { ThinkingBlock } from './ThinkingBlock';
 
 interface ChatMessageProps {
   message: ChatMessageType;
@@ -27,6 +34,11 @@ interface ChatMessageProps {
   showAvatar?: boolean;
   onRetry?: () => void;
   onCopy?: () => void;
+  /** Browser view controls (for browser mode) */
+  showBrowserView?: boolean;
+  onToggleBrowserView?: () => void;
+  /** Whether this is a browser mode message */
+  isBrowserMode?: boolean;
 }
 
 export function ChatMessage({
@@ -35,6 +47,9 @@ export function ChatMessage({
   showAvatar = true,
   onRetry,
   onCopy,
+  showBrowserView,
+  onToggleBrowserView,
+  isBrowserMode = false,
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -105,6 +120,26 @@ export function ChatMessage({
               Thinking...
             </span>
           )}
+          {/* Browser View Toggle - shown during browser mode execution */}
+          {isBrowserMode && onToggleBrowserView && (
+            <button
+              onClick={onToggleBrowserView}
+              className="flex items-center gap-1 px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground hover:bg-secondary rounded transition-colors"
+              title={showBrowserView ? "Hide browser view" : "Show browser view"}
+            >
+              {showBrowserView ? (
+                <>
+                  <EyeOff className="w-3 h-3" />
+                  <span className="hidden sm:inline">Hide</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="w-3 h-3" />
+                  <span className="hidden sm:inline">Watch</span>
+                </>
+              )}
+            </button>
+          )}
           {isError && (
             <span className="flex items-center gap-1 text-xs text-red-500">
               <AlertCircle className="w-3 h-3" />
@@ -123,20 +158,31 @@ export function ChatMessage({
         )}
 
         {/* Message content */}
-        <div className="prose prose-sm dark:prose-invert max-w-none">
+        <div className="prose prose-sm dark:prose-invert max-w-none prose-p:my-2 prose-headings:my-3 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5 prose-pre:my-2 prose-code:before:content-none prose-code:after:content-none">
           {message.content ? (
-            <div className="whitespace-pre-wrap">{message.content}</div>
+            <MarkdownContent content={message.content} />
           ) : isStreaming ? (
             <div className="flex items-center gap-1 text-muted-foreground">
               <span className="animate-pulse">...</span>
             </div>
           ) : null}
-          
+
           {/* Streaming cursor */}
           {isStreaming && message.content && (
             <span className="inline-block w-2 h-4 bg-primary animate-pulse ml-0.5" />
           )}
         </div>
+
+        {/* Browser Thinking/Steps Block (ChatGPT-style collapsible) */}
+        {(message.thinking || message.browserSteps) && (
+          <ThinkingBlock
+            thinking={message.thinking}
+            thinkingDurationMs={message.thinkingDurationMs}
+            steps={message.browserSteps}
+            traceId={message.traceId}
+            isExecuting={isStreaming && !message.content}
+          />
+        )}
 
         {/* Tool Calls */}
         {message.toolCalls && message.toolCalls.length > 0 && (
@@ -198,6 +244,112 @@ export function ChatMessage({
 // =============================================================================
 // SUB-COMPONENTS
 // =============================================================================
+
+/**
+ * Renders markdown content with syntax highlighting for code blocks
+ */
+const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        // Code blocks with syntax highlighting
+        code({ node, className, children, ...props }) {
+          const match = /language-(\w+)/.exec(className || '');
+          const isInline = !match && !className;
+          
+          if (isInline) {
+            return (
+              <code
+                className="px-1.5 py-0.5 bg-secondary rounded text-sm font-mono"
+                {...props}
+              >
+                {children}
+              </code>
+            );
+          }
+          
+          return (
+            <SyntaxHighlighter
+              style={oneDark as { [key: string]: React.CSSProperties }}
+              language={match ? match[1] : 'text'}
+              PreTag="div"
+              className="rounded-lg text-sm !my-2"
+            >
+              {String(children).replace(/\n$/, '')}
+            </SyntaxHighlighter>
+          );
+        },
+        // Links open in new tab
+        a({ href, children, ...props }) {
+          return (
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-primary hover:underline"
+              {...props}
+            >
+              {children}
+            </a>
+          );
+        },
+        // Style lists properly
+        ul({ children, ...props }) {
+          return (
+            <ul className="list-disc list-inside space-y-1" {...props}>
+              {children}
+            </ul>
+          );
+        },
+        ol({ children, ...props }) {
+          return (
+            <ol className="list-decimal list-inside space-y-1" {...props}>
+              {children}
+            </ol>
+          );
+        },
+        // Style blockquotes
+        blockquote({ children, ...props }) {
+          return (
+            <blockquote
+              className="border-l-4 border-primary/50 pl-4 italic text-muted-foreground"
+              {...props}
+            >
+              {children}
+            </blockquote>
+          );
+        },
+        // Style tables
+        table({ children, ...props }) {
+          return (
+            <div className="overflow-x-auto my-2">
+              <table className="min-w-full border-collapse border border-border" {...props}>
+                {children}
+              </table>
+            </div>
+          );
+        },
+        th({ children, ...props }) {
+          return (
+            <th className="border border-border bg-secondary px-3 py-2 text-left font-medium" {...props}>
+              {children}
+            </th>
+          );
+        },
+        td({ children, ...props }) {
+          return (
+            <td className="border border-border px-3 py-2" {...props}>
+              {children}
+            </td>
+          );
+        },
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
 
 function AttachmentBadge({ attachment }: { attachment: ChatAttachment }) {
   const getIcon = () => {

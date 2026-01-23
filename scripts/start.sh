@@ -33,6 +33,8 @@ BROWSER_SERVICE_PORT=8888
 BROWSER_NOVNC_PORT=6080
 GROWTH_BROWSER_SERVICE_PORT=8889
 GROWTH_BROWSER_NOVNC_PORT=6081
+AGENT_BROWSER_SERVICE_PORT=8890
+AGENT_BROWSER_NOVNC_PORT=6082
 
 # Utilities
 is_port_listening() {
@@ -154,10 +156,80 @@ start_growth_browser_service() {
     return 1
 }
 
-# Start both browser services
+# Build and start oasis-simulation-service
+start_oasis_simulation_service() {
+    log_section "OASIS Simulation Service"
+    log_info "Building oasis-simulation-service container..."
+    cd "$PROJECT_ROOT"
+
+    export DATABASE_URL NEBIUS_API_KEY
+
+    docker-compose build oasis-simulation-service
+
+    log_info "Starting oasis-simulation-service container..."
+    docker-compose up -d oasis-simulation-service
+
+    log_info "Waiting for oasis-simulation-service to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s http://localhost:9010/health > /dev/null 2>&1; then
+            log_success "oasis-simulation-service is ready (API: http://localhost:9010)"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "oasis-simulation-service failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs oasis-simulation-service"
+    return 1
+}
+
+# Build and start agent-browser-service (for Auto mode)
+start_agent_browser_service() {
+    log_section "Agent Browser Service (Auto Mode)"
+    log_info "Building agent-browser-service container..."
+    cd "$PROJECT_ROOT"
+
+    # Export env vars for docker-compose
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+
+    # Build the agent-browser-service
+    docker-compose build agent-browser-service
+
+    log_info "Starting agent-browser-service container..."
+    docker-compose up -d agent-browser-service
+
+    # Wait for service to be ready
+    log_info "Waiting for agent-browser-service to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s http://localhost:$AGENT_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
+            log_success "agent-browser-service is ready (API: http://localhost:$AGENT_BROWSER_SERVICE_PORT)"
+            log_info "noVNC Live View: http://localhost:$AGENT_BROWSER_NOVNC_PORT/vnc_lite.html?autoconnect=true"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "agent-browser-service failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs agent-browser-service"
+    return 1
+}
+
+# Start all browser services
 start_all_browser_services() {
     start_browser_service
     start_growth_browser_service
+    start_agent_browser_service
+}
+
+# Start simulation services
+start_simulation_services() {
+    start_oasis_simulation_service
 }
 
 # Start backend server
@@ -178,6 +250,9 @@ start_backend() {
     elif [ -d ".venv" ]; then
         source .venv/bin/activate
     fi
+
+    log_info "Ensuring backend dependencies are installed..."
+    pip install -r requirements.txt > /tmp/stimulir_backend_pip.log 2>&1 || log_warn "Dependency install failed. Check /tmp/stimulir_backend_pip.log"
 
     # Start backend in background
     if command -v uvicorn &> /dev/null; then
@@ -270,12 +345,38 @@ show_status() {
     else
         echo -e "  growth-browser API:   ${RED}✗ Not running${NC} (start with: $0 growth)"
     fi
-
+    
     # Growth noVNC status
     if curl -s "http://localhost:$GROWTH_BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
         echo -e "  growth noVNC View:    ${GREEN}✓ Running${NC} (http://localhost:$GROWTH_BROWSER_NOVNC_PORT)"
     else
         echo -e "  growth noVNC View:    ${YELLOW}○ Not available${NC}"
+    fi
+
+    echo ""
+    echo -e "${CYAN}Agent Services:${NC}"
+
+    # Agent browser service status
+    if curl -s http://localhost:$AGENT_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
+        echo -e "  agent-browser API:    ${GREEN}✓ Running${NC} (http://localhost:$AGENT_BROWSER_SERVICE_PORT)"
+    else
+        echo -e "  agent-browser API:    ${RED}✗ Not running${NC}"
+    fi
+
+    # Agent noVNC status
+    if curl -s "http://localhost:$AGENT_BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
+        echo -e "  agent noVNC View:     ${GREEN}✓ Running${NC} (http://localhost:$AGENT_BROWSER_NOVNC_PORT)"
+    else
+        echo -e "  agent noVNC View:     ${YELLOW}○ Not available${NC}"
+    fi
+
+    echo ""
+    echo -e "${CYAN}Simulation Services:${NC}"
+
+    if curl -s "http://localhost:9010/health" > /dev/null 2>&1; then
+        echo -e "  oasis API:            ${GREEN}✓ Running${NC} (http://localhost:9010)"
+    else
+        echo -e "  oasis API:            ${RED}✗ Not running${NC}"
     fi
 
     echo ""
@@ -303,6 +404,8 @@ show_status() {
     echo "  - Backend API Docs:    http://localhost:${BACKEND_PORT}/docs"
     echo "  - Verification noVNC:  http://localhost:${BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
     echo "  - Growth noVNC:        http://localhost:${GROWTH_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
+    echo "  - Agent noVNC:         http://localhost:${AGENT_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
+    echo "  - OASIS API:           http://localhost:9010/health"
     echo ""
     echo "Growth Engine (Admin):"
     echo "  - Demand Radar:        http://${FRONTEND_HOST}:${FRONTEND_PORT}/admin/growth?view=radar"
@@ -357,14 +460,18 @@ usage() {
     echo "Individual Services:"
     echo "  browser       Start only browser-service (verification)"
     echo "  growth        Start only growth-browser-service (demand radar)"
-    echo "  browsers      Start both browser services"
+    echo "  browsers      Start all browser services"
+    echo "  agent         Start agent browser service (Auto mode)"
+    echo "  oasis         Start oasis simulation service"
     echo "  backend       Start only backend API"
     echo "  frontend      Start only frontend dev server"
     echo ""
     echo "Examples:"
     echo "  $0                              # Start all services"
     echo "  $0 growth                       # Start growth browser service only"
-    echo "  $0 browsers                     # Start both browser services"
+    echo "  $0 browsers                     # Start all browser services"
+    echo "  $0 agent                        # Start agent browser service only"
+    echo "  $0 oasis                        # Start oasis simulation service only"
     echo "  $0 logs growth-browser-service  # Show growth browser logs"
     echo "  $0 status                       # Check what's running"
     echo ""
@@ -382,6 +489,7 @@ main() {
             check_docker
             check_env
             start_all_browser_services
+            start_simulation_services
             start_backend
             start_frontend
             sleep 3
@@ -396,6 +504,7 @@ main() {
             check_docker
             check_env
             start_all_browser_services
+            start_simulation_services
             start_backend
             start_frontend
             sleep 3
@@ -424,6 +533,18 @@ main() {
             check_docker
             check_env
             start_all_browser_services
+            show_status
+            ;;
+        agent)
+            check_docker
+            check_env
+            start_agent_browser_service
+            show_status
+            ;;
+        oasis)
+            check_docker
+            check_env
+            start_oasis_simulation_service
             show_status
             ;;
         backend)

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { icpsApi, leadsApi } from '@/lib/api/growth';
-import type { GrowthICP, GrowthLead, LeadCreate, ICPCreate } from '@/lib/types/growth';
+import { icpsApi, leadsApi, artifactsApi } from '@/lib/api/growth';
+import type { GrowthICP, GrowthLead, LeadCreate, ICPCreate, GrowthArtifact } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
 import { 
   Users, 
@@ -12,6 +12,9 @@ import {
   Sparkles,
   X,
   Wand2,
+  Pencil,
+  Trash2,
+  Save,
 } from 'lucide-react';
 import { LeadCard } from './LeadCard';
 import { LeadSidePanel } from './LeadSidePanel';
@@ -30,6 +33,10 @@ export function LeadDiscovery() {
   const [showAIGenerateModal, setShowAIGenerateModal] = useState(false);
   const [generatingICP, setGeneratingICP] = useState(false);
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
+  const [openArtifactsTab, setOpenArtifactsTab] = useState(false);
+  const [leadArtifactCounts, setLeadArtifactCounts] = useState<Record<string, number>>({});
+  const [editingICP, setEditingICP] = useState<GrowthICP | null>(null);
+  const [savingICP, setSavingICP] = useState(false);
   const { addToast } = useToast();
 
   // New ICP form state
@@ -57,9 +64,38 @@ export function LeadDiscovery() {
     linkedin_url: '',
   });
 
+  // Edit ICP form state (derived from editingICP)
+  const [editICPForm, setEditICPForm] = useState({
+    name: '',
+    description: '',
+    industries: '',
+    titles: '',
+    company_sizes: [] as string[],
+    regions: '',
+    tech_stack: '',
+    pain_points: '',
+  });
+
+  // Populate edit form when editingICP changes
+  useEffect(() => {
+    if (editingICP) {
+      setEditICPForm({
+        name: editingICP.name || '',
+        description: editingICP.description || '',
+        industries: editingICP.industries?.join(', ') || '',
+        titles: editingICP.titles?.join(', ') || '',
+        company_sizes: editingICP.company_sizes || [],
+        regions: editingICP.regions?.join(', ') || '',
+        tech_stack: editingICP.tech_stack?.join(', ') || '',
+        pain_points: editingICP.pain_points?.join(', ') || '',
+      });
+    }
+  }, [editingICP]);
+
   useEffect(() => {
     fetchICPs();
     fetchLeads();
+    fetchAllArtifactCounts();
   }, []);
 
   useEffect(() => {
@@ -95,6 +131,35 @@ export function LeadDiscovery() {
     } finally {
       setLoadingLeads(false);
     }
+  };
+
+  // Fetch artifact counts for all leads to show badges
+  const fetchAllArtifactCounts = async () => {
+    try {
+      // Get all artifacts and count by lead_id
+      const artifacts = await artifactsApi.list({});
+      const counts: Record<string, number> = {};
+      artifacts.forEach((artifact: GrowthArtifact) => {
+        if (artifact.lead_id) {
+          counts[artifact.lead_id] = (counts[artifact.lead_id] || 0) + 1;
+        }
+      });
+      setLeadArtifactCounts(counts);
+    } catch (err) {
+      console.error('Failed to fetch artifact counts:', err);
+    }
+  };
+
+  // Callback when user clicks "Generate Artifact" on a lead card
+  const handleGenerateArtifact = (leadId: string) => {
+    setSelectedLeadId(leadId);
+    setOpenArtifactsTab(true);
+  };
+
+  // Callback when user clicks artifact count badge to view artifacts
+  const handleViewArtifacts = (leadId: string) => {
+    setSelectedLeadId(leadId);
+    setOpenArtifactsTab(true);
   };
 
   const handleCreateICP = async () => {
@@ -144,6 +209,51 @@ export function LeadDiscovery() {
       addToast(err.response?.data?.detail || 'Failed to generate ICP', 'error');
     } finally {
       setGeneratingICP(false);
+    }
+  };
+
+  const handleUpdateICP = async () => {
+    if (!editingICP) return;
+    if (!editICPForm.name.trim()) {
+      addToast('ICP name is required', 'warning');
+      return;
+    }
+
+    setSavingICP(true);
+    try {
+      await icpsApi.update(editingICP.id, {
+        name: editICPForm.name,
+        description: editICPForm.description || undefined,
+        industries: editICPForm.industries ? editICPForm.industries.split(',').map(i => i.trim()).filter(Boolean) : undefined,
+        titles: editICPForm.titles ? editICPForm.titles.split(',').map(t => t.trim()).filter(Boolean) : undefined,
+        company_sizes: editICPForm.company_sizes.length > 0 ? editICPForm.company_sizes : undefined,
+        regions: editICPForm.regions ? editICPForm.regions.split(',').map(r => r.trim()).filter(Boolean) : undefined,
+        tech_stack: editICPForm.tech_stack ? editICPForm.tech_stack.split(',').map(t => t.trim()).filter(Boolean) : undefined,
+        pain_points: editICPForm.pain_points ? editICPForm.pain_points.split(',').map(p => p.trim()).filter(Boolean) : undefined,
+      });
+      addToast('ICP updated successfully', 'success');
+      setEditingICP(null);
+      fetchICPs();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to update ICP', 'error');
+    } finally {
+      setSavingICP(false);
+    }
+  };
+
+  const handleDeleteICP = async (icpId: string) => {
+    if (!confirm('Are you sure you want to delete this ICP? This will not delete associated leads.')) return;
+    
+    try {
+      await icpsApi.delete(icpId);
+      addToast('ICP deleted', 'success');
+      setEditingICP(null);
+      if (selectedICP === icpId) {
+        setSelectedICP(null);
+      }
+      fetchICPs();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to delete ICP', 'error');
     }
   };
 
@@ -359,27 +469,44 @@ export function LeadDiscovery() {
           </button>
           
           {icps.map((icp) => (
-            <button
+            <div
               key={icp.id}
-              onClick={() => setSelectedICP(icp.id)}
               className={cn(
-                "p-4 rounded-lg border text-left transition-all",
+                "p-4 rounded-lg border text-left transition-all relative group",
                 selectedICP === icp.id
                   ? "border-primary bg-primary/5"
                   : "border-border hover:border-primary/50"
               )}
             >
-              <div className="flex items-center justify-between mb-2">
-                <Target className="w-5 h-5 text-primary" />
-                <span className="text-lg font-bold">{icp.lead_count || 0}</span>
-              </div>
-              <div className="font-medium truncate">{icp.name}</div>
-              {icp.conversion_rate && (
-                <div className="text-xs text-muted-foreground mt-1">
-                  {icp.conversion_rate}% conversion
+              {/* Edit button */}
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditingICP(icp);
+                }}
+                className="absolute top-2 right-2 p-1.5 rounded-lg opacity-0 group-hover:opacity-100 hover:bg-secondary transition-all"
+                title="Edit ICP"
+              >
+                <Pencil className="w-3.5 h-3.5 text-muted-foreground" />
+              </button>
+              
+              {/* Clickable area to select ICP */}
+              <button
+                onClick={() => setSelectedICP(icp.id)}
+                className="w-full text-left"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <Target className="w-5 h-5 text-primary" />
+                  <span className="text-lg font-bold">{icp.lead_count || 0}</span>
                 </div>
-              )}
-            </button>
+                <div className="font-medium truncate pr-6">{icp.name}</div>
+                {icp.conversion_rate && (
+                  <div className="text-xs text-muted-foreground mt-1">
+                    {icp.conversion_rate}% conversion
+                  </div>
+                )}
+              </button>
+            </div>
           ))}
         </div>
       </div>
@@ -498,9 +625,12 @@ export function LeadDiscovery() {
                 assignees={lead.assignees || []}
                 enrichedData={lead.enrichment_data}
                 createdAt={lead.created_at}
+                artifactCount={leadArtifactCounts[lead.id] || 0}
                 onEnrich={handleEnrichLead}
                 onUnqualify={handleUnqualifyLead}
-                onClick={(id) => setSelectedLeadId(id)}
+                onGenerateArtifact={handleGenerateArtifact}
+                onViewArtifacts={handleViewArtifacts}
+                onClick={(id) => { setSelectedLeadId(id); setOpenArtifactsTab(false); }}
               />
             ))}
           </div>
@@ -519,10 +649,12 @@ export function LeadDiscovery() {
       <LeadSidePanel
         leadId={selectedLeadId}
         isOpen={!!selectedLeadId}
-        onClose={() => setSelectedLeadId(null)}
+        onClose={() => { setSelectedLeadId(null); setOpenArtifactsTab(false); }}
         onLeadUpdated={handleLeadUpdated}
         onLeadDeleted={handleLeadDeleted}
         onUnqualify={handleUnqualifyLead}
+        initialTab={openArtifactsTab ? 'artifacts' : 'details'}
+        onArtifactCreated={() => fetchAllArtifactCounts()}
       />
 
       {/* AI Generate ICP Modal */}
@@ -631,6 +763,183 @@ export function LeadDiscovery() {
                   </>
                 )}
               </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Edit ICP Modal */}
+      {editingICP && (
+        <>
+          <div
+            className="fixed inset-0 bg-black/50 z-50"
+            onClick={() => setEditingICP(null)}
+          />
+          <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl z-50 p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <div className="p-2 bg-primary/10 rounded-lg">
+                  <Target className="w-5 h-5 text-primary" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-semibold">Edit ICP</h3>
+                  <p className="text-sm text-muted-foreground">Update ideal customer profile details</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setEditingICP(null)}
+                className="p-1 hover:bg-secondary rounded-lg transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {/* Name */}
+              <div>
+                <label className="block text-sm font-medium mb-2">
+                  ICP Name <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={editICPForm.name}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, name: e.target.value })}
+                  placeholder="E.g., Enterprise CFO"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Description */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Description</label>
+                <textarea
+                  value={editICPForm.description}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, description: e.target.value })}
+                  placeholder="Brief description of this ideal customer..."
+                  rows={2}
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
+                />
+              </div>
+
+              {/* Industries */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Industries</label>
+                <input
+                  type="text"
+                  value={editICPForm.industries}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, industries: e.target.value })}
+                  placeholder="SaaS, FinTech, Healthcare (comma-separated)"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Job Titles */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Job Titles</label>
+                <input
+                  type="text"
+                  value={editICPForm.titles}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, titles: e.target.value })}
+                  placeholder="CFO, VP Finance, Controller (comma-separated)"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Company Sizes */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Company Sizes</label>
+                <div className="flex flex-wrap gap-2">
+                  {['1-50', '51-200', '201-500', '501-1000', '1000+'].map((size) => (
+                    <label key={size} className="flex items-center gap-1.5 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={editICPForm.company_sizes.includes(size)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setEditICPForm({ ...editICPForm, company_sizes: [...editICPForm.company_sizes, size] });
+                          } else {
+                            setEditICPForm({ ...editICPForm, company_sizes: editICPForm.company_sizes.filter(s => s !== size) });
+                          }
+                        }}
+                        className="rounded border-border"
+                      />
+                      <span>{size}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* Regions */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Regions</label>
+                <input
+                  type="text"
+                  value={editICPForm.regions}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, regions: e.target.value })}
+                  placeholder="US, Europe, APAC (comma-separated)"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Tech Stack */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Tech Stack</label>
+                <input
+                  type="text"
+                  value={editICPForm.tech_stack}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, tech_stack: e.target.value })}
+                  placeholder="Salesforce, NetSuite, QuickBooks (comma-separated)"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Pain Points */}
+              <div>
+                <label className="block text-sm font-medium mb-2">Pain Points / Trigger Signals</label>
+                <input
+                  type="text"
+                  value={editICPForm.pain_points}
+                  onChange={(e) => setEditICPForm({ ...editICPForm, pain_points: e.target.value })}
+                  placeholder="Manual processes, Slow close times (comma-separated)"
+                  className="w-full px-3 py-2 bg-secondary rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                />
+              </div>
+
+              {/* Actions */}
+              <div className="flex items-center justify-between pt-4 border-t border-border">
+                <button
+                  onClick={() => handleDeleteICP(editingICP.id)}
+                  className="flex items-center gap-1.5 px-3 py-2 text-red-500 hover:bg-red-100 dark:hover:bg-red-900/30 rounded-lg text-sm transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Delete ICP
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setEditingICP(null)}
+                    className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleUpdateICP}
+                    disabled={savingICP || !editICPForm.name.trim()}
+                    className="flex items-center gap-2 px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50"
+                  >
+                    {savingICP ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Saving...
+                      </>
+                    ) : (
+                      <>
+                        <Save className="w-4 h-4" />
+                        Save Changes
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </>

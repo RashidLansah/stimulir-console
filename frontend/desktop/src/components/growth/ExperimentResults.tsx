@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -77,8 +77,12 @@ interface InterviewResponse {
 }
 
 export function ExperimentResults({ experiment, onClose }: ExperimentResultsProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'platforms' | 'regions' | 'personas' | 'interviews'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'platforms' | 'regions' | 'personas' | 'interviews' | 'performance' | 'society'>('overview');
   const [expandedInsights, setExpandedInsights] = useState(true);
+  const [viewBox, setViewBox] = useState({ x: 0, y: 0, w: 100, h: 100 });
+  const [hoveredNode, setHoveredNode] = useState<any>(null);
+  const [hoverPos, setHoverPos] = useState({ x: 0, y: 0 });
+  const dragRef = useRef({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
   
   // Get results from experiment - cast to any to access dynamic properties
   const results = (experiment.results || {}) as Record<string, any>;
@@ -111,6 +115,57 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
     return 'text-amber-600 dark:text-amber-400';
   };
 
+  const handleZoom = (event: React.WheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const offsetX = event.clientX - rect.left;
+    const offsetY = event.clientY - rect.top;
+    const scale = event.deltaY > 0 ? 1.1 : 0.9;
+
+    setViewBox((prev) => {
+      const nextW = Math.min(160, Math.max(40, prev.w * scale));
+      const nextH = Math.min(160, Math.max(40, prev.h * scale));
+      const mx = prev.x + (offsetX / rect.width) * prev.w;
+      const my = prev.y + (offsetY / rect.height) * prev.h;
+      return {
+        x: mx - (offsetX / rect.width) * nextW,
+        y: my - (offsetY / rect.height) * nextH,
+        w: nextW,
+        h: nextH,
+      };
+    });
+  };
+
+  const handlePanStart = (event: React.MouseEvent<HTMLDivElement>) => {
+    dragRef.current = {
+      active: true,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: viewBox.x,
+      originY: viewBox.y,
+    };
+  };
+
+  const handlePanMove = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = ((event.clientX - dragRef.current.startX) / event.currentTarget.clientWidth) * viewBox.w;
+    const dy = ((event.clientY - dragRef.current.startY) / event.currentTarget.clientHeight) * viewBox.h;
+    setViewBox((prev) => ({
+      ...prev,
+      x: dragRef.current.originX - dx,
+      y: dragRef.current.originY - dy,
+    }));
+  };
+
+  const handlePanEnd = () => {
+    dragRef.current.active = false;
+  };
+
+  const handleHoverMove = (event: React.MouseEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    setHoverPos({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-card border border-border rounded-xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
@@ -137,6 +192,8 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
             { id: 'platforms', label: 'Platforms', icon: Globe },
             { id: 'regions', label: 'Regions', icon: Target },
             { id: 'personas', label: 'Personas', icon: Users },
+            { id: 'performance', label: 'Performance', icon: TrendingUp },
+            { id: 'society', label: 'Society', icon: Sparkles },
             { id: 'interviews', label: 'Interviews', icon: MessageSquare },
           ].map((tab) => (
             <button
@@ -401,32 +458,288 @@ export function ExperimentResults({ experiment, onClose }: ExperimentResultsProp
           )}
           
           {/* Interviews Tab */}
+          {activeTab === 'performance' && (
+            <div className="space-y-6">
+              {(() => {
+                const artifactScores = rawResults.artifact_scores || {};
+                const playbookScores = rawResults.playbook_scores || {};
+                const artifactList = Object.values(artifactScores) as Array<any>;
+                const playbookList = Object.values(playbookScores) as Array<any>;
+
+                return (
+                  <>
+                    <div>
+                      <h3 className="text-sm font-semibold mb-3">Artifact Performance</h3>
+                      {artifactList.length > 0 ? (
+                        <div className="space-y-3">
+                          {artifactList.map((item) => (
+                            <div key={item.artifact_id} className="flex items-center gap-4">
+                              <div className="flex-1">
+                                <div className="text-sm font-medium">{item.artifact_name || 'Untitled artifact'}</div>
+                                <div className="text-xs text-muted-foreground">{item.artifact_type}</div>
+                              </div>
+                              <div className="w-32">
+                                <div className="h-2 rounded-full bg-secondary">
+                                  <div
+                                    className="h-2 rounded-full bg-primary"
+                                    style={{ width: `${Math.min(item.score || 0, 100)}%` }}
+                                  />
+                                </div>
+                              </div>
+                              <div className="text-sm font-semibold w-12 text-right">{item.score ?? '—'}</div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-sm text-muted-foreground">No artifact scores yet.</div>
+                      )}
+                    </div>
+
+                    <div>
+                      <h3 className="text-sm font-semibold mb-3">Playbook Performance</h3>
+                      {playbookList.length > 0 ? (
+                        <div className="space-y-3">
+                          {playbookList.map((item) => (
+                            <div key={item.playbook_id} className="flex items-center gap-4">
+                              <div className="flex-1">
+                                <div className="text-sm font-medium">{item.playbook_name || item.playbook_id}</div>
+                                <div className="text-xs text-muted-foreground">{item.count || 0} artifacts</div>
+                              </div>
+                              <div className="w-32">
+                                <div className="h-2 rounded-full bg-secondary">
+                                  <div
+                                    className="h-2 rounded-full bg-amber-500"
+                                    style={{ width: `${Math.min(item.score || 0, 100)}%` }}
+                                  />
+                                </div>
+                              </div>
+                              <div className="text-sm font-semibold w-12 text-right">{item.score ?? '—'}</div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-sm text-muted-foreground">No playbook scores yet.</div>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+          )}
+
+          {activeTab === 'society' && (
+            <div className="grid gap-6 lg:grid-cols-[2fr_1fr]">
+              {(() => {
+                const society = rawResults.society_snapshot || results.society_snapshot || {};
+                const nodes = society.nodes || [];
+                const edges = society.edges || [];
+                const attention = society.attention || {};
+                const leadOutcomes = rawResults.lead_outcomes || results.lead_outcomes || [];
+                const impact = society.impact_score ?? '—';
+
+                return (
+                  <>
+                    <div className="bg-secondary/20 rounded-xl p-4 border border-border">
+                      <div className="flex items-center justify-between mb-4">
+                        <div>
+                          <div className="text-sm font-semibold">Artificial Society Graph</div>
+                          <div className="text-xs text-muted-foreground">{nodes.length} personas • {edges.length} links</div>
+                        </div>
+                        <div className="text-sm font-semibold">Impact {impact}</div>
+                      </div>
+                      <div
+                        className="relative w-full aspect-[16/9] bg-black/60 rounded-lg overflow-hidden"
+                        onWheel={handleZoom}
+                        onMouseDown={handlePanStart}
+                        onMouseMove={(event) => {
+                          handlePanMove(event);
+                          if (hoveredNode) {
+                            handleHoverMove(event);
+                          }
+                        }}
+                        onMouseUp={handlePanEnd}
+                        onMouseLeave={() => {
+                          handlePanEnd();
+                          setHoveredNode(null);
+                        }}
+                      >
+                        <svg viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`} className="absolute inset-0 w-full h-full">
+                          <g stroke="rgba(148,163,184,0.25)" strokeWidth="0.2">
+                            {edges.slice(0, 500).map((edge: any, idx: number) => {
+                              const source = nodes.find((node: any) => node.id === edge.source);
+                              const target = nodes.find((node: any) => node.id === edge.target);
+                              if (!source || !target) return null;
+                              return (
+                                <line
+                                  key={`${edge.source}-${edge.target}-${idx}`}
+                                  x1={source.x}
+                                  y1={source.y}
+                                  x2={target.x}
+                                  y2={target.y}
+                                />
+                              );
+                            })}
+                          </g>
+                          <g>
+                            {nodes.map((node: any) => {
+                              const color = node.attention_state === 'full'
+                                ? '#22c55e'
+                                : node.attention_state === 'partial'
+                                  ? '#f59e0b'
+                                  : '#94a3b8';
+                              return (
+                                <circle
+                                  key={node.id}
+                                  cx={node.x}
+                                  cy={node.y}
+                                  r={node.size || 2}
+                                  fill={color}
+                                  opacity={0.9}
+                                  onMouseEnter={(event) => {
+                                    setHoveredNode(node);
+                                    const rect = (event.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect();
+                                    setHoverPos({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+                                  }}
+                                  onMouseLeave={() => setHoveredNode(null)}
+                                >
+                                  <title>{`${node.persona_type || 'persona'} • ${node.attention_state}`}</title>
+                                </circle>
+                              );
+                            })}
+                          </g>
+                        </svg>
+                        {hoveredNode && (
+                          <div
+                            className="absolute bg-black/80 text-white text-xs rounded-md px-3 py-2 border border-white/10"
+                            style={{
+                              left: Math.min(hoverPos.x + 12, 260),
+                              top: Math.max(hoverPos.y - 8, 8),
+                            }}
+                          >
+                            <div className="font-semibold capitalize">{(hoveredNode.persona_type || 'persona').replace('_', ' ')}</div>
+                            <div className="text-white/70">Attention: {hoveredNode.attention_state}</div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-4">
+                      <div className="bg-secondary/30 rounded-xl p-4">
+                        <div className="text-sm font-semibold mb-3">Attention Mix</div>
+                        {['full', 'partial', 'ignore'].map((key) => (
+                          <div key={key} className="flex items-center gap-3 mb-2">
+                            <div className="w-16 text-xs uppercase text-muted-foreground">{key}</div>
+                            <div className="flex-1 h-2 bg-secondary rounded-full">
+                              <div
+                                className={cn(
+                                  "h-2 rounded-full",
+                                  key === 'full' ? 'bg-green-500' : key === 'partial' ? 'bg-amber-500' : 'bg-slate-400'
+                                )}
+                                style={{ width: `${Math.round((attention[key] || 0) * 100)}%` }}
+                              />
+                            </div>
+                            <div className="text-xs w-10 text-right">{Math.round((attention[key] || 0) * 100)}%</div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="bg-secondary/30 rounded-xl p-4">
+                        <div className="text-sm font-semibold mb-3">Lead Outcomes</div>
+                        {leadOutcomes.length > 0 ? (
+                          <div className="space-y-3">
+                            {leadOutcomes.slice(0, 6).map((lead: any) => (
+                              <div key={lead.lead_id} className="text-xs">
+                                <div className="font-medium text-sm">{lead.lead_name}</div>
+                                <div className="text-muted-foreground">{lead.company}</div>
+                                <div className="flex items-center gap-2 mt-1">
+                                  <span className="text-green-500">Reply {Math.round(lead.reply_probability * 100)}%</span>
+                                  <span className="text-blue-500">Convert {Math.round(lead.conversion_probability * 100)}%</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-sm text-muted-foreground">No lead outcomes yet.</div>
+                        )}
+                      </div>
+
+                      <div className="bg-secondary/30 rounded-xl p-4">
+                        <div className="text-sm font-semibold mb-3">Persona Mix</div>
+                        {society.persona_distribution ? (
+                          <div className="space-y-2">
+                            {Object.entries(society.persona_distribution).map(([key, value]) => (
+                              <div key={key} className="flex items-center gap-2 text-xs">
+                                <div className="w-24 text-muted-foreground">{key.replace('_', ' ')}</div>
+                                <div className="flex-1 h-2 bg-secondary rounded-full">
+                                  <div
+                                    className="h-2 rounded-full bg-indigo-500"
+                                    style={{ width: `${Math.round((value as number) * 100)}%` }}
+                                  />
+                                </div>
+                                <div className="w-10 text-right">{Math.round((value as number) * 100)}%</div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-sm text-muted-foreground">No persona distribution yet.</div>
+                        )}
+                      </div>
+
+                      <div className="bg-secondary/30 rounded-xl p-4">
+                        <div className="text-sm font-semibold mb-3">Platform Scan</div>
+                        {society.platform_scan_snapshot ? (
+                          <div className="space-y-2 text-xs text-muted-foreground">
+                            <div>Source: {society.platform_scan_snapshot.source || 'unknown'}</div>
+                            {society.platform_scan_snapshot.weights && (
+                              <div className="space-y-2">
+                                {Object.entries(society.platform_scan_snapshot.weights).map(([key, value]) => (
+                                  <div key={key} className="flex items-center gap-2">
+                                    <div className="w-20">{key}</div>
+                                    <div className="flex-1 h-2 bg-secondary rounded-full">
+                                      <div
+                                        className="h-2 rounded-full bg-sky-500"
+                                        style={{ width: `${Math.round((value as number) * 100)}%` }}
+                                      />
+                                    </div>
+                                    <div className="w-10 text-right">{Math.round((value as number) * 100)}%</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {society.platform_scan_snapshot.summary && (
+                              <div className="text-xs text-muted-foreground whitespace-pre-wrap">
+                                {JSON.stringify(society.platform_scan_snapshot.summary).slice(0, 220)}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-sm text-muted-foreground">No platform scan snapshot yet.</div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+          )}
+
           {activeTab === 'interviews' && (
             <div className="space-y-4">
               {interviews.length > 0 ? (
                 interviews.map((interview, i) => (
-                  <div key={i} className="bg-secondary/30 rounded-xl p-4">
-                    <div className="flex items-center gap-3 mb-3">
-                      <div className="p-2 bg-primary/10 rounded-full">
-                        <Users className="w-4 h-4 text-primary" />
-                      </div>
-                      <div>
-                        <div className="font-medium">{interview.persona_name || 'Anonymous'}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {interview.persona_type?.toUpperCase()} • {interview.region?.replace('_', ' ')} • {interview.platform}
-                        </div>
-                      </div>
+                  <div key={i} className="border border-border rounded-lg p-4">
+                    <div className="flex flex-wrap gap-2 mb-2 text-xs text-muted-foreground">
+                      <span>{interview.persona_type}</span>
+                      {interview.platform && <span>• {interview.platform}</span>}
+                      {interview.region && <span>• {interview.region}</span>}
+                      {interview.persona_name && <span>• {interview.persona_name}</span>}
                     </div>
-                    <blockquote className="text-sm italic border-l-2 border-primary/30 pl-4 py-2 bg-background/50 rounded-r-lg">
-                      "{interview.response || 'No response recorded'}"
-                    </blockquote>
+                    <p className="text-sm whitespace-pre-wrap">{interview.response}</p>
                   </div>
                 ))
               ) : (
                 <div className="text-center py-12 text-muted-foreground">
-                  <MessageSquare className="w-12 h-12 mx-auto mb-3 opacity-30" />
-                  <p>No interview responses available</p>
-                  <p className="text-xs mt-1">Interviews are collected during the final simulation round</p>
+                  No interview responses available
                 </div>
               )}
             </div>

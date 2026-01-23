@@ -51,6 +51,8 @@ import type {
   ArtifactType,
   ArtifactStatus,
   ExperimentStatus,
+  SocialPlatform,
+  NetworkRegion,
 } from '../types/growth';
 
 const GROWTH_BASE = '/api/v1/growth';
@@ -411,6 +413,11 @@ export const signalsApi = {
     offset?: number;
   }): Promise<DemandSignal[]> => {
     const res = await apiClient.get(`${GROWTH_BASE}/signals`, { params });
+    return res.data;
+  },
+
+  get: async (id: string): Promise<DemandSignal> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/signals/${id}`);
     return res.data;
   },
 
@@ -852,9 +859,22 @@ export const experimentsApi = {
     status: ExperimentStatus;
     progress?: number;
     results?: ExperimentResults;
+    raw_results?: Record<string, any>;
     error_message?: string;
   }> => {
     const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`);
+    return res.data;
+  },
+  generateSociety: async (data: {
+    name: string;
+    description?: string;
+    hypothesis?: string;
+    artifact_ids?: string[];
+    persona_ids?: string[];
+    platforms?: SocialPlatform[];
+    regions?: NetworkRegion[];
+  }): Promise<{ persona_distribution: Record<string, number>; platform_weights: Record<string, number>; society_node_count?: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments/generate-society`, data);
     return res.data;
   },
 };
