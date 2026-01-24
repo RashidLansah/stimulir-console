@@ -6,9 +6,10 @@
  */
 
 import { useState, useEffect, useRef } from 'react';
-import { Eye, Maximize2, X, RefreshCw, Globe, ExternalLink } from 'lucide-react';
+import { Eye, Maximize2, X, RefreshCw, Globe, ExternalLink, Code, Terminal, Sparkles } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { browserModeApi, type BrowserVncUrlResponse } from '@/lib/api/agent-chat';
+import type { AgentMode } from '@/lib/types/agent-chat';
 
 interface BrowserViewPopoverProps {
   /** Whether the popover is open */
@@ -21,6 +22,8 @@ interface BrowserViewPopoverProps {
   executionId?: string;
   /** Position anchor element ref */
   anchorRef?: React.RefObject<HTMLElement | null>;
+  /** Current agent mode (browser or code) - affects label and styling */
+  mode?: AgentMode;
 }
 
 export function BrowserViewPopover({
@@ -29,6 +32,7 @@ export function BrowserViewPopover({
   isExecuting = false,
   executionId,
   anchorRef,
+  mode = 'browser',
 }: BrowserViewPopoverProps) {
   const [vncInfo, setVncInfo] = useState<BrowserVncUrlResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -113,23 +117,51 @@ export function BrowserViewPopover({
       <div className="fixed inset-0 z-[100] flex items-center justify-center backdrop-blur-sm bg-black/60 animate-in fade-in duration-200">
         <div className="relative w-full max-w-5xl mx-4 bg-card rounded-2xl shadow-2xl border border-border overflow-hidden animate-in zoom-in-95 duration-200">
           {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-gradient-to-r from-blue-500/10 to-transparent">
+          <div className={cn(
+            "flex items-center justify-between px-4 py-3 border-b border-border bg-gradient-to-r to-transparent",
+            mode === 'auto' ? "from-amber-500/10" : mode === 'code' ? "from-green-500/10" : "from-blue-500/10"
+          )}>
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2">
                 <div className={cn(
                   "w-2.5 h-2.5 rounded-full",
-                  isExecuting ? "bg-green-500 animate-pulse" : "bg-gray-400"
+                  isExecuting
+                    ? mode === 'auto' ? "bg-amber-500 animate-pulse" : "bg-green-500 animate-pulse"
+                    : "bg-gray-400"
                 )} />
                 <span className={cn(
                   "text-xs font-semibold uppercase tracking-wide",
-                  isExecuting ? "text-green-500" : "text-muted-foreground"
+                  isExecuting
+                    ? mode === 'auto' ? "text-amber-500" : "text-green-500"
+                    : "text-muted-foreground"
                 )}>
                   {isExecuting ? 'Live' : 'Idle'}
                 </span>
               </div>
-              <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400">
-                <Globe className="w-3 h-3 inline mr-1" />
-                Browser Agent
+              <span className={cn(
+                "text-xs font-medium px-2 py-0.5 rounded-full",
+                mode === 'auto'
+                  ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                  : mode === 'code'
+                  ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
+                  : "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400"
+              )}>
+                {mode === 'auto' ? (
+                  <>
+                    <Sparkles className="w-3 h-3 inline mr-1" />
+                    Auto: Browser + Terminal
+                  </>
+                ) : mode === 'code' ? (
+                  <>
+                    <Terminal className="w-3 h-3 inline mr-1" />
+                    Code Terminal
+                  </>
+                ) : (
+                  <>
+                    <Globe className="w-3 h-3 inline mr-1" />
+                    Browser + Terminal
+                  </>
+                )}
               </span>
             </div>
             <div className="flex items-center gap-1">
@@ -180,12 +212,18 @@ export function BrowserViewPopover({
               </div>
             ) : (
               <div className="flex flex-col items-center justify-center h-[500px] text-muted-foreground bg-secondary/20 rounded-xl">
-                <Eye className="w-12 h-12 mb-4 opacity-40" />
-                <p className="text-lg font-medium">Browser view not available</p>
+                {mode === 'code' ? (
+                  <Terminal className="w-12 h-12 mb-4 opacity-40" />
+                ) : (
+                  <Eye className="w-12 h-12 mb-4 opacity-40" />
+                )}
+                <p className="text-lg font-medium">
+                  {mode === 'code' ? 'Terminal view not available' : 'Browser view not available'}
+                </p>
                 <p className="text-sm mt-1">
                   {!vncInfo?.browser_service_available
-                    ? 'Browser service is not running'
-                    : 'No active browser session'}
+                    ? 'Agent container service is not running'
+                    : mode === 'code' ? 'No active code session' : 'No active browser session'}
                 </p>
               </div>
             )}
@@ -216,7 +254,10 @@ export function BrowserViewPopover({
           top: anchorRef?.current
             ? anchorRef.current.getBoundingClientRect().bottom + 8
             : 60,
-          right: 16,
+          // Position popover so its right edge aligns with the Eye button's right edge
+          right: anchorRef?.current
+            ? window.innerWidth - anchorRef.current.getBoundingClientRect().right
+            : 16,
         }}
       >
         {/* Header */}
@@ -224,13 +265,29 @@ export function BrowserViewPopover({
           <div className="flex items-center gap-2">
             <div className={cn(
               "w-2 h-2 rounded-full",
-              isExecuting ? "bg-green-500 animate-pulse" : "bg-gray-400"
+              isExecuting
+                ? mode === 'auto' ? "bg-amber-500 animate-pulse" : "bg-green-500 animate-pulse"
+                : "bg-gray-400"
             )} />
+            {mode === 'auto' ? (
+              <Sparkles className="w-3 h-3 text-amber-500" />
+            ) : mode === 'code' ? (
+              <Terminal className="w-3 h-3 text-green-500" />
+            ) : (
+              <Globe className="w-3 h-3 text-blue-500" />
+            )}
             <span className="text-xs font-medium text-foreground">
-              Browser Agent
+              {mode === 'auto' ? 'Auto: Browser + Terminal' : mode === 'code' ? 'Code Terminal' : 'Browser + Terminal'}
             </span>
             {isExecuting && (
-              <span className="text-[10px] px-1.5 py-0.5 bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 rounded animate-pulse">
+              <span className={cn(
+                "text-[10px] px-1.5 py-0.5 rounded animate-pulse",
+                mode === 'auto'
+                  ? "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+                  : mode === 'code'
+                  ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
+                  : "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400"
+              )}>
                 Executing
               </span>
             )}
@@ -290,12 +347,20 @@ export function BrowserViewPopover({
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center h-56 text-muted-foreground bg-secondary/10">
-            <Eye className="w-8 h-8 mb-2 opacity-40" />
-            <p className="text-xs font-medium">No browser view</p>
+            {mode === 'auto' ? (
+              <Sparkles className="w-8 h-8 mb-2 opacity-40" />
+            ) : mode === 'code' ? (
+              <Terminal className="w-8 h-8 mb-2 opacity-40" />
+            ) : (
+              <Eye className="w-8 h-8 mb-2 opacity-40" />
+            )}
+            <p className="text-xs font-medium">
+              {mode === 'auto' ? 'No auto view' : mode === 'code' ? 'No terminal view' : 'No browser view'}
+            </p>
             <p className="text-[10px] text-muted-foreground/60 mt-1 text-center px-4">
               {!vncInfo?.browser_service_available
-                ? 'Browser service is not running'
-                : 'Start a browser task to see live view'}
+                ? 'Agent container service is not running'
+                : mode === 'auto' ? 'Send a message to start auto mode' : mode === 'code' ? 'Run code to see terminal output' : 'Start a browser task to see live view'}
             </p>
           </div>
         )}

@@ -24,6 +24,7 @@ import {
   Clock,
   Eye,
   EyeOff,
+  Code,
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment, BrowserExecutionStep } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -246,10 +247,110 @@ export function ChatMessage({
 // =============================================================================
 
 /**
+ * Collapsible code block component for generated code
+ */
+function CollapsibleCodeBlock({
+  code,
+  language,
+  title = 'Generated Code',
+  defaultExpanded = false,
+}: {
+  code: string;
+  language: string;
+  title?: string;
+  defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="border border-border rounded-lg overflow-hidden my-2">
+      {/* Header - clickable to toggle */}
+      <button
+        onClick={() => setExpanded(!expanded)}
+        className="w-full flex items-center gap-2 px-3 py-2 bg-secondary/50 hover:bg-secondary transition-colors text-left"
+      >
+        {expanded ? (
+          <ChevronDown className="w-4 h-4 text-muted-foreground" />
+        ) : (
+          <ChevronRight className="w-4 h-4 text-muted-foreground" />
+        )}
+        <Code className="w-4 h-4 text-green-500" />
+        <span className="font-medium text-sm flex-1">{title}</span>
+        <span className="text-xs text-muted-foreground px-2 py-0.5 bg-secondary rounded">
+          {language}
+        </span>
+        <button
+          onClick={handleCopy}
+          className="p-1 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground"
+          title="Copy code"
+        >
+          {copied ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+        </button>
+      </button>
+
+      {/* Code content - collapsible */}
+      {expanded && (
+        <div className="border-t border-border">
+          <SyntaxHighlighter
+            style={oneDark as { [key: string]: React.CSSProperties }}
+            language={language}
+            PreTag="div"
+            className="!rounded-none !my-0 text-sm"
+            customStyle={{ margin: 0, borderRadius: 0 }}
+          >
+            {code}
+          </SyntaxHighlighter>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Parses content and extracts generated code blocks for special rendering
+ */
+function parseGeneratedCode(content: string): {
+  beforeCode: string;
+  generatedCode: { code: string; language: string } | null;
+  afterCode: string;
+} {
+  // Pattern to match **Generated Code:** followed by a code block
+  const generatedCodePattern = /\*\*Generated Code:\*\*\s*```(\w*)\n([\s\S]*?)```/;
+  const match = content.match(generatedCodePattern);
+
+  if (!match) {
+    return { beforeCode: content, generatedCode: null, afterCode: '' };
+  }
+
+  const fullMatch = match[0];
+  const language = match[1] || 'python';
+  const code = match[2].trim();
+  const matchIndex = content.indexOf(fullMatch);
+
+  return {
+    beforeCode: content.slice(0, matchIndex).trim(),
+    generatedCode: { code, language },
+    afterCode: content.slice(matchIndex + fullMatch.length).trim(),
+  };
+}
+
+/**
  * Renders markdown content with syntax highlighting for code blocks
+ * Generated code blocks are rendered as collapsible (default collapsed)
  */
 const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
-  return (
+  // Parse out generated code for special rendering
+  const { beforeCode, generatedCode, afterCode } = parseGeneratedCode(content);
+
+  const renderMarkdown = (text: string) => (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       components={{
@@ -257,7 +358,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         code({ node, className, children, ...props }) {
           const match = /language-(\w+)/.exec(className || '');
           const isInline = !match && !className;
-          
+
           if (isInline) {
             return (
               <code
@@ -268,7 +369,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
               </code>
             );
           }
-          
+
           return (
             <SyntaxHighlighter
               style={oneDark as { [key: string]: React.CSSProperties }}
@@ -346,8 +447,27 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         },
       }}
     >
-      {content}
+      {text}
     </ReactMarkdown>
+  );
+
+  // If no generated code, render normally
+  if (!generatedCode) {
+    return renderMarkdown(content);
+  }
+
+  // Render with collapsible generated code block
+  return (
+    <>
+      {beforeCode && renderMarkdown(beforeCode)}
+      <CollapsibleCodeBlock
+        code={generatedCode.code}
+        language={generatedCode.language}
+        title="Generated Code"
+        defaultExpanded={false}
+      />
+      {afterCode && renderMarkdown(afterCode)}
+    </>
   );
 });
 

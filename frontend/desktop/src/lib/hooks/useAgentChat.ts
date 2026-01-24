@@ -4,8 +4,8 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, actionChatApi, autoModeApi, browserModeApi, SimpleChatMessage } from '../api/agent-chat';
-import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse } from '../api/agent-chat';
+import { agentChatApi, createChatStream, simpleChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
   ChatSession,
@@ -169,12 +169,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [autoExecuteEnabled, setAutoExecuteEnabled] = useState(false);
   const [autoModeAction, setAutoModeAction] = useState<AutoModeActionProposal | null>(null);
   const [lastIntentType, setLastIntentType] = useState<string | null>(null);
+  const [isAutoExecuting, setIsAutoExecuting] = useState(false);
+  const [autoExecutionId, setAutoExecutionId] = useState<string | null>(null);
 
   // Browser mode state
   const [isBrowserExecuting, setIsBrowserExecuting] = useState(false);
   const [browserExecutionId, setBrowserExecutionId] = useState<string | null>(null);
   const [browserVncUrl, setBrowserVncUrl] = useState<string | null>(null);
   const [browserVncInfo, setBrowserVncInfo] = useState<BrowserVncUrlResponse | null>(null);
+
+  // Code mode state
+  const [isCodeExecuting, setIsCodeExecuting] = useState(false);
+  const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
+  const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string>('minimax-m2.1');
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
@@ -492,6 +500,153 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       // Check mode and route accordingly
       const isAutoMode = initialMode === 'auto';
       const isBrowserMode = initialMode === 'browser';
+      const isCodeMode = initialMode === 'code';
+
+      // Code mode - use code execution API with terminal display
+      if (isCodeMode) {
+        try {
+          setIsCodeExecuting(true);
+
+          // Determine if this is direct code or a prompt for code generation
+          const isDirectCode = content.trim().startsWith('```') ||
+            content.includes('print(') ||
+            content.includes('console.log') ||
+            content.includes('def ') ||
+            content.includes('function ') ||
+            content.includes('const ') ||
+            content.includes('import ');
+
+          let codeResponse: CodeExecuteResponse;
+
+          if (isDirectCode) {
+            // Extract code from potential markdown code block
+            let codeToExecute = content;
+            const codeBlockMatch = content.match(/```(\w*)\n?([\s\S]*?)```/);
+            if (codeBlockMatch) {
+              codeToExecute = codeBlockMatch[2];
+            }
+
+            // Detect language
+            let language = 'python';
+            if (content.includes('console.log') || content.includes('const ') || content.includes('function ')) {
+              language = 'javascript';
+            } else if (content.startsWith('#!/bin/bash') || content.includes('#!/bin/sh')) {
+              language = 'shell';
+            }
+
+            // Execute code directly
+            codeResponse = await codeModeApi.execute({
+              chat_session_id: sessionId,
+              code: codeToExecute,
+              language,
+              show_in_terminal: true,
+              model: selectedModel,
+            });
+          } else {
+            // Generate code from natural language prompt
+            // Extract file content from attachments for code analysis
+            let fileContent: string | undefined;
+            let fileName: string | undefined;
+            if (attachments && attachments.length > 0) {
+              const fileAttachment = attachments.find(att => att.content);
+              if (fileAttachment) {
+                fileContent = fileAttachment.content;
+                fileName = fileAttachment.name;
+              }
+            }
+
+            codeResponse = await codeModeApi.generate({
+              chat_session_id: sessionId,
+              prompt: content,
+              language: 'python', // Default to python
+              execute: true,
+              show_in_terminal: true,
+              model: selectedModel,
+              file_content: fileContent,
+              file_name: fileName,
+            });
+          }
+
+          if (codeResponse.success) {
+            accumulatedContent = codeResponse.output || '';
+
+            // Store execution info
+            if (codeResponse.execution_id) {
+              setCodeExecutionId(codeResponse.execution_id);
+            }
+            if (codeResponse.generated_code) {
+              setLastGeneratedCode(codeResponse.generated_code);
+            }
+
+            // Build response content
+            let responseContent = '';
+            if (codeResponse.generated_code) {
+              responseContent += '**Generated Code:**\n```' + (codeResponse.language || 'python') + '\n' +
+                codeResponse.generated_code + '\n```\n\n';
+            }
+            if (codeResponse.output) {
+              responseContent += '**Output:**\n```\n' + codeResponse.output + '\n```';
+            }
+            if (codeResponse.error) {
+              responseContent += '\n\n**Error:**\n```\n' + codeResponse.error + '\n```';
+            }
+
+            // Update assistant message
+            const completedAssistantMessage: ChatMessage = {
+              ...assistantMessage,
+              content: responseContent || 'Code executed successfully (no output)',
+              status: 'complete' as MessageStatus,
+            };
+
+            setMessages(prev => {
+              const withoutStreaming = prev.filter(m => m.status !== 'streaming');
+              return [...withoutStreaming, completedAssistantMessage];
+            });
+
+            // Add to conversation history
+            if (responseContent) {
+              conversationRef.current.push({ role: 'assistant', content: responseContent });
+            }
+
+            // Save to localStorage
+            if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
+              const existingMessages = getStoredMessages(sessionId);
+              const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
+              const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+              await saveConversationWithGeneratedTitle(
+                sessionId,
+                allMessagesToSave,
+                content,
+                responseContent,
+                isFirstResponse
+              );
+            }
+          } else {
+            throw new Error(codeResponse.error || 'Code execution failed');
+          }
+
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          setIsCodeExecuting(false);
+          abortControllerRef.current = null;
+          return; // Exit early for Code mode
+        } catch (err: any) {
+          setError(err.message || 'Code execution failed');
+          onError?.(err.message || 'Code execution failed');
+          setMessages(prev => prev.map(msg =>
+            msg.id === assistantMsgId
+              ? { ...msg, content: err.message || 'An error occurred', status: 'error' as MessageStatus }
+              : msg
+          ));
+          setIsLoading(false);
+          setIsStreaming(false);
+          setStreamingMessageId(null);
+          setIsCodeExecuting(false);
+          abortControllerRef.current = null;
+          return; // Exit early for Code mode
+        }
+      }
 
       // Browser mode - use browser execution API with noVNC
       if (isBrowserMode) {
@@ -600,7 +755,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       if (isAutoMode) {
         // Use Auto mode API with LLM intent router
+        // Direct execution for browser/code actions (like Browser mode)
         try {
+          setIsAutoExecuting(true);
+
+          // Get VNC info first (for Eyes view)
+          try {
+            const vncInfo = await browserModeApi.getVncUrl();
+            setBrowserVncInfo(vncInfo);
+            if (vncInfo.vnc_url) {
+              setBrowserVncUrl(vncInfo.vnc_url);
+            }
+          } catch (e) {
+            console.warn('Failed to get VNC info:', e);
+          }
+
           const autoResponse = await autoModeApi.chat({
             chat_session_id: sessionId,
             message: content,
@@ -615,30 +784,49 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
           if (autoResponse.success) {
             accumulatedContent = autoResponse.content || '';
-            
+
             // Store Auto mode session ID
             if (autoResponse.session_id) {
               setAutoModeSessionId(autoResponse.session_id);
             }
-            
+
+            // Store execution ID for Eyes view
+            if (autoResponse.execution_id) {
+              setAutoExecutionId(autoResponse.execution_id);
+            }
+
             // Update auto-execute state
             setAutoExecuteEnabled(autoResponse.auto_execute_enabled);
-            
+
             // Store intent type
             setLastIntentType(autoResponse.intent_type);
-            
-            // Check for action proposal
-            if (autoResponse.action_proposal) {
+
+            // Only show action card for data_action (mutations need approval)
+            // browser_action and code_action execute directly
+            if (autoResponse.intent_type === 'data_action' && autoResponse.action_proposal) {
               setAutoModeAction(autoResponse.action_proposal);
             } else {
               setAutoModeAction(null);
             }
 
-            // Update assistant message
+            // Build response content - include extracted data if present (like Browser mode)
+            let responseContent = accumulatedContent;
+            if (autoResponse.extracted_data && Object.keys(autoResponse.extracted_data).length > 0) {
+              responseContent += '\n\n**Extracted Data:**\n```json\n' +
+                JSON.stringify(autoResponse.extracted_data, null, 2) + '\n```';
+            }
+
+            // Update assistant message with structured fields (like Browser mode)
+            // Steps and thinking go into collapsible ThinkingBlock
             const completedAssistantMessage: ChatMessage = {
               ...assistantMessage,
-              content: accumulatedContent,
+              content: responseContent,
               status: 'complete' as MessageStatus,
+              // Auto execution fields for ThinkingBlock
+              thinking: autoResponse.thinking,
+              thinkingDurationMs: autoResponse.thinking_duration_ms,
+              browserSteps: autoResponse.steps,
+              traceId: autoResponse.trace_id,
             };
 
             setMessages(prev => {
@@ -671,6 +859,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setIsLoading(false);
           setIsStreaming(false);
           setStreamingMessageId(null);
+          setIsAutoExecuting(false);
           abortControllerRef.current = null;
           return; // Exit early for Auto mode
         } catch (err: any) {
@@ -684,6 +873,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setIsLoading(false);
           setIsStreaming(false);
           setStreamingMessageId(null);
+          setIsAutoExecuting(false);
           abortControllerRef.current = null;
           return; // Exit early for Auto mode
         }
@@ -987,7 +1177,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     // In simple mode, return sessions from local storage
     if (useSimpleMode) {
       const stored = getStoredSessions();
-      return stored.map(s => ({
+      // Sort by updatedAt descending (most recently used first)
+      // Also prioritize sessions with messages over empty ones
+      const sorted = [...stored].sort((a, b) => {
+        // First, prioritize sessions with messages
+        if (a.messageCount > 0 && b.messageCount === 0) return -1;
+        if (b.messageCount > 0 && a.messageCount === 0) return 1;
+        // Then sort by updatedAt descending
+        return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      });
+      return sorted.map(s => ({
         id: s.id,
         mode: s.mode,
         title: s.title,
@@ -1215,12 +1414,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     autoModeAction,
     autoExecuteEnabled,
     lastIntentType,
+    isAutoExecuting,
+    autoExecutionId,
 
     // Browser mode state
     isBrowserExecuting,
     browserExecutionId,
     browserVncUrl,
     browserVncInfo,
+
+    // Code mode state
+    isCodeExecuting,
+    codeExecutionId,
+    lastGeneratedCode,
+    selectedModel,
+    setSelectedModel,
 
     // Actions
     sendMessage,

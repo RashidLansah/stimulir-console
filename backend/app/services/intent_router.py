@@ -44,7 +44,13 @@ class IntentClassification:
 
 class ActionCategory(str, Enum):
     """Categories of actions that can be performed."""
-    # Browser actions
+    # Browser actions - Web search
+    WEB_SEARCH = "web_search"
+    RESEARCH_TOPIC = "research_topic"
+    FIND_INFORMATION = "find_information"
+    CHECK_EMAIL = "check_email"
+    BROWSE_WEB = "browse_web"
+    # Browser actions - Social
     SEND_LINKEDIN_MESSAGE = "send_linkedin_message"
     SEND_EMAIL = "send_email"
     RESEARCH_COMPANY = "research_company"
@@ -71,34 +77,46 @@ class ActionCategory(str, Enum):
 # SYSTEM PROMPT FOR INTENT CLASSIFICATION
 # =============================================================================
 
-INTENT_ROUTER_SYSTEM_PROMPT = """You are an intent classifier for a Growth Engine assistant that helps with B2B sales and marketing.
+INTENT_ROUTER_SYSTEM_PROMPT = """You are an intent classifier for a Growth Engine assistant that helps with B2B sales, marketing, and general productivity.
 
 Your job is to analyze user messages and classify them into one of these intent types:
 
 INTENT TYPES:
-1. "question" - User is asking for information, analysis, explanation, or advice
-   Examples: "What does this lead do?", "Analyze this signal", "How should I approach them?"
+1. "question" - User is asking for information about attached files, analysis of uploaded data, or advice
+   Examples: "What does this lead do?", "Analyze this attachment", "Explain this code"
+   NOTE: Use this ONLY when user is asking about data they have already provided/attached
 
-2. "browser_action" - User wants to perform web automation tasks
-   Examples: "Send them a LinkedIn message", "Research their company", "Check their website"
-   
-3. "code_action" - User wants to generate or execute code/scripts
-   Examples: "Write a script to export leads", "Calculate conversion rates", "Transform this data"
+2. "browser_action" - User wants to perform web tasks (search, navigate, scrape, automate)
+   Examples:
+   - "Search for AI hackathon" → browser_action (web search)
+   - "Find information about Black Forest Lab" → browser_action (web research)
+   - "Look up the latest news on OpenAI" → browser_action (web search)
+   - "Send them a LinkedIn message" → browser_action (social automation)
+   - "Research their company website" → browser_action (web research)
+   - "Check my email for hackathon invites" → browser_action (email access)
+   - "Go to reddit and find posts about X" → browser_action (web navigation)
 
-4. "data_action" - User wants to modify data in the system
+3. "code_action" - User wants to generate or execute code/scripts for data processing
+   Examples: "Write a script to export leads", "Calculate conversion rates", "Transform this CSV"
+
+4. "data_action" - User wants to modify data in THIS SYSTEM (leads, signals, playbooks)
    Examples: "Update this lead's stage", "Create a new artifact", "Mark this signal as qualified"
 
-CONTEXT CLUES:
-- If attachments include a Lead and user mentions "message", "reach out", "contact" → browser_action
-- If user mentions "script", "code", "calculate", "analyze data" → code_action
-- If user mentions "update", "change", "set", "mark as" → data_action
-- If user asks "what", "why", "how", "tell me about" → question
+KEY DETECTION RULES:
+- "search", "find", "look up", "google", "research" + any topic → browser_action
+- "check email", "find email", "search inbox" → browser_action
+- "go to", "open", "navigate to" + website/platform → browser_action
+- "send message", "reach out", "post", "reply" → browser_action
+- "script", "code", "calculate", "analyze data", "process file" → code_action
+- "update", "change", "set", "mark as", "create lead" → data_action
+- Asking about attached/uploaded content only → question
 
 IMPORTANT:
-- Default to "question" if uncertain (confidence < 0.7)
-- Extract relevant parameters from the message
-- For browser/code/data actions, specify the exact action_type
-- Consider the attachments when classifying
+- If user wants to SEARCH THE WEB for anything → browser_action (not question!)
+- If user wants to ACCESS EMAIL or any web service → browser_action
+- Default to "question" ONLY if user is asking about already-provided data
+- For ambiguous requests that COULD involve web search, prefer browser_action
+- Extract relevant parameters (search_query, target_url, platform, etc.)
 
 Return your analysis as JSON:
 {
@@ -425,9 +443,15 @@ async def classify_intent(
 def get_action_category(action_type: str) -> str:
     """Get the category (browser/code/data) for an action type."""
     browser_actions = [
+        # Web search and research
+        "web_search", "search", "google_search", "find_information",
+        "research_company", "research_person", "research_topic",
+        # Social and messaging
         "send_linkedin_message", "send_email", "send_twitter_dm",
-        "research_company", "research_person", "scrape_website", "fill_form",
         "post_linkedin", "post_twitter", "reply_to_thread",
+        # Web navigation and scraping
+        "scrape_website", "fill_form", "navigate", "check_email",
+        "access_website", "browse_web",
     ]
     
     code_actions = [

@@ -28,9 +28,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-# Nebius AI Studio configuration (for single-worker mode)
+# =============================================================================
+# NEBIUS AI STUDIO CONFIGURATION (Multi-Model Support)
+# =============================================================================
+
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "moonshotai/Kimi-K2-Thinking"
+
+# Available models via Nebius AI Studio API (api.studio.nebius.com)
+NEBIUS_MODELS = {
+    "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",            # Primary: Fast, efficient
+    "kimi-k2": "moonshotai/Kimi-K2-Thinking",            # Deep reasoning
+    "glm-4.7": "zai-org/GLM-4.7-FP8",                    # Alternative
+}
+
+# Default model for agent tasks
+DEFAULT_MODEL_KEY = "minimax-m2.1"
+
+def get_model_id(model_key: str = None) -> str:
+    """Get full model ID from model key. Returns default if key not found."""
+    if model_key is None:
+        return NEBIUS_MODELS[DEFAULT_MODEL_KEY]
+    return NEBIUS_MODELS.get(model_key, NEBIUS_MODELS[DEFAULT_MODEL_KEY])
 
 # Recording configuration (single-worker mode)
 RECORDINGS_DIR = Path("/tmp/recordings")
@@ -135,6 +153,7 @@ class ExecuteRequest(BaseModel):
     record_session: bool = True  # Whether to record the session
     include_branding: bool = True  # Whether to show browser-use branding overlays
     platform: str | None = None  # Platform hint (reddit, hackernews, etc.)
+    model: str | None = None  # Model key: minimax-m2.1 (default), kimi-k2, glm-4.7
 
 
 class ExecuteResponse(BaseModel):
@@ -174,6 +193,42 @@ class RecordingInfo(BaseModel):
     trace_exists: bool
     trace_size: int
     created_at: str
+
+
+# =============================================================================
+# CODE EXECUTION MODELS
+# =============================================================================
+
+class CodeExecuteRequest(BaseModel):
+    code: str
+    language: str = "python"  # python, javascript, shell
+    show_in_terminal: bool = True  # Display in terminal window
+    timeout: float = 60.0  # Timeout in seconds
+    model: str | None = None  # Model for code generation (if generating)
+
+
+class CodeGenerateRequest(BaseModel):
+    prompt: str  # Natural language prompt
+    language: str = "python"  # Target language
+    execute: bool = True  # Execute after generation
+    show_in_terminal: bool = True
+    timeout: float = 60.0
+    model: str | None = None  # Model key: minimax-m2.1, kimi-k2, glm-4.7
+    # File content for analysis (from attachments)
+    file_content: str | None = None
+    file_name: str | None = None
+
+
+class CodeExecuteResponse(BaseModel):
+    success: bool
+    output: str | None = None
+    error: str | None = None
+    exit_code: int = 0
+    language: str = "python"
+    duration_ms: int | None = None
+    execution_id: str | None = None
+    generated_code: str | None = None  # If code was generated
+    model_used: str | None = None  # Model used for generation
 
 
 # =============================================================================
@@ -550,9 +605,161 @@ async def get_growth_trace(task_id: str) -> FileResponse:
 async def delete_growth_recording(task_id: str) -> dict[str, Any]:
     """Delete a growth recording (video + trace)."""
     from worker_manager import delete_recording
-    
+
     success = delete_recording(task_id)
     return {"deleted": success, "task_id": task_id}
+
+
+# =============================================================================
+# CODE EXECUTION ENDPOINTS
+# =============================================================================
+
+@app.post("/code/execute", response_model=CodeExecuteResponse)
+async def execute_code_endpoint(request: CodeExecuteRequest) -> CodeExecuteResponse:
+    """
+    Execute code and display in terminal.
+
+    Supports Python, JavaScript, and shell commands.
+    Output is captured and returned, also displayed in terminal if show_in_terminal=True.
+    """
+    from code_executor import execute_code
+
+    logger.info(f"Code execute request: language={request.language}, show_terminal={request.show_in_terminal}")
+
+    result = await execute_code(
+        code=request.code,
+        language=request.language,
+        show_in_terminal=request.show_in_terminal,
+        timeout=request.timeout,
+    )
+
+    return CodeExecuteResponse(
+        success=result.success,
+        output=result.output,
+        error=result.error,
+        exit_code=result.exit_code,
+        language=result.language,
+        duration_ms=result.duration_ms,
+        execution_id=result.execution_id,
+    )
+
+
+@app.post("/code/generate", response_model=CodeExecuteResponse)
+async def generate_code_endpoint(request: CodeGenerateRequest) -> CodeExecuteResponse:
+    """
+    Generate code from natural language prompt and optionally execute it.
+
+    Uses LangChain ChatOpenAI with Nebius AI Studio API directly.
+    """
+    from code_executor import execute_code
+    from langchain_openai import ChatOpenAI
+    import time
+
+    nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
+    if not nebius_api_key:
+        return CodeExecuteResponse(
+            success=False,
+            error="NEBIUS_API_KEY not configured",
+        )
+
+    # Get model - use Nebius Studio API model IDs
+    model_key = request.model or "minimax-m2.1"
+    model_id = get_model_id(model_key)
+    has_file = request.file_content is not None
+    logger.info(f"Code generation with model: {model_id}, has_file={has_file}")
+
+    start_time = time.time()
+
+    try:
+        # Use LangChain with Nebius Studio API
+        llm = ChatOpenAI(
+            model=model_id,
+            base_url=NEBIUS_BASE_URL,
+            api_key=nebius_api_key,
+            temperature=0.1,
+            max_tokens=4096,
+        )
+
+        # Build prompt
+        language = request.language or "python"
+        file_context = ""
+        if request.file_content:
+            file_label = f"File: {request.file_name}" if request.file_name else "Attached File"
+            content = request.file_content[:50000]
+            if len(request.file_content) > 50000:
+                content += f"\n... [TRUNCATED]"
+            file_context = f"\nDATA TO ANALYZE:\n{file_label}\n```\n{content}\n```\n"
+
+        system_prompt = f"""You are a {language} code generator. Output ONLY executable {language} code.
+
+RULES:
+1. Output ONLY valid {language} code - NO explanations
+2. NO markdown code fences
+3. Include print() to show results
+4. Include necessary imports"""
+
+        user_prompt = f"{file_context}\nREQUEST: {request.prompt}\n\nOUTPUT {language.upper()} CODE:"
+
+        response = await llm.ainvoke([
+            ("system", system_prompt),
+            ("human", user_prompt),
+        ])
+        generated_code = response.content.strip()
+
+        # Clean markdown if present
+        if generated_code.startswith("```"):
+            lines = generated_code.split("\n")
+            start = 1
+            end = len(lines)
+            for i, line in enumerate(lines):
+                if line.strip() == "```" and i > 0:
+                    end = i
+                    break
+            generated_code = "\n".join(lines[start:end])
+
+        # Wrap explanations in print
+        first_line = generated_code.split('\n')[0].strip().lower() if generated_code else ""
+        if any(first_line.startswith(s) for s in ['the ', 'this ', 'i ', 'here ', 'based ']):
+            generated_code = f'print("""{generated_code}""")'
+
+        duration_ms = int((time.time() - start_time) * 1000)
+
+    except Exception as e:
+        logger.exception(f"Code generation failed: {e}")
+        return CodeExecuteResponse(success=False, error=str(e), model_used=model_id)
+
+    if not request.execute:
+        return CodeExecuteResponse(
+            success=True, output="", generated_code=generated_code,
+            model_used=model_id, duration_ms=duration_ms,
+        )
+
+    # Execute
+    exec_result = await execute_code(
+        code=generated_code,
+        language=language,
+        show_in_terminal=request.show_in_terminal,
+        timeout=request.timeout,
+    )
+
+    return CodeExecuteResponse(
+        success=exec_result.success,
+        output=exec_result.output,
+        error=exec_result.error,
+        exit_code=exec_result.exit_code,
+        language=exec_result.language,
+        duration_ms=exec_result.duration_ms,
+        execution_id=exec_result.execution_id,
+        generated_code=generated_code,
+        model_used=model_id,
+    )
+
+
+@app.get("/code/models")
+async def list_code_models() -> dict[str, Any]:
+    """List available models for code generation via OpenCode."""
+    from agent_chat_opencode_adapter import list_available_models as opencode_models
+    return opencode_models()
 
 
 # =============================================================================
@@ -676,8 +883,12 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
                 except Exception as nav_err:
                     logger.debug(f"Could not navigate to about:blank: {nav_err}")
 
+            # Select model based on request (default to primary model)
+            selected_model = get_model_id(request.model)
+            logger.info(f"Using model: {selected_model} (requested: {request.model})")
+
             llm = ChatOpenAI(
-                model=NEBIUS_MODEL,
+                model=selected_model,
                 api_key=nebius_api_key,
                 base_url=NEBIUS_BASE_URL,
                 temperature=0.3,

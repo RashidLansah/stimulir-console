@@ -92,6 +92,15 @@ class Settings(BaseSettings):
     OPENCODE_EXECUTION_MODE: str = "subprocess"
     # Docker image for containerized execution (when mode=docker)
     OPENCODE_DOCKER_IMAGE: str = "node:22-slim"
+
+    # ============================================
+    # Unified Agent Container Configuration
+    # ============================================
+    # Default model for agent tasks (browser + code modes)
+    # Available: minimax-m2.1 (default), kimi-k2, glm-4.7
+    DEFAULT_AGENT_MODEL: str = "minimax-m2.1"
+    # All models accessed via Nebius AI Studio
+    AGENT_MODEL_BASE_URL: str = "https://api.studio.nebius.com/v1"
     
     # Environment
     ENVIRONMENT: str = "development"

@@ -106,8 +106,9 @@ services:
           cpus: '1'
           memory: 2G
 
-  # Agent Browser Worker (Auto mode)
-  # Dedicated single-worker container with noVNC for live viewing
+  # Unified Agent Container (Browser + Code Terminal)
+  # Dedicated single-worker container with noVNC showing browser + terminal split view
+  # Supports multi-model via Nebius AI: MiniMax-M2.1 (primary), Kimi-K2, GLM-4.7
   agent-browser-service:
     build:
       context: ./docker/browser-service
@@ -117,16 +118,19 @@ services:
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=agent-worker
-      # CRITICAL: Single-worker mode with headed browser for noVNC live view
+      # CRITICAL: Single-worker mode with headed browser + terminal for noVNC live view
       - HEADLESS=false
       - ENABLE_WORKER_POOL=false
+      # Default model for agent tasks
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
     ports:
-      - "8890:8888"  # browser-use API
-      - "6082:6080"  # noVNC web client
+      - "8890:8888"  # Unified agent API (browser + code endpoints)
+      - "6082:6080"  # noVNC web client (shows browser on left, terminal on right)
       - "5902:5900"  # VNC server
     volumes:
       - /tmp/agent-browser-sessions:/tmp/browser-sessions
       - /tmp/agent-recordings:/tmp/recordings
+      - /tmp/agent-code-workspace:/tmp/code-workspace  # Code execution workspace
     networks:
       - stimulir-network
     deploy:

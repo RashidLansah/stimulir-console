@@ -6311,17 +6311,36 @@ class AutoModeActionProposal(BaseModel):
     auto_execute_eligible: bool = False
 
 
+class AutoModeExecutionStep(BaseModel):
+    """A single step in auto mode execution."""
+    action: str
+    description: str
+    url: Optional[str] = None
+    element: Optional[str] = None
+    duration_ms: Optional[int] = None
+    success: bool = True
+    error: Optional[str] = None
+
+
 class AutoModeResponse(BaseModel):
     """Response from auto mode processing."""
     success: bool
     intent_type: str  # question, browser_action, code_action, data_action
     content: Optional[str] = None  # For questions - the answer
-    action_proposal: Optional[AutoModeActionProposal] = None  # For actions
+    action_proposal: Optional[AutoModeActionProposal] = None  # For data_action only
     session_id: Optional[str] = None
     auto_execute_enabled: bool = False
     error: Optional[str] = None
     model: Optional[str] = None
     intent_confidence: float = 0.0
+
+    # Direct execution results (for browser_action, code_action)
+    execution_id: Optional[str] = None
+    thinking: Optional[str] = None  # LLM reasoning (collapsible)
+    thinking_duration_ms: Optional[int] = None  # How long thinking took
+    steps: Optional[List[AutoModeExecutionStep]] = None  # Execution steps (collapsible)
+    trace_id: Optional[str] = None  # Link to full trace
+    extracted_data: Optional[Dict[str, Any]] = None  # Data extracted from execution
 
 
 @router.post("/chat/auto", response_model=AutoModeResponse)
@@ -6395,6 +6414,22 @@ async def auto_mode_chat(
             auto_execute_eligible=result.action_proposal.auto_execute_eligible,
         )
     
+    # Convert execution steps if present
+    steps = None
+    if result.steps:
+        steps = [
+            AutoModeExecutionStep(
+                action=step.action,
+                description=step.description,
+                url=step.url,
+                element=step.element,
+                duration_ms=step.duration_ms,
+                success=step.success,
+                error=step.error,
+            )
+            for step in result.steps
+        ]
+
     return AutoModeResponse(
         success=result.success,
         intent_type=result.intent_type,
@@ -6405,6 +6440,13 @@ async def auto_mode_chat(
         error=result.error,
         model=result.model,
         intent_confidence=result.intent_confidence,
+        # Direct execution fields
+        execution_id=result.execution_id,
+        thinking=result.thinking,
+        thinking_duration_ms=result.thinking_duration_ms,
+        steps=steps,
+        trace_id=result.trace_id,
+        extracted_data=result.extracted_data,
     )
 
 
@@ -6533,6 +6575,7 @@ class BrowserExecuteRequest(BaseModel):
     target_url: Optional[str] = None  # Specific URL to navigate to
     business_profile_id: Optional[str] = None  # For fetching stored browser context
     conversation_history: Optional[List[ChatMessage]] = None
+    model: Optional[str] = None  # Model key: minimax-m2.1 (default), kimi-k2, glm-4.7
 
 
 class BrowserExecutionStep(BaseModel):
@@ -6733,6 +6776,9 @@ User Request: {request.message}
             trace_id = str(trace.chat.id) if trace.chat else None
 
             # Execute with the agent browser service (headed mode with noVNC)
+            # Model selection: use request.model or default from settings
+            selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
             result = await execute_growth_browser_task(
                 prompt=task_prompt,
                 task_name=execution_id,
@@ -6741,6 +6787,7 @@ User Request: {request.message}
                 business_profile_id=business_profile_uuid,
                 record_session=True,  # Record for agent chat visibility
                 service_url=agent_browser_url,
+                model=selected_model,  # Pass model to browser service
             )
 
             if result.get("error"):
@@ -6929,4 +6976,221 @@ async def get_browser_vnc_url(
         "browser_service_url": agent_browser_url,
         "browser_service_available": browser_ok,
         "live_view_enabled": bool(vnc_url and browser_ok),
+    }
+
+
+# =============================================================================
+# AGENT CHAT CODE MODE ENDPOINTS
+# =============================================================================
+
+class CodeExecuteRequest(BaseModel):
+    """Request for agent chat code execution."""
+    chat_session_id: str
+    code: str  # Code to execute
+    language: str = "python"  # python, javascript, shell
+    show_in_terminal: bool = True  # Display in terminal window
+    timeout: float = 60.0  # Timeout in seconds
+    model: Optional[str] = None  # Model key for code generation
+
+
+class CodeGenerateRequest(BaseModel):
+    """Request for code generation + execution."""
+    chat_session_id: str
+    prompt: str  # Natural language prompt
+    language: str = "python"  # Target language
+    execute: bool = True  # Execute after generation
+    show_in_terminal: bool = True
+    timeout: float = 60.0
+    model: Optional[str] = None  # Model key: minimax-m2.1, kimi-k2, glm-4.7
+    # File content for analysis (from attachments)
+    file_content: Optional[str] = None
+    file_name: Optional[str] = None
+
+
+class CodeExecuteResponse(BaseModel):
+    """Response from code execution."""
+    success: bool
+    output: Optional[str] = None
+    error: Optional[str] = None
+    exit_code: int = 0
+    language: str = "python"
+    duration_ms: Optional[int] = None
+    execution_id: Optional[str] = None
+    generated_code: Optional[str] = None
+    model_used: Optional[str] = None
+
+
+@router.post("/chat/code/execute", response_model=CodeExecuteResponse)
+async def execute_code_task(
+    request: CodeExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute code via the unified agent container.
+
+    Code is executed in the container's terminal (xterm/tmux) and
+    output is captured and returned.
+    """
+    import httpx
+
+    agent_service_url = settings.AGENT_BROWSER_SERVICE_URL
+
+    if not agent_service_url:
+        return CodeExecuteResponse(
+            success=False,
+            error="Agent service not configured. Set AGENT_BROWSER_SERVICE_URL.",
+        )
+
+    execute_url = f"{agent_service_url.rstrip('/')}/code/execute"
+    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
+    logger.info(f"Code execute request: language={request.language}, model={selected_model}")
+
+    try:
+        async with httpx.AsyncClient(timeout=request.timeout + 10) as client:
+            response = await client.post(
+                execute_url,
+                json={
+                    "code": request.code,
+                    "language": request.language,
+                    "show_in_terminal": request.show_in_terminal,
+                    "timeout": request.timeout,
+                    "model": selected_model,
+                }
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                return CodeExecuteResponse(
+                    success=result.get("success", False),
+                    output=result.get("output"),
+                    error=result.get("error"),
+                    exit_code=result.get("exit_code", 0),
+                    language=result.get("language", request.language),
+                    duration_ms=result.get("duration_ms"),
+                    execution_id=result.get("execution_id"),
+                )
+            else:
+                return CodeExecuteResponse(
+                    success=False,
+                    error=f"Agent service error: {response.status_code}",
+                )
+
+    except httpx.ConnectError as e:
+        logger.error(f"Cannot connect to agent service: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=f"Cannot connect to agent service. Is the container running?",
+        )
+    except Exception as e:
+        logger.exception(f"Code execution error: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+@router.post("/chat/code/generate", response_model=CodeExecuteResponse)
+async def generate_code_task(
+    request: CodeGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Generate code from natural language prompt and optionally execute it.
+
+    Uses the selected LLM model to generate code, then executes it
+    in the unified agent container if execute=True.
+    """
+    import httpx
+
+    agent_service_url = settings.AGENT_BROWSER_SERVICE_URL
+
+    if not agent_service_url:
+        return CodeExecuteResponse(
+            success=False,
+            error="Agent service not configured. Set AGENT_BROWSER_SERVICE_URL.",
+        )
+
+    generate_url = f"{agent_service_url.rstrip('/')}/code/generate"
+    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
+    logger.info(f"Code generate request: language={request.language}, model={selected_model}")
+
+    try:
+        async with httpx.AsyncClient(timeout=request.timeout + 30) as client:
+            response = await client.post(
+                generate_url,
+                json={
+                    "prompt": request.prompt,
+                    "language": request.language,
+                    "execute": request.execute,
+                    "show_in_terminal": request.show_in_terminal,
+                    "timeout": request.timeout,
+                    "model": selected_model,
+                    "file_content": request.file_content,
+                    "file_name": request.file_name,
+                }
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                return CodeExecuteResponse(
+                    success=result.get("success", False),
+                    output=result.get("output"),
+                    error=result.get("error"),
+                    exit_code=result.get("exit_code", 0),
+                    language=result.get("language", request.language),
+                    duration_ms=result.get("duration_ms"),
+                    execution_id=result.get("execution_id"),
+                    generated_code=result.get("generated_code"),
+                    model_used=result.get("model_used"),
+                )
+            else:
+                return CodeExecuteResponse(
+                    success=False,
+                    error=f"Agent service error: {response.status_code}",
+                )
+
+    except httpx.ConnectError as e:
+        logger.error(f"Cannot connect to agent service: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=f"Cannot connect to agent service. Is the container running?",
+        )
+    except Exception as e:
+        logger.exception(f"Code generation error: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+@router.get("/chat/code/models")
+async def list_code_models(
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    List available models for code generation.
+    """
+    return {
+        "default": settings.DEFAULT_AGENT_MODEL,
+        "models": {
+            "minimax-m2.1": {
+                "id": "MiniMaxAI/MiniMax-M2.1",
+                "name": "MiniMax M2.1",
+                "description": "Fast & efficient (default)",
+            },
+            "kimi-k2": {
+                "id": "moonshotai/Kimi-K2-Thinking",
+                "name": "Kimi K2",
+                "description": "Deep reasoning",
+            },
+            "glm-4.7": {
+                "id": "zai-org/GLM-4.7-FP8",
+                "name": "GLM 4.7",
+                "description": "Alternative reasoning",
+            },
+        },
     }

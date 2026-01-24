@@ -1,17 +1,19 @@
-# Browser-Use Service Container
+# Browser-Use Service Container (Unified Agent Container)
 #
 # This container runs a headed browser with Xvfb for noVNC live view.
-# Used for browser-mode task execution with storage_state injection.
+# Used for browser-mode AND code-mode task execution.
 #
 # Features:
 # - Python 3.11 with browser-use and playwright
 # - Xvfb virtual display for headed browser
-# - noVNC for live browser viewing
+# - noVNC for live viewing (browser + terminal split view)
 # - x11vnc for VNC server
+# - Code execution terminal (xterm) with tiled layout
+# - Multi-model support via Nebius AI Studio
 
 FROM python:3.11-slim
 
-# Install system dependencies for Playwright and VNC
+# Install system dependencies for Playwright, VNC, and Terminal
 RUN apt-get update && apt-get install -y \
     # Playwright dependencies
     libnss3 \
@@ -35,6 +37,14 @@ RUN apt-get update && apt-get install -y \
     x11vnc \
     novnc \
     websockify \
+    # Window manager for tiled layout
+    openbox \
+    # Terminal emulator
+    xterm \
+    tmux \
+    # X11 utilities for window management
+    xdotool \
+    x11-utils \
     # Recording dependencies
     ffmpeg \
     # Pillow dependencies (for multi-worker mode MJPEG streaming)
@@ -45,7 +55,17 @@ RUN apt-get update && apt-get install -y \
     procps \
     wget \
     curl \
+    git \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js for JavaScript code execution
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    apt-get install -y nodejs && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install OpenCode CLI globally for code generation/execution
+# OpenCode provides AI-assisted code generation with multi-model support
+RUN npm install -g opencode-ai
 
 # Create non-root user for security
 RUN useradd -m -s /bin/bash browseruser
@@ -96,6 +116,10 @@ COPY --chmod=755 docker-entrypoint.sh /docker-entrypoint.sh
 # Switch to non-root user
 USER browseruser
 
+# Create directories for OpenCode config
+RUN mkdir -p /home/browseruser/.config/opencode /tmp/code-workspace && \
+    chown -R browseruser:browseruser /home/browseruser/.config /tmp/code-workspace
+
 # Environment variables
 ENV DISPLAY=:99
 ENV NEBIUS_API_KEY=""
@@ -103,6 +127,8 @@ ENV VNC_PASSWORD="none"
 ENV VNC_PORT=5900
 ENV NOVNC_PORT=6080
 ENV BROWSER_SERVICE_PORT=8888
+ENV OPENCODE_CONFIG=/home/browseruser/.config/opencode/opencode.json
+ENV NO_COLOR=1
 
 # Expose VNC ports
 # 5900: VNC server

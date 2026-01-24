@@ -17,6 +17,7 @@ from datetime import datetime
 from uuid import UUID
 from dataclasses import dataclass, asdict
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.intent_router import classify_intent, IntentClassification, get_action_category
@@ -55,27 +56,48 @@ class ActionProposal:
 
 
 @dataclass
+class BrowserExecutionStep:
+    """A single step in browser execution."""
+    action: str  # navigate, click, type, extract, etc.
+    description: str  # Human-readable description
+    url: Optional[str] = None
+    element: Optional[str] = None
+    duration_ms: Optional[int] = None
+    screenshot: Optional[str] = None  # base64 if captured
+    success: bool = True
+    error: Optional[str] = None
+
+
+@dataclass
 class AutoModeResponse:
     """Response from Auto mode processing."""
     success: bool
     intent_type: str  # question, browser_action, code_action, data_action
-    
+
     # For questions - the answer
     content: Optional[str] = None
-    
-    # For actions - the proposal
+
+    # For actions - the proposal (only for data_action now)
     action_proposal: Optional[ActionProposal] = None
-    
+
     # Session info
     session_id: Optional[str] = None
     auto_execute_enabled: bool = False
-    
+
     # Error handling
     error: Optional[str] = None
-    
+
     # Metadata
     model: Optional[str] = None
     intent_confidence: float = 0.0
+
+    # Direct execution results (for browser_action, code_action)
+    execution_id: Optional[str] = None
+    thinking: Optional[str] = None  # LLM reasoning (collapsible)
+    thinking_duration_ms: Optional[int] = None  # How long thinking took
+    steps: Optional[List[BrowserExecutionStep]] = None  # Execution steps (collapsible)
+    trace_id: Optional[str] = None  # Link to full trace
+    extracted_data: Optional[Dict[str, Any]] = None  # Data extracted from execution
 
 
 # =============================================================================
@@ -151,7 +173,16 @@ class AutoModeOrchestrator:
                     conversation_history=conversation_history,
                     classification=classification,
                 )
+            elif classification.intent_type in ["browser_action", "code_action"]:
+                # Direct execution for browser/code actions (like Browser mode)
+                return await self._handle_direct_execution(
+                    session=session,
+                    message=message,
+                    attachments=attachments,
+                    classification=classification,
+                )
             else:
+                # data_action goes through proposal flow
                 return await self._handle_action(
                     session=session,
                     message=message,
@@ -265,7 +296,291 @@ class AutoModeOrchestrator:
             auto_execute_enabled=session.auto_execute,
             intent_confidence=classification.confidence,
         )
-    
+
+    async def _handle_direct_execution(
+        self,
+        session: AgentSession,
+        message: str,
+        attachments: Optional[List[Dict[str, Any]]],
+        classification: IntentClassification,
+    ) -> AutoModeResponse:
+        """
+        Handle browser/code actions with direct execution (no proposal needed).
+
+        This mimics Browser mode's direct execution pattern:
+        1. Execute immediately
+        2. Return results with thinking, steps, extracted_data
+        """
+        import time
+        import uuid
+
+        execution_id = str(uuid.uuid4())[:8]
+        start_time = time.time()
+
+        # Log the action for tracking
+        action_log = await self.session_manager.log_action(
+            session=session,
+            classification=classification,
+            user_message=message,
+            attachments=attachments,
+        )
+
+        try:
+            if classification.intent_type == "browser_action":
+                result = await self._execute_browser_direct(
+                    session=session,
+                    action_log=action_log,
+                    message=message,
+                    classification=classification,
+                )
+            else:  # code_action
+                result = await self._execute_code_direct(
+                    session=session,
+                    action_log=action_log,
+                    message=message,
+                    classification=classification,
+                )
+
+            thinking_duration_ms = int((time.time() - start_time) * 1000)
+
+            # Parse steps from result if available
+            steps = None
+            if result.get("steps"):
+                steps = [
+                    BrowserExecutionStep(
+                        action=step.get("action", "step"),
+                        description=step.get("description", ""),
+                        url=step.get("url"),
+                        element=step.get("element"),
+                        duration_ms=step.get("duration_ms"),
+                        success=step.get("success", True),
+                        error=step.get("error"),
+                    )
+                    for step in result.get("steps", [])
+                ]
+
+            return AutoModeResponse(
+                success=result.get("success", False),
+                intent_type=classification.intent_type,
+                content=result.get("content") or result.get("summary"),
+                session_id=str(session.id),
+                auto_execute_enabled=session.auto_execute,
+                model=result.get("model"),
+                intent_confidence=classification.confidence,
+                execution_id=execution_id,
+                thinking=result.get("thinking") or classification.reasoning,
+                thinking_duration_ms=thinking_duration_ms,
+                steps=steps,
+                trace_id=result.get("trace_id"),
+                extracted_data=result.get("extracted_data"),
+                error=result.get("error"),
+            )
+
+        except Exception as e:
+            logger.exception(f"Direct execution error: {e}")
+            return AutoModeResponse(
+                success=False,
+                intent_type=classification.intent_type,
+                error=str(e),
+                session_id=str(session.id),
+                execution_id=execution_id,
+            )
+
+    async def _execute_browser_direct(
+        self,
+        session: AgentSession,
+        action_log: AgentActionLog,
+        message: str,
+        classification: IntentClassification,
+    ) -> Dict[str, Any]:
+        """Execute browser action directly and return results."""
+        from app.core.config import settings
+        from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
+
+        # Get or create browser container
+        container = await self.session_manager.get_or_create_container(
+            session=session,
+            container_type=ContainerType.BROWSER,
+        )
+
+        # Start execution tracking
+        await self.session_manager.start_action_execution(action_log, container)
+
+        logger.info(f"Direct browser execution for: {message[:100]}")
+
+        # Build task description
+        prompt = self._build_browser_task_prompt(message, classification)
+
+        # Execute browser task
+        result = await execute_growth_browser_task(
+            prompt=prompt,
+            task_name=f"auto-browser-{action_log.id}",
+            platform=classification.parameters.get("platform"),
+            use_auth=bool(classification.parameters.get("use_auth")),
+            record_session=True,
+            service_url=settings.AGENT_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL,
+        )
+
+        parsed = parse_browser_result(result)
+
+        # Complete action
+        success = "error" not in parsed
+        await self.session_manager.complete_action(
+            action_log=action_log,
+            result=result,
+            success=success,
+            error_message=parsed.get("error") if not success else None,
+        )
+
+        # Build response
+        steps = []
+        if result.get("history"):
+            for idx, step in enumerate(result.get("history", [])):
+                steps.append({
+                    "action": step.get("action", "step"),
+                    "description": step.get("description", f"Step {idx + 1}"),
+                    "url": step.get("url"),
+                    "success": step.get("success", True),
+                    "error": step.get("error"),
+                })
+
+        return {
+            "success": success,
+            "content": parsed.get("summary") or f"Browser task completed: {message[:50]}...",
+            "thinking": classification.reasoning,
+            "steps": steps,
+            "extracted_data": parsed.get("extracted_data") or result.get("output"),
+            "trace_id": str(action_log.id),
+            "error": parsed.get("error"),
+        }
+
+    async def _execute_code_direct(
+        self,
+        session: AgentSession,
+        action_log: AgentActionLog,
+        message: str,
+        classification: IntentClassification,
+    ) -> Dict[str, Any]:
+        """Execute code action directly via browser-service code endpoint."""
+        import httpx
+        from app.core.config import settings
+
+        # Get or create code container
+        container = await self.session_manager.get_or_create_container(
+            session=session,
+            container_type=ContainerType.CODE,
+        )
+
+        # Start execution tracking
+        await self.session_manager.start_action_execution(action_log, container)
+
+        logger.info(f"Direct code execution for: {message[:100]}")
+
+        # Call browser-service code/generate endpoint
+        service_url = settings.AGENT_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+        if not service_url:
+            return {
+                "success": False,
+                "error": "Browser service URL not configured",
+            }
+
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.post(
+                    f"{service_url}/code/generate",
+                    json={
+                        "prompt": message,
+                        "language": classification.parameters.get("language", "python"),
+                        "execute": True,
+                        "show_in_terminal": True,
+                    }
+                )
+                response.raise_for_status()
+                result = response.json()
+
+            success = result.get("success", False)
+
+            # Complete action
+            await self.session_manager.complete_action(
+                action_log=action_log,
+                result=result,
+                success=success,
+                error_message=result.get("error") if not success else None,
+            )
+
+            # Build content
+            content_parts = []
+            if result.get("generated_code"):
+                lang = result.get("language", "python")
+                content_parts.append(f"**Generated Code:**\n```{lang}\n{result['generated_code']}\n```")
+            if result.get("output"):
+                content_parts.append(f"**Output:**\n```\n{result['output']}\n```")
+            if result.get("error"):
+                content_parts.append(f"**Error:**\n```\n{result['error']}\n```")
+
+            return {
+                "success": success,
+                "content": "\n\n".join(content_parts) if content_parts else "Code executed successfully",
+                "thinking": classification.reasoning,
+                "steps": [
+                    {
+                        "action": "generate",
+                        "description": "Generated code from prompt",
+                        "success": bool(result.get("generated_code")),
+                    },
+                    {
+                        "action": "execute",
+                        "description": "Executed code in terminal",
+                        "duration_ms": result.get("duration_ms"),
+                        "success": success,
+                        "error": result.get("error"),
+                    },
+                ],
+                "extracted_data": {
+                    "generated_code": result.get("generated_code"),
+                    "output": result.get("output"),
+                    "language": result.get("language"),
+                },
+                "trace_id": str(action_log.id),
+                "error": result.get("error"),
+            }
+
+        except Exception as e:
+            logger.exception(f"Code execution error: {e}")
+            await self.session_manager.complete_action(
+                action_log=action_log,
+                result={},
+                success=False,
+                error_message=str(e),
+            )
+            return {
+                "success": False,
+                "error": str(e),
+            }
+
+    def _build_browser_task_prompt(
+        self,
+        message: str,
+        classification: IntentClassification,
+    ) -> str:
+        """Build browser-use task prompt from user message."""
+        params = classification.parameters or {}
+        lines = [
+            "You are a web automation agent. Execute the user's request.",
+            f"",
+            f"USER REQUEST: {message}",
+        ]
+
+        if params.get("target_url"):
+            lines.append(f"TARGET URL: {params['target_url']}")
+        if params.get("platform"):
+            lines.append(f"PLATFORM: {params['platform']}")
+
+        lines.append("")
+        lines.append("Execute the task and return results. Extract any relevant data.")
+
+        return "\n".join(lines)
+
     async def _generate_action_details(
         self,
         classification: IntentClassification,
@@ -369,26 +684,31 @@ Return valid JSON only."""
         attachments: Optional[List[Dict[str, Any]]],
     ) -> str:
         """Build system prompt for question answering."""
-        
-        prompt = """You are a helpful Growth Engine assistant for B2B sales and marketing.
 
-You help users with:
-- Analyzing leads and demand signals
-- Understanding their pipeline
+        prompt = """You are a helpful Growth Engine assistant.
+
+You can help users with:
+- Analyzing data and documents they provide
+- Answering questions about B2B sales and marketing
 - Providing GTM strategy advice
-- Explaining data and insights
+- Explaining concepts and insights
 
-Be concise, practical, and data-driven. Keep responses under 400 words.
-If attachments are provided, analyze them and provide relevant insights.
+IMPORTANT: If the user's question requires:
+- Web searching → Say "Let me search the web for that" and provide what you know
+- Email access → Say "I'll check that for you" and provide general guidance
+- Real-time data → Provide your best knowledge and note it may not be current
+
+Be helpful, concise, and practical. Keep responses under 400 words.
+If attachments are provided, analyze them thoroughly.
 """
-        
+
         # Add session context
         context = session.context_snapshot or {}
         if context.get("attached_leads"):
             prompt += f"\n\nSession has {len(context['attached_leads'])} lead(s) attached."
         if context.get("code_variables"):
             prompt += f"\n\nCode session has variables: {list(context['code_variables'].keys())}"
-        
+
         return prompt
     
     def _enhance_message_with_attachments(

@@ -152,20 +152,21 @@ async def get_stored_browser_context(
 
 
 async def execute_growth_browser_task(
-    prompt: str, 
+    prompt: str,
     task_name: str,
     platform: Optional[str] = None,
     use_auth: bool = False,
     business_profile_id: Optional[UUID] = None,
     record_session: bool = False,  # Disabled for headless growth workers
     service_url: Optional[str] = None,
+    model: Optional[str] = None,  # Model key: minimax-m2.1, kimi-k2, glm-4.7
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
-    
+
     Uses the dedicated growth browser service to avoid conflicts with
     verification tasks. Supports parallel headless workers.
-    
+
     Args:
         prompt: The browser-use prompt/instructions
         task_name: Identifier for the task (for logging/recordings)
@@ -174,7 +175,8 @@ async def execute_growth_browser_task(
         business_profile_id: Business profile to get auth context for
         record_session: Whether to record the session (default False for headless)
         service_url: Override for browser service URL
-    
+        model: Model key for LLM (minimax-m2.1, kimi-k2, glm-4.7)
+
     The browser-service API expects:
     - task_description: The prompt/instructions
     - storage_state: Playwright storage_state dict (cookies + localStorage)
@@ -182,6 +184,7 @@ async def execute_growth_browser_task(
     - record_session: Whether to record (default False)
     - include_branding: Whether to show browser-use branding
     - platform: Platform hint for worker routing
+    - model: Model key for multi-model support
     
     Returns:
         Dict with keys:
@@ -213,7 +216,7 @@ async def execute_growth_browser_task(
             logger.info(f"No auth context available for {platform}, proceeding without auth")
     
     try:
-        logger.info(f"Sending task to browser service: {execute_url}")
+        logger.info(f"Sending task to browser service: {execute_url}, model={model}")
         async with httpx.AsyncClient(timeout=600.0) as client:  # 10 min timeout for complex tasks
             response = await client.post(
                 execute_url,
@@ -225,6 +228,7 @@ async def execute_growth_browser_task(
                     "record_session": record_session,  # Enable recording for all growth tasks
                     "include_branding": False,  # No branding overlays
                     "platform": platform,  # Platform hint for worker
+                    "model": model,  # Model key for multi-model support
                 }
             )
             

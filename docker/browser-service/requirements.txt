@@ -24,3 +24,10 @@ loguru>=0.7.0
 # Multi-worker mode dependencies
 pillow>=10.0.0          # Screenshot compression to JPEG for MJPEG streaming
 websockets>=12.0        # WebSocket support (for async websocket connections)
+
+# Data analysis (for code execution)
+pandas>=2.0.0           # Data manipulation
+numpy>=1.24.0           # Numerical computing
+openpyxl>=3.1.0         # Excel file support
+matplotlib>=3.7.0       # Plotting (optional)
+requests>=2.31.0        # HTTP requests for code tasks

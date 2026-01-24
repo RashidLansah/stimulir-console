@@ -40,11 +40,11 @@ if [ "$HEADLESS_MODE" = "true" ]; then
     
 else
     # ===========================================
-    # SINGLE-WORKER MODE (with VNC)
+    # SINGLE-WORKER MODE (with VNC + Terminal)
     # ===========================================
-    echo "Running in SINGLE-WORKER mode (with VNC)"
+    echo "Running in SINGLE-WORKER mode (with VNC + Terminal)"
 
-    # Start Xvfb (virtual framebuffer)
+    # Start Xvfb (virtual framebuffer) - 1920x1080 for split view
     echo "Starting Xvfb on display :99..."
     Xvfb :99 -screen 0 1920x1080x24 -ac &
     XVFB_PID=$!
@@ -58,6 +58,62 @@ else
         exit 1
     fi
     echo "Xvfb started (PID: $XVFB_PID)"
+
+    # Start openbox window manager for tiled layout
+    echo "Starting openbox window manager..."
+    openbox &
+    OPENBOX_PID=$!
+    sleep 1
+
+    if ! kill -0 $OPENBOX_PID 2>/dev/null; then
+        echo "WARNING: openbox may not have started properly, continuing anyway"
+    else
+        echo "openbox started (PID: $OPENBOX_PID)"
+    fi
+
+    # Start xterm terminal - full width at top so it's always visible
+    # Position: 0,0 with max width for visibility in noVNC
+    echo "Starting xterm terminal for code execution..."
+
+    # First, try to create a tmux session
+    tmux new-session -d -s code -x 120 -y 30 2>/dev/null || echo "tmux session may already exist"
+
+    # Send welcome message to tmux
+    tmux send-keys -t code 'echo "=== Code Terminal Ready ==="' Enter 2>/dev/null || true
+    tmux send-keys -t code 'echo "Unified Agent Container | Models: MiniMax-M2.1 | Kimi-K2 | GLM-4.7"' Enter 2>/dev/null || true
+    tmux send-keys -t code 'echo ""' Enter 2>/dev/null || true
+
+    # Start xterm attached to tmux, positioned at left (0,0) with large size
+    xterm -geometry 200x50+0+0 \
+        -title "Code Terminal" \
+        -bg "#1e1e2e" \
+        -fg "#cdd6f4" \
+        -fa "Monospace" \
+        -fs 11 \
+        -e "tmux attach-session -t code || bash" &
+    XTERM_PID=$!
+    sleep 2
+
+    if ! kill -0 $XTERM_PID 2>/dev/null; then
+        echo "WARNING: xterm may not have started properly, trying alternative..."
+        # Fallback: start xterm without tmux
+        xterm -geometry 200x50+0+0 \
+            -title "Code Terminal (Fallback)" \
+            -bg "#1e1e2e" \
+            -fg "#cdd6f4" \
+            -e "bash" &
+        XTERM_PID=$!
+        sleep 1
+    fi
+
+    echo "xterm started (PID: $XTERM_PID)"
+
+    # Verify tmux session
+    if tmux has-session -t code 2>/dev/null; then
+        echo "tmux session 'code' is active"
+    else
+        echo "WARNING: tmux session 'code' not found"
+    fi
 
     # Start x11vnc (VNC server)
     echo "Starting x11vnc on port ${VNC_PORT:-5900}..."
@@ -110,11 +166,11 @@ else
         echo "WARNING: noVNC/websockify may not have started properly"
     else
         echo "noVNC started on port ${NOVNC_PORT:-6080}"
-        echo "Access browser view at: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
+        echo "Access unified view at: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
     fi
 
-    # Start browser-use API service
-    echo "Starting browser-use API on port ${BROWSER_SERVICE_PORT:-8888}..."
+    # Start browser-use API service (unified browser + code)
+    echo "Starting unified agent API on port ${BROWSER_SERVICE_PORT:-8888}..."
     uvicorn app:app --host 0.0.0.0 --port ${BROWSER_SERVICE_PORT:-8888} &
     API_PID=$!
 
@@ -122,23 +178,30 @@ else
     sleep 1
 
     if ! kill -0 $API_PID 2>/dev/null; then
-        echo "WARNING: browser-use API may not have started properly"
+        echo "WARNING: agent API may not have started properly"
     else
-        echo "browser-use API started on port ${BROWSER_SERVICE_PORT:-8888}"
+        echo "Agent API started on port ${BROWSER_SERVICE_PORT:-8888}"
     fi
 
     # Print status
     echo ""
-    echo "========================================="
-    echo "Browser-Use Service Ready (Single-Worker)"
-    echo "========================================="
-    echo "Mode: Single-worker (with VNC)"
-    echo "Display: :99"
+    echo "=============================================="
+    echo "Unified Agent Container Ready (Browser + Code)"
+    echo "=============================================="
+    echo "Mode: Single-worker (with VNC + Terminal)"
+    echo "Display: :99 (1920x1080 split view)"
+    echo "  - Left half:  Browser (Playwright)"
+    echo "  - Right half: Code Terminal (xterm/tmux)"
+    echo ""
     echo "VNC Port: ${VNC_PORT:-5900}"
     echo "noVNC Port: ${NOVNC_PORT:-6080}"
     echo "noVNC URL: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
     echo "API Port: ${BROWSER_SERVICE_PORT:-8888}"
-    echo "========================================="
+    echo ""
+    echo "Models (via Nebius AI Studio):"
+    echo "  - Primary: MiniMax-M2.1"
+    echo "  - Backup:  Kimi-K2-Thinking, GLM-4.7-FP8"
+    echo "=============================================="
     echo ""
 
     # If a command was passed, execute it
@@ -146,7 +209,7 @@ else
         exec "$@"
     else
         # Keep the container running
-        echo "Browser service running. Press Ctrl+C to stop."
+        echo "Unified agent service running. Press Ctrl+C to stop."
 
         # Wait for any child process to exit
         wait -n

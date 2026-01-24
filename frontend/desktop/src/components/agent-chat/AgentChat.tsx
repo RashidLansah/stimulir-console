@@ -42,7 +42,6 @@ import { useToast } from '@/components/ui/toaster';
 import { AttachmentSelector, AttachmentChip } from './AttachmentSelector';
 import { ActionProposalCard } from './ActionProposalCard';
 import { AutoModeActionCard } from './AutoModeActionCard';
-import { AutoExecuteToggle } from './AutoExecuteToggle';
 import { BrowserViewPopover } from './BrowserViewPopover';
 
 interface AgentChatProps {
@@ -60,31 +59,57 @@ interface AgentChatProps {
 }
 
 const MODE_CONFIG = {
-  chat: { 
-    icon: MessageCircle, 
-    label: 'Chat', 
+  chat: {
+    icon: MessageCircle,
+    label: 'Chat',
     color: 'purple',
-    description: 'General conversation'
+    description: 'General conversation',
+    disabled: false,
   },
-  browser: { 
-    icon: Globe, 
-    label: 'Browser', 
+  browser: {
+    icon: Globe,
+    label: 'Browser',
     color: 'blue',
-    description: 'Web automation & research'
+    description: 'Web automation & research',
+    disabled: false,
   },
-  code: { 
-    icon: Code, 
-    label: 'Code', 
+  code: {
+    icon: Code,
+    label: 'Code',
     color: 'green',
-    description: 'Write & run code'
+    description: 'Write & run code',
+    disabled: false,
   },
-  auto: { 
-    icon: Sparkles, 
-    label: 'Auto', 
+  auto: {
+    icon: Sparkles,
+    label: 'Auto',
     color: 'amber',
-    description: 'AI chooses best approach'
+    description: 'AI chooses best approach',
+    disabled: true,
+    tag: 'Unavailable',
   },
 };
+
+// Model configuration for Nebius AI models
+const MODEL_CONFIG = {
+  'minimax-m2.1': {
+    label: 'MiniMax M2.1',
+    description: 'Fast & efficient (default)',
+    color: 'emerald',
+  },
+  'kimi-k2': {
+    label: 'Kimi K2',
+    description: 'Deep reasoning',
+    color: 'blue',
+  },
+  'glm-4.7': {
+    label: 'GLM 4.7',
+    description: 'Alternative reasoning',
+    color: 'violet',
+  },
+};
+
+type ModelKey = keyof typeof MODEL_CONFIG;
 
 export function AgentChat({
   isOpen = true,
@@ -99,6 +124,7 @@ export function AgentChat({
   const [isMaximized, setIsMaximized] = useState(false);
   const [message, setMessage] = useState('');
   const [showModeMenu, setShowModeMenu] = useState(false);
+  const [showModelMenu, setShowModelMenu] = useState(false);
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentSelectorType, setAttachmentSelectorType] = useState<'lead' | 'signal' | 'playbook' | 'artifact' | null>(null);
@@ -121,6 +147,8 @@ export function AgentChat({
     autoModeAction,
     autoExecuteEnabled,
     lastIntentType,
+    isAutoExecuting,
+    autoExecutionId,
     // Browser mode state
     isBrowserExecuting,
     browserExecutionId,
@@ -140,6 +168,10 @@ export function AgentChat({
     cancelAutoModeAction,
     toggleAutoExecute,
     clearAutoModeAction,
+    // Code mode state
+    isCodeExecuting,
+    selectedModel: hookSelectedModel,
+    setSelectedModel: setHookSelectedModel,
     // Session management
     loadSession,
     listSessions,
@@ -150,9 +182,29 @@ export function AgentChat({
     onError: (err) => addToast(err, 'error'),
   });
 
+  // Load sessions list and optionally restore most recent
+  const loadSessionsList = async (autoLoadRecent: boolean = false) => {
+    const list = await listSessions();
+    setSessions(list);
+    return list;
+  };
+
+  // Auto-restore most recent session on initial mount
   useEffect(() => {
-    loadSessionsList();
-  }, []);
+    const initializeChat = async () => {
+      const list = await listSessions();
+      setSessions(list);
+
+      // Auto-load the most recent session if exists
+      if (list.length > 0) {
+        const mostRecent = list[0]; // Sessions are ordered newest first
+        await loadSession(mostRecent.id);
+        setMode(mostRecent.mode);
+      }
+    };
+
+    initializeChat();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -165,11 +217,6 @@ export function AgentChat({
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`;
     }
   }, [message]);
-
-  const loadSessionsList = async () => {
-    const list = await listSessions();
-    setSessions(list);
-  };
 
   const handleSend = async () => {
     if ((!message.trim() && attachments.length === 0) || isLoading) return;
@@ -354,15 +401,20 @@ export function AgentChat({
             <>
               <div className="fixed inset-0 z-40" onClick={() => setShowModeMenu(false)} />
               <div className="absolute right-3 bottom-16 bg-card border border-border rounded-xl shadow-2xl z-50 min-w-48">
-                {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat][]).map(([key, config]) => {
+                {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat & { disabled?: boolean; tag?: string }][]).map(([key, config]) => {
                   const Icon = config.icon;
+                  const isDisabled = config.disabled;
                   return (
                     <button
                       key={key}
-                      onClick={() => handleModeChange(key)}
+                      onClick={() => !isDisabled && handleModeChange(key)}
+                      disabled={isDisabled}
                       className={cn(
-                        "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-secondary transition-colors first:rounded-t-xl last:rounded-b-xl",
-                        mode === key && "bg-secondary"
+                        "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm transition-colors first:rounded-t-xl last:rounded-b-xl",
+                        isDisabled
+                          ? "opacity-50 cursor-not-allowed"
+                          : "hover:bg-secondary",
+                        mode === key && !isDisabled && "bg-secondary"
                       )}
                     >
                       <Icon className={cn(
@@ -372,8 +424,15 @@ export function AgentChat({
                         config.color === 'green' && "text-green-500",
                         config.color === 'amber' && "text-amber-500"
                       )} />
-                      <div className="text-left">
-                        <div className="font-medium">{config.label}</div>
+                      <div className="text-left flex-1">
+                        <div className="font-medium flex items-center gap-2">
+                          {config.label}
+                          {config.tag && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                              {config.tag}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-muted-foreground">{config.description}</div>
                       </div>
                     </button>
@@ -549,17 +608,26 @@ export function AgentChat({
                 <Plus className="w-4 h-4" />
               </button>
 
-              {/* Right: Auto-execute toggle (when in Auto mode) + Mode selector + Send */}
+              {/* Right: Model selector + Mode selector + Send */}
               <div className="flex items-center gap-2">
-                {/* Auto-execute toggle - only show in Auto mode */}
-                {mode === 'auto' && (
-                  <AutoExecuteToggle
-                    enabled={autoExecuteEnabled}
-                    onToggle={toggleAutoExecute}
-                    disabled={isLoading || isStreaming}
-                  />
+                {/* Model dropdown button - show for browser, code, and auto modes */}
+                {(mode === 'browser' || mode === 'code' || mode === 'auto') && (
+                  <button
+                    onClick={() => setShowModelMenu(!showModelMenu)}
+                    className={cn(
+                      "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors border",
+                      MODEL_CONFIG[hookSelectedModel as ModelKey].color === 'emerald' && "text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/20",
+                      MODEL_CONFIG[hookSelectedModel as ModelKey].color === 'blue' && "text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20",
+                      MODEL_CONFIG[hookSelectedModel as ModelKey].color === 'violet' && "text-violet-600 dark:text-violet-400 border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-900/20"
+                    )}
+                    title="Select model"
+                  >
+                    <Zap className="w-3 h-3" />
+                    <span className="hidden sm:inline">{MODEL_CONFIG[hookSelectedModel as ModelKey].label}</span>
+                    <ChevronDown className="w-3 h-3 opacity-60" />
+                  </button>
                 )}
-                
+
                 {/* Mode dropdown button */}
                 <button
                   onClick={() => setShowModeMenu(!showModeMenu)}
@@ -625,15 +693,20 @@ export function AgentChat({
             <>
               <div className="fixed inset-0 z-40" onClick={() => setShowModeMenu(false)} />
               <div className="absolute right-4 bottom-20 bg-card border border-border rounded-xl shadow-2xl z-50 min-w-48">
-                {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat][]).map(([key, config]) => {
+                {(Object.entries(MODE_CONFIG) as [AgentMode, typeof MODE_CONFIG.chat & { disabled?: boolean; tag?: string }][]).map(([key, config]) => {
                   const Icon = config.icon;
+                  const isDisabled = config.disabled;
                   return (
                     <button
                       key={key}
-                      onClick={() => handleModeChange(key)}
+                      onClick={() => !isDisabled && handleModeChange(key)}
+                      disabled={isDisabled}
                       className={cn(
-                        "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-secondary transition-colors first:rounded-t-xl last:rounded-b-xl",
-                        mode === key && "bg-secondary"
+                        "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm transition-colors first:rounded-t-xl last:rounded-b-xl",
+                        isDisabled
+                          ? "opacity-50 cursor-not-allowed"
+                          : "hover:bg-secondary",
+                        mode === key && !isDisabled && "bg-secondary"
                       )}
                     >
                       <Icon className={cn(
@@ -643,13 +716,56 @@ export function AgentChat({
                         config.color === 'green' && "text-green-500",
                         config.color === 'amber' && "text-amber-500"
                       )} />
-                      <div className="text-left">
-                        <div className="font-medium">{config.label}</div>
+                      <div className="text-left flex-1">
+                        <div className="font-medium flex items-center gap-2">
+                          {config.label}
+                          {config.tag && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                              {config.tag}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-muted-foreground">{config.description}</div>
                       </div>
                     </button>
                   );
                 })}
+              </div>
+            </>
+          )}
+
+          {/* Model dropdown menu - OUTSIDE the input box */}
+          {showModelMenu && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setShowModelMenu(false)} />
+              <div className="absolute right-24 bottom-20 bg-card border border-border rounded-xl shadow-2xl z-50 min-w-44">
+                <div className="px-3 py-2 border-b border-border">
+                  <div className="text-xs font-medium text-muted-foreground">Select Model</div>
+                </div>
+                {(Object.entries(MODEL_CONFIG) as [ModelKey, typeof MODEL_CONFIG['minimax-m2.1']][]).map(([key, config]) => (
+                  <button
+                    key={key}
+                    onClick={() => {
+                      setHookSelectedModel(key);
+                      setShowModelMenu(false);
+                    }}
+                    className={cn(
+                      "w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-secondary transition-colors last:rounded-b-xl",
+                      hookSelectedModel === key && "bg-secondary"
+                    )}
+                  >
+                    <Zap className={cn(
+                      "w-4 h-4",
+                      config.color === 'emerald' && "text-emerald-500",
+                      config.color === 'blue' && "text-blue-500",
+                      config.color === 'violet' && "text-violet-500"
+                    )} />
+                    <div className="text-left">
+                      <div className="font-medium">{config.label}</div>
+                      <div className="text-xs text-muted-foreground">{config.description}</div>
+                    </div>
+                  </button>
+                ))}
               </div>
             </>
           )}
@@ -760,23 +876,33 @@ export function AgentChat({
           </div>
 
           <div className="flex items-center gap-1">
-            {/* Browser View Toggle - only show in browser mode */}
-            {mode === 'browser' && (
+            {/* Container View Toggle - show for browser, code, and auto modes */}
+            {(mode === 'browser' || mode === 'code' || mode === 'auto') && (
               <button
                 ref={browserEyeButtonRef}
                 onClick={() => setShowBrowserPopover(!showBrowserPopover)}
                 className={cn(
                   "relative p-1.5 rounded-md transition-colors",
                   showBrowserPopover
-                    ? "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400"
+                    ? mode === 'auto'
+                      ? "bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400"
+                      : mode === 'code'
+                      ? "bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400"
+                      : "bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400"
                     : "hover:bg-secondary text-muted-foreground hover:text-foreground",
-                  isBrowserExecuting && !showBrowserPopover && "text-blue-500"
+                  (isBrowserExecuting || isCodeExecuting || isAutoExecuting) && !showBrowserPopover &&
+                    (mode === 'auto' ? "text-amber-500" : mode === 'code' ? "text-green-500" : "text-blue-500")
                 )}
-                title={showBrowserPopover ? 'Hide browser view' : 'Watch browser agent'}
+                title={showBrowserPopover
+                  ? 'Hide container view'
+                  : mode === 'auto' ? 'Watch auto agent' : mode === 'code' ? 'Watch code terminal' : 'Watch browser agent'}
               >
                 {showBrowserPopover ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                {isBrowserExecuting && !showBrowserPopover && (
-                  <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                {(isBrowserExecuting || isCodeExecuting || isAutoExecuting) && !showBrowserPopover && (
+                  <span className={cn(
+                    "absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full animate-pulse",
+                    mode === 'auto' ? "bg-amber-500" : mode === 'code' ? "bg-green-500" : "bg-blue-500"
+                  )} />
                 )}
               </button>
             )}
@@ -801,14 +927,15 @@ export function AgentChat({
           </div>
         </div>
 
-        {/* Browser View Popover - shows live noVNC view when eye icon clicked */}
-        {mode === 'browser' && (
+        {/* Container View Popover - shows live noVNC view when eye icon clicked (browser + terminal) */}
+        {(mode === 'browser' || mode === 'code' || mode === 'auto') && (
           <BrowserViewPopover
             isOpen={showBrowserPopover}
             onClose={() => setShowBrowserPopover(false)}
-            isExecuting={isBrowserExecuting}
+            isExecuting={mode === 'auto' ? isAutoExecuting : mode === 'code' ? isCodeExecuting : isBrowserExecuting}
             executionId={browserExecutionId || undefined}
             anchorRef={browserEyeButtonRef}
+            mode={mode}
           />
         )}
 

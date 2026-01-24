@@ -1842,6 +1842,25 @@ class WorkerExecutor:
         """Mark a task as failed."""
         now = datetime.utcnow()
 
+        # CRITICAL: Refresh task from DB to get latest state (avoid race conditions)
+        await db.refresh(task)
+
+        # Guard: If task has already graduated (verified_at is set), do NOT overwrite status
+        # This prevents late-arriving failures from overwriting COMPLETED status
+        if task.verified_at is not None:
+            logger.warning(
+                f"Task {task.id} already graduated (verified_at={task.verified_at}). "
+                f"Ignoring late failure: {reason}"
+            )
+            return
+
+        # Guard: If task is already COMPLETED, do NOT overwrite
+        if task.status == TaskStatus.COMPLETED.value:
+            logger.warning(
+                f"Task {task.id} already COMPLETED. Ignoring late failure: {reason}"
+            )
+            return
+
         will_retry = recoverable and task.attempt_count < task.max_attempts
 
         if will_retry:

@@ -93,7 +93,8 @@ class FailTaskResponse(BaseModel):
     """Response from failing a task."""
     success: bool
     task_status: str
-    will_retry: bool
+    will_retry: bool = False
+    warning: Optional[str] = None
 
 
 def task_to_dict(task: Task) -> dict:
@@ -644,6 +645,32 @@ async def fail_task(
 
     # Verify ownership
     await verify_lease_ownership(db, task, request.lease_id, request.worker_id, current_user)
+
+    # Guard: If task has already graduated (verified_at is set), do NOT overwrite status
+    # This prevents late-arriving failures from overwriting COMPLETED status
+    if task.verified_at is not None:
+        logger.warning(
+            f"Task {task.id} already graduated (verified_at={task.verified_at}). "
+            f"Ignoring late failure from worker {request.worker_id}: {request.reason}"
+        )
+        return FailTaskResponse(
+            success=True,
+            task_status=task.status,
+            will_retry=False,
+            warning="Task already graduated, failure ignored"
+        )
+
+    # Guard: If task is already COMPLETED, do NOT overwrite
+    if task.status == TaskStatus.COMPLETED.value:
+        logger.warning(
+            f"Task {task.id} already COMPLETED. Ignoring late failure from worker {request.worker_id}: {request.reason}"
+        )
+        return FailTaskResponse(
+            success=True,
+            task_status=task.status,
+            will_retry=False,
+            warning="Task already completed, failure ignored"
+        )
 
     # Determine next status
     will_retry = request.recoverable and task.attempt_count < task.max_attempts

@@ -475,6 +475,16 @@ export interface AutoModeActionProposal {
   auto_execute_eligible: boolean;
 }
 
+export interface AutoModeExecutionStep {
+  action: string;
+  description: string;
+  url?: string;
+  element?: string;
+  duration_ms?: number;
+  success: boolean;
+  error?: string;
+}
+
 export interface AutoModeResponse {
   success: boolean;
   intent_type: 'question' | 'browser_action' | 'code_action' | 'data_action';
@@ -485,6 +495,13 @@ export interface AutoModeResponse {
   error?: string;
   model?: string;
   intent_confidence: number;
+  // Direct execution results (for browser_action, code_action)
+  execution_id?: string;
+  thinking?: string;
+  thinking_duration_ms?: number;
+  steps?: AutoModeExecutionStep[];
+  trace_id?: string;
+  extracted_data?: Record<string, any>;
 }
 
 export interface ExecuteAutoActionRequest {
@@ -632,6 +649,79 @@ export const browserModeApi = {
 };
 
 // =============================================================================
+// CODE MODE API
+// =============================================================================
+
+export interface CodeExecuteRequest {
+  chat_session_id: string;
+  code: string;
+  language?: string; // python, javascript, shell
+  show_in_terminal?: boolean;
+  timeout?: number;
+  model?: string; // minimax-m2.1, kimi-k2, glm-4.7
+}
+
+export interface CodeGenerateRequest {
+  chat_session_id: string;
+  prompt: string;
+  language?: string;
+  execute?: boolean;
+  show_in_terminal?: boolean;
+  timeout?: number;
+  model?: string;
+  // File content for analysis (from attachments)
+  file_content?: string;
+  file_name?: string;
+}
+
+export interface CodeExecuteResponse {
+  success: boolean;
+  output?: string;
+  error?: string;
+  exit_code?: number;
+  language?: string;
+  duration_ms?: number;
+  execution_id?: string;
+  generated_code?: string;
+  model_used?: string;
+}
+
+export interface CodeModelsResponse {
+  default: string;
+  models: Record<string, {
+    id: string;
+    name: string;
+    description: string;
+  }>;
+}
+
+export const codeModeApi = {
+  /**
+   * Execute code directly
+   */
+  execute: async (request: CodeExecuteRequest): Promise<CodeExecuteResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/code/execute`, request);
+    return res.data;
+  },
+
+  /**
+   * Generate code from natural language and optionally execute
+   */
+  generate: async (request: CodeGenerateRequest): Promise<CodeExecuteResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat/code/generate`, request);
+    return res.data;
+  },
+
+  /**
+   * Get available models for code generation
+   */
+  getModels: async (): Promise<CodeModelsResponse> => {
+    const res = await apiClient.get(`${GROWTH_CHAT_BASE}/chat/code/models`);
+    return res.data;
+  },
+};
+
+// =============================================================================
 // COMBINED EXPORT
 // =============================================================================
 
@@ -643,6 +733,7 @@ export const agentChatApi = {
   actions: actionChatApi,
   autoMode: autoModeApi,
   browser: browserModeApi,
+  code: codeModeApi,
 };
 
 export default agentChatApi;

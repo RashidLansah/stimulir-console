@@ -277,12 +277,21 @@ export interface UseAgentChatReturn {
   autoModeAction: AutoModeActionProposal | null;
   autoExecuteEnabled: boolean;
   lastIntentType: string | null;
+  isAutoExecuting: boolean;
+  autoExecutionId: string | null;
 
   // Browser mode state
   isBrowserExecuting: boolean;
   browserExecutionId: string | null;
   browserVncUrl: string | null;
   browserVncInfo: BrowserVncUrlResponse | null;
+
+  // Code mode state
+  isCodeExecuting: boolean;
+  codeExecutionId: string | null;
+  lastGeneratedCode: string | null;
+  selectedModel: string;
+  setSelectedModel: (model: string) => void;
 
   // Actions
   sendMessage: (content: string, attachments?: ChatAttachment[]) => Promise<void>;
