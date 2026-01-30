@@ -36,6 +36,9 @@ GROWTH_BROWSER_NOVNC_PORT=6081
 AGENT_BROWSER_SERVICE_PORT=8890
 AGENT_BROWSER_NOVNC_PORT=6082
 
+# Choreo orchestration
+CHOREO_PORT=8080
+
 # Utilities
 is_port_listening() {
     local port="$1"
@@ -85,7 +88,44 @@ check_env() {
         log_warn "GROWTH_BROWSER_SERVICE_URL is not set - Growth Engine radar won't work"
     fi
 
+    if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
+        log_info "Choreo orchestration enabled (CHOREO_ENABLED=true)"
+    fi
+
     log_success "Environment file loaded"
+}
+
+# Start Choreo orchestration server
+start_choreo() {
+    log_section "Choreo Orchestration Server"
+    log_info "Starting Choreo server..."
+    cd "$PROJECT_ROOT"
+
+    export DATABASE_URL
+
+    # Check if Choreo is enabled
+    if [ "${CHOREO_ENABLED:-false}" != "true" ]; then
+        log_info "Choreo is disabled (CHOREO_ENABLED != true). Skipping."
+        return 0
+    fi
+
+    docker-compose up -d choreo
+
+    log_info "Waiting for Choreo to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s http://localhost:$CHOREO_PORT/health > /dev/null 2>&1; then
+            log_success "Choreo is ready (API: http://localhost:$CHOREO_PORT)"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "Choreo failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs choreo"
+    return 1
 }
 
 # Build and start browser-service (for verification tasks)
@@ -232,13 +272,25 @@ start_simulation_services() {
     start_oasis_simulation_service
 }
 
+# Kill stale backend processes from previous runs
+kill_stale_processes() {
+    log_info "Killing stale backend processes..."
+    pkill -f "uvicorn app.main:app.*--port $BACKEND_PORT" 2>/dev/null || true
+    pkill -f "stimulir-console/backend/venv/bin/python3.*multiprocessing" 2>/dev/null || true
+    rm -f /tmp/stimulir_backend.pid
+    sleep 1
+}
+
 # Start backend server
 start_backend() {
     log_section "Backend API"
     log_info "Starting backend server..."
     cd "$PROJECT_ROOT/backend"
 
-    # If backend is already up, don't try to start a second server (avoids Errno 48)
+    # Aggressively kill stale processes before checking port
+    kill_stale_processes
+
+    # If backend is still up after cleanup, skip
     if is_port_listening "$BACKEND_PORT"; then
         log_success "Backend already running on port ${BACKEND_PORT}"
         return 0
@@ -253,6 +305,12 @@ start_backend() {
 
     log_info "Ensuring backend dependencies are installed..."
     pip install -r requirements.txt > /tmp/stimulir_backend_pip.log 2>&1 || log_warn "Dependency install failed. Check /tmp/stimulir_backend_pip.log"
+
+    # Install Choreo SDK from local source if enabled
+    if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
+        log_info "Installing Choreo SDK from local source..."
+        pip install -e "$PROJECT_ROOT/../choreo/sdks/python" >> /tmp/stimulir_backend_pip.log 2>&1 || log_warn "Choreo SDK install failed"
+    fi
 
     # Start backend in background
     if command -v uvicorn &> /dev/null; then
@@ -380,8 +438,22 @@ show_status() {
     fi
 
     echo ""
+    echo -e "${CYAN}Orchestration Services:${NC}"
+
+    # Choreo status
+    if curl -s "http://localhost:$CHOREO_PORT/health" > /dev/null 2>&1; then
+        echo -e "  Choreo Server:        ${GREEN}✓ Running${NC} (http://localhost:$CHOREO_PORT)"
+    else
+        if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
+            echo -e "  Choreo Server:        ${RED}✗ Not running${NC}"
+        else
+            echo -e "  Choreo Server:        ${YELLOW}○ Disabled${NC} (set CHOREO_ENABLED=true)"
+        fi
+    fi
+
+    echo ""
     echo -e "${CYAN}Core Services:${NC}"
-    
+
     # Backend status
     if curl -s "http://localhost:${BACKEND_PORT}/health" > /dev/null 2>&1; then
         echo -e "  Backend API:          ${GREEN}✓ Running${NC} (http://localhost:${BACKEND_PORT})"
@@ -402,6 +474,7 @@ show_status() {
     echo "Quick Links:"
     echo "  - Frontend App:        http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     echo "  - Backend API Docs:    http://localhost:${BACKEND_PORT}/docs"
+    echo "  - Choreo Server:       http://localhost:${CHOREO_PORT}/health"
     echo "  - Verification noVNC:  http://localhost:${BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
     echo "  - Growth noVNC:        http://localhost:${GROWTH_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
     echo "  - Agent noVNC:         http://localhost:${AGENT_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
@@ -458,6 +531,7 @@ usage() {
     echo "  logs          Show logs (add service name to filter)"
     echo ""
     echo "Individual Services:"
+    echo "  choreo        Start Choreo orchestration server"
     echo "  browser       Start only browser-service (verification)"
     echo "  growth        Start only growth-browser-service (demand radar)"
     echo "  browsers      Start all browser services"
@@ -488,6 +562,7 @@ main() {
         start)
             check_docker
             check_env
+            start_choreo
             start_all_browser_services
             start_simulation_services
             start_backend
@@ -503,6 +578,7 @@ main() {
             sleep 2
             check_docker
             check_env
+            start_choreo
             start_all_browser_services
             start_simulation_services
             start_backend
@@ -545,6 +621,12 @@ main() {
             check_docker
             check_env
             start_oasis_simulation_service
+            show_status
+            ;;
+        choreo)
+            check_docker
+            check_env
+            CHOREO_ENABLED=true start_choreo
             show_status
             ;;
         backend)

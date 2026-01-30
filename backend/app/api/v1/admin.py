@@ -1503,11 +1503,16 @@ async def get_worker_overview(
     admin: User = Depends(superadmin_only)
 ):
     """Get worker diagnostics and per-business execution status for superadmins."""
-    from app.services import worker_executor
-
-    worker_running = worker_executor.WORKER_RUNNING
-    worker_last_tick = worker_executor.WORKER_HEARTBEAT
-    worker_last_error = worker_executor.WORKER_LAST_ERROR
+    if settings.CHOREO_ENABLED:
+        from app.services import choreo_worker
+        worker_running = choreo_worker.CHOREO_WORKER_RUNNING
+        worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT
+        worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+    else:
+        from app.services import worker_executor
+        worker_running = worker_executor.WORKER_RUNNING
+        worker_last_tick = worker_executor.WORKER_HEARTBEAT
+        worker_last_error = worker_executor.WORKER_LAST_ERROR
     worker_services = [
         WorkerServiceStatus(
             name="research",
@@ -1873,6 +1878,17 @@ async def inject_test_bank_transactions(
     for task in created_tasks:
         await db.refresh(task)
         task_ids.append(str(task.id))
+
+    # Emit Choreo events for injected tasks (if Choreo is enabled)
+    from app.core.config import settings
+    if settings.CHOREO_ENABLED:
+        try:
+            from app.services.choreo_worker import emit_research_event
+            for task in created_tasks:
+                emit_research_event(str(task.id), str(business_id))
+            logger.info(f"Emitted Choreo events for {len(created_tasks)} injected test tasks")
+        except Exception as e:
+            logger.warning(f"Failed to emit Choreo events for injected tasks: {e}")
 
     return InjectTestTasksResponse(
         success=True,

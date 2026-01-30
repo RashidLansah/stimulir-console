@@ -623,7 +623,17 @@ def _robust_parse(value: str) -> Any:
     except (ValueError, SyntaxError, RecursionError):
         pass
 
-    # Strategy 5: Parse prose/markdown output (fallback for non-JSON agent output)
+    # Strategy 5: Extract JSON object from surrounding prose text.
+    # This MUST run before prose regex (Strategy 6) because agent output
+    # often wraps valid structured JSON in prose like "Final result:\n{...}".
+    # The prose regex would match flat keys (e.g. "found_invoice": true) and
+    # return a lossy flat dict, discarding the full structured JSON block
+    # that the legacy per-step worker would have captured via schema validation.
+    extracted = _extract_json_from_text(s)
+    if extracted is not None:
+        return extracted
+
+    # Strategy 6: Parse prose/markdown output (true last resort for non-JSON agent output)
     prose_result = _parse_prose_research_output(s)
     if prose_result:
         return prose_result
@@ -893,8 +903,8 @@ def compute_context_aware_confidence(
     if 'gmail_invoice_search' in step_outputs:
         confidence = max(confidence, 0.30)
 
-    # Cap confidence
-    return min(confidence, 0.95)
+    # Cap confidence and round to 2 decimal places
+    return round(min(confidence, 0.95), 2)
 
 
 def aggregate_research_results(

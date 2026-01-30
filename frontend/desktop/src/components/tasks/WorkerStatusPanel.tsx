@@ -177,17 +177,28 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
         if (!data.error) {
           // Update counts and currently_executing from stream
           setStatus(prev => {
-            if (!prev) return null;
-            const mergedExecuting = data.currently_executing
-              ? { ...(prev.currently_executing ?? {}), ...data.currently_executing }
-              : data.currently_executing;
+            // Always apply SSE updates, even if prev is null
+            const base = prev ?? {
+              tasks_queued: 0,
+              tasks_executing: 0,
+              tasks_researched: 0,
+              tasks_failed: 0,
+              currently_executing: null,
+              queued_tasks: [],
+              recent_research: [],
+            };
+
+            // FIX: Don't merge with prev.currently_executing when new data is null
+            // This prevents stale executing task from persisting after completion
+            const newExecuting = data.currently_executing ?? null;
+
             return {
-              ...prev,
+              ...base,
               tasks_queued: data.tasks_queued,
               tasks_executing: data.tasks_executing,
               tasks_researched: data.tasks_researched,
               tasks_failed: data.tasks_failed,
-              currently_executing: mergedExecuting,
+              currently_executing: newExecuting,
             };
           });
           setLoading(false);

@@ -158,6 +158,8 @@ async def lease_task(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
+    if settings.CHOREO_ENABLED:
+        raise HTTPException(status_code=409, detail="Choreo enabled: legacy lease API disabled")
     """
     Acquire a lease on the next runnable task.
 
@@ -362,6 +364,8 @@ async def heartbeat(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
+    if settings.CHOREO_ENABLED:
+        raise HTTPException(status_code=409, detail="Choreo enabled: legacy lease API disabled")
     """
     Extend the lease on a task.
 
@@ -401,6 +405,8 @@ async def complete_task(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
+    if settings.CHOREO_ENABLED:
+        raise HTTPException(status_code=409, detail="Choreo enabled: legacy lease API disabled")
     """
     Complete research on a task.
 
@@ -625,6 +631,8 @@ async def fail_task(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
+    if settings.CHOREO_ENABLED:
+        raise HTTPException(status_code=409, detail="Choreo enabled: legacy lease API disabled")
     """
     Mark a task as failed.
 
@@ -905,10 +913,16 @@ async def get_worker_status(
     live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
     novnc_url = settings.NOVNC_URL or None
 
-    from app.services import worker_executor
-    worker_running = worker_executor.WORKER_RUNNING
-    worker_last_tick = worker_executor.WORKER_HEARTBEAT.isoformat() if worker_executor.WORKER_HEARTBEAT else None
-    worker_last_error = worker_executor.WORKER_LAST_ERROR
+    if settings.CHOREO_ENABLED:
+        from app.services import choreo_worker
+        worker_running = choreo_worker.CHOREO_WORKER_RUNNING
+        worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
+        worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+    else:
+        from app.services import worker_executor
+        worker_running = worker_executor.WORKER_RUNNING
+        worker_last_tick = worker_executor.WORKER_HEARTBEAT.isoformat() if worker_executor.WORKER_HEARTBEAT else None
+        worker_last_error = worker_executor.WORKER_LAST_ERROR
 
     # Get currently executing task (leased)
     currently_executing = None

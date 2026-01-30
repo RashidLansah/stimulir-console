@@ -268,7 +268,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                     <TrendingDown className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
                   )}
                   <span className={cn("text-2xl font-bold", getConfidenceColor(task.confidence).text)}>
-                    {task.confidence}%
+                    {parseFloat(task.confidence.toFixed(2))}%
                   </span>
                 </div>
               </div>

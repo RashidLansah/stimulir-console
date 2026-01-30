@@ -281,7 +281,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               <TrendingDown className={cn("w-5 h-5", confidenceColors.text)} />
             )}
             <span className={cn("font-semibold", confidenceColors.text)}>
-              {task.confidence}% Confidence
+              {parseFloat(task.confidence.toFixed(2))}% Confidence
             </span>
           </div>
           <div className="text-xs text-muted-foreground">

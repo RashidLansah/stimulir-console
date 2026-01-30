@@ -922,7 +922,52 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
                 use_vision=False,  # Kimi K2 Thinking doesn't support vision
             )
 
-            result = await agent.run()
+            # Auth-wall early abort: detect login loops and stop after 3 consecutive steps
+            _auth_wall_state = {"consecutive": 0, "aborted": False}
+            _AUTH_KEYWORDS = [
+                'authentication', 'login', 'sign in', 'signin', 'log in',
+                '2fa', 'verify', 'captcha', 'session expired', 'credentials',
+                'account chooser', 'choose an account', 'google account',
+            ]
+            _AUTH_URL_PATTERNS = [
+                'accounts.google.com', 'login.microsoftonline.com', 'login.live.com',
+                'signin', 'sign-in', 'auth/', '/login', '/oauth',
+            ]
+
+            async def _auth_wall_on_step_end(ag: Any) -> None:
+                memory_text = ""
+                try:
+                    if hasattr(ag, 'browser') and ag.browser:
+                        try:
+                            page = await ag.browser.get_current_page()
+                            if page:
+                                memory_text += page.url.lower() + " "
+                        except Exception:
+                            pass
+                    if hasattr(ag, 'history') and hasattr(ag.history, 'history') and ag.history.history:
+                        h = ag.history.history[-1]
+                        if hasattr(h, 'model_output') and h.model_output:
+                            mo = h.model_output
+                            for attr in ('current_state', 'evaluation_previous_goal'):
+                                val = getattr(mo, attr, None)
+                                if val:
+                                    memory_text += str(val).lower() + " "
+                except Exception:
+                    pass
+                is_auth = (
+                    any(kw in memory_text for kw in _AUTH_KEYWORDS)
+                    or any(pat in memory_text for pat in _AUTH_URL_PATTERNS)
+                )
+                if is_auth:
+                    _auth_wall_state["consecutive"] += 1
+                    if _auth_wall_state["consecutive"] >= 3:
+                        logger.warning("Auth-wall loop detected (%d steps) — aborting agent", _auth_wall_state["consecutive"])
+                        _auth_wall_state["aborted"] = True
+                        ag.state.stopped = True
+                else:
+                    _auth_wall_state["consecutive"] = 0
+
+            result = await agent.run(max_steps=30, on_step_end=_auth_wall_on_step_end)
 
             history: list[dict[str, Any]] = []
             if hasattr(result, "history") and result.history:
@@ -980,6 +1025,19 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
             # Stop recording and get path
             if recorder:
                 recording_path, recording_duration = recorder.stop()
+
+            # If auth-wall detector aborted, flag needs_reauth
+            if _auth_wall_state["aborted"]:
+                return ExecuteResponse(
+                    success=False,
+                    needs_reauth=True,
+                    reason="auth_wall_loop_detected",
+                    message="Agent stuck at login page for multiple steps. Session cookies may be expired.",
+                    output=result.final_result() if hasattr(result, "final_result") else str(result),
+                    history=history,
+                    recording_path=recording_path,
+                    recording_duration=recording_duration,
+                )
 
             return ExecuteResponse(
                 success=result.is_done() if hasattr(result, "is_done") else True,

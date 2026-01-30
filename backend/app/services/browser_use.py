@@ -125,6 +125,79 @@ AUTH_FAILURE_KEYWORDS = [
 ]
 
 
+AUTH_WALL_URL_PATTERNS = [
+    'accounts.google.com', 'login.microsoftonline.com', 'login.live.com',
+    'signin', 'sign-in', 'auth/', '/login', '/oauth',
+]
+
+AUTH_WALL_ABORT_THRESHOLD = 3  # Abort after N consecutive auth-wall steps
+
+
+def _make_auth_wall_detector() -> tuple:
+    """Create an on_step_end callback that detects auth-wall loops and aborts early.
+
+    Returns (on_step_end_callback, was_aborted_fn).
+    """
+    state = {"consecutive_auth_steps": 0, "aborted": False}
+
+    async def on_step_end(agent: Any) -> None:
+        """Check if agent is stuck at a login page and abort if so."""
+        # Inspect the agent's most recent memory/eval for auth keywords
+        memory_text = ""
+        try:
+            if hasattr(agent, 'state') and hasattr(agent.state, 'last_result'):
+                last_results = agent.state.last_result or []
+                for r in last_results:
+                    if hasattr(r, 'error') and r.error:
+                        memory_text += str(r.error).lower() + " "
+            # Check current page URL
+            if hasattr(agent, 'browser') and agent.browser:
+                try:
+                    page = await agent.browser.get_current_page()
+                    if page:
+                        url = page.url.lower()
+                        memory_text += url + " "
+                except Exception:
+                    pass
+            # Check agent history for recent eval/memory text
+            if hasattr(agent, 'history') and hasattr(agent.history, 'history'):
+                recent = agent.history.history[-1:] if agent.history.history else []
+                for h in recent:
+                    if hasattr(h, 'model_output') and h.model_output:
+                        mo = h.model_output
+                        for attr in ('current_state', 'evaluation_previous_goal'):
+                            val = getattr(mo, attr, None)
+                            if val:
+                                if isinstance(val, dict):
+                                    memory_text += str(val).lower() + " "
+                                else:
+                                    memory_text += str(val).lower() + " "
+        except Exception:
+            pass
+
+        # Check for auth-wall indicators
+        is_auth_wall = (
+            any(kw in memory_text for kw in AUTH_FAILURE_KEYWORDS)
+            or any(pat in memory_text for pat in AUTH_WALL_URL_PATTERNS)
+        )
+
+        if is_auth_wall:
+            state["consecutive_auth_steps"] += 1
+            if state["consecutive_auth_steps"] >= AUTH_WALL_ABORT_THRESHOLD:
+                logger.warning(
+                    f"Auth-wall detected for {state['consecutive_auth_steps']} consecutive steps — aborting agent"
+                )
+                state["aborted"] = True
+                agent.state.stopped = True
+        else:
+            state["consecutive_auth_steps"] = 0
+
+    def was_aborted() -> bool:
+        return state["aborted"]
+
+    return on_step_end, was_aborted
+
+
 def detect_auth_failure_in_result(result: dict[str, Any]) -> bool:
     """
     Detect if a browser-use result indicates an auth failure.
@@ -464,6 +537,9 @@ class BrowserUseService:
         # Add Agent GUI Protocol instructions
         full_task += f"\n\n{AGENT_GUI_SYSTEM_PROMPT}"
 
+        # Auth-wall early abort detector
+        auth_wall_on_step_end, auth_wall_was_aborted = _make_auth_wall_detector()
+
         # Create agent with:
         # - use_vision=False: Kimi K2 Thinking doesn't support vision/multimodal
         # Note: highlight_elements is now set on Browser, not Agent in 0.11.x
@@ -474,9 +550,12 @@ class BrowserUseService:
             use_vision=False,  # Kimi K2 Thinking doesn't support multimodal
         )
 
-        # Run agent and collect results
+        # Run agent with auth-wall detector and reduced max_steps for research
         try:
-            result = await agent.run()
+            result = await agent.run(
+                max_steps=30,
+                on_step_end=auth_wall_on_step_end,
+            )
 
             # Build execution history for timeline
             history = []
@@ -488,11 +567,22 @@ class BrowserUseService:
                         'timestamp': datetime.now(timezone.utc).isoformat(),
                     })
 
-            return {
+            output = {
                 'success': result.is_done() if hasattr(result, 'is_done') else True,
                 'output': result.final_result() if hasattr(result, 'final_result') else str(result),
                 'history': history,
             }
+
+            # If auth-wall detector aborted, flag needs_reauth
+            if auth_wall_was_aborted():
+                logger.warning("Agent aborted due to auth-wall loop — flagging needs_reauth")
+                output['needs_reauth'] = True
+                output['success'] = False
+                output['reason'] = 'auth_wall_loop_detected'
+                output['message'] = 'Agent stuck at login page for multiple steps. Session cookies may be expired.'
+                output['suggested_action'] = 'reauth'
+
+            return output
 
         finally:
             # Clean up browser

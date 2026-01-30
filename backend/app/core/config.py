@@ -80,7 +80,15 @@ class Settings(BaseSettings):
     OASIS_SIMULATION_SERVICE_URL: str = ""
 
     # ============================================
-    # Worker Concurrency
+    # Choreo Orchestration
+    # ============================================
+    # Choreo server URL for durable workflow orchestration
+    CHOREO_SERVER_URL: str = "http://localhost:8080"
+    # Enable Choreo-based worker (replaces legacy WorkerExecutor)
+    CHOREO_ENABLED: bool = False  # Set to True to use Choreo instead of legacy worker
+
+    # ============================================
+    # Worker Concurrency (legacy - use Choreo instead)
     # ============================================
     WORKER_MAX_CONCURRENT: int = 1
     WORKER_LEASE_LOCK_KEY: int = 438721

@@ -390,7 +390,7 @@ async def graduate_to_reconciliation(
             summary = f"[Needs Context] {summary}"
 
         existing_reconciliation.summary = summary
-        existing_reconciliation.confidence_score = confidence * 100  # Stored as percentage
+        existing_reconciliation.confidence_score = round(confidence * 100, 2)  # Stored as percentage, 2dp
         existing_reconciliation.tags = tags
         existing_reconciliation.extracted_data = merged_data
         if TaskTags.NEEDS_CONTEXT in tags:

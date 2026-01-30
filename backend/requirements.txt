@@ -21,3 +21,8 @@ croniter>=2.0.1
 # Install with: pip install camel-oasis
 # Requires Python >=3.10,<3.12
 camel-oasis>=0.1.0; python_version < "3.12"
+
+# Choreo - Durable workflow orchestration (optional - enable with CHOREO_ENABLED=true)
+# Choreo - Durable workflow orchestration (enable with CHOREO_ENABLED=true)
+# Install from local source: pip install -e ../../choreo/sdks/python
+# When repo is public: choreo-sdk @ https://github.com/tosi-n/choreo/releases/download/v0.1.0/choreo_sdk-0.1.0-py3-none-any.whl

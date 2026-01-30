@@ -2,11 +2,38 @@
 #
 # Services:
 # - backend: FastAPI backend server
+# - choreo: Durable workflow orchestration server
 # - browser-service: Browser-use with noVNC for live view (verification tasks)
 # - growth-browser-service: Browser-use for Growth Engine research (separate container)
 # - db: PostgreSQL database (optional, for local dev)
 
 services:
+  # Choreo - Durable Workflow Orchestration
+  # Replaces the hacky WorkerExecutor with proper step-level checkpointing
+  choreo:
+    # When repo is public, use GHCR image:
+    # image: ghcr.io/tosi-n/choreo:latest
+    build:
+      context: ../choreo
+      dockerfile: Dockerfile
+    environment:
+      # Choreo uses CHOREO__ prefix with __ separator for nested config
+      - CHOREO__DATABASE__TYPE=sqlite
+      - CHOREO__DATABASE__PATH=/data/choreo.db
+      - CHOREO__SERVER__HOST=0.0.0.0
+      - CHOREO__SERVER__PORT=8080
+    volumes:
+      - choreo-data:/data
+    ports:
+      - "8080:8080"
+    networks:
+      - stimulir-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
   # Backend API Server
   backend:
     build:
@@ -26,9 +53,12 @@ services:
       - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888
       - AGENT_CODE_SANDBOX_URL=http://agent-code-sandbox:7777
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
+      - CHOREO_SERVER_URL=http://choreo:8080
+      - CHOREO_ENABLED=true
     volumes:
       - ./backend:/app
     depends_on:
+      - choreo
       - browser-service
     networks:
       - stimulir-network
@@ -192,5 +222,5 @@ networks:
   stimulir-network:
     driver: bridge
 
-# volumes:
-#   postgres_data:
+volumes:
+  choreo-data:

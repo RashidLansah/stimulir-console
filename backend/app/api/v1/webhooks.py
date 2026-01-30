@@ -189,6 +189,15 @@ async def create_tasks_from_bank_transactions(
                 await db.refresh(task)  # Ensure we have the generated ID and timestamp
                 await broadcast_task_created(profile_id, task_to_broadcast_dict(task))
 
+                # Emit Choreo event for low-confidence tasks that need research
+                if settings.CHOREO_ENABLED and task.confidence_score < 0.5:
+                    try:
+                        from app.services.choreo_worker import emit_research_event
+                        emit_research_event(str(task.id), profile_id)
+                        logger.debug(f"Emitted Choreo research event for task {task.id}")
+                    except Exception as e:
+                        logger.warning(f"Failed to emit Choreo event for task {task.id}: {e}")
+
         logger.info(f"Created {tasks_created} tasks from bank transactions for business {connection.business_profile_id}")
         return tasks_created
 

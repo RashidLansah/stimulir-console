@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,17 +10,25 @@ from app.api import deps
 from app.services import WorkerExecutor
 from app.services.growth_worker_executor import GrowthWorkerExecutor
 
+# Configure logging so app/choreo loggers output to stderr (visible in uvicorn)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    stream=sys.stderr,
+)
+
 logger = logging.getLogger(__name__)
 
 # Background worker tasks
 worker_task: asyncio.Task | None = None
+choreo_worker_task: asyncio.Task | None = None
 growth_worker_task: asyncio.Task | None = None
 experiment_scheduler_task: asyncio.Task | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task, experiment_scheduler_task
+    global worker_task, choreo_worker_task, growth_worker_task, experiment_scheduler_task
 
     # Sync prompts from seed files to database
     logger.info("Syncing prompts from seed files...")
@@ -35,11 +44,25 @@ async def lifespan(app: FastAPI):
         logger.error(f"Failed to sync prompts on startup: {e}")
 
     # Start the background worker (for research tasks)
-    logger.info("Starting background worker...")
-    worker = WorkerExecutor()
-    worker_task = asyncio.create_task(worker.run_loop())
-    logger.info("Background worker started")
-    
+    # Use Choreo if enabled, otherwise fall back to legacy WorkerExecutor
+    if settings.CHOREO_ENABLED:
+        logger.info(f"Starting Choreo-based research worker, server={settings.CHOREO_SERVER_URL}")
+        from app.services.choreo_worker import start_choreo_worker
+
+        async def _run_choreo_worker():
+            try:
+                await start_choreo_worker()
+            except Exception as e:
+                logger.error(f"Choreo worker crashed: {e}", exc_info=True)
+
+        choreo_worker_task = asyncio.create_task(_run_choreo_worker())
+        logger.info("Choreo worker task created")
+    else:
+        logger.info("Starting legacy research worker (WorkerExecutor)...")
+        worker = WorkerExecutor()
+        worker_task = asyncio.create_task(worker.run_loop())
+        logger.info("Legacy research worker task created")
+
     # Start the growth worker (for growth engine tasks)
     logger.info("Starting growth worker...")
     growth_worker = GrowthWorkerExecutor()
@@ -63,7 +86,14 @@ async def lifespan(app: FastAPI):
             await worker_task
         except asyncio.CancelledError:
             pass
-    
+
+    if choreo_worker_task:
+        choreo_worker_task.cancel()
+        try:
+            await choreo_worker_task
+        except asyncio.CancelledError:
+            pass
+
     if growth_worker_task:
         growth_worker_task.cancel()
         try:
