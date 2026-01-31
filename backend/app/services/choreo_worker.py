@@ -232,22 +232,19 @@ async def research_bank_transaction(ctx, step):
             "output_type": type(raw_output).__name__ if raw_output is not None else None,
         })
 
-        # Check for needs_reauth — don't proceed with graduation
+        # Check for needs_reauth — raise to trigger choreo retry.
+        # Stored context was already marked for refresh in _execute_browser_research,
+        # so the next attempt will get fresh cookies from the extension (slow path).
+        # Legacy marked the task as needs_human (non-recoverable), but with choreo
+        # retry + cookie refresh, the next attempt can succeed automatically.
         if isinstance(research_result, dict) and research_result.get("needs_reauth"):
             await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
                 "reason": research_result.get("error", "auth_failure"),
             })
-            await step.run(
-                "update-task-reauth",
-                lambda: _fail_research(task_id, {}, 0.0, {})
+            logger.warning(f"Task {task_id}: needs re-auth — raising for choreo retry with fresh cookies")
+            raise RuntimeError(
+                f"Task {task_id}: auth failure detected — retry after cookie refresh"
             )
-            logger.warning(f"Task {task_id}: needs re-auth, returned to pending")
-            return {
-                "task_id": task_id,
-                "outcome": "needs_reauth",
-                "confidence": 0.0,
-                "steps_completed": step.get_completed_steps(),
-            }
 
         # =====================================================================
         # OUTPUT VALIDATION + RETRY (mirrors legacy per-step validation)
@@ -578,14 +575,31 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
         stored = result.scalar_one_or_none()
 
         if stored and stored.cookies and not stored.refresh_requested:
-            logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies)")
-            return {
-                "cookies": stored.cookies or [],
-                "local_storage": [],
-                "extension_context": {},
-                "stored_context_id": str(stored.id),
-            }
-        elif stored and stored.refresh_requested:
+            # Cookie freshness check — Google sessions can expire within ~1 hour.
+            # Legacy used per-task BrowserContextRequest (always fresh). StoredBrowserContext
+            # can be stale. Reject cookies older than COOKIE_MAX_AGE_SECONDS and fall through
+            # to the slow path (BrowserContextRequest) which gets fresh cookies from extension.
+            COOKIE_MAX_AGE_SECONDS = 3600  # 1 hour
+            age_seconds = (datetime.utcnow() - (stored.updated_at or stored.created_at)).total_seconds()
+            if age_seconds > COOKIE_MAX_AGE_SECONDS:
+                logger.warning(
+                    f"Task {task_id}: stored cookies are stale ({age_seconds:.0f}s old, "
+                    f"max {COOKIE_MAX_AGE_SECONDS}s) — requesting fresh context from extension"
+                )
+                stored.refresh_requested = True
+                stored.refresh_requested_at = datetime.utcnow()
+                stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
+                await db.commit()
+                # Fall through to slow path (BrowserContextRequest)
+            else:
+                logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+                return {
+                    "cookies": stored.cookies or [],
+                    "local_storage": [],
+                    "extension_context": {},
+                    "stored_context_id": str(stored.id),
+                }
+        if stored and stored.refresh_requested:
             logger.info(f"Task {task_id}: stored context needs refresh ({stored.refresh_reason})")
 
     # === Slow path: BrowserContextRequest (encrypted flow) ===
@@ -800,6 +814,14 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             record_session=True,
             attempt_count=task_data.get("attempt_count", 1),
         )
+        # Check for auth failure in result (detect_auth_failure_in_result sets needs_reauth
+        # in _execute_remote, but we also need to mark stored context for refresh here)
+        if result and result.get("needs_reauth") and business_profile_id:
+            logger.warning(f"Task {task_id}: auth failure in result — marking stored context for refresh")
+            await _mark_stored_context_needs_refresh(
+                business_profile_id,
+                reason=f"auth_failure_in_result: {result.get('reason', 'unknown')[:200]}",
+            )
         return result or {}
     except Exception as e:
         error_str = str(e).lower()
