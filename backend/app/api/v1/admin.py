@@ -1110,6 +1110,10 @@ class AdminTaskOut(BaseModel):
     attempt_count: int
     created_at: datetime
     source_status: Optional[str] = None
+    last_error: Optional[str] = None
+    last_error_trace: Optional[str] = None
+    last_error_at: Optional[datetime] = None
+    last_error_step: Optional[str] = None
 
 
 @router.get("/businesses/{business_id}/tasks", response_model=List[AdminTaskOut])
@@ -1161,7 +1165,11 @@ async def admin_list_business_tasks(
             confidence_score=t.confidence_score,
             attempt_count=t.attempt_count,
             created_at=t.created_at,
-            source_status=t.source_status
+            source_status=t.source_status,
+            last_error=t.last_error,
+            last_error_trace=t.last_error_trace,
+            last_error_at=t.last_error_at,
+            last_error_step=t.last_error_step,
         )
         for t in tasks
     ]
@@ -1836,10 +1844,11 @@ async def inject_test_bank_transactions(
         if txn_type == "RECEIVE":
             summary = f"Review bank receipt: {currency} {amount:.2f} from {contact_name}"
 
+        # Create task as LEASED for direct Choreo pickup (skip PENDING state)
         task = Task(
             task_type=TaskType.BANK_TRANSACTION.value,
             summary=summary,
-            status=TaskStatus.PENDING.value,
+            status=TaskStatus.LEASED.value,  # Direct to LEASED - Choreo polls immediately
             confidence_score=0.1,  # LOW - needs browser agent context
             business_profile_id=business_id,
             source_connection_id=None,  # No real integration
@@ -1885,10 +1894,10 @@ async def inject_test_bank_transactions(
         try:
             from app.services.choreo_worker import emit_research_event
             for task in created_tasks:
-                emit_research_event(str(task.id), str(business_id))
-            logger.info(f"Emitted Choreo events for {len(created_tasks)} injected test tasks")
+                await emit_research_event(str(task.id), str(business_id))
+            logger.info(f"Sent Choreo events for {len(created_tasks)} injected test tasks")
         except Exception as e:
-            logger.warning(f"Failed to emit Choreo events for injected tasks: {e}")
+            logger.warning(f"Failed to send Choreo events for injected tasks: {e}")
 
     return InjectTestTasksResponse(
         success=True,
@@ -1896,6 +1905,89 @@ async def inject_test_bank_transactions(
         task_ids=task_ids,
         message=f"Successfully injected {len(created_tasks)} test bank transaction(s) for {profile.name}"
     )
+
+
+# =============================================================================
+# REQUEUE PENDING TASKS (Choreo)
+# =============================================================================
+
+class RequeuePendingTasksResponse(BaseModel):
+    success: bool
+    tasks_requeued: int
+    task_ids: List[str]
+    message: str
+
+
+@router.post("/workers/{business_id}/requeue-pending-tasks", response_model=RequeuePendingTasksResponse)
+async def requeue_pending_bank_transactions(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Re-enqueue low-confidence pending bank transactions for Choreo.
+
+    This forces new runs to be created when previous runs failed due to
+    missing handlers or worker downtime.
+    """
+    # Verify business exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    # Fetch pending low-confidence tasks
+    tasks_result = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.confidence_score < 50,
+                Task.attempt_count < Task.max_attempts,
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks = tasks_result.scalars().all()
+    if not tasks:
+        return RequeuePendingTasksResponse(
+            success=True,
+            tasks_requeued=0,
+            task_ids=[],
+            message=f"No pending bank transaction tasks to requeue for {profile.name}",
+        )
+
+    from app.services.choreo_runtime import choreo
+
+    task_ids: List[str] = []
+    for task in tasks:
+        task_ids.append(str(task.id))
+        # Use a fresh idempotency key to force a new run - send directly to Choreo
+        await choreo.send(
+            "bank_transaction.research_needed",
+            {
+                "task_id": str(task.id),
+                "business_profile_id": str(task.business_profile_id),
+                "triggered_at": datetime.utcnow().isoformat(),
+                "requeue": True,
+            },
+            idempotency_key=f"requeue:{task.id}:{uuid.uuid4().hex[:8]}",
+        )
+
+    await db.commit()
+
+    return RequeuePendingTasksResponse(
+        success=True,
+        tasks_requeued=len(task_ids),
+        task_ids=task_ids,
+        message=f"Requeued {len(task_ids)} pending bank transaction task(s) for {profile.name}",
+    )
+
+
+# =============================================================================
 
 
 # =============================================================================

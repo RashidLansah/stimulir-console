@@ -71,6 +71,32 @@ interface WorkerStatusPopoverProps {
   onClose: () => void;
 }
 
+interface BookkeeperStatus {
+  worker_running?: boolean;
+  worker_last_heartbeat?: string | null;
+  worker_last_error?: string | null;
+  tasks_pending: number;
+  tasks_executing: number;
+  tasks_booked: number;
+  tasks_failed: number;
+  currently_executing: {
+    id: string;
+    leased_at: string;
+    attempt_count: number;
+  } | null;
+  queued_tasks: Array<{
+    id: string;
+    created_at: string;
+    extracted_data?: Record<string, unknown>;
+  }>;
+  recent_bookings: Array<{
+    id: string;
+    completed_at: string | null;
+  }>;
+}
+
+type WorkerTab = 'research' | 'bookkeeper';
+
 export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProps) {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
@@ -82,6 +108,11 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
   const [selectedTask, setSelectedTask] = useState<ResearchedTask | null>(null);
   const [resettingTask, setResettingTask] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<WorkerTab>('research');
+  const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
+  const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
+  const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
+
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
     if (!session?.access_token) return;
@@ -153,6 +184,45 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
       setRefreshing(false);
     }
   };
+
+  const fetchBookkeeperStatus = async (isManualRefresh = false) => {
+    if (!session?.access_token || !activeProfile?.id) {
+      setBookkeeperLoading(false);
+      return;
+    }
+
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (!response.ok) {
+        if (response.status === 404) {
+          setBookkeeperStatus(null);
+          return;
+        }
+        throw new Error('Failed to fetch bookkeeper status');
+      }
+
+      const data = await response.json();
+      setBookkeeperStatus(data);
+      setBookkeeperError(null);
+    } catch (err) {
+      setBookkeeperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setBookkeeperLoading(false);
+      if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
 
   // Use SSE for real-time streaming when popover is open
   useEffect(() => {
@@ -233,6 +303,21 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     };
   }, [isOpen, session?.access_token, activeProfile?.id]);
 
+  // Fetch bookkeeper status when tab changes or popover opens
+  useEffect(() => {
+    if (!isOpen || !session?.access_token || !activeProfile?.id) {
+      return;
+    }
+
+    if (activeTab === 'bookkeeper') {
+      fetchBookkeeperStatus();
+      // Poll every 5 seconds for bookkeeper status
+      const interval = setInterval(fetchBookkeeperStatus, 5000);
+      return () => clearInterval(interval);
+    }
+  }, [isOpen, activeTab, session?.access_token, activeProfile?.id]);
+
+
   useEffect(() => {
     if (!isOpen) {
       setShowLiveView(false);
@@ -302,55 +387,81 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
 
       {/* Popover */}
       <div className="fixed top-16 right-4 w-[420px] bg-card rounded-xl border border-border shadow-2xl z-50 overflow-hidden">
-        {/* Header */}
-        <div className="px-4 py-3 border-b border-border bg-secondary/30 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className={cn(
-              "w-2 h-2 rounded-full",
-              isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400"
-            )} />
-            <span className="text-sm font-semibold text-foreground">Research Worker</span>
-            {isExecuting && (
-              <span className="text-xs px-2 py-0.5 bg-green-100 text-green-700 rounded-full">
-                Executing
+        {/* Header with Tabs */}
+        <div className="px-4 py-3 border-b border-border bg-secondary/30">
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <div className={cn(
+                "w-2 h-2 rounded-full",
+                activeTab === 'research'
+                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
+                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
+              )} />
+              <span className="text-sm font-semibold text-foreground">
+                {activeTab === 'research' ? 'Research Worker' : 'Bookkeeper Worker'}
               </span>
-            )}
-            {!isExecuting && hasQueued && (
-              <span className="text-xs px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full">
-                {status?.tasks_queued} Queued
-              </span>
-            )}
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => {
+                  if (activeTab === 'research') fetchStatus(true);
+                  else fetchBookkeeperStatus(true);
+                }}
+                disabled={refreshing}
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
+                title="Refresh status"
+              >
+                <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
+              </button>
+              <button
+                onClick={onClose}
+                className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
+              >
+                <X className="w-4 h-4 text-muted-foreground" />
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex gap-1 bg-secondary/50 rounded-lg p-1">
             <button
-              onClick={() => fetchStatus(true)}
-              disabled={refreshing}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-              title="Refresh status"
+              onClick={() => setActiveTab('research')}
+              className={cn(
+                "flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors",
+                activeTab === 'research'
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
             >
-              <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
+              Research
             </button>
             <button
-              onClick={onClose}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
+              onClick={() => setActiveTab('bookkeeper')}
+              className={cn(
+                "flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors",
+                activeTab === 'bookkeeper'
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
             >
-              <X className="w-4 h-4 text-muted-foreground" />
+              Bookkeeper
             </button>
           </div>
         </div>
 
-        {loading && !status ? (
-          <div className="p-8 text-center text-muted-foreground">
-            <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
-            <span className="text-sm">Loading worker status...</span>
-          </div>
-        ) : error ? (
-          <div className="p-8 text-center text-red-500">
-            <span className="text-sm">{error}</span>
-          </div>
-        ) : status ? (
-          <div className="max-h-[70vh] overflow-y-auto">
-            {/* Stats Grid */}
+        {/* Research Tab Content */}
+        {activeTab === 'research' && (
+          <>
+            {loading && !status ? (
+              <div className="p-8 text-center text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+                <span className="text-sm">Loading worker status...</span>
+              </div>
+            ) : error ? (
+              <div className="p-8 text-center text-red-500">
+                <span className="text-sm">{error}</span>
+              </div>
+            ) : status ? (
+              <div className="max-h-[70vh] overflow-y-auto">
+                {/* Stats Grid */}
             <div className="p-4 grid grid-cols-4 gap-2">
               <div className="text-center p-2 bg-yellow-50 dark:bg-yellow-950/30 rounded-lg border border-yellow-200 dark:border-yellow-800">
                 <div className="text-xl font-bold text-yellow-600">{status.tasks_queued}</div>
@@ -783,11 +894,193 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
             )}
           </div>
         ) : null}
+          </>
+        )}
+
+        {/* Bookkeeper Tab Content */}
+        {activeTab === 'bookkeeper' && (
+          <>
+            {bookkeeperLoading && !bookkeeperStatus ? (
+              <div className="p-8 text-center text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+                <span className="text-sm">Loading bookkeeper status...</span>
+              </div>
+            ) : bookkeeperError ? (
+              <div className="p-8 text-center text-red-500">
+                <span className="text-sm">{bookkeeperError}</span>
+              </div>
+            ) : bookkeeperStatus ? (
+              <div className="max-h-[70vh] overflow-y-auto">
+                {/* Stats Grid */}
+                <div className="p-4 grid grid-cols-4 gap-2">
+                  <div className="text-center p-2 bg-yellow-50 dark:bg-yellow-950/30 rounded-lg border border-yellow-200 dark:border-yellow-800">
+                    <div className="text-xl font-bold text-yellow-600">{bookkeeperStatus.tasks_pending}</div>
+                    <div className="text-[10px] text-yellow-600/80 uppercase font-medium">Pending</div>
+                  </div>
+                  <div className="text-center p-2 bg-blue-50 dark:bg-blue-950/30 rounded-lg border border-blue-200 dark:border-blue-800">
+                    <div className="text-xl font-bold text-blue-600">{bookkeeperStatus.tasks_executing}</div>
+                    <div className="text-[10px] text-blue-600/80 uppercase font-medium">Executing</div>
+                  </div>
+                  <div className="text-center p-2 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
+                    <div className="text-xl font-bold text-green-600">{bookkeeperStatus.tasks_booked}</div>
+                    <div className="text-[10px] text-green-600/80 uppercase font-medium">Booked</div>
+                  </div>
+                  <div className="text-center p-2 bg-red-50 dark:bg-red-950/30 rounded-lg border border-red-200 dark:border-red-800">
+                    <div className="text-xl font-bold text-red-600">{bookkeeperStatus.tasks_failed}</div>
+                    <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
+                  </div>
+                </div>
+
+                {/* Diagnostics */}
+                <div className="px-4 pb-3">
+                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Diagnostics</div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <RefreshCw className={cn("w-3.5 h-3.5", bookkeeperStatus.worker_running ? 'text-green-600' : 'text-red-600')} />
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-muted-foreground uppercase">Worker Loop</div>
+                          <div className="text-xs font-medium text-foreground truncate">
+                            Last heartbeat {bookkeeperStatus.worker_last_heartbeat ? formatTimeAgo(bookkeeperStatus.worker_last_heartbeat) : 'unknown'}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={cn("text-xs font-semibold", bookkeeperStatus.worker_running ? 'text-green-600' : 'text-red-600')}>
+                        {bookkeeperStatus.worker_running ? 'Running' : 'Stopped'}
+                      </span>
+                    </div>
+
+                    {bookkeeperStatus.worker_last_error && (
+                      <div className="flex items-center justify-between gap-3 p-2 bg-red-50/60 dark:bg-red-950/20 rounded-lg">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-red-500 uppercase">Last Worker Error</div>
+                            <div className="text-xs font-medium text-red-700 truncate">
+                              {bookkeeperStatus.worker_last_error}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-[10px] text-red-500">Check logs</span>
+                      </div>
+                    )}
+
+                    {bookkeeperStatus.currently_executing && (
+                      <div className="flex items-center justify-between gap-3 p-2 bg-blue-50 dark:bg-blue-950/20 rounded-lg">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Play className="w-3.5 h-3.5 text-blue-600" />
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-blue-500 uppercase">Currently Executing</div>
+                            <div className="text-xs font-medium text-foreground truncate">
+                              Task {bookkeeperStatus.currently_executing.id.slice(0, 8)}...
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-xs text-blue-600">
+                          Attempt #{bookkeeperStatus.currently_executing.attempt_count}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Queued Tasks */}
+                {bookkeeperStatus.queued_tasks.length > 0 && (
+                  <div className="px-4 pb-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <div className="text-xs font-medium text-muted-foreground uppercase flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        Booking Queue
+                      </div>
+                      <span className="text-xs text-muted-foreground">{bookkeeperStatus.queued_tasks.length} tasks</span>
+                    </div>
+                    <div className="space-y-1">
+                      {bookkeeperStatus.queued_tasks.slice(0, 5).map((task, index) => (
+                        <div
+                          key={task.id}
+                          className="flex items-center gap-2 p-2 bg-secondary/30 rounded-lg"
+                        >
+                          <div className="flex items-center justify-center w-5 h-5 bg-yellow-100 text-yellow-600 rounded text-xs font-medium">
+                            {index + 1}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">
+                              Task {task.id.slice(0, 8)}...
+                            </p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {formatTimeAgo(task.created_at)}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                      {bookkeeperStatus.queued_tasks.length > 5 && (
+                        <div className="text-center py-1">
+                          <span className="text-[10px] text-muted-foreground">
+                            +{bookkeeperStatus.queued_tasks.length - 5} more tasks
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Recent Bookings */}
+                {bookkeeperStatus.recent_bookings.length > 0 && (
+                  <div className="px-4 pb-4">
+                    <div className="text-xs font-medium text-muted-foreground uppercase mb-2 flex items-center gap-1">
+                      <CheckCircle className="w-3 h-3" />
+                      Recent Bookings
+                    </div>
+                    <div className="space-y-1">
+                      {bookkeeperStatus.recent_bookings.slice(0, 5).map((booking) => (
+                        <div
+                          key={booking.id}
+                          className="flex items-center gap-2 p-2 bg-secondary/20 rounded-lg"
+                        >
+                          <CheckCircle className={cn("w-4 h-4 flex-shrink-0", booking.completed_at ? "text-green-500" : "text-yellow-500")} />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">
+                              Task {booking.id.slice(0, 8)}...
+                            </p>
+                          </div>
+                          <span className="text-[10px] text-muted-foreground">
+                            {booking.completed_at ? formatTimeAgo(booking.completed_at) : 'In Progress'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Empty State */}
+                {!bookkeeperStatus.currently_executing && bookkeeperStatus.queued_tasks.length === 0 && bookkeeperStatus.recent_bookings.length === 0 && (
+                  <div className="px-4 pb-4 text-center text-muted-foreground">
+                    <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-gray-100 flex items-center justify-center">
+                      <CheckCircle className="w-6 h-6 text-gray-400" />
+                    </div>
+                    <p className="text-sm font-medium">No bookkeeper activity</p>
+                    <p className="text-xs mt-1">Verified tasks will appear here for booking</p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="px-4 pb-4 text-center text-muted-foreground">
+                <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-gray-100 flex items-center justify-center">
+                  <AlertTriangle className="w-6 h-6 text-gray-400" />
+                </div>
+                <p className="text-sm font-medium">Bookkeeper not available</p>
+                <p className="text-xs mt-1">Bookkeeper worker may not be running</p>
+              </div>
+            )}
+          </>
+        )}
 
         {/* Footer */}
         <div className="px-4 py-2 border-t border-border bg-secondary/20 text-center">
           <span className="text-[10px] text-muted-foreground">
-            Research improves confidence | Human review required for approval
+            {activeTab === 'research'
+              ? 'Research improves confidence | Human review required for approval'
+              : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
         </div>
       </div>

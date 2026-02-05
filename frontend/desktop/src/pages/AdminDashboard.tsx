@@ -141,6 +141,10 @@ interface AdminTask {
   attempt_count: number;
   created_at: string;
   source_status: string | null;
+  last_error?: string | null;
+  last_error_trace?: string | null;
+  last_error_at?: string | null;
+  last_error_step?: string | null;
 }
 
 interface WorkerBusinessStatus {
@@ -2218,6 +2222,31 @@ export function AdminDashboard() {
                                               </span>
                                             )}
                                           </div>
+                                          {task.last_error && (
+                                            <details className="mt-1">
+                                              <summary className="text-[10px] text-red-600 cursor-pointer">
+                                                Last error
+                                              </summary>
+                                              <div className="text-[10px] text-red-700 whitespace-pre-wrap break-words">
+                                                {task.last_error}
+                                              </div>
+                                              {task.last_error_step && (
+                                                <div className="text-[10px] text-red-500">
+                                                  Step: {task.last_error_step}
+                                                </div>
+                                              )}
+                                              {task.last_error_at && (
+                                                <div className="text-[10px] text-red-500">
+                                                  At: {new Date(task.last_error_at).toLocaleString()}
+                                                </div>
+                                              )}
+                                              {task.last_error_trace && (
+                                                <pre className="mt-1 max-h-32 overflow-y-auto text-[10px] text-red-700 whitespace-pre-wrap break-words bg-red-50 dark:bg-red-900/20 p-1 rounded">
+                                                  {task.last_error_trace}
+                                                </pre>
+                                              )}
+                                            </details>
+                                          )}
                                         </div>
                                         <div className="flex items-center gap-1">
                                           <button

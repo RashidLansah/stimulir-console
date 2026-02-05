@@ -11,11 +11,11 @@ services:
   # Choreo - Durable Workflow Orchestration
   # Replaces the hacky WorkerExecutor with proper step-level checkpointing
   choreo:
-    # When repo is public, use GHCR image:
-    # image: ghcr.io/tosi-n/choreo:latest
-    build:
-      context: ../choreo
-      dockerfile: Dockerfile
+    image: ghcr.io/tosi-n/choreo:0.1.2
+    # Local dev override (uncomment to build from source):
+    # build:
+    #   context: ../choreo
+    #   dockerfile: Dockerfile
     environment:
       # Choreo uses CHOREO__ prefix with __ separator for nested config
       - CHOREO__DATABASE__TYPE=sqlite
@@ -55,6 +55,8 @@ services:
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
+      # Yapper gateway runs on host port 8091 by default
+      - YAPPER_SERVER_URL=http://host.docker.internal:8091
     volumes:
       - ./backend:/app
     depends_on:

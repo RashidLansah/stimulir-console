@@ -36,6 +36,8 @@ export interface Task {
   // Session recording for audit/replay
   sessionRecordingUrl?: string;  // Supabase storage URL for recorded browser session
   sessionRecordingDuration?: number;  // Duration in seconds
+  // Lease tracking for stale detection
+  leaseExpiresAt?: string | null;  // ISO timestamp when lease expires
 }
 
 interface TaskCardProps {

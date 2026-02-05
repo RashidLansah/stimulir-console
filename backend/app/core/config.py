@@ -86,12 +86,39 @@ class Settings(BaseSettings):
     CHOREO_SERVER_URL: str = "http://localhost:8080"
     # Enable Choreo-based worker (replaces legacy WorkerExecutor)
     CHOREO_ENABLED: bool = False  # Set to True to use Choreo instead of legacy worker
+    # Worker recovery configuration
+    CHOREO_WORKER_MAX_RESTARTS: int = 5  # Max restart attempts before giving up
+    CHOREO_WORKER_RESTART_DELAY_SECONDS: int = 5  # Seconds to wait between restarts
+    CHOREO_WORKER_RECOVERY_ENABLED: bool = True  # Enable auto-recovery on crashes
+    # Advisory lock for sequential task leasing (prevents race conditions)
+    CHOREO_LEASE_LOCK_KEY: int = 438723  # Distinct from WORKER_LEASE_LOCK_KEY (438721)
+    # Outbox dispatcher configuration (reliable event delivery)
+    CHOREO_OUTBOX_POLL_INTERVAL_SECONDS: int = 2
+    CHOREO_OUTBOX_BATCH_SIZE: int = 50
+    CHOREO_OUTBOX_MAX_RETRIES: int = 10
+    CHOREO_OUTBOX_RETRY_BASE_SECONDS: int = 5
+    CHOREO_OUTBOX_SENDING_TIMEOUT_SECONDS: int = 60
+
+    # ============================================
+    # Yapper Gateway (Two-Way Messaging)
+    # ============================================
+    YAPPER_ENABLED: bool = False
+    YAPPER_SERVER_URL: str = "http://localhost:8091"
+    YAPPER_TOKEN: str = ""
 
     # ============================================
     # Worker Concurrency (legacy - use Choreo instead)
     # ============================================
     WORKER_MAX_CONCURRENT: int = 1
     WORKER_LEASE_LOCK_KEY: int = 438721
+
+    # ============================================
+    # Bookkeeper Worker Configuration
+    # ============================================
+    BOOKKEEPER_ENABLED: bool = False  # Enable bookkeeper worker for Xero automation
+    BOOKKEEPER_LEASE_LOCK_KEY: int = 438722  # Different from research worker (438721)
+    BOOKKEEPER_LEASE_DURATION_SECONDS: int = 600  # 10 minutes
+    BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
     
     # ============================================
     # OpenCode Execution Configuration

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer, Text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -15,6 +15,8 @@ class TaskStatus(str, enum.Enum):
     NEEDS_CONTEXT = "needs_context"
     NEEDS_HUMAN = "needs_human"  # Exceeded max attempts, needs manual intervention
     FAILED = "failed"  # Terminal failure state
+    BOOKKEEPING = "bookkeeping"  # Being processed by bookkeeper worker
+    BOOKED = "booked"  # Bookkeeping completed successfully (terminal state)
 
 
 class SourceStatus(str, enum.Enum):
@@ -29,6 +31,7 @@ class TaskType(str, enum.Enum):
     EXPENSE = "expense"
     RECONCILIATION = "reconciliation"
     BANK_TRANSACTION = "bank_transaction"
+    BOOKKEEPING = "bookkeeping"  # Xero automation tasks
 
 class BusinessProfile(Base):
     __tablename__ = "business_profiles"
@@ -85,8 +88,16 @@ class Task(Base):
     # Metadata
     created_at = Column(DateTime, default=datetime.utcnow)
     verified_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)  # Terminal completion timestamp (booked/failed/etc.)
     verified_by = Column(UUID(as_uuid=True), nullable=True)  # User ID from Auth
     deleted_at = Column(DateTime, nullable=True)  # Soft delete timestamp
+
+    # Error tracking (worker failures)
+    last_error = Column(Text, nullable=True)
+    last_error_trace = Column(Text, nullable=True)
+    last_error_at = Column(DateTime, nullable=True)
+    last_error_run_id = Column(String, nullable=True)
+    last_error_step = Column(String, nullable=True)
 
     # Task lineage - for linking reconciliation tasks to source bank_transactions
     source_task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True)

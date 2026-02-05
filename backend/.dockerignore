@@ -1,0 +1,40 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+log/
+*.log
+
+# Environment files (will be passed via docker-compose)
+.env
+.env.local
+
+# Test files
+tests/
+.pytest_cache/
+
+# Git
+.git/
+.gitignore
+
+# Alembic (migrations will be in the image but not rebuilt)
+alembic/__pycache__/
+
+# Scripts (optional, if not needed in container)
+scripts/

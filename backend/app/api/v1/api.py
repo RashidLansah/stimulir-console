@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings, worker, browser_context, notifications, growth
+from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings, worker, browser_context, notifications, growth, yapper
 
 api_router = APIRouter()
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
@@ -15,3 +15,4 @@ api_router.include_router(worker.router, prefix="/worker", tags=["worker"])
 api_router.include_router(browser_context.router, prefix="/browser-context", tags=["browser-context"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
+api_router.include_router(yapper.router, prefix="/yapper", tags=["yapper"])

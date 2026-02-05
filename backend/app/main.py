@@ -24,11 +24,12 @@ worker_task: asyncio.Task | None = None
 choreo_worker_task: asyncio.Task | None = None
 growth_worker_task: asyncio.Task | None = None
 experiment_scheduler_task: asyncio.Task | None = None
+bookkeeper_worker_task: asyncio.Task | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task, choreo_worker_task, growth_worker_task, experiment_scheduler_task
+    global worker_task, choreo_worker_task, growth_worker_task, experiment_scheduler_task, bookkeeper_worker_task
 
     # Sync prompts from seed files to database
     logger.info("Syncing prompts from seed files...")
@@ -47,21 +48,22 @@ async def lifespan(app: FastAPI):
     # Use Choreo if enabled, otherwise fall back to legacy WorkerExecutor
     if settings.CHOREO_ENABLED:
         logger.info(f"Starting Choreo-based research worker, server={settings.CHOREO_SERVER_URL}")
-        from app.services.choreo_worker import start_choreo_worker
+        from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
 
-        async def _run_choreo_worker():
-            try:
-                await start_choreo_worker()
-            except Exception as e:
-                logger.error(f"Choreo worker crashed: {e}", exc_info=True)
+        # Start lease cleanup worker (runs independently to clean expired leases)
+        lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
+        logger.info("Lease cleanup worker started")
 
-        choreo_worker_task = asyncio.create_task(_run_choreo_worker())
-        logger.info("Choreo worker task created")
+        # Simple startup like growth worker - let system handle restarts
+        choreo_worker_task = asyncio.create_task(start_choreo_worker())
+        logger.info("Choreo worker started")
     else:
         logger.info("Starting legacy research worker (WorkerExecutor)...")
         worker = WorkerExecutor()
         worker_task = asyncio.create_task(worker.run_loop())
         logger.info("Legacy research worker task created")
+
+    # Outbox dispatcher removed - using direct Choreo event sending
 
     # Start the growth worker (for growth engine tasks)
     logger.info("Starting growth worker...")
@@ -75,6 +77,33 @@ async def lifespan(app: FastAPI):
     experiment_scheduler = ExperimentScheduler()
     experiment_scheduler_task = asyncio.create_task(experiment_scheduler.run_loop())
     logger.info("Experiment scheduler started")
+
+    # Start bookkeeper worker (for Xero automation) if enabled
+    if getattr(settings, "BOOKKEEPER_ENABLED", False):
+        if settings.CHOREO_ENABLED:
+            # Register bookkeeper functions on the shared choreo worker
+            from app.services import bookkeeper_worker  # noqa: F401
+            logger.info("Bookkeeper functions registered with shared Choreo worker")
+        else:
+            logger.info("Starting bookkeeper worker...")
+            from app.services.bookkeeper_worker import start_bookkeeper_worker
+
+            async def _run_bookkeeper():
+                while True:
+                    try:
+                        await start_bookkeeper_worker()
+                    except asyncio.CancelledError:
+                        logger.info("Bookkeeper worker cancelled - shutdown")
+                        raise
+                    except Exception as e:
+                        logger.error(f"Bookkeeper worker crashed: {e}", exc_info=True)
+                        logger.info("Restarting bookkeeper worker in 5 seconds...")
+                        await asyncio.sleep(5)
+
+            bookkeeper_worker_task = asyncio.create_task(_run_bookkeeper())
+            logger.info("Bookkeeper worker task created")
+    else:
+        logger.info("Bookkeeper worker disabled (set BOOKKEEPER_ENABLED=true to enable)")
 
     yield
 
@@ -94,6 +123,7 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
 
+
     if growth_worker_task:
         growth_worker_task.cancel()
         try:
@@ -105,6 +135,13 @@ async def lifespan(app: FastAPI):
         experiment_scheduler_task.cancel()
         try:
             await experiment_scheduler_task
+        except asyncio.CancelledError:
+            pass
+
+    if bookkeeper_worker_task:
+        bookkeeper_worker_task.cancel()
+        try:
+            await bookkeeper_worker_task
         except asyncio.CancelledError:
             pass
 
@@ -137,9 +174,42 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # app.include_router(websocket.router)
 
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "version": "0.1.0"}
+    """Health check endpoint with worker status."""
+    from app.services.choreo_worker import (
+        CHOREO_WORKER_RUNNING,
+        CHOREO_WORKER_HEARTBEAT,
+        CHOREO_WORKER_LAST_ERROR,
+        CHOREO_WORKER_POLL_COUNT,
+        CHOREO_WORKER_LAST_POLL,
+    )
+
+    # Get worker status with poll verification
+    worker_status = "disabled"
+    if settings.CHOREO_ENABLED:
+        if CHOREO_WORKER_RUNNING:
+            if CHOREO_WORKER_POLL_COUNT > 0:
+                worker_status = "running"
+            else:
+                worker_status = "starting"  # Started but hasn't polled yet
+        else:
+            worker_status = "stopped"
+
+    return {
+        "status": "ok",
+        "version": "0.1.0",
+        "choreo_worker": {
+            "enabled": settings.CHOREO_ENABLED,
+            "status": worker_status,
+            "heartbeat": CHOREO_WORKER_HEARTBEAT.isoformat() if CHOREO_WORKER_HEARTBEAT else None,
+            "last_error": CHOREO_WORKER_LAST_ERROR,
+            "poll_count": CHOREO_WORKER_POLL_COUNT,
+            "last_poll": CHOREO_WORKER_LAST_POLL.isoformat() if CHOREO_WORKER_LAST_POLL else None,
+        },
+    }
+
 
 @app.get(f"{settings.API_V1_STR}/auth/me")
 async def read_users_me(current_user: dict = Depends(deps.get_current_user)):

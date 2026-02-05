@@ -144,8 +144,31 @@ const mapTask = (task: any): Task => {
   sessionRecordingDuration: task.session_recording_duration,
   sourceTaskId: task.source_task_id,
   tags,
+  leaseExpiresAt: task.lease_expires_at,
   });
 };
+
+// Check if a leased task's lease has expired
+function isLeaseExpired(task: Task): boolean {
+  if (task.status !== 'leased' || !task.leaseExpiresAt) return false;
+  return new Date(task.leaseExpiresAt) < new Date();
+}
+
+// Fetch a single task by ID (for stale lease detection)
+async function fetchTaskById(taskId: string, accessToken: string, activeProfileId?: string): Promise<Task | null> {
+  try {
+    const url = activeProfileId
+      ? `/api/v1/tasks/${taskId}?business_profile_id=${activeProfileId}`
+      : `/api/v1/tasks/${taskId}`;
+    const response = await apiClient.get(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return mapTask(response.data);
+  } catch (error) {
+    console.error(`Failed to refetch task ${taskId}:`, error);
+    return null;
+  }
+}
 
 const getKanbanStatus = (task: Task): KanbanStatus | null => {
   if (task.status === 'failed') return 'failed';
@@ -159,7 +182,6 @@ const getKanbanStatus = (task: Task): KanbanStatus | null => {
 
   // Map needs_human to pending (requires human review)
   if (task.status === 'pending' || task.status === 'needs_human') {
-    if (task.type === 'bank_transaction' && task.confidence < 50) return 'leased';
     return 'pending';
   }
 
@@ -403,6 +425,54 @@ export function DesktopSplitView() {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [session, activeProfile?.id, fetchTasks]);
+
+  // Stale lease detection: check for expired leases and refetch individually
+  useEffect(() => {
+    if (!session?.access_token) return;
+
+    const checkStaleLeases = async () => {
+      const staleTaskIds: string[] = [];
+
+      // Identify stale leased tasks
+      for (const task of allTasks) {
+        if (isLeaseExpired(task)) {
+          staleTaskIds.push(task.id);
+        }
+      }
+
+      if (staleTaskIds.length === 0) return;
+
+      // Refetch each stale task
+      const updates: Task[] = [];
+      for (const taskId of staleTaskIds) {
+        const refetched = await fetchTaskById(taskId, session.access_token, activeProfile?.id);
+        if (refetched) {
+          updates.push(refetched);
+        }
+      }
+
+      // Batch update state if any tasks changed
+      if (updates.length > 0) {
+        setAllTasks(prev => {
+          const next = [...prev];
+          for (const updated of updates) {
+            const idx = next.findIndex(t => t.id === updated.id);
+            if (idx >= 0) {
+              next[idx] = updated;
+            } else {
+              next.push(updated);
+            }
+          }
+          return next.sort((a, b) => b.confidence - a.confidence);
+        });
+      }
+    };
+
+    // Check for stale leases every 2 seconds (faster than full poll)
+    const staleCheckInterval = setInterval(checkStaleLeases, 2000);
+
+    return () => clearInterval(staleCheckInterval);
+  }, [session?.access_token, allTasks, activeProfile?.id]);
 
   const focusTaskInFeed = useCallback((task: Task) => {
     const lane = getKanbanStatus(task);

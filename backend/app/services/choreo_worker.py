@@ -14,12 +14,13 @@ Flow:
 """
 import asyncio
 import logging
+import traceback
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 from uuid import UUID
 import uuid
 
-from choreo import Choreo, ChoreoConfig
+from app.services.choreo_runtime import choreo
 
 from app.core.config import settings
 from app.core.database import get_async_session
@@ -27,19 +28,118 @@ from app.models.task import Task, TaskStatus, TaskType
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 from app.services import durable_sessions as ds
+# Outbox removed - using direct Choreo event sending
 
 logger = logging.getLogger(__name__)
 
 # Choreo configuration
 CHOREO_SERVER_URL = settings.CHOREO_SERVER_URL if hasattr(settings, "CHOREO_SERVER_URL") else "http://localhost:8080"
-LEASE_DURATION_SECONDS = 600  # Match legacy worker lease duration
-LOW_CONFIDENCE_THRESHOLD = 0.5
+LEASE_DURATION_SECONDS = 600  # 10 minutes for long-running browser research
+LEASE_HEARTBEAT_SECONDS = 30
+# Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
+# Tasks below this threshold are queued for research.
+LOW_CONFIDENCE_THRESHOLD = 50
 CHOREO_DEFER_DELAY_SECONDS = 15
 CHOREO_DEFER_MAX = 20
+
+STEP_TIMEOUTS = {
+    "load-task": 30,
+    "browser-research": 480,  # 8 minutes
+    "validate-and-retry": 120,
+    "capture-recording": 30,
+    "aggregate-results": 30,
+    "compute-confidence": 10,
+    "store-artifacts": 30,
+    "finish-research": 30,
+}
+
+# Worker recovery configuration
+CHOREO_WORKER_MAX_RESTARTS = getattr(settings, "CHOREO_WORKER_MAX_RESTARTS", 5)
+CHOREO_WORKER_RESTART_DELAY_SECONDS = getattr(settings, "CHOREO_WORKER_RESTART_DELAY_SECONDS", 5)
+CHOREO_WORKER_RECOVERY_ENABLED = getattr(settings, "CHOREO_WORKER_RECOVERY_ENABLED", True)
 
 CHOREO_WORKER_RUNNING = False
 CHOREO_WORKER_HEARTBEAT: Optional[datetime] = None
 CHOREO_WORKER_LAST_ERROR: Optional[str] = None
+CHOREO_WORKER_RESTART_COUNT = 0
+CHOREO_WORKER_POLL_COUNT = 0
+CHOREO_WORKER_LAST_POLL: Optional[datetime] = None
+
+
+class DeferredTaskError(Exception):
+    """Raised when a task is deferred due to lock contention."""
+
+
+def sanitize_for_json(
+    value: Any,
+    *,
+    max_depth: int = 6,
+    max_items: int = 1000,
+    max_str: int = 10_000,
+) -> Any:
+    """Best-effort sanitization to keep step outputs JSON-safe and non-recursive."""
+    seen: set[int] = set()
+
+    def _sanitize(obj: Any, depth: int) -> Any:
+        if depth > max_depth:
+            return "<max_depth>"
+
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return obj
+
+        if isinstance(obj, str):
+            if len(obj) > max_str:
+                return obj[:max_str] + "...<truncated>"
+            return obj
+
+        if isinstance(obj, (datetime, UUID)):
+            return str(obj)
+
+        if isinstance(obj, bytes):
+            return obj.decode("utf-8", errors="replace")
+
+        obj_id = id(obj)
+        if obj_id in seen:
+            return "<circular>"
+
+        seen.add(obj_id)
+        try:
+            if isinstance(obj, dict):
+                sanitized: Dict[str, Any] = {}
+                for idx, (k, v) in enumerate(obj.items()):
+                    if idx >= max_items:
+                        sanitized["...<truncated>"] = f"{len(obj) - max_items} more items"
+                        break
+                    key = str(k)
+                    sanitized[key] = _sanitize(v, depth + 1)
+                return sanitized
+
+            if isinstance(obj, (list, tuple, set)):
+                out: list[Any] = []
+                for idx, item in enumerate(obj):
+                    if idx >= max_items:
+                        out.append(f"...<truncated {len(obj) - max_items} more items>")
+                        break
+                    out.append(_sanitize(item, depth + 1))
+                return out
+
+            # Fallback: string representation
+            return str(obj)
+        finally:
+            seen.remove(obj_id)
+
+    return _sanitize(value, 0)
+
+
+async def _run_step(step, step_id: str, func, *, timeout: Optional[float] = None) -> Any:
+    """Run a Choreo step and sanitize the output before persistence."""
+    async def _wrapped():
+        result = func()
+        if asyncio.iscoroutine(result):
+            result = await result
+        return sanitize_for_json(result)
+
+    return await step.run(step_id, _wrapped, timeout=timeout)
 
 
 async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
@@ -65,7 +165,7 @@ async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str,
                 actor_type="worker",
                 actor_id="choreo-worker",
                 idempotency_key=f"choreo:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
-                payload=payload or {},
+                payload=sanitize_for_json(payload or {}),
             )
             await db.commit()
     except Exception as e:
@@ -155,15 +255,7 @@ async def _emit_per_step_traces(
             })
 
 
-# Initialize Choreo client
-choreo = Choreo(
-    config=ChoreoConfig(
-        server_url=CHOREO_SERVER_URL,
-        worker_id=f"research-worker-{uuid.uuid4().hex[:8]}",
-        poll_interval=60.0,
-        batch_size=1,  # Sequential processing - one task at a time
-    )
-)
+# Shared Choreo client is initialized in choreo_runtime.py
 
 
 @choreo.function(
@@ -171,7 +263,7 @@ choreo = Choreo(
     trigger="bank_transaction.research_needed",
     retries=3,
     timeout=600,  # 10 minutes for browser research
-    concurrency=1,  # Only one research at a time
+    concurrency=5,  # Allow 5 parallel research tasks
 )
 async def research_bank_transaction(ctx, step):
     """
@@ -183,20 +275,34 @@ async def research_bank_transaction(ctx, step):
     task_id = ctx.data.get("task_id")
     business_profile_id = ctx.data.get("business_profile_id")
     defer_count = int(ctx.data.get("defer_count") or 0)
+    requested_task_id = task_id
+    current_step: Optional[str] = None
 
     logger.info(f"Starting research for bank transaction task {task_id}")
 
+    heartbeat_task: Optional[asyncio.Task] = None
     try:
         # Step 1: Load task from database (marks as LEASED)
-        task_data = await step.run("load-task", lambda: _load_task(task_id))
+        current_step = "load-task"
+        task_data = await _run_step(
+            step,
+            current_step,
+            lambda: _load_task(task_id, allow_fallback=True),
+            timeout=STEP_TIMEOUTS["load-task"],
+        )
         if isinstance(task_data, dict) and task_data.get("deferred"):
             next_defer = defer_count + 1
             if next_defer <= CHOREO_DEFER_MAX:
                 asyncio.create_task(_requeue_task(task_id, business_profile_id, next_defer))
-                logger.info(f"Task {task_id} deferred (count={next_defer})")
+                logger.info(f"Task {task_id} deferred (count={next_defer}), requeue scheduled")
             else:
                 logger.warning(f"Task {task_id} exceeded defer max ({CHOREO_DEFER_MAX})")
-            return {"outcome": "deferred", "defer_count": next_defer}
+            # Raise to trigger Choreo retry instead of returning success.
+            # Choreo will retry immediately (no backoff on first few retries),
+            # and the background _requeue_task will fire a fresh event.
+            raise DeferredTaskError(
+                f"Task {task_id}: temporarily deferred (count={next_defer}), choreo will retry"
+            )
 
         if not task_data:
             # Task not loadable — either doesn't exist, already completed,
@@ -204,6 +310,19 @@ async def research_bank_transaction(ctx, step):
             logger.info(f"Task {task_id} not runnable — checking if attempts exhausted")
             await _mark_exhausted_task_failed(task_id)
             return {"outcome": "skipped"}
+
+        # Queue fallback may claim a different task than requested
+        if task_data.get("id") and requested_task_id and task_data.get("id") != requested_task_id:
+            logger.warning(
+                "Queue fallback: requested_task_id=%s -> actual_task_id=%s",
+                requested_task_id,
+                task_data.get("id"),
+            )
+        task_id = task_data.get("id") or task_id
+        business_profile_id = task_data.get("business_profile_id") or business_profile_id
+
+        # Start lease heartbeat while executing
+        heartbeat_task = _start_task_lease_heartbeat(task_id, "choreo-worker")
 
         # Trace: task leased
         await _emit_trace(task_id, ds.DurableSessionEventTypes.TASK_LEASED, {
@@ -215,9 +334,12 @@ async def research_bank_transaction(ctx, step):
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
             "step": "browser-research",
         })
-        research_result = await step.run(
-            "browser-research",
-            lambda: _execute_browser_research(task_data)
+        current_step = "browser-research"
+        research_result = await _run_step(
+            step,
+            current_step,
+            lambda: _execute_browser_research(task_data),
+            timeout=STEP_TIMEOUTS["browser-research"],
         )
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
             "step": "browser-research",
@@ -260,21 +382,30 @@ async def research_bank_transaction(ctx, step):
         # Bind research_result by value (default arg) to avoid closure capturing
         # the variable after reassignment, which can cause recursion.
         _res = research_result
-        research_result = await step.run(
-            "validate-and-retry",
-            lambda _r=_res: _validate_and_retry_output(task_data, _r)
+        current_step = "validate-and-retry"
+        research_result = await _run_step(
+            step,
+            current_step,
+            lambda _r=_res: _validate_and_retry_output(task_data, _r),
+            timeout=STEP_TIMEOUTS["validate-and-retry"],
         )
 
         # Step 3: Capture recording URL (if available)
-        recording_data = await step.run(
-            "capture-recording",
-            lambda: _capture_recording(research_result)
+        current_step = "capture-recording"
+        recording_data = await _run_step(
+            step,
+            current_step,
+            lambda: _capture_recording(research_result),
+            timeout=STEP_TIMEOUTS["capture-recording"],
         )
 
         # Step 4: Aggregate research results
-        aggregated = await step.run(
-            "aggregate-results",
-            lambda: _aggregate_results(task_data, research_result)
+        current_step = "aggregate-results"
+        aggregated = await _run_step(
+            step,
+            current_step,
+            lambda: _aggregate_results(task_data, research_result),
+            timeout=STEP_TIMEOUTS["aggregate-results"],
         )
 
         # Trace: EXTRACTION_COMPUTED (matches legacy _finish_research)
@@ -287,9 +418,12 @@ async def research_bank_transaction(ctx, step):
         await _emit_per_step_traces(task_id, research_result, aggregated)
 
         # Step 5: Compute confidence score
-        confidence = await step.run(
-            "compute-confidence",
-            lambda: _compute_confidence(aggregated)
+        current_step = "compute-confidence"
+        confidence = await _run_step(
+            step,
+            current_step,
+            lambda: _compute_confidence(aggregated),
+            timeout=STEP_TIMEOUTS["compute-confidence"],
         )
         await _emit_trace(task_id, ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED, {
             "confidence": confidence,
@@ -306,11 +440,14 @@ async def research_bank_transaction(ctx, step):
         })
 
         # Step 6: Store browserExecution artifacts for timeline (like legacy worker)
-        await step.run(
-            "store-artifacts",
+        current_step = "store-artifacts"
+        await _run_step(
+            step,
+            current_step,
             lambda: _store_browser_execution_artifacts(
                 task_id, research_result, recording_data, confidence
-            )
+            ),
+            timeout=STEP_TIMEOUTS["store-artifacts"],
         )
 
         # Step 7: Graduate or return to pending based on output quality.
@@ -338,9 +475,12 @@ async def research_bank_transaction(ctx, step):
                 f"Task {task_id}: 0%% confidence with no evidence — "
                 f"raising to trigger choreo retry (mirrors legacy hard-fail)"
             )
-            await step.run(
-                "finish-research",
-                lambda: _update_task(task_id, aggregated, confidence, recording_data)
+            current_step = "finish-research"
+            await _run_step(
+                step,
+                current_step,
+                lambda: _update_task(task_id, aggregated, confidence, recording_data),
+                timeout=STEP_TIMEOUTS["finish-research"],
             )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
                 "confidence": confidence,
@@ -352,11 +492,14 @@ async def research_bank_transaction(ctx, step):
             )
 
         # Evidence found — graduate to reconciliation (matches legacy _finish_research)
-        await step.run(
-            "finish-research",
+        current_step = "finish-research"
+        await _run_step(
+            step,
+            current_step,
             lambda: _finish_and_graduate(
                 task_id, aggregated, confidence, recording_data, business_profile_id
-            )
+            ),
+            timeout=STEP_TIMEOUTS["finish-research"],
         )
         await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
             "confidence": confidence,
@@ -373,13 +516,28 @@ async def research_bank_transaction(ctx, step):
         }
 
     except Exception as e:
+        if isinstance(e, DeferredTaskError):
+            logger.info(f"Task {task_id} deferred; choreo will retry")
+            raise
+
         logger.error(f"Research failed for task {task_id}: {e}")
+        trace = traceback.format_exc()
+        run_id = getattr(ctx, "run_id", None)
         if task_id:
             await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
                 "error": str(e)[:500],
+                "step": current_step,
+                "run_id": str(run_id) if run_id else None,
             })
-            await _fail_task(task_id, str(e))
+            await _fail_task(task_id, str(e), trace=trace, run_id=run_id, step_id=current_step)
         raise
+    finally:
+        if heartbeat_task:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
 
 
 @choreo.function(
@@ -422,60 +580,30 @@ async def handle_reconciliation(ctx, step):
 # Helper functions (called within durable steps)
 # =============================================================================
 
-async def _load_task(task_id: str) -> Optional[Dict[str, Any]]:
-    """Atomically lease a task for Choreo (single-flight)."""
+async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Optional[Dict[str, Any]]:
+    """Atomically lease a task for Choreo with parallel execution support.
+
+    Uses SELECT FOR UPDATE SKIP LOCKED for atomic row-level locking, allowing
+    multiple tasks to be leased concurrently (up to concurrency limit).
+    Choreo handles distributed coordination via run leasing.
+    """
     async with get_async_session() as db:
-        from sqlalchemy import select, and_, update, func
+        from sqlalchemy import select, and_, update, func, text, or_
         now = datetime.utcnow()
 
-        # Cleanup expired leases (only if lease_expires_at is set)
-        await db.execute(
-            update(Task)
-            .where(
-                and_(
-                    Task.task_type == TaskType.BANK_TRANSACTION.value,
-                    Task.status == TaskStatus.LEASED.value,
-                    Task.lease_expires_at < now,
-                )
-            )
-            .values(
-                status=TaskStatus.PENDING.value,
-                lease_id=None,
-                leased_by=None,
-                leased_at=None,
-                lease_expires_at=None,
-            )
-        )
-        await db.commit()
-
-        lock_key = getattr(settings, "WORKER_LEASE_LOCK_KEY", 438721)
-        lock_result = await db.execute(select(func.pg_try_advisory_lock(lock_key)))
-        acquired = lock_result.scalar()
-        if not acquired:
-            return None
-
         try:
-            # Enforce single-flight execution: if any task is leased, do not lease another
-            leased_result = await db.execute(
-                select(Task.id).where(
-                    and_(
-                        Task.task_type == TaskType.BANK_TRANSACTION.value,
-                        Task.status == TaskStatus.LEASED.value,
-                        Task.deleted_at.is_(None),
-                    )
-                ).limit(1)
-            )
-            if leased_result.scalar_one_or_none():
-                return {"deferred": True}
+            # Cleanup moved to separate background worker (start_lease_cleanup_worker)
+            # to avoid serializing parallel _load_task() calls
 
-            # Match PENDING (first attempt) or LEASED (choreo retry — _fail_task
-            # clears lease fields but keeps LEASED status to avoid backfill duplicates)
-            from sqlalchemy import or_
-            result = await db.execute(
+            # Step 1: Find and claim task
+            # Prefer the requested task_id, but fallback to next eligible task
+            # Tasks are created with LEASED status for immediate pickup
+            # But after processing, they return to PENDING for human review
+            # So we need to check both statuses
+            base_query = (
                 select(Task)
                 .where(
                     and_(
-                        Task.id == UUID(task_id),
                         Task.task_type == TaskType.BANK_TRANSACTION.value,
                         or_(
                             Task.status == TaskStatus.PENDING.value,
@@ -486,12 +614,40 @@ async def _load_task(task_id: str) -> Optional[Dict[str, Any]]:
                         Task.deleted_at.is_(None),
                     )
                 )
-                .with_for_update(skip_locked=True)
             )
-            task = result.scalar_one_or_none()
+
+            task = None
+            if task_id:
+                try:
+                    result = await db.execute(
+                        base_query
+                        .where(Task.id == UUID(task_id))
+                        .with_for_update(skip_locked=True)
+                        .limit(1)
+                    )
+                    task = result.scalar_one_or_none()
+                except ValueError:
+                    logger.warning(f"Task {task_id}: invalid UUID in event payload")
+
+            if not task and allow_fallback:
+                # Prioritize freshly injected tasks (lease_id is None) over retries
+                result = await db.execute(
+                    base_query
+                    .order_by(
+                        Task.lease_id.is_(None).desc(),  # NULL lease_id first (fresh tasks)
+                        Task.created_at.asc()  # Then oldest first
+                    )
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
+                )
+                task = result.scalar_one_or_none()
+
             if not task:
+                # Task not found or not eligible - this is normal for retries
+                logger.debug(f"Task {task_id}: not found or not eligible for leasing")
                 return None
 
+            # Step 4: Atomically claim the task
             new_lease_id = uuid.uuid4()
             lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
 
@@ -503,9 +659,13 @@ async def _load_task(task_id: str) -> Optional[Dict[str, Any]]:
             task.lease_expires_at = lease_expires
             task.attempt_count += 1
             task.last_attempt_at = now
+
             await db.commit()
 
+            logger.info(f"Task {task.id} leased successfully (attempt {task.attempt_count})")
+
             return {
+                "requested_task_id": str(task_id) if task_id else None,
                 "id": str(task.id),
                 "task_type": task.task_type,
                 "business_profile_id": str(task.business_profile_id),
@@ -514,9 +674,43 @@ async def _load_task(task_id: str) -> Optional[Dict[str, Any]]:
                 "amount": (task.extracted_data or {}).get("amount"),
                 "category": (task.extracted_data or {}).get("category"),
             }
-        finally:
-            await db.execute(select(func.pg_advisory_unlock(lock_key)))
-            await db.commit()
+
+        except Exception as e:
+            logger.error(f"Error in _load_task for {task_id}: {e}")
+            await db.rollback()
+            return None
+
+
+def _start_task_lease_heartbeat(task_id: str, leased_by: str) -> asyncio.Task:
+    """Periodically extend lease_expires_at while a task is executing."""
+    async def _heartbeat():
+        try:
+            while True:
+                await asyncio.sleep(LEASE_HEARTBEAT_SECONDS)
+                async with get_async_session() as db:
+                    from sqlalchemy import update, and_
+                    now = datetime.utcnow()
+                    result = await db.execute(
+                        update(Task)
+                        .where(
+                            and_(
+                                Task.id == UUID(task_id),
+                                Task.status == TaskStatus.LEASED.value,
+                                Task.leased_by == leased_by,
+                            )
+                        )
+                        .values(
+                            lease_expires_at=now + timedelta(seconds=LEASE_DURATION_SECONDS)
+                        )
+                    )
+                    await db.commit()
+                    # If lease is gone or task is no longer leased, stop heartbeating
+                    if result.rowcount == 0:
+                        return
+        except asyncio.CancelledError:
+            return
+
+    return asyncio.create_task(_heartbeat())
 
 
 async def _requeue_task(task_id: str, business_profile_id: Optional[str], defer_count: int) -> None:
@@ -1211,8 +1405,8 @@ async def _store_browser_execution_artifacts(
             "started_at": task.leased_at.isoformat() if task.leased_at else None,
             "research_completed_at": now.isoformat(),
             "result": "research_complete",
-            "output": research_result.get("output"),
-            "history": research_result.get("history"),
+            "output": sanitize_for_json(research_result.get("output")),
+            "history": sanitize_for_json(research_result.get("history")),
             "suggested_category": (
                 research_result.get("output", {}).get("category")
                 if isinstance(research_result.get("output"), dict)
@@ -1262,6 +1456,13 @@ async def _finish_and_graduate(
         task.extracted_data = existing_data
         task.confidence_score = confidence
 
+        # Clear error state on successful completion
+        task.last_error = None
+        task.last_error_trace = None
+        task.last_error_at = None
+        task.last_error_run_id = None
+        task.last_error_step = None
+
         # Save recording URL
         if recording_data.get("url"):
             task.session_recording_url = recording_data["url"]
@@ -1290,8 +1491,8 @@ async def _finish_and_graduate(
             )
         except Exception as e:
             logger.exception(f"Failed to graduate task {task_id}: {e}")
-            # Fall through to pending on graduation failure
-            task.status = TaskStatus.PENDING.value
+            # Keep LEASED status even on graduation failure
+            # Don't change status - task stays in Leased column for visibility
             await db.commit()
 
 
@@ -1316,35 +1517,77 @@ async def _update_task(
             task.extracted_data = existing_data
             task.confidence_score = confidence
 
+            # Clear error state on successful completion
+            task.last_error = None
+            task.last_error_trace = None
+            task.last_error_at = None
+            task.last_error_run_id = None
+            task.last_error_step = None
+
             # Save recording URL
             if recording_data.get("url"):
                 task.session_recording_url = recording_data["url"]
                 task.session_recording_duration = recording_data.get("duration")
 
-            # Research done — release lease, ready for human review
-            task.status = TaskStatus.PENDING.value
+            # Research done — keep LEASED status, just release the worker lease
+            # Task stays in LEASED column for visibility and next action
+            # Only moves to APPROVED/REJECTED when human makes decision
             task.lease_id = None
             task.leased_by = None
             task.leased_at = None
             task.lease_expires_at = None
+            # Keep status as LEASED - don't change to PENDING
 
             await db.commit()
 
 
-async def _fail_task(task_id: str, error: str) -> None:
+async def _record_task_error(
+    task_id: str,
+    error: str,
+    trace: Optional[str],
+    run_id: Optional[Any],
+    step_id: Optional[str],
+) -> None:
+    async with get_async_session() as db:
+        from sqlalchemy import select
+        result = await db.execute(
+            select(Task).where(Task.id == UUID(task_id))
+        )
+        task = result.scalar_one_or_none()
+        if not task:
+            return
+
+        task.last_error = (error or "")[:1000]
+        task.last_error_trace = (trace or "")[:12_000] if trace else None
+        task.last_error_at = datetime.utcnow()
+        task.last_error_run_id = str(run_id) if run_id else None
+        task.last_error_step = step_id
+        await db.commit()
+
+
+async def _fail_task(
+    task_id: str,
+    error: str,
+    *,
+    trace: Optional[str] = None,
+    run_id: Optional[Any] = None,
+    step_id: Optional[str] = None,
+) -> None:
     """Record task failure and clear lease. Choreo server owns retry scheduling.
 
     The choreo server's executor handles retry logic (exponential backoff,
-    attempt < max_attempts check, re-queuing). This function only:
-    1. Increments attempt_count in the DB for tracking
-    2. Clears the lease so the task isn't stuck in LEASED state
-    3. Sets FAILED only when max_attempts is exhausted (terminal)
+    attempt < max_attempts check, re-queuing). This function:
+    1. Clears the lease so the task isn't stuck in LEASED state
+    2. Sets FAILED only when max_attempts is exhausted (terminal)
+    3. Returns to PENDING when retries remain so other tasks can proceed
 
     The `raise` after this call propagates to the SDK worker, which calls
     `fail_run(should_retry=attempt < max_attempts)` on the choreo server.
-    The server then re-queues the run with backoff — no DB-level pending
-    reset needed (that would cause duplicate runs via backfill).
+    The server re-queues the run with backoff. Event delivery uses idempotency
+    keys to avoid duplicate runs on backfill.
     """
+    if task_id:
+        await _record_task_error(task_id, error, trace, run_id, step_id)
     async with get_async_session() as db:
         from sqlalchemy import select
         result = await db.execute(
@@ -1358,9 +1601,9 @@ async def _fail_task(task_id: str, error: str) -> None:
                 task.status = TaskStatus.FAILED.value
                 logger.warning(f"Task {task_id} failed permanently after {task.attempt_count} attempts: {error}")
             else:
-                # Keep status as LEASED — choreo server will re-queue the run
-                # and the worker will re-lease and re-execute. Setting PENDING
-                # here would let _backfill_pending_tasks emit a duplicate event.
+                # Keep LEASED status so task stays visible in Leased column
+                # Choreo will retry by finding it in LEASED status
+                # Don't change status - keep as LEASED
                 logger.info(f"Task {task_id} attempt {task.attempt_count} failed, choreo will retry: {error}")
             task.lease_id = None
             task.leased_by = None
@@ -1532,11 +1775,12 @@ async def _backfill_pending_tasks():
     On startup, reset stale leases and emit Choreo events for existing
     low-confidence pending bank transactions that predate Choreo.
     """
-    from sqlalchemy import select, update, and_
+    from sqlalchemy import select, update, and_, or_
 
-    LOW_CONFIDENCE_THRESHOLD = 0.5
+    LOW_CONFIDENCE_THRESHOLD = 50
 
     async with get_async_session() as db:
+        now = datetime.utcnow()
         # Step 1: Reset stale leased tasks back to pending
         # These were leased by the legacy WorkerExecutor but never completed
         reset_result = await db.execute(
@@ -1546,6 +1790,11 @@ async def _backfill_pending_tasks():
                     Task.task_type == TaskType.BANK_TRANSACTION.value,
                     Task.status == TaskStatus.LEASED.value,
                     Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                    or_(
+                        Task.lease_expires_at.is_(None),
+                        Task.lease_expires_at < now,
+                        Task.leased_by.is_(None),
+                    ),
                 )
             )
             .values(
@@ -1587,87 +1836,136 @@ async def _backfill_pending_tasks():
                             "triggered_at": datetime.utcnow().isoformat(),
                             "backfill": True,
                         },
-                        idempotency_key=f"backfill-{task.id}",
+                        idempotency_key=f"research:{task.id}",
                     )
                 except Exception as e:
-                    logger.warning(f"Failed to emit backfill event for task {task.id}: {e}")
+                    logger.warning(f"Failed to send backfill event for task {task.id}: {e}")
             logger.info(f"Backfill complete: emitted events for {len(tasks)} tasks")
         else:
             logger.info("No pending low-confidence tasks to backfill")
 
 
+async def _reset_stale_leases() -> int:
+    """
+    Reset all stale LEASED tasks to PENDING on worker startup.
+
+    This handles the case where a previous worker instance crashed mid-execution,
+    leaving tasks in LEASED state with expired leases. Choreo worker owns retry
+    scheduling, so we just reset the lease and let the next backfill/event pick it up.
+
+    Returns the number of tasks reset.
+    """
+    from sqlalchemy import update, and_, or_
+
+    async with get_async_session() as db:
+        now = datetime.utcnow()
+        result = await db.execute(
+            update(Task)
+            .where(
+                and_(
+                    Task.task_type == TaskType.BANK_TRANSACTION.value,
+                    Task.status == TaskStatus.LEASED.value,
+                    or_(
+                        Task.lease_expires_at.is_(None),
+                        Task.lease_expires_at < now,
+                        Task.leased_by.is_(None),
+                    ),
+                )
+            )
+            .values(
+                status=TaskStatus.PENDING.value,
+                lease_id=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+            )
+        )
+        await db.commit()
+        return result.rowcount
+
+
 async def start_choreo_worker():
-    """Start the Choreo worker to process research tasks."""
-    global CHOREO_WORKER_RUNNING, CHOREO_WORKER_HEARTBEAT, CHOREO_WORKER_LAST_ERROR
+    """Start Choreo research worker - simple startup like growth worker."""
+    global CHOREO_WORKER_RUNNING, CHOREO_WORKER_HEARTBEAT
+
+    # Ensure bookkeeper functions are registered on the shared Choreo instance
+    if getattr(settings, "BOOKKEEPER_ENABLED", False):
+        try:
+            from app.services import bookkeeper_worker  # noqa: F401
+        except Exception as e:
+            logger.warning(f"Failed to import bookkeeper_worker for function registration: {e}")
+
     logger.info(f"Starting Choreo research worker, connecting to {CHOREO_SERVER_URL}")
+
+    # Register functions FIRST
+    await choreo._register_functions()
+    logger.info("Functions registered with Choreo server")
+
+    # Mark worker as running and set heartbeat for UI diagnostics
     CHOREO_WORKER_RUNNING = True
     CHOREO_WORKER_HEARTBEAT = datetime.utcnow()
-    CHOREO_WORKER_LAST_ERROR = None
 
-    async def _heartbeat_loop():
-        global CHOREO_WORKER_HEARTBEAT
-        while CHOREO_WORKER_RUNNING:
-            CHOREO_WORKER_HEARTBEAT = datetime.utcnow()
-            await asyncio.sleep(30)
-
-    heartbeat_task = asyncio.create_task(_heartbeat_loop())
-
-    # Register functions FIRST so Choreo creates runs for backfill events
-    try:
-        await choreo._register_functions()
-        logger.info("Functions registered with Choreo server")
-    except Exception as e:
-        logger.error(f"Failed to register functions: {e}")
-        raise
-
-    # Backfill existing pending tasks that predate Choreo
-    logger.info("Starting backfill...")
-    try:
-        await _backfill_pending_tasks()
-        logger.info("Backfill complete")
-    except Exception as e:
-        logger.error(f"Backfill failed (non-fatal): {e}")
-
+    # Start worker loop (blocks until stopped)
     logger.info("Starting Choreo worker loop...")
-    try:
-        await choreo.start_worker()
-    except Exception as e:
-        CHOREO_WORKER_LAST_ERROR = str(e)
-        logger.error(f"Choreo worker stopped unexpectedly: {e}")
-        raise
-    finally:
-        CHOREO_WORKER_RUNNING = False
-        heartbeat_task.cancel()
-        try:
-            await heartbeat_task
-        except asyncio.CancelledError:
-            pass
+    await choreo.start_worker()
 
 
-def emit_research_event(task_id: str, business_profile_id: str) -> None:
+async def start_lease_cleanup_worker() -> None:
     """
-    Emit event to trigger research for a bank transaction.
+    Independent lease cleanup loop that runs as a separate task.
+
+    This survives worker crashes because it runs at module scope, not
+    inside start_choreo_worker(). It periodically resets expired leases
+    so tasks stuck in LEASED state get another chance to be processed.
+    """
+    from sqlalchemy import update, and_, or_
+
+    logger.info("Starting independent lease cleanup worker")
+    while True:
+        try:
+            async with get_async_session() as db:
+                now = datetime.utcnow()
+                result = await db.execute(
+                    update(Task)
+                    .where(
+                        and_(
+                            Task.task_type == TaskType.BANK_TRANSACTION.value,
+                            Task.status == TaskStatus.LEASED.value,
+                            or_(
+                                Task.lease_expires_at.is_(None),
+                                Task.lease_expires_at < now,
+                                Task.leased_by.is_(None),
+                            ),
+                        )
+                    )
+                    .values(
+                        status=TaskStatus.PENDING.value,
+                        lease_id=None,
+                        leased_by=None,
+                        leased_at=None,
+                        lease_expires_at=None,
+                    )
+                )
+                if result.rowcount > 0:
+                    logger.info(f"Independent cleanup: reset {result.rowcount} expired leases")
+                await db.commit()
+        except Exception as e:
+            logger.warning(f"Independent lease cleanup failed: {e}")
+        await asyncio.sleep(30)  # Run every 30 seconds
+
+
+async def emit_research_event(task_id: str, business_profile_id: str, db=None) -> None:
+    """
+    Send research event directly to Choreo (no outbox).
 
     Call this when a low-confidence bank transaction is created/updated.
     """
-    import asyncio
-
-    async def _emit():
-        await choreo.send(
-            "bank_transaction.research_needed",
-            {
-                "task_id": str(task_id),
-                "business_profile_id": str(business_profile_id),
-                "triggered_at": datetime.utcnow().isoformat(),
-            }
-        )
-
-    # Run in event loop if available, otherwise create one
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.create_task(_emit())
-        else:
-            loop.run_until_complete(_emit())
-    except RuntimeError:
-        asyncio.run(_emit())
+    await choreo.send(
+        "bank_transaction.research_needed",
+        {
+            "task_id": str(task_id),
+            "business_profile_id": str(business_profile_id),
+            "triggered_at": datetime.utcnow().isoformat(),
+        },
+        idempotency_key=f"research:{task_id}",  # Choreo SDK handles deduplication
+    )

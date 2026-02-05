@@ -1,0 +1,158 @@
+# Bookkeeper prompts for Xero automation
+# These prompts are synced to database on startup via PromptManager
+# 
+# Structure:
+# - key: Unique identifier (prefix with bookkeeper_)
+# - name: Human-readable name
+# - prompt_type: bookkeeper (custom type for bookkeeper prompts)
+# - label: production | development
+# - variables: Template variables that will be substituted
+# - content: The prompt text
+
+- key: bookkeeper_xero_login
+  name: Xero Login Navigation
+  prompt_type: bookkeeper
+  label: production
+  content: |
+    Navigate to Xero (https://xero.com) and verify you are logged in.
+    
+    Steps:
+    1. Go to xero.com
+    2. Check if already logged in (look for Dashboard/Organization selector)
+    3. If not logged in, the browser context contains stored credentials
+    4. Wait for and complete any 2FA if prompted
+    5. Confirm you see the Xero Dashboard
+    
+    Return JSON only:
+    {
+      "logged_in": true,
+      "organization": "Organization Name",
+      "notes": "Any relevant notes"
+    }
+
+- key: bookkeeper_bank_reconciliation
+  name: Bank Reconciliation Match
+  prompt_type: bookkeeper
+  label: production
+  content: |
+    Perform bank reconciliation in Xero for this transaction:
+    
+    Transaction Details:
+    - Vendor: {{vendor_name}}
+    - Amount: {{currency}} {{amount}}
+    - Description: {{description}}
+    - Date: {{transaction_date}}
+    
+    Steps:
+    1. Navigate to Accounting → Bank accounts → Bank Reconciliation
+    2. Look for unreconciled items matching the amount {{amount}}
+    3. Search for vendor "{{vendor_name}}" in the reconciliation list
+    4. Match the transaction with appropriate account code
+    5. If no match found, create a new reconciliation entry
+    6. Save the reconciliation
+    
+    Return JSON only:
+    {
+      "matched": true/false,
+      "transaction_id": "transaction ID or empty string",
+      "account_code": "account code or empty string",
+      "notes": "Any notes about the reconciliation"
+    }
+
+- key: bookkeeper_aged_receivables
+  name: Aged Receivables Check
+  prompt_type: bookkeeper
+  label: development
+  content: |
+    Check Aged Receivables Summary in Xero.
+    
+    Steps:
+    1. Navigate to Reports → Aged Receivables Summary
+    2. Review overdue invoices (30, 60, 90+ days)
+    3. Note any significant changes from previous period
+    
+    Return JSON only:
+    {
+      "reviewed": true/false,
+      "overdue_total": "Total overdue amount",
+      "notes": "Notes about receivables status"
+    }
+
+- key: bookkeeper_aged_payables
+  name: Aged Payables Check
+  prompt_type: bookkeeper
+  label: development
+  content: |
+    Check Aged Payables Summary in Xero.
+    
+    Steps:
+    1. Navigate to Reports → Aged Payables Summary
+    2. Review overdue bills (30, 60, 90+ days)
+    3. Note any significant changes from previous period
+    
+    Return JSON only:
+    {
+      "reviewed": true/false,
+      "overdue_total": "Total overdue amount",
+      "notes": "Notes about payables status"
+    }
+
+- key: bookkeeper_vat_review
+  name: VAT Transaction Review
+  prompt_type: bookkeeper
+  label: development
+  content: |
+    Review Account Transactions for VAT compliance in Xero.
+    
+    Steps:
+    1. Navigate to Accounting → Advanced → Account Transactions
+    2. Filter for VAT-related transactions
+    3. Verify VAT codes are correctly applied
+    
+    Return JSON only:
+    {
+      "reviewed": true/false,
+      "vat_total": "Total VAT amount",
+      "notes": "Notes about VAT compliance"
+    }
+
+- key: bookkeeper_payroll_reconciliation
+  name: Payroll Reconciliation
+  prompt_type: bookkeeper
+  label: development
+  content: |
+    Check Trial Balance for PAYE/Wages reconciliation in Xero.
+    
+    Steps:
+    1. Navigate to Reports → Trial Balance
+    2. Review Payroll Liability accounts (PAYE, NI, Pension)
+    3. Verify wages expense matches payroll reports
+    
+    Return JSON only:
+    {
+      "reviewed": true/false,
+      "wages_total": "Total wages",
+      "liabilities": "Total liabilities",
+      "notes": "Notes about payroll reconciliation"
+    }
+
+- key: bookkeeper_balance_sheet_review
+  name: Balance Sheet Review
+  prompt_type: bookkeeper
+  label: development
+  content: |
+    Final Trial Balance and Balance Sheet review for month-end in Xero.
+    
+    Steps:
+    1. Navigate to Reports → Balance Sheet
+    2. Review key accounts: Assets, Liabilities, Equity
+    3. Check for unusual balances or missing reconciliations
+    4. Verify retained earnings
+    
+    Return JSON only:
+    {
+      "reviewed": true/false,
+      "total_assets": "Total assets",
+      "total_liabilities": "Total liabilities",
+      "notes": "Notes about balance sheet review"
+    }

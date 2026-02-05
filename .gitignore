@@ -165,6 +165,7 @@ playwright-report/
 .parcel-cache/
 .turbo/
 .superset/
+.opencode/
 *.local
 
 # Docker

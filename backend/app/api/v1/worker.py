@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_, or_, func
 from sqlalchemy.dialects.postgresql import insert
-from app.core.database import get_db
+from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
@@ -36,7 +36,9 @@ logger = logging.getLogger(__name__)
 
 # Configuration
 LEASE_DURATION_SECONDS = 90  # 90 seconds lease duration
-LOW_CONFIDENCE_THRESHOLD = 0.5  # Tasks below this are queued for research
+# Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
+# Tasks below this threshold are queued for research.
+LOW_CONFIDENCE_THRESHOLD = 50
 
 
 class LeaseTaskRequest(BaseModel):
@@ -1557,3 +1559,289 @@ async def stream_worker_status(
             "X-Accel-Buffering": "no",  # Disable nginx buffering
         }
     )
+
+
+# =============================================================================
+# Bookkeeper Worker Endpoints
+# =============================================================================
+
+class BookkeeperStatusResponse(BaseModel):
+    """Response model for bookkeeper worker status."""
+    tasks_pending: int
+    tasks_executing: int
+    tasks_booked: int
+    tasks_failed: int
+    currently_executing: Optional[dict]
+    queued_tasks: list
+    recent_bookings: list
+    worker_running: bool
+    worker_last_heartbeat: Optional[str]
+    worker_last_error: Optional[str]
+
+
+@router.get("/bookkeeper/status", response_model=BookkeeperStatusResponse)
+async def get_bookkeeper_status(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Get bookkeeper worker status for a business profile.
+    
+    Returns counts of tasks in various states and current worker health.
+    """
+    # Verify user has access to this business profile
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    
+    # Import worker state
+    from app.services import bookkeeper_worker
+    
+    # Count tasks by status
+    pending_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.BOOKKEEPING.value,
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks_pending = pending_result.scalar() or 0
+    
+    executing_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.LEASED.value,
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks_executing = executing_result.scalar() or 0
+    
+    booked_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status.in_([TaskStatus.BOOKED.value, TaskStatus.APPROVED.value]),
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks_booked = booked_result.scalar() or 0
+    
+    failed_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.FAILED.value,
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks_failed = failed_result.scalar() or 0
+    
+    # Get currently executing task
+    executing_task = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.LEASED.value,
+                Task.deleted_at.is_(None),
+            )
+        ).order_by(Task.leased_at.desc()).limit(1)
+    )
+    current_task = executing_task.scalar_one_or_none()
+    
+    # Get queued tasks (pending, ordered by created)
+    queued_result = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.BOOKKEEPING.value,
+                Task.deleted_at.is_(None),
+            )
+        ).order_by(Task.created_at.asc()).limit(10)
+    )
+    queued = [
+        {
+            "id": str(t.id),
+            "created_at": t.created_at.isoformat() if t.created_at else None,
+            "extracted_data": t.extracted_data
+        }
+        for t in queued_result.scalars()
+    ]
+    
+    # Get recent bookings (includes APPROVED tasks that were processed)
+    recent_result = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status.in_([TaskStatus.BOOKED.value, TaskStatus.APPROVED.value]),
+                Task.deleted_at.is_(None),
+            )
+        ).order_by(Task.completed_at.desc().nulls_last()).limit(10)
+    )
+    recent = [
+        {
+            "id": str(t.id),
+            "completed_at": t.completed_at.isoformat() if t.completed_at else None
+        }
+        for t in recent_result.scalars()
+    ]
+    
+    return BookkeeperStatusResponse(
+        tasks_pending=tasks_pending,
+        tasks_executing=tasks_executing,
+        tasks_booked=tasks_booked,
+        tasks_failed=tasks_failed,
+        currently_executing={
+            "id": str(current_task.id),
+            "leased_at": current_task.leased_at.isoformat() if current_task and current_task.leased_at else None,
+            "attempt_count": current_task.attempt_count if current_task else 0,
+        } if current_task else None,
+        queued_tasks=queued,
+        recent_bookings=recent,
+        worker_running=bookkeeper_worker.BOOKKEEPER_WORKER_RUNNING,
+        worker_last_heartbeat=bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT.isoformat() if bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT else None,
+        worker_last_error=bookkeeper_worker.BOOKKEEPER_WORKER_LAST_ERROR,
+    )
+
+
+@router.get("/bookkeeper/status/stream")
+async def bookkeeper_status_stream(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """SSE stream for real-time bookkeeper status updates.
+    
+    Streams counts of pending and executing tasks every 2 seconds.
+    """
+    # Verify access
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    
+    async def event_generator():
+        while True:
+            try:
+                async with get_async_session() as db_session:
+                    # Get current counts
+                    pending = await db_session.execute(
+                        select(func.count(Task.id)).where(
+                            and_(
+                                Task.business_profile_id == business_profile_id,
+                                Task.task_type == TaskType.BOOKKEEPING.value,
+                                Task.status == TaskStatus.BOOKKEEPING.value,
+                                Task.deleted_at.is_(None),
+                            )
+                        )
+                    )
+                    executing = await db_session.execute(
+                        select(func.count(Task.id)).where(
+                            and_(
+                                Task.business_profile_id == business_profile_id,
+                                Task.task_type == TaskType.BOOKKEEPING.value,
+                                Task.status == TaskStatus.LEASED.value,
+                                Task.deleted_at.is_(None),
+                            )
+                        )
+                    )
+                    booked = await db_session.execute(
+                        select(func.count(Task.id)).where(
+                            and_(
+                                Task.business_profile_id == business_profile_id,
+                                Task.task_type == TaskType.BOOKKEEPING.value,
+                                Task.status == TaskStatus.BOOKED.value,
+                                Task.deleted_at.is_(None),
+                            )
+                        )
+                    )
+                    failed = await db_session.execute(
+                        select(func.count(Task.id)).where(
+                            and_(
+                                Task.business_profile_id == business_profile_id,
+                                Task.task_type == TaskType.BOOKKEEPING.value,
+                                Task.status == TaskStatus.FAILED.value,
+                                Task.deleted_at.is_(None),
+                            )
+                        )
+                    )
+
+                    data = {
+                        "tasks_pending": pending.scalar() or 0,
+                        "tasks_executing": executing.scalar() or 0,
+                        "tasks_booked": booked.scalar() or 0,
+                        "tasks_failed": failed.scalar() or 0,
+                        "timestamp": datetime.utcnow().isoformat(),
+                    }
+                    
+                    yield f"data: {json.dumps(data)}\n\n"
+                    
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            
+            await asyncio.sleep(2)  # Poll every 2 seconds
+    
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+@router.post("/bookkeeper/reset-task/{task_id}")
+async def reset_bookkeeper_task(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Reset a stuck bookkeeping task to pending.
+    
+    Useful when a task is stuck in LEASED state due to worker crash.
+    """
+    task = await db.get(Task, task_id)
+    if not task or task.deleted_at:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    # Verify access
+    role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    
+    if task.task_type != TaskType.BOOKKEEPING.value:
+        raise HTTPException(status_code=400, detail="Not a bookkeeping task")
+    
+    # Reset to bookkeeping status
+    task.status = TaskStatus.BOOKKEEPING.value
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+    task.attempt_count = 0
+    await db.commit()
+    
+    # Emit event to reprocess
+    from app.services.bookkeeper_worker import emit_bookkeeping_event
+    await emit_bookkeeping_event(
+        str(task.id),
+        str(task.business_profile_id) if task.business_profile_id else None,
+        db=db,
+    )
+    # Commit outbox row so the dispatcher can deliver the event.
+    await db.commit()
+    
+    return {"success": True, "task_id": str(task_id), "status": "reset"}

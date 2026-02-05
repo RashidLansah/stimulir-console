@@ -1,0 +1,854 @@
+"""Bookkeeper Worker — Durable workflow for Xero reconciliation.
+
+Follows the same patterns as choreo_worker.py:
+- Checkpointed durable steps via Choreo
+- Advisory lock for single-flight execution (separate key from research worker)
+- Browser automation via browser_use_service
+- Durable session traces for observability
+- Automatic retries via Choreo
+
+Flow:
+1. Task approved with 70%+ confidence → status becomes 'bookkeeping'
+2. Choreo event emitted → triggers bookkeep_reconciliation function
+3. Worker leases task → executes Xero automation → marks as 'booked' or 'failed'
+"""
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Dict, Optional
+from uuid import UUID
+import uuid
+
+from app.services.choreo_runtime import choreo
+
+from app.core.config import settings
+from app.core.database import get_async_session
+from app.models.task import Task, TaskStatus, TaskType
+from app.services import durable_sessions as ds
+# Outbox removed - using direct Choreo event sending
+
+logger = logging.getLogger(__name__)
+
+# Configuration from settings
+LEASE_DURATION_SECONDS = getattr(settings, "BOOKKEEPER_LEASE_DURATION_SECONDS", 600)
+BOOKKEEPER_LEASE_LOCK_KEY = getattr(settings, "BOOKKEEPER_LEASE_LOCK_KEY", 438722)
+LEASE_HEARTBEAT_SECONDS = 30
+
+# Worker state tracking (mirrors choreo_worker.py pattern)
+BOOKKEEPER_WORKER_RUNNING = False
+BOOKKEEPER_WORKER_HEARTBEAT: Optional[datetime] = None
+BOOKKEEPER_WORKER_LAST_ERROR: Optional[str] = None
+
+# Shared Choreo client is initialized in choreo_runtime.py
+
+
+@choreo.function(
+    "bookkeep-reconciliation",
+    trigger="reconciliation.bookkeeping_needed",
+    retries=3,
+    timeout=600,  # 10 minutes
+    concurrency=2,  # Allow 2 parallel bookkeeping tasks
+)
+async def bookkeep_reconciliation(ctx, step):
+    """
+    Durable function for Xero bookkeeping tasks.
+    
+    Each step is checkpointed — if worker crashes, resumes from last successful step.
+    
+    Steps:
+    1. Load and lease task from database
+    2. Navigate to Xero and verify login
+    3. Perform bank reconciliation match
+    4. Verify the reconciliation was successful
+    5. Capture browser recording
+    6. Mark task as BOOKED (success) or FAILED (max attempts exceeded)
+    """
+    task_id = ctx.data.get("task_id")
+    business_profile_id = ctx.data.get("business_profile_id")
+    
+    logger.info(f"Starting bookkeeper processing for task {task_id}")
+    
+    heartbeat_task: Optional[asyncio.Task] = None
+    try:
+        # Step 1: Load and lease task (atomically with advisory lock)
+        task_data = await step.run("load-task", lambda: _load_bookkeeper_task(task_id))
+        if not task_data:
+            logger.info(f"Task {task_id} not loadable — skipping")
+            return {"outcome": "skipped", "reason": "task_not_loadable"}
+
+        # Start lease heartbeat while task is executing
+        heartbeat_task = _start_task_lease_heartbeat(task_id, "bookkeeper-worker")
+        
+        # Emit trace: task leased
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.TASK_LEASED, {
+            "worker_id": "bookkeeper-worker",
+            "task_type": "bookkeeping",
+        })
+        
+        # Step 2: Navigate to Xero dashboard
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
+            "step": "browser-navigate-xero",
+        })
+        nav_result = await step.run(
+            "browser-navigate-xero",
+            lambda: _execute_browser_step(task_data, "xero_login")
+        )
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
+            "step": "browser-navigate-xero",
+            "success": not nav_result.get("error"),
+            "has_output": bool(nav_result.get("output")),
+        })
+        
+        if nav_result.get("error"):
+            raise RuntimeError(f"Xero navigation failed: {nav_result['error']}")
+        
+        # Check for needs_reauth
+        if nav_result.get("needs_reauth"):
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
+                "reason": nav_result.get("error", "auth_failure"),
+            })
+            logger.warning(f"Task {task_id}: needs re-auth — raising for choreo retry")
+            raise RuntimeError(f"Task {task_id}: auth failure detected — retry after cookie refresh")
+        
+        # Step 3: Perform bank reconciliation
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {
+            "step_name": "bank-reconciliation",
+        })
+        reconciliation_result = await step.run(
+            "bank-reconciliation",
+            lambda: _execute_browser_step(task_data, "bank_reconciliation")
+        )
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
+            "step_name": "bank-reconciliation",
+            "matched": reconciliation_result.get("matched", False),
+        })
+        
+        if reconciliation_result.get("error"):
+            raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
+        
+        # Step 4: Verify reconciliation entry
+        verification = await step.run(
+            "verify-reconciliation",
+            lambda: _verify_reconciliation(task_data, reconciliation_result)
+        )
+        
+        # Step 5: Capture recording
+        recording_data = await step.run(
+            "capture-recording",
+            lambda: _capture_recording(reconciliation_result)
+        )
+        
+        # Step 6: Complete or fail task
+        if verification.get("verified"):
+            await step.run(
+                "finish-bookkeeping",
+                lambda: _complete_task(task_id, reconciliation_result, recording_data)
+            )
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
+                "outcome": "booked",
+                "task_id": task_id,
+            })
+            logger.info(f"Task {task_id} completed successfully — marked as BOOKED")
+            return {
+                "task_id": task_id,
+                "outcome": "booked",
+                "steps_completed": step.get_completed_steps(),
+            }
+        else:
+            # Verification failed — will trigger Choreo retry
+            raise RuntimeError(f"Reconciliation verification failed: {verification.get('error', 'Unknown error')}")
+    
+    except Exception as e:
+        logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
+            "error": str(e)[:500],
+        })
+        await _fail_task(task_id, str(e))
+        raise
+    finally:
+        if heartbeat_task:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+
+
+# =============================================================================
+# Helper functions (called within durable steps)
+# =============================================================================
+
+async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
+    """Atomically lease a bookkeeping task with parallel execution support.
+
+    Uses SELECT FOR UPDATE SKIP LOCKED for atomic row-level locking, allowing
+    multiple tasks to be leased concurrently (up to concurrency limit).
+    Choreo handles distributed coordination via run leasing.
+    """
+    from sqlalchemy import select, and_, update, or_
+
+    async with get_async_session() as db:
+        now = datetime.utcnow()
+
+        try:
+            # Cleanup expired leases (return to bookkeeping status)
+            await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        Task.status == TaskStatus.LEASED.value,
+                        or_(
+                            Task.lease_expires_at.is_(None),
+                            Task.lease_expires_at < now,
+                        ),
+                    )
+                )
+                .values(
+                    status=TaskStatus.BOOKKEEPING.value,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            # Cleanup orphaned leases (leased_by cleared but status still LEASED)
+            await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.leased_by.is_(None),
+                    )
+                )
+                .values(
+                    status=TaskStatus.BOOKKEEPING.value,
+                    lease_id=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            await db.commit()
+
+            # Lease the task atomically
+            result = await db.execute(
+                select(Task)
+                .where(
+                    and_(
+                        Task.id == UUID(task_id),
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        or_(
+                            Task.status == TaskStatus.BOOKKEEPING.value,
+                            Task.status == TaskStatus.LEASED.value,
+                        ),
+                        Task.attempt_count < Task.max_attempts,
+                        Task.deleted_at.is_(None),
+                    )
+                )
+                .with_for_update(skip_locked=True)
+            )
+            task = result.scalar_one_or_none()
+            if not task:
+                logger.debug(f"Task {task_id} not found or not eligible for leasing")
+                return None
+            
+            # Create new lease
+            new_lease_id = uuid.uuid4()
+            lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
+            
+            task.status = TaskStatus.LEASED.value
+            task.lease_id = new_lease_id
+            task.leased_by = "bookkeeper-worker"
+            task.leased_at = now
+            task.lease_expires_at = lease_expires
+            task.attempt_count += 1
+            task.last_attempt_at = now
+            await db.commit()
+            
+            logger.info(f"Task {task_id} leased by bookkeeper-worker (attempt {task.attempt_count})")
+
+            return {
+                "id": str(task.id),
+                "business_profile_id": str(task.business_profile_id),
+                "extracted_data": task.extracted_data or {},
+                "attempt_count": task.attempt_count,
+            }
+        except Exception as e:
+            logger.error(f"Error in _load_bookkeeper_task for {task_id}: {e}")
+            await db.rollback()
+            return None
+
+
+def _start_task_lease_heartbeat(task_id: str, leased_by: str) -> asyncio.Task:
+    """Extend lease_expires_at while bookkeeper task is executing."""
+    async def _heartbeat():
+        try:
+            while True:
+                await asyncio.sleep(LEASE_HEARTBEAT_SECONDS)
+                async with get_async_session() as db:
+                    from sqlalchemy import update, and_
+                    now = datetime.utcnow()
+                    result = await db.execute(
+                        update(Task)
+                        .where(
+                            and_(
+                                Task.id == UUID(task_id),
+                                Task.status == TaskStatus.LEASED.value,
+                                Task.leased_by == leased_by,
+                            )
+                        )
+                        .values(
+                            lease_expires_at=now + timedelta(seconds=LEASE_DURATION_SECONDS)
+                        )
+                    )
+                    await db.commit()
+                    if result.rowcount == 0:
+                        return
+        except asyncio.CancelledError:
+            return
+
+    return asyncio.create_task(_heartbeat())
+
+
+async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Get browser auth context (cookies) for Xero access.
+
+    Two-tier approach (mirrors choreo_worker.py):
+    1. Fast path: StoredBrowserContext if available and fresh
+    2. Slow path: BrowserContextRequest polling for extension to provide cookies
+    """
+    from app.models.browser_context import (
+        BrowserContextRequest,
+        BrowserContextRequestStatus,
+        StoredBrowserContext,
+    )
+    from sqlalchemy import select
+
+    task_id = task_data.get("id")
+    business_profile_id = task_data.get("business_profile_id")
+
+    if not business_profile_id:
+        logger.warning(f"Task {task_id} has no business_profile_id — skipping context")
+        return {"cookies": [], "local_storage": [], "extension_context": {}}
+
+    bp_id = UUID(business_profile_id)
+    XERO_DOMAINS = [".xero.com"]
+
+    # === Fast path: StoredBrowserContext ===
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(StoredBrowserContext).where(
+                StoredBrowserContext.business_profile_id == bp_id
+            )
+        )
+        stored = result.scalar_one_or_none()
+
+        if stored and stored.cookies and not stored.refresh_requested:
+            COOKIE_MAX_AGE_SECONDS = 3600  # 1 hour
+            age_seconds = (datetime.utcnow() - (stored.updated_at or stored.created_at)).total_seconds()
+            if age_seconds > COOKIE_MAX_AGE_SECONDS:
+                logger.warning(
+                    f"Task {task_id}: stored cookies stale ({age_seconds:.0f}s old) — requesting fresh context"
+                )
+                stored.refresh_requested = True
+                stored.refresh_requested_at = datetime.utcnow()
+                stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
+                await db.commit()
+            else:
+                logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+                return {
+                    "cookies": stored.cookies or [],
+                    "local_storage": [],
+                    "extension_context": {},
+                    "stored_context_id": str(stored.id),
+                }
+        if stored and stored.refresh_requested:
+            logger.info(f"Task {task_id}: stored context needs refresh ({stored.refresh_reason})")
+
+    # === Slow path: BrowserContextRequest (encrypted flow) ===
+    CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
+
+    async with get_async_session() as db:
+        from app.services.crypto import ContextCrypto
+
+        now = datetime.utcnow()
+        expires_at = now + timedelta(seconds=CONTEXT_WAIT_TIMEOUT_SECONDS)
+
+        crypto = ContextCrypto()
+        logger.info(f"Task {task_id}: created BrowserContextRequest (domains={XERO_DOMAINS})")
+
+        context_request = BrowserContextRequest(
+            task_id=UUID(task_id),
+            business_profile_id=bp_id,
+            domains=XERO_DOMAINS,
+            storage_types=["cookies", "localStorage"],
+            public_key=crypto.public_key,
+            private_key_encrypted=crypto.encrypted_private_key,
+            status=BrowserContextRequestStatus.PENDING.value,
+            expires_at=expires_at,
+        )
+        db.add(context_request)
+        await db.commit()
+        await db.refresh(context_request)
+        request_id = context_request.id
+
+    # Poll for extension to provide context
+    elapsed = 0
+    poll_interval = 5
+    while elapsed < CONTEXT_WAIT_TIMEOUT_SECONDS:
+        async with get_async_session() as db:
+            result = await db.execute(
+                select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+            )
+            ctx_req = result.scalar_one_or_none()
+
+            if ctx_req and ctx_req.status in [
+                BrowserContextRequestStatus.PROVIDED.value,
+                BrowserContextRequestStatus.DECLINED.value,
+                BrowserContextRequestStatus.EXPIRED.value,
+            ]:
+                break
+
+        await asyncio.sleep(poll_interval)
+        elapsed += poll_interval
+
+    # Process result
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+        )
+        ctx_req = result.scalar_one_or_none()
+
+        if not ctx_req or ctx_req.status != BrowserContextRequestStatus.PROVIDED.value:
+            reason = ctx_req.status if ctx_req else "not_found"
+            if ctx_req and ctx_req.status == BrowserContextRequestStatus.PENDING.value:
+                ctx_req.status = BrowserContextRequestStatus.EXPIRED.value
+                await db.commit()
+                reason = "timeout"
+            logger.warning(f"Task {task_id}: context request {reason}")
+            return {"cookies": [], "local_storage": [], "extension_context": {}, "context_status": reason}
+
+        # Decrypt the provided context
+        encrypted_context = ctx_req.encrypted_context or {}
+        context_metadata = ctx_req.context_metadata or {}
+        cookies = []
+        local_storage = []
+
+        if ctx_req.private_key_encrypted and encrypted_context:
+            try:
+                from app.services.crypto import ContextCrypto
+                crypto = ContextCrypto.from_stored_key(ctx_req.private_key_encrypted)
+
+                if encrypted_context.get("cookies"):
+                    decrypted = crypto.decrypt(encrypted_context["cookies"])
+                    cookies = decrypted if isinstance(decrypted, list) else []
+                    logger.info(f"Task {task_id}: decrypted {len(cookies)} cookies")
+
+                if encrypted_context.get("localStorage"):
+                    decrypted = crypto.decrypt(encrypted_context["localStorage"])
+                    local_storage = decrypted if isinstance(decrypted, list) else []
+            except Exception as e:
+                logger.error(f"Task {task_id}: failed to decrypt context: {e}")
+                import json
+                for key in ["cookies", "localStorage"]:
+                    raw = encrypted_context.get(key)
+                    if raw:
+                        try:
+                            parsed = json.loads(raw) if isinstance(raw, str) else raw
+                            if key == "cookies":
+                                cookies = parsed if isinstance(parsed, list) else []
+                            else:
+                                local_storage = parsed if isinstance(parsed, list) else []
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+        return {
+            "cookies": cookies,
+            "local_storage": local_storage,
+            "extension_context": {
+                "openTabs": context_metadata.get("openTabs", []),
+                "recentHistory": context_metadata.get("recentHistory", []),
+            },
+            "context_request_id": str(request_id),
+        }
+
+
+async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Dict[str, Any]:
+    """Execute browser automation step using browser_use_service.
+    
+    Args:
+        task_data: Task data including id, business_profile_id, extracted_data
+        step_name: The step to execute (e.g., "xero_login", "bank_reconciliation")
+        
+    Returns:
+        Result dict from browser automation
+    """
+    from app.services.browser_use import browser_use_service
+    from app.services.bookkeeper_prompts import get_bookkeeper_prompt_async
+    
+    task_id = task_data.get("id")
+    
+    try:
+        # Get the prompt for this step
+        prompt = await get_bookkeeper_prompt_async(step_name, task_data)
+
+        # Get browser context (cookies, etc.)
+        browser_ctx = await _get_browser_context(task_data)
+
+        # Check if we have Xero-specific cookies before attempting automation
+        cookies = browser_ctx.get("cookies", [])
+        xero_cookies = [c for c in cookies if "xero" in (c.get("domain", "") or "").lower()]
+        if not xero_cookies:
+            logger.warning(f"Task {task_id}: no Xero cookies found — cannot automate without auth session")
+            return {
+                "error": "No Xero session cookies available. Please log into Xero in your browser with the extension active.",
+                "needs_reauth": True,
+                "matched": False,
+            }
+
+        logger.info(f"Task {task_id}: found {len(xero_cookies)} Xero cookies for browser step '{step_name}'")
+
+        # Execute via browser-use service
+        result = await browser_use_service.execute_task(
+            task_description=prompt,
+            cookies=browser_ctx.get("cookies", []),
+            local_storage=browser_ctx.get("local_storage", []),
+            extension_context=browser_ctx.get("extension_context", {}),
+            task_id=task_id,
+            record_session=True,
+            attempt_count=task_data.get("attempt_count", 1),
+        )
+        
+        return result or {}
+    except Exception as e:
+        logger.error(f"Browser step {step_name} failed for task {task_id}: {e}")
+        return {"error": str(e), "matched": False}
+
+
+async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify the reconciliation was successful.
+    
+    For MVP, checks if the result indicates success.
+    In production, could verify by querying Xero or checking the result structure.
+    """
+    # Check if reconciliation was marked as matched
+    matched = result.get("matched", False)
+    
+    if matched:
+        return {"verified": True}
+    else:
+        return {
+            "verified": False,
+            "error": result.get("notes", "Reconciliation not matched")
+        }
+
+
+def _capture_recording(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract recording information from browser result."""
+    return {
+        "url": result.get("recording_url"),
+        "duration": result.get("recording_duration"),
+    }
+
+
+async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[str, Any]) -> None:
+    """Mark task as BOOKED after successful bookkeeper processing.
+
+    Sets terminal BOOKED status to indicate bookkeeping is complete.
+    """
+    from sqlalchemy import select
+    
+    async with get_async_session() as db:
+        task_result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = task_result.scalar_one_or_none()
+        if not task:
+            logger.warning(f"Task {task_id} not found when completing")
+            return
+        
+        task.status = TaskStatus.BOOKED.value
+        task.lease_id = None
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+        task.completed_at = datetime.utcnow()
+        
+        # Store reconciliation details
+        if not task.extracted_data:
+            task.extracted_data = {}
+        
+        existing_data = task.extracted_data
+        existing_data["bookkeeper_result"] = result
+        existing_data["recording_url"] = recording.get("url")
+        existing_data["recording_duration"] = recording.get("duration")
+        existing_data["bookkeeper_processed_at"] = datetime.utcnow().isoformat()
+        existing_data["bookkeeper_success"] = True
+        task.extracted_data = existing_data
+        
+        await db.commit()
+        logger.info(f"Task {task_id} marked as BOOKED after bookkeeper completion")
+
+
+async def _fail_task(task_id: str, error: str) -> None:
+    """Handle task failure — clear lease, mark FAILED if max attempts exceeded.
+    
+    Mirrors choreo_worker.py _fail_task pattern.
+    """
+    from sqlalchemy import select
+    
+    async with get_async_session() as db:
+        result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = result.scalar_one_or_none()
+        if not task:
+            logger.warning(f"Task {task_id} not found when failing")
+            return
+        
+        # Check if max attempts exceeded
+        if task.attempt_count >= task.max_attempts:
+            task.status = TaskStatus.FAILED.value
+            logger.warning(f"Task {task_id} marked as FAILED (max attempts exceeded)")
+        else:
+            task.status = TaskStatus.BOOKKEEPING.value
+            logger.info(f"Task {task_id} returned to BOOKKEEPING for retry (attempt {task.attempt_count}/{task.max_attempts})")
+        
+        # Clear lease fields
+        task.lease_id = None
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+        
+        # Store error info
+        if not task.extracted_data:
+            task.extracted_data = {}
+        existing_data = task.extracted_data
+        existing_data["bookkeeper_error"] = error[:500]  # Truncate
+        existing_data["failed_at"] = datetime.utcnow().isoformat()
+        task.extracted_data = existing_data
+        
+        await db.commit()
+
+
+async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    """Emit durable session trace event for observability.
+    
+    Mirrors choreo_worker.py _emit_trace pattern.
+    """
+    try:
+        async with get_async_session() as db:
+            session_id = UUID(task_id)
+            fork = await ds.get_latest_fork(db, session_id=session_id)
+            
+            if not fork:
+                fork = await ds.create_fork(
+                    db,
+                    session_id=session_id,
+                    created_by="bookkeeper-worker",
+                    reason="bookkeeper_orchestration",
+                )
+                await db.commit()
+            
+            await ds.append_event(
+                db,
+                session_id=session_id,
+                fork_id=fork.id,
+                event_type=event_type,
+                actor_type="worker",
+                actor_id="bookkeeper-worker",
+                idempotency_key=f"bookkeeper:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
+                payload=payload or {},
+            )
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"Failed to emit trace {event_type} for task {task_id}: {e}")
+
+
+async def _reset_stale_leases() -> int:
+    """Reset stale bookkeeping leases back to BOOKKEEPING."""
+    from sqlalchemy import update, and_, or_
+
+    async with get_async_session() as db:
+        now = datetime.utcnow()
+        result = await db.execute(
+            update(Task)
+            .where(
+                and_(
+                    Task.task_type == TaskType.BOOKKEEPING.value,
+                    Task.status == TaskStatus.LEASED.value,
+                    or_(
+                        Task.lease_expires_at.is_(None),
+                        Task.lease_expires_at < now,
+                        Task.leased_by.is_(None),
+                    ),
+                )
+            )
+            .values(
+                status=TaskStatus.BOOKKEEPING.value,
+                lease_id=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+            )
+        )
+        await db.commit()
+        return result.rowcount
+
+
+# =============================================================================
+# Public API functions
+# =============================================================================
+
+async def emit_bookkeeping_event(task_id: str, business_profile_id: Optional[str], db=None) -> None:
+    """Send bookkeeping event directly to Choreo (no outbox).
+
+    Called from tasks.py when a high-confidence task is approved.
+    """
+    try:
+        await choreo.send(
+            "reconciliation.bookkeeping_needed",
+            {
+                "task_id": task_id,
+                "business_profile_id": business_profile_id,
+                "triggered_at": datetime.utcnow().isoformat(),
+            },
+            idempotency_key=f"bookkeeping:{task_id}",  # Choreo SDK handles deduplication
+        )
+        logger.info(f"Sent bookkeeping event for task {task_id}")
+    except Exception as e:
+        logger.error(f"Failed to send bookkeeping event for task {task_id}: {e}")
+        raise
+
+
+async def start_bookkeeper_worker():
+    """Start the bookkeeper worker.
+    
+    Called from main.py lifespan.
+    """
+    global BOOKKEEPER_WORKER_RUNNING, BOOKKEEPER_WORKER_HEARTBEAT, BOOKKEEPER_WORKER_LAST_ERROR
+    
+    logger.info("Starting bookkeeper worker...")
+    BOOKKEEPER_WORKER_RUNNING = True
+    BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
+
+    # Reset stale leases from previous crashes
+    try:
+        reset_count = await _reset_stale_leases()
+        if reset_count:
+            logger.info(f"Reset {reset_count} stale bookkeeper leases on startup")
+    except Exception as e:
+        logger.warning(f"Failed to reset stale bookkeeper leases: {e}")
+    
+    async def _heartbeat_loop():
+        global BOOKKEEPER_WORKER_HEARTBEAT
+        while True:
+            BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
+            await asyncio.sleep(30)
+
+    async def _cleanup_loop():
+        """Periodically clean up expired bookkeeping leases."""
+        from sqlalchemy import update, and_, or_
+
+        while True:
+            try:
+                async with get_async_session() as db:
+                    now = datetime.utcnow()
+                    result = await db.execute(
+                        update(Task)
+                        .where(
+                            and_(
+                                Task.task_type == TaskType.BOOKKEEPING.value,
+                                Task.status == TaskStatus.LEASED.value,
+                                or_(
+                                    Task.lease_expires_at.is_(None),
+                                    Task.lease_expires_at < now,
+                                    Task.leased_by.is_(None),
+                                ),
+                            )
+                        )
+                        .values(
+                            status=TaskStatus.BOOKKEEPING.value,
+                            lease_id=None,
+                            leased_by=None,
+                            leased_at=None,
+                            lease_expires_at=None,
+                        )
+                    )
+                    if result.rowcount > 0:
+                        logger.info(f"Bookkeeper cleanup: reset {result.rowcount} expired leases")
+                    await db.commit()
+            except Exception as e:
+                logger.warning(f"Bookkeeper lease cleanup failed: {e}")
+            await asyncio.sleep(60)
+
+    try: 
+        # Register Choreo functions
+        await choreo._register_functions()
+        logger.info("Bookkeeper Choreo functions registered")
+
+        # Backfill any pending bookkeeping tasks
+        await _backfill_pending_tasks()
+
+        # Start heartbeat and cleanup loops
+        heartbeat_task = asyncio.create_task(_heartbeat_loop())
+        cleanup_task = asyncio.create_task(_cleanup_loop())
+
+        # Start worker loop (blocks until stopped)
+        await choreo.start_worker()
+
+        heartbeat_task.cancel()
+        cleanup_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+
+    except Exception as e:
+        BOOKKEEPER_WORKER_RUNNING = False
+        BOOKKEEPER_WORKER_LAST_ERROR = str(e)
+        logger.error(f"Bookkeeper worker crashed: {e}", exc_info=True)
+        raise
+    finally:
+        BOOKKEEPER_WORKER_RUNNING = False
+
+
+async def _backfill_pending_tasks() -> None:
+    """Emit events for any pending bookkeeping tasks on startup.
+    
+    Ensures tasks that were queued while worker was down get processed.
+    """
+    from sqlalchemy import select, and_, or_
+
+    try:
+        async with get_async_session() as db:
+            result = await db.execute(
+                select(Task).where(
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        or_(
+                            Task.status == TaskStatus.BOOKKEEPING.value,
+                            and_(
+                                Task.status == TaskStatus.LEASED.value,
+                                Task.leased_by.is_(None),
+                            ),
+                        ),
+                        Task.deleted_at.is_(None),
+                    )
+                )
+            )
+            tasks = result.scalars().all()
+            
+            for task in tasks:
+                await emit_bookkeeping_event(
+                    task_id=str(task.id),
+                    business_profile_id=str(task.business_profile_id) if task.business_profile_id else None,
+                    db=db,
+                )
+                logger.info(f"Backfilled bookkeeping event for task {task.id}")
+            # Commit outbox rows so the dispatcher can deliver them.
+            await db.commit()
+                
+    except Exception as e:
+        logger.warning(f"Error backfilling bookkeeping tasks: {e}")

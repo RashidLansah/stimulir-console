@@ -43,6 +43,7 @@ import { AttachmentSelector, AttachmentChip } from './AttachmentSelector';
 import { ActionProposalCard } from './ActionProposalCard';
 import { AutoModeActionCard } from './AutoModeActionCard';
 import { BrowserViewPopover } from './BrowserViewPopover';
+import { YapperChatPanel } from './YapperChatPanel';
 
 interface AgentChatProps {
   isOpen?: boolean;
@@ -87,6 +88,13 @@ const MODE_CONFIG = {
     description: 'AI chooses best approach',
     disabled: true,
     tag: 'Unavailable',
+  },
+  channels: {
+    icon: MessageCircle,
+    label: 'Channels',
+    color: 'teal',
+    description: 'External channel inbox',
+    disabled: false,
   },
 };
 
@@ -219,6 +227,7 @@ export function AgentChat({
   }, [message]);
 
   const handleSend = async () => {
+    if (mode === 'channels') return;
     if ((!message.trim() && attachments.length === 0) || isLoading) return;
     const content = message;
     const currentAttachments = attachments.length > 0 ? [...attachments] : undefined;
@@ -255,7 +264,7 @@ export function AgentChat({
   const handleModeChange = async (newMode: AgentMode) => {
     setMode(newMode);
     setShowModeMenu(false);
-    if (session) {
+    if (newMode !== 'channels' && session) {
       await switchMode(newMode);
     }
   };
@@ -287,7 +296,11 @@ export function AgentChat({
   const ModeIcon = currentMode.icon;
 
   // Empty state - centered design like Claude/ChatGPT
-  const emptyState = (
+  const emptyState = mode === 'channels' ? (
+    <div className="flex-1 flex flex-col p-4">
+      <YapperChatPanel />
+    </div>
+  ) : (
     <div className="flex-1 flex flex-col items-center justify-center px-4">
       <div className="w-full max-w-2xl mx-auto text-center">
         {/* Greeting */}
@@ -352,7 +365,8 @@ export function AgentChat({
                     currentMode.color === 'purple' && "text-purple-600 dark:text-purple-400 border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-900/20",
                     currentMode.color === 'blue' && "text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-900/20",
                     currentMode.color === 'green' && "text-green-600 dark:text-green-400 border-green-200 dark:border-green-800 bg-green-50 dark:bg-green-900/20",
-                    currentMode.color === 'amber' && "text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20"
+                    currentMode.color === 'amber' && "text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20",
+                    currentMode.color === 'teal' && "text-teal-600 dark:text-teal-400 border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-900/20"
                   )}
                 >
                   <ModeIcon className="w-4 h-4" />
@@ -422,7 +436,8 @@ export function AgentChat({
                         config.color === 'purple' && "text-purple-500",
                         config.color === 'blue' && "text-blue-500",
                         config.color === 'green' && "text-green-500",
-                        config.color === 'amber' && "text-amber-500"
+                        config.color === 'amber' && "text-amber-500",
+                        config.color === 'teal' && "text-teal-500"
                       )} />
                       <div className="text-left flex-1">
                         <div className="font-medium flex items-center gap-2">
@@ -493,7 +508,11 @@ export function AgentChat({
   );
 
   // Messages view
-  const messagesView = (
+  const messagesView = mode === 'channels' ? (
+    <div className="flex-1 flex flex-col p-4">
+      <YapperChatPanel />
+    </div>
+  ) : (
     <div className="flex-1 flex flex-col min-h-0">
       {/* Messages */}
       <div className="flex-1 overflow-y-auto">

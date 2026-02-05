@@ -279,6 +279,36 @@ async def update_task(
     except Exception:
         pass
 
+    # Trigger bookkeeper worker on high-confidence approval
+    if (db_task.status == TaskStatus.APPROVED.value and
+        db_task.confidence_score is not None and
+        db_task.confidence_score >= 70 and
+        db_task.task_type == TaskType.RECONCILIATION.value):
+        try:
+            # Store original state for recovery on permanent failure
+            db_task.extracted_data = db_task.extracted_data or {}
+            db_task.extracted_data["original_task_type"] = db_task.task_type
+            db_task.extracted_data["original_status"] = db_task.status
+            # Transition task to bookkeeping
+            db_task.task_type = TaskType.BOOKKEEPING.value
+            db_task.status = TaskStatus.BOOKKEEPING.value
+            await db.commit()
+            await db.refresh(db_task)
+            
+            # Emit Choreo event to trigger bookkeeper worker
+            from app.services.bookkeeper_worker import emit_bookkeeping_event
+            await emit_bookkeeping_event(
+                task_id=str(db_task.id),
+                business_profile_id=str(db_task.business_profile_id) if db_task.business_profile_id else None,
+                db=db,
+            )
+            # Commit outbox row so the dispatcher can deliver the event.
+            await db.commit()
+        except Exception as e:
+            # Log error but don't fail the request
+            import logging
+            logging.getLogger(__name__).warning(f"Failed to trigger bookkeeper for task {db_task.id}: {e}")
+
     # WebSocket deprecated - clients poll via worker loop instead
     # if db_task.business_profile_id:
     #     await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))

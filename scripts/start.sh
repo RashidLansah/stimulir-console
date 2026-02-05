@@ -285,46 +285,39 @@ kill_stale_processes() {
 start_backend() {
     log_section "Backend API"
     log_info "Starting backend server..."
-    cd "$PROJECT_ROOT/backend"
+    cd "$PROJECT_ROOT"
 
-    # Aggressively kill stale processes before checking port
+    # Aggressively kill stale local processes before starting container
     kill_stale_processes
 
-    # If backend is still up after cleanup, skip
-    if is_port_listening "$BACKEND_PORT"; then
-        log_success "Backend already running on port ${BACKEND_PORT}"
-        return 0
-    fi
+    # Export env vars for docker-compose
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
 
-    # Check if virtual environment exists
-    if [ -d "venv" ]; then
-        source venv/bin/activate
-    elif [ -d ".venv" ]; then
-        source .venv/bin/activate
-    fi
+    # Build the backend container
+    log_info "Building backend container..."
+    docker-compose build backend
 
-    log_info "Ensuring backend dependencies are installed..."
-    pip install -r requirements.txt > /tmp/stimulir_backend_pip.log 2>&1 || log_warn "Dependency install failed. Check /tmp/stimulir_backend_pip.log"
+    # Start backend container
+    log_info "Starting backend container..."
+    docker-compose up -d backend
 
-    # Install Choreo SDK from local source if enabled
-    if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
-        log_info "Installing Choreo SDK from local source..."
-        pip install -e "$PROJECT_ROOT/../choreo/sdks/python" >> /tmp/stimulir_backend_pip.log 2>&1 || log_warn "Choreo SDK install failed"
-    fi
+    # Wait for backend to be ready
+    log_info "Waiting for backend to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -s http://localhost:$BACKEND_PORT/health > /dev/null 2>&1; then
+            log_success "Backend is ready (API: http://localhost:$BACKEND_PORT)"
+            log_info "API Docs: http://localhost:$BACKEND_PORT/docs"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
 
-    # Start backend in background
-    if command -v uvicorn &> /dev/null; then
-        uvicorn app.main:app --host 0.0.0.0 --port "$BACKEND_PORT" --reload &
-        BACKEND_PID=$!
-        echo $BACKEND_PID > /tmp/stimulir_backend.pid
-        log_success "Backend started (PID: $BACKEND_PID)"
-        log_info "API Docs: http://localhost:$BACKEND_PORT/docs"
-    else
-        log_warn "uvicorn not found. Install with: pip install uvicorn"
-        log_info "Starting backend with docker-compose instead..."
-        cd "$PROJECT_ROOT"
-        docker-compose up -d backend
-    fi
+    log_error "Backend failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs backend"
+    return 1
 }
 
 # Start frontend dev server (Vite)
@@ -492,8 +485,12 @@ stop_services() {
     log_info "Stopping all services..."
     cd "$PROJECT_ROOT"
 
-    # Stop docker-compose services
-    docker-compose down
+    # Stop docker-compose services (only if Docker is running)
+    if docker info > /dev/null 2>&1; then
+        docker-compose down
+    else
+        log_warn "Docker is not running - skipping container shutdown"
+    fi
 
     # Stop backend if running via uvicorn
     if [ -f /tmp/stimulir_backend.pid ]; then

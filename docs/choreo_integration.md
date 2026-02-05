@@ -165,7 +165,7 @@ The Choreo server is added to `docker-compose.yml`:
 ```yaml
 services:
   choreo:
-    image: ghcr.io/tosi-n/choreo:latest
+    image: ghcr.io/tosi-n/choreo:0.1.2
     environment:
       - DATABASE_URL=${DATABASE_URL}
       - CHOREO_HOST=0.0.0.0
@@ -183,6 +183,20 @@ services:
       - CHOREO_ENABLED=true
     depends_on:
       - choreo  # Backend waits for Choreo to start
+```
+
+### SDK Install
+
+The Python SDK is installed from the public source archive (pinned version):
+
+```txt
+choreo-sdk @ https://github.com/tosi-n/choreo/archive/refs/tags/v0.1.2.tar.gz#subdirectory=sdks/python
+```
+
+Local dev override (editable install):
+
+```bash
+pip install -e ../../choreo/sdks/python
 ```
 
 ## Starting Services

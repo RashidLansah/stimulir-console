@@ -70,7 +70,9 @@ TASK_DOMAIN_MAP = {
 }
 
 # Confidence threshold below which we use browser mode for additional research
-LOW_CONFIDENCE_THRESHOLD = 0.5
+# Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
+# Tasks below this threshold are queued for research.
+LOW_CONFIDENCE_THRESHOLD = 50
 
 
 class WorkerExecutor:

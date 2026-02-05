@@ -207,6 +207,56 @@ class SupabaseStorageService:
         logger.error(f"Failed to upload recording for task {task_id} after {MAX_RETRIES} attempts: {last_error}")
         return None
 
+    async def upload_generic(
+        self,
+        file_name: str,
+        file_data: bytes,
+        content_type: str = "application/octet-stream",
+        folder_prefix: str = "uploads",
+    ) -> str | None:
+        """
+        Upload arbitrary file data to Supabase Storage.
+
+        Args:
+            file_name: Name of the file
+            file_data: File bytes
+            content_type: MIME type
+            folder_prefix: Folder prefix within the bucket
+
+        Returns:
+            Public URL or None on failure.
+        """
+        if not file_data:
+            logger.warning("No file data provided for upload")
+            return None
+
+        if not await self.ensure_bucket_exists():
+            logger.error("Cannot upload: bucket does not exist")
+            return None
+
+        sanitized = file_name or "file"
+        file_path = f"{folder_prefix}/{sanitized}"
+        upload_url = f"{self._storage_url}/object/{RECORDINGS_BUCKET}/{file_path}"
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    upload_url,
+                    headers={
+                        **self._headers,
+                        "Content-Type": content_type,
+                        "x-upsert": "true",
+                    },
+                    content=file_data,
+                    timeout=120.0,
+                )
+            if response.status_code in (200, 201):
+                return f"{self._base_url}/storage/v1/object/public/{RECORDINGS_BUCKET}/{file_path}"
+            logger.error(f"Failed to upload file: {response.status_code} {response.text[:200]}")
+        except Exception as e:
+            logger.exception(f"Error uploading file: {e}")
+        return None
+
     async def download_recording_from_browser_service(
         self,
         task_id: str,
