@@ -613,6 +613,27 @@ class BrowserUseService:
 
         browser_service_url = settings.BROWSER_SERVICE_URL.rstrip("/")
         execute_url = f"{browser_service_url}/execute"
+        health_url = f"{browser_service_url}/health"
+
+        # Quick health check before attempting task (fail fast if service is down)
+        try:
+            quick_timeout = httpx.Timeout(5.0)  # 5s health check timeout
+            async with httpx.AsyncClient(timeout=quick_timeout) as health_client:
+                health_response = await health_client.get(health_url)
+                if health_response.status_code != 200:
+                    logger.error(f"Browser-service health check failed: {health_response.status_code}")
+                    return {
+                        "success": False,
+                        "reason": "browser_service_unhealthy",
+                        "message": f"Browser service health check failed with status {health_response.status_code}",
+                    }
+        except Exception as health_error:
+            logger.error(f"Browser-service unreachable during health check: {health_error}")
+            return {
+                "success": False,
+                "reason": "browser_service_unreachable",
+                "message": f"Cannot connect to browser service at {browser_service_url}: {health_error}",
+            }
 
         # Add Agent GUI Protocol instructions to task
         full_task = task_description
@@ -630,121 +651,172 @@ class BrowserUseService:
             "include_branding": False,
         }
 
-        timeout = httpx.Timeout(600.0, connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            try:
-                response = await client.post(execute_url, json=payload)
-                response.raise_for_status()
-                result = response.json()
+        # Set aggressive timeouts to fail fast:
+        # - connect: 10s to establish connection
+        # - read: 470s max time to wait for response (10s less than step timeout for clearer errors)
+        # - write: 10s to send request
+        # - pool: 10s to get connection from pool
+        # This ensures HTTP timeout fires BEFORE choreo step timeout (480s), giving clearer error messages
+        timeout = httpx.Timeout(
+            timeout=470.0,      # Overall timeout (10s less than step timeout)
+            connect=10.0,       # Connection timeout
+            read=470.0,         # Read timeout (time to receive response)
+            write=10.0,         # Write timeout (time to send request)
+            pool=10.0,          # Pool timeout (time to get connection)
+        )
+        # Retry logic for transient failures (network blips, service restarts)
+        max_retries = 2
+        retry_delay = 5  # seconds
+        timeout_seconds = 470.0  # Store timeout value for logging
+        import asyncio
 
-                # Handle recording upload to Supabase FIRST (before any early returns)
-                # This ensures recordings are captured even when agent requests user input
-                recording_url = None
-                recording_duration = result.get('recording_duration')
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                logger.info(f"Retrying browser task (attempt {attempt + 1}/{max_retries + 1}) after {retry_delay}s delay")
+                await asyncio.sleep(retry_delay)
 
-                # Log at INFO level for easier debugging
-                logger.info(
-                    f"Recording status for task {task_id}: "
-                    f"path={result.get('recording_path')}, "
-                    f"duration={recording_duration}"
-                )
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                try:
+                    logger.info(
+                        f"Sending browser task to {execute_url} (task_id={task_id}, "
+                        f"attempt={attempt + 1}, timeout={timeout_seconds}s)"
+                    )
+                    response = await client.post(execute_url, json=payload)
+                    response.raise_for_status()
+                    result = response.json()
+                    logger.info(f"Browser task completed (task_id={task_id}, attempt={attempt + 1})")
 
-                if task_id and result.get('recording_path'):
-                    logger.info(f"Uploading recording for task {task_id} to Supabase")
-                    try:
-                        # Download recording from browser-service (has internal retry)
-                        recording_data = await supabase_storage_service.download_recording_from_browser_service(
-                            task_id=task_id,
-                            browser_service_url=browser_service_url,
-                        )
+                    # Handle recording upload to Supabase FIRST (before any early returns)
+                    # This ensures recordings are captured even when agent requests user input
+                    recording_url = None
+                    recording_duration = result.get('recording_duration')
 
-                        if recording_data:
-                            # Upload to Supabase (has internal retry)
-                            recording_url = await supabase_storage_service.upload_recording(
+                    # Log at INFO level for easier debugging
+                    logger.info(
+                        f"Recording status for task {task_id}: "
+                        f"path={result.get('recording_path')}, "
+                        f"duration={recording_duration}"
+                    )
+
+                    if task_id and result.get('recording_path'):
+                        logger.info(f"Uploading recording for task {task_id} to Supabase")
+                        try:
+                            # Download recording from browser-service (has internal retry)
+                            recording_data = await supabase_storage_service.download_recording_from_browser_service(
                                 task_id=task_id,
-                                file_data=recording_data,
-                                attempt_count=attempt_count,
+                                browser_service_url=browser_service_url,
                             )
 
-                            if recording_url:
-                                logger.info(f"Recording uploaded to Supabase: {recording_url}")
-                                # Clean up recording from browser-service container
-                                await supabase_storage_service.delete_recording_from_browser_service(
+                            if recording_data:
+                                # Upload to Supabase (has internal retry)
+                                recording_url = await supabase_storage_service.upload_recording(
                                     task_id=task_id,
-                                    browser_service_url=browser_service_url,
+                                    file_data=recording_data,
+                                    attempt_count=attempt_count,
                                 )
+
+                                if recording_url:
+                                    logger.info(f"Recording uploaded to Supabase: {recording_url}")
+                                    # Clean up recording from browser-service container
+                                    await supabase_storage_service.delete_recording_from_browser_service(
+                                        task_id=task_id,
+                                        browser_service_url=browser_service_url,
+                                    )
+                                else:
+                                    logger.error(f"CRITICAL: Failed to upload recording for task {task_id} after all retries")
                             else:
-                                logger.error(f"CRITICAL: Failed to upload recording for task {task_id} after all retries")
-                        else:
-                            logger.error(f"CRITICAL: No recording data received for task {task_id} after all retries")
+                                logger.error(f"CRITICAL: No recording data received for task {task_id} after all retries")
 
-                    except Exception as upload_error:
-                        logger.exception(f"CRITICAL: Unhandled error in recording upload for task {task_id}: {upload_error}")
-                        # Continue - recording failure shouldn't fail the task
-                else:
-                    if task_id:
-                        logger.error(
-                            f"CRITICAL: No recording_path in browser-service response for task {task_id}. "
-                            f"Recording was NOT created by browser-service. "
-                            f"Check browser-service logs for ffmpeg errors."
-                        )
+                        except Exception as upload_error:
+                            logger.exception(f"CRITICAL: Unhandled error in recording upload for task {task_id}: {upload_error}")
+                            # Continue - recording failure shouldn't fail the task
+                    else:
+                        if task_id:
+                            logger.error(
+                                f"CRITICAL: No recording_path in browser-service response for task {task_id}. "
+                                f"Recording was NOT created by browser-service. "
+                                f"Check browser-service logs for ffmpeg errors."
+                            )
 
-                # Log final recording status for debugging
-                logger.info(
-                    f"Recording status for task {task_id}: "
-                    f"url={'set' if recording_url else 'NOT_SET'}, "
-                    f"duration={recording_duration or 'None'}"
-                )
+                    # Log final recording status for debugging
+                    logger.info(
+                        f"Recording status for task {task_id}: "
+                        f"url={'set' if recording_url else 'NOT_SET'}, "
+                        f"duration={recording_duration or 'None'}"
+                    )
 
-                # Check if agent is requesting user input (Agent GUI Protocol)
-                if result.get('success') and result.get('output'):
-                    input_request = parse_agent_input_request(str(result['output']))
-                    if input_request:
-                        logger.info("Agent requested user input via Agent GUI Protocol (remote)")
-                        return {
-                            'success': False,  # Not complete yet
-                            'needs_input': True,
-                            'input_schema': input_request['input_schema'],
-                            'agent_context': input_request['agent_context'],
-                            'history': result.get('history', []),
-                            'recording_url': recording_url,  # Include recording even for input requests
-                            'recording_duration': recording_duration,
-                        }
+                    # Check if agent is requesting user input (Agent GUI Protocol)
+                    if result.get('success') and result.get('output'):
+                        input_request = parse_agent_input_request(str(result['output']))
+                        if input_request:
+                            logger.info("Agent requested user input via Agent GUI Protocol (remote)")
+                            return {
+                                'success': False,  # Not complete yet
+                                'needs_input': True,
+                                'input_schema': input_request['input_schema'],
+                                'agent_context': input_request['agent_context'],
+                                'history': result.get('history', []),
+                                'recording_url': recording_url,  # Include recording even for input requests
+                                'recording_duration': recording_duration,
+                            }
 
-                # Check for auth failure in output (catches login walls that don't raise exceptions)
-                # This is critical for cases like Figma where agent hits Gmail login and returns
-                # success: False with "authentication credentials" in the output
-                if detect_auth_failure_in_result(result):
-                    logger.warning("Auth failure detected in browser-use result (remote)")
-                    result['needs_reauth'] = True
-                    result['reason'] = result.get('reason', 'auth_failure_detected')
-                    result['message'] = 'Authentication required - detected login wall or session expiry in output.'
-                    result['suggested_action'] = 'reauth'
+                    # Check for auth failure in output (catches login walls that don't raise exceptions)
+                    # This is critical for cases like Figma where agent hits Gmail login and returns
+                    # success: False with "authentication credentials" in the output
+                    if detect_auth_failure_in_result(result):
+                        logger.warning("Auth failure detected in browser-use result (remote)")
+                        result['needs_reauth'] = True
+                        result['reason'] = result.get('reason', 'auth_failure_detected')
+                        result['message'] = 'Authentication required - detected login wall or session expiry in output.'
+                        result['suggested_action'] = 'reauth'
 
-                # Add recording info to result
-                result['recording_url'] = recording_url
-                result['recording_duration'] = recording_duration
+                    # Add recording info to result
+                    result['recording_url'] = recording_url
+                    result['recording_duration'] = recording_duration
 
-                return result
+                    # Success - return result without retrying
+                    return result
 
-            except httpx.HTTPStatusError as http_error:
-                logger.error(
-                    "Browser-service error (%s): %s",
-                    http_error.response.status_code,
-                    http_error.response.text,
-                )
-                return {
-                    "success": False,
-                    "reason": "browser_service_error",
-                    "message": http_error.response.text,
-                }
-            except httpx.RequestError as request_error:
-                logger.error("Browser-service request failed: %s", request_error)
-                return {
-                    "success": False,
-                    "reason": "browser_service_unreachable",
-                    "message": str(request_error),
-                }
+                except httpx.TimeoutException as timeout_error:
+                    last_error = timeout_error
+                    logger.warning(
+                        f"Browser-service timeout (attempt {attempt + 1}/{max_retries + 1}): {timeout_error}"
+                    )
+                    if attempt < max_retries:
+                        continue  # Retry
+                    # Final attempt failed
+                    logger.error(f"Browser-service timeout after {max_retries + 1} attempts")
+                    return {
+                        "success": False,
+                        "reason": "browser_service_timeout",
+                        "message": f"Browser task timed out after {timeout_seconds}s and {max_retries + 1} attempts. The browser-service may be overloaded or the task is too complex.",
+                    }
+                except httpx.HTTPStatusError as http_error:
+                    # HTTP errors (4xx, 5xx) - don't retry, fail immediately
+                    logger.error(
+                        "Browser-service error (%s): %s",
+                        http_error.response.status_code,
+                        http_error.response.text,
+                    )
+                    return {
+                        "success": False,
+                        "reason": "browser_service_error",
+                        "message": http_error.response.text,
+                    }
+                except httpx.RequestError as request_error:
+                    last_error = request_error
+                    logger.warning(
+                        f"Browser-service request failed (attempt {attempt + 1}/{max_retries + 1}): {request_error}"
+                    )
+                    if attempt < max_retries:
+                        continue  # Retry
+                    # Final attempt failed
+                    logger.error(f"Browser-service unreachable after {max_retries + 1} attempts")
+                    return {
+                        "success": False,
+                        "reason": "browser_service_unreachable",
+                        "message": f"Cannot connect to browser service after {max_retries + 1} attempts: {str(request_error)}",
+                    }
 
     async def health_check(self) -> dict[str, Any]:
         """

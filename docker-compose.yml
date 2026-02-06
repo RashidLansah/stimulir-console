@@ -41,13 +41,10 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
+    env_file:
+      - ./backend/.env
     environment:
-      - DATABASE_URL=${DATABASE_URL}
-      - SUPABASE_URL=${SUPABASE_URL}
-      - SUPABASE_KEY=${SUPABASE_KEY}
-      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
-      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      # Service URLs (override .env with container network addresses)
       - BROWSER_SERVICE_URL=http://browser-service:8888
       - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
       - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888

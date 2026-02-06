@@ -26,5 +26,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-# Run the FastAPI application with uvicorn
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# Run migrations, then start the app.
+# Use `sh` so bind-mounting `./backend:/app` doesn't depend on host exec perms.
+ENTRYPOINT ["sh", "/app/entrypoint.sh"]
