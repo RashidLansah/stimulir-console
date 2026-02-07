@@ -7,6 +7,13 @@ class Settings(BaseSettings):
     
     # Database
     DATABASE_URL: str
+    # Conservative pool defaults for Supabase pooler compatibility.
+    # NOTE: Uvicorn reload can spawn multiple processes; keep these small.
+    # Default to 3; tune down in `backend/.env` if you hit pooler limits.
+    DB_POOL_SIZE: int = 3
+    DB_MAX_OVERFLOW: int = 0
+    DB_POOL_TIMEOUT: int = 10
+    DB_POOL_RECYCLE_SECONDS: int = 1800
     
     # Redis
     REDIS_URL: str
@@ -50,6 +57,11 @@ class Settings(BaseSettings):
     # ============================================
     # Growth Engine Configuration
     # ============================================
+    # Growth workers can be very DB-chatty; keep them opt-in for local dev stability.
+    GROWTH_WORKER_ENABLED: bool = False
+    EXPERIMENT_SCHEDULER_ENABLED: bool = False
+    GROWTH_WORKER_POLL_INTERVAL_SECONDS: int = 15
+    GROWTH_WORKER_MAX_PARALLEL_TASKS: int = 1
     # Separate browser service for Growth Engine (demand radar, enrichment, experiments)
     GROWTH_BROWSER_SERVICE_URL: str = ""
     # Dedicated browser service for Auto mode agent workers
@@ -86,6 +98,9 @@ class Settings(BaseSettings):
     CHOREO_SERVER_URL: str = "http://localhost:8080"
     # Enable Choreo-based worker (replaces legacy WorkerExecutor)
     CHOREO_ENABLED: bool = False  # Set to True to use Choreo instead of legacy worker
+    # Choreo SDK worker polling/execution (keep conservative for local + Supabase)
+    CHOREO_BATCH_SIZE: int = 1
+    CHOREO_MAX_CONCURRENT: int = 1
     # Worker recovery configuration
     CHOREO_WORKER_MAX_RESTARTS: int = 5  # Max restart attempts before giving up
     CHOREO_WORKER_RESTART_DELAY_SECONDS: int = 5  # Seconds to wait between restarts

@@ -930,51 +930,55 @@ export function DesktopSplitView() {
 
             <div className="h-6 w-px bg-border hidden lg:block" />
 
-            <div className="hidden lg:flex items-center gap-2 text-sm">
+            <div className="hidden lg:flex items-center flex-wrap gap-1.5 2xl:gap-2 text-xs 2xl:text-sm min-w-0 shrink">
               <button
                 onClick={() => setQuickFilter('pending')}
+                title="Filter: pending"
                 className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('pending')
                     ? "bg-yellow-500 text-white ring-2 ring-yellow-300"
                     : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
                 )}
               >
-                {laneCounts.pending} <span className="hidden xl:inline">pending</span>
+                {laneCounts.pending} <span className="hidden 2xl:inline">pending</span>
               </button>
               <button
                 onClick={() => setQuickFilter('approved')}
+                title="Filter: approved"
                 className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('approved')
                     ? "bg-green-500 text-white ring-2 ring-green-300"
                     : "bg-green-100 text-green-800 hover:bg-green-200"
                 )}
               >
-                {laneCounts.approved} <span className="hidden xl:inline">approved</span>
+                {laneCounts.approved} <span className="hidden 2xl:inline">approved</span>
               </button>
               <button
                 onClick={() => setQuickFilter('rejected')}
+                title="Filter: rejected"
                 className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('rejected')
                     ? "bg-red-500 text-white ring-2 ring-red-300"
                     : "bg-red-100 text-red-800 hover:bg-red-200"
                 )}
               >
-                {laneCounts.rejected} <span className="hidden xl:inline">rejected</span>
+                {laneCounts.rejected} <span className="hidden 2xl:inline">rejected</span>
               </button>
               {laneCounts.needs_context > 0 && (
                 <button
                   onClick={() => setQuickFilter('needs_context')}
+                  title="Filter: needs context"
                   className={cn(
-                    "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
+                    "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
                     filters.status.includes('needs_context')
                       ? "bg-blue-500 text-white ring-2 ring-blue-300"
                       : "bg-blue-100 text-blue-800 hover:bg-blue-200"
                   )}
                 >
-                  {laneCounts.needs_context} <span className="hidden xl:inline">needs context</span>
+                  {laneCounts.needs_context} <span className="hidden 2xl:inline">context</span>
                 </button>
               )}
             </div>

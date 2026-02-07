@@ -8,5 +8,8 @@ if ! alembic upgrade head 2>&1; then
 fi
 
 echo "[backend] starting uvicorn..."
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
+UVICORN_ARGS="--host 0.0.0.0 --port 8000"
+if [ "${UVICORN_RELOAD:-false}" = "true" ]; then
+    UVICORN_ARGS="$UVICORN_ARGS --reload"
+fi
+exec uvicorn app.main:app $UVICORN_ARGS

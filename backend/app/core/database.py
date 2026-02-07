@@ -17,10 +17,14 @@ engine = create_async_engine(
     echo=settings.ENVIRONMENT == "development",
     future=True,
     # Connection pool settings - increased for worker concurrency
-    pool_size=10,               # Max connections in pool (was 5)
-    max_overflow=5,             # Extra connections allowed (reduced from 10)
-    pool_timeout=30,            # Wait time for connection
-    pool_recycle=180,           # Recycle connections every 3 min (was 5)
+    # Keep conservative for Supabase pooler compatibility.
+    # NOTE: Multiple processes (eg uvicorn --reload) multiply these values.
+    pool_size=int(settings.DB_POOL_SIZE),
+    max_overflow=int(settings.DB_MAX_OVERFLOW),
+    pool_timeout=int(settings.DB_POOL_TIMEOUT),
+    # Recycle connections occasionally to avoid stale sockets, but keep it
+    # infrequent to reduce reconnect churn against small pooler limits.
+    pool_recycle=int(settings.DB_POOL_RECYCLE_SECONDS),
     pool_pre_ping=True,         # Check connection before use
     connect_args={
         "timeout": 60,          # Connection timeout

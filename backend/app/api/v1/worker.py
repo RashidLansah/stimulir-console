@@ -178,13 +178,21 @@ async def lease_task(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
-    # First, reset any expired leases back to pending (cleanup on read)
+    # First, reset any expired/broken *active* leases back to pending (cleanup on read).
+    # Only touches rows with a real lease_id. Queued-for-agent semantics use:
+    #   status='leased' AND lease_id IS NULL
+    # and must not be touched.
     await db.execute(
         Task.__table__.update()
         .where(
             and_(
                 Task.status == TaskStatus.LEASED.value,
-                Task.lease_expires_at < now
+                Task.lease_id.is_not(None),
+                or_(
+                    Task.lease_expires_at.is_(None),
+                    Task.lease_expires_at < now,
+                    Task.leased_by.is_(None),
+                ),
             )
         )
         .values(

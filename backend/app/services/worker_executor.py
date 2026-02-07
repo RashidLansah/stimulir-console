@@ -167,9 +167,17 @@ class WorkerExecutor:
 
         async with get_async_session() as db:
             cutoff = now - timedelta(seconds=LEASE_DURATION_SECONDS * 2)
+            # In Choreo mode, the worker queue is:
+            #   status='leased' AND lease_id IS NULL
+            # so stale leases should be cleared back to queued leased, not pending.
+            new_status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
             result = await db.execute(
                 update(Task)
                 .where(Task.status == TaskStatus.LEASED.value)
+                # Only reset tasks that were actively leased by a worker.
+                # Queued-for-agent tasks use: status='leased' AND lease_id IS NULL
+                # and must not be reset back to pending.
+                .where(Task.lease_id != None)
                 .where(
                     or_(
                         Task.lease_expires_at == None,
@@ -178,7 +186,7 @@ class WorkerExecutor:
                     )
                 )
                 .values(
-                    status=TaskStatus.PENDING.value,
+                    status=new_status,
                     lease_id=None,
                     leased_by=None,
                     leased_at=None,
@@ -403,16 +411,26 @@ class WorkerExecutor:
         now = datetime.utcnow()
 
         # First, reset any expired leases back to pending
+        # In Choreo mode, reset back to queued leased instead.
+        new_status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
         await db.execute(
             Task.__table__.update()
             .where(
                 and_(
                     Task.status == TaskStatus.LEASED.value,
-                    Task.lease_expires_at < now
+                    # Only reset active leases. Queued-for-agent tasks use:
+                    #   status='leased' AND lease_id IS NULL
+                    # and must not be touched by cleanup.
+                    Task.lease_id != None,
+                    or_(
+                        Task.lease_expires_at == None,
+                        Task.lease_expires_at < now,
+                        Task.leased_by == None,
+                    ),
                 )
             )
             .values(
-                status=TaskStatus.PENDING.value,
+                status=new_status,
                 lease_id=None,
                 leased_by=None,
                 leased_at=None,
@@ -1866,7 +1884,10 @@ class WorkerExecutor:
         will_retry = recoverable and task.attempt_count < task.max_attempts
 
         if will_retry:
-            task.status = TaskStatus.PENDING.value
+            # In Choreo mode, retries should remain in the queued-for-agent lane:
+            #   status='leased' AND lease_id IS NULL
+            # Legacy mode uses PENDING as the worker queue.
+            task.status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
         else:
             task.status = TaskStatus.FAILED.value
 

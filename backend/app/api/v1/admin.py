@@ -1844,11 +1844,11 @@ async def inject_test_bank_transactions(
         if txn_type == "RECEIVE":
             summary = f"Review bank receipt: {currency} {amount:.2f} from {contact_name}"
 
-        # Create task as LEASED for direct Choreo pickup (skip PENDING state)
+        # Create task as LEASED - Choreo worker picks up via event, leases atomically
         task = Task(
             task_type=TaskType.BANK_TRANSACTION.value,
             summary=summary,
-            status=TaskStatus.LEASED.value,  # Direct to LEASED - Choreo polls immediately
+            status=TaskStatus.LEASED.value,  # LEASED - Choreo worker leases on pickup
             confidence_score=0.1,  # LOW - needs browser agent context
             business_profile_id=business_id,
             source_connection_id=None,  # No real integration
@@ -1938,16 +1938,27 @@ async def requeue_pending_bank_transactions(
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
 
-    # Fetch pending low-confidence tasks
+    from sqlalchemy import or_
+
+    # Fetch low-confidence tasks that are queued for agent work.
+    # In Choreo mode, the queue is:
+    #   status='leased' AND lease_id IS NULL
+    # We also include legacy pending rows to support older data.
     tasks_result = await db.execute(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_id,
                 Task.task_type == TaskType.BANK_TRANSACTION.value,
-                Task.status == TaskStatus.PENDING.value,
                 Task.confidence_score < 50,
                 Task.attempt_count < Task.max_attempts,
                 Task.deleted_at.is_(None),
+                or_(
+                    Task.status == TaskStatus.PENDING.value,
+                    and_(
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_(None),
+                    ),
+                ),
             )
         )
     )

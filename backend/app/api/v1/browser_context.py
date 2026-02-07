@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_
 from app.core.database import get_db
+from app.core.config import settings
 from app.api import deps, rbac
 from app.models.browser_context import (
     BrowserContextRequest,
@@ -290,7 +291,18 @@ async def provide_context(
             existing_data = task.extracted_data or {}
             existing_data["resume_context_request_id"] = str(context_request.id)
             task.extracted_data = existing_data
-            task.status = TaskStatus.PENDING.value
+            # Resume the agent pipeline. In Choreo mode, "leased + no lease_id"
+            # represents the queued-for-agent lane; in legacy mode, "pending"
+            # represents the worker queue.
+            if settings.CHOREO_ENABLED:
+                task.status = TaskStatus.LEASED.value
+                try:
+                    from app.services.choreo_worker import emit_research_event
+                    await emit_research_event(str(task.id), str(context_request.business_profile_id), db=db)
+                except Exception as e:
+                    logger.warning(f"Failed to requeue Choreo research after context provision for task {task.id}: {e}")
+            else:
+                task.status = TaskStatus.PENDING.value
             task.lease_id = None
             task.leased_by = None
             task.leased_at = None

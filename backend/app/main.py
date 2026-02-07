@@ -1,9 +1,13 @@
 import asyncio
 import logging
 import sys
+import traceback
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from app.core.config import settings
 from app.api.v1.api import api_router
 from app.api import deps
@@ -22,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Background worker tasks
 worker_task: asyncio.Task | None = None
 choreo_worker_task: asyncio.Task | None = None
+lease_cleanup_task: asyncio.Task | None = None
 growth_worker_task: asyncio.Task | None = None
 experiment_scheduler_task: asyncio.Task | None = None
 bookkeeper_worker_task: asyncio.Task | None = None
@@ -29,7 +34,7 @@ bookkeeper_worker_task: asyncio.Task | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task, choreo_worker_task, growth_worker_task, experiment_scheduler_task, bookkeeper_worker_task
+    global worker_task, choreo_worker_task, lease_cleanup_task, growth_worker_task, experiment_scheduler_task, bookkeeper_worker_task
 
     # Sync prompts from seed files to database
     logger.info("Syncing prompts from seed files...")
@@ -66,17 +71,23 @@ async def lifespan(app: FastAPI):
     # Outbox dispatcher removed - using direct Choreo event sending
 
     # Start the growth worker (for growth engine tasks)
-    logger.info("Starting growth worker...")
-    growth_worker = GrowthWorkerExecutor()
-    growth_worker_task = asyncio.create_task(growth_worker.run_loop())
-    logger.info("Growth worker started")
+    if getattr(settings, "GROWTH_WORKER_ENABLED", False):
+        logger.info("Starting growth worker...")
+        growth_worker = GrowthWorkerExecutor()
+        growth_worker_task = asyncio.create_task(growth_worker.run_loop())
+        logger.info("Growth worker started")
+    else:
+        logger.info("Growth worker disabled (set GROWTH_WORKER_ENABLED=true to enable)")
 
     # Start experiment scheduler (for scheduled simulations)
-    logger.info("Starting experiment scheduler...")
-    from app.services.experiment_scheduler import ExperimentScheduler
-    experiment_scheduler = ExperimentScheduler()
-    experiment_scheduler_task = asyncio.create_task(experiment_scheduler.run_loop())
-    logger.info("Experiment scheduler started")
+    if getattr(settings, "EXPERIMENT_SCHEDULER_ENABLED", False):
+        logger.info("Starting experiment scheduler...")
+        from app.services.experiment_scheduler import ExperimentScheduler
+        experiment_scheduler = ExperimentScheduler()
+        experiment_scheduler_task = asyncio.create_task(experiment_scheduler.run_loop())
+        logger.info("Experiment scheduler started")
+    else:
+        logger.info("Experiment scheduler disabled (set EXPERIMENT_SCHEDULER_ENABLED=true to enable)")
 
     # Start bookkeeper worker (for Xero automation) if enabled
     if getattr(settings, "BOOKKEEPER_ENABLED", False):
@@ -123,6 +134,13 @@ async def lifespan(app: FastAPI):
         except asyncio.CancelledError:
             pass
 
+    if lease_cleanup_task:
+        lease_cleanup_task.cancel()
+        try:
+            await lease_cleanup_task
+        except asyncio.CancelledError:
+            pass
+
 
     if growth_worker_task:
         growth_worker_task.cancel()
@@ -152,6 +170,37 @@ app = FastAPI(
     openapi_url=f"{settings.API_V1_STR}/openapi.json",
     lifespan=lifespan
 )
+
+# In dev, return JSON + stack traces for unhandled 500s so the frontend can
+# actually see the root cause. This also ensures CORS headers are present
+# on 500s (CORS middleware wraps this middleware below).
+class DevExceptionMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        try:
+            return await call_next(request)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(
+                "Unhandled error while handling %s %s",
+                request.method,
+                request.url.path,
+                exc_info=True,
+            )
+
+            payload = {
+                "success": False,
+                "error": {
+                    "code": "internal_server_error",
+                    "message": str(e),
+                },
+            }
+            if settings.ENVIRONMENT == "development":
+                payload["error"]["trace"] = traceback.format_exc()
+
+            return JSONResponse(status_code=500, content=payload)
+
+app.add_middleware(DevExceptionMiddleware)
 
 # Set up CORS - allow all localhost ports for development + Chrome extension
 app.add_middleware(

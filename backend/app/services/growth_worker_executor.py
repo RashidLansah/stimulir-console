@@ -64,11 +64,13 @@ GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
 # CONFIGURATION
 # =============================================================================
 
-POLL_INTERVAL_SECONDS = 3  # How often to check for new tasks (faster for parallel)
+# Growth can be very DB chatty; keep conservative defaults for local dev.
+# Override via env: GROWTH_WORKER_POLL_INTERVAL_SECONDS, GROWTH_WORKER_MAX_PARALLEL_TASKS.
+POLL_INTERVAL_SECONDS = int(getattr(settings, "GROWTH_WORKER_POLL_INTERVAL_SECONDS", 15))
 LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
 RUNNING_TIMEOUT_SECONDS = 600  # 10 minutes - max time a task can be in RUNNING state
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
-MAX_PARALLEL_TASKS = 5  # Maximum concurrent browser tasks
+MAX_PARALLEL_TASKS = int(getattr(settings, "GROWTH_WORKER_MAX_PARALLEL_TASKS", 1))
 
 # Context types for trace logging
 GROWTH_RADAR_CONTEXT = "growth_radar"
@@ -129,6 +131,7 @@ class GrowthWorkerExecutor:
             )
         
         while self.running:
+            sleep_seconds = POLL_INTERVAL_SECONDS
             try:
                 # Clean up completed tasks
                 done_tasks = {t for t in self._running_tasks if t.done()}
@@ -153,13 +156,20 @@ class GrowthWorkerExecutor:
                 GROWTH_WORKER_LAST_ERROR = str(e)
                 self._consecutive_errors += 1
                 logger.exception(f"Error in growth worker loop: {e}")
+
+                # Backoff on DB pooler saturation to avoid a tight retry loop.
+                # This materially improves overall backend stability when Supabase limits are hit.
+                msg = str(e).lower()
+                sleep_seconds = min(60, max(POLL_INTERVAL_SECONDS, POLL_INTERVAL_SECONDS * (2 ** min(self._consecutive_errors, 5))))
+                if "max client connections reached" in msg:
+                    sleep_seconds = max(sleep_seconds, 30)
                 
                 if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                     logger.error(f"Too many consecutive errors ({self._consecutive_errors}), stopping worker")
                     break
             
             GROWTH_WORKER_HEARTBEAT = datetime.utcnow()
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            await asyncio.sleep(sleep_seconds)
     
     async def _process_parallel_tasks(self, max_tasks: int):
         """Lease and start multiple tasks in parallel."""

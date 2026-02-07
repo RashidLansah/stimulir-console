@@ -14,20 +14,22 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Navigate to Xero (https://xero.com) and verify you are logged in.
-    
+    Navigate to Xero and verify you are logged in.
+
     Steps:
-    1. Go to xero.com
-    2. Check if already logged in (look for Dashboard/Organization selector)
-    3. If not logged in, the browser context contains stored credentials
-    4. Wait for and complete any 2FA if prompted
-    5. Confirm you see the Xero Dashboard
-    
+    1. Go to https://login.xero.com/
+    2. If you see a login form, the browser already has session cookies — wait a moment for auto-redirect
+    3. If redirected to the Dashboard or an organization page, you are logged in
+    4. If a login form persists after 5 seconds, you do NOT have valid credentials — do not attempt to type a password
+    5. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion (the browser context may handle it)
+    6. Confirm you can see the Xero Dashboard or organization selector
+
     Return JSON only:
     {
-      "logged_in": true,
-      "organization": "Organization Name",
-      "notes": "Any relevant notes"
+      "logged_in": true/false,
+      "organization": "Organization Name visible on page",
+      "current_url": "the URL you ended up on",
+      "notes": "Any relevant observations"
     }
 
 - key: bookkeeper_bank_reconciliation
@@ -35,28 +37,62 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Perform bank reconciliation in Xero for this transaction:
-    
-    Transaction Details:
-    - Vendor: {{vendor_name}}
+    Reconcile a bank transaction in Xero for the "Mettle" account.
+
+    == TRANSACTION TO RECONCILE ==
+    - Vendor/Payee: {{vendor_name}}
     - Amount: {{currency}} {{amount}}
-    - Description: {{description}}
     - Date: {{transaction_date}}
-    
-    Steps:
-    1. Navigate to Accounting → Bank accounts → Bank Reconciliation
-    2. Look for unreconciled items matching the amount {{amount}}
-    3. Search for vendor "{{vendor_name}}" in the reconciliation list
-    4. Match the transaction with appropriate account code
-    5. If no match found, create a new reconciliation entry
-    6. Save the reconciliation
-    
+    - Description: {{description}}
+    - Category: {{category}}
+    {{#if matched_invoice}}- Matched Invoice: {{invoice_reference}}{{/if}}
+    {{#if account_code}}- Suggested Account: {{account_code}}{{/if}}
+
+    == NAVIGATION ==
+    1. Click "Business" in the top menu, then "Bank accounts" (or go to Accounting → Bank accounts)
+    2. Find the "Mettle" bank account card
+    3. Click the blue "Reconcile X items" button on the Mettle card
+
+    == FIND THE TRANSACTION ==
+    4. You will see a two-panel view: bank statement lines on the LEFT, matching options on the RIGHT
+    5. Look through the bank statement lines on the left for one matching:
+       - Amount: {{currency}} {{amount}} (check both Spent and Received columns)
+       - Date: near {{transaction_date}}
+       - Description containing "{{vendor_name}}" or "{{description}}"
+    6. If the matching line is not immediately visible, scroll down or use the date navigation
+
+    == RECONCILE ==
+    7. First check the "Match" tab on the right — if Xero found an existing invoice/bill match, click it to select and click "Reconcile"
+    8. If no match exists on the "Match" tab, click the "Create" tab and fill in:
+       - Who: "{{vendor_name}}" (type the name in the contact field)
+       - What: Select "{{account_code}}" from the dropdown (or search for "{{category}}" if account code is empty)
+       - Why: "{{description}}"
+       - Tax Rate: Leave as default unless the category is clearly zero-rated or exempt
+    9. Click "OK" to reconcile this line item
+
+    == SPLIT TRANSACTIONS ==
+    If the bank statement amount does NOT match a single invoice but matches multiple smaller items:
+    - Click "Options" above the statement line
+    - Select "Split" to divide the amount across multiple account codes
+    - Allocate portions matching known invoice amounts from the research data
+
+    == PARTIAL MATCHES ==
+    If only a partial match exists (e.g., bank amount is slightly different from invoice):
+    - Use the "Find & Match" tab
+    - Search for the vendor or amount
+    - Select the closest match and adjust if needed
+
     Return JSON only:
     {
-      "matched": true/false,
-      "transaction_id": "transaction ID or empty string",
-      "account_code": "account code or empty string",
-      "notes": "Any notes about the reconciliation"
+      "reconciled": true/false,
+      "method": "match|create|split|find_and_match",
+      "vendor_entered": "the vendor name you typed or selected",
+      "account_code_entered": "the account code selected",
+      "amount_reconciled": "the exact amount that was reconciled",
+      "description_entered": "the description you typed",
+      "xero_transaction_url": "URL of the reconciled transaction if visible",
+      "items_remaining": "number shown in Reconcile X items after this one if visible",
+      "notes": "Any observations about the reconciliation"
     }
 
 - key: bookkeeper_aged_receivables

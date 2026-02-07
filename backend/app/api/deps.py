@@ -5,6 +5,10 @@ async def get_current_user(
     authorization: str = Header(None),
     auth_service: AuthService = Depends()
 ):
+    if not auth_service.is_configured:
+        # Make misconfiguration obvious instead of surfacing as a generic 500.
+        raise HTTPException(status_code=503, detail=auth_service.init_error or "Auth service not configured")
+
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Not authenticated")
     
@@ -15,4 +19,3 @@ async def get_current_user(
         raise HTTPException(status_code=401, detail="Invalid token")
     
     return user
-

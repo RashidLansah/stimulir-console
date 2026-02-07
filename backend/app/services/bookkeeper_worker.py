@@ -47,7 +47,8 @@ BOOKKEEPER_WORKER_LAST_ERROR: Optional[str] = None
     trigger="reconciliation.bookkeeping_needed",
     retries=3,
     timeout=600,  # 10 minutes
-    concurrency=2,  # Allow 2 parallel bookkeeping tasks
+    # Single-flight for bookkeeping to avoid conflicting Xero actions.
+    concurrency=1,
 )
 async def bookkeep_reconciliation(ctx, step):
     """
@@ -120,7 +121,7 @@ async def bookkeep_reconciliation(ctx, step):
         )
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "bank-reconciliation",
-            "matched": reconciliation_result.get("matched", False),
+            "matched": reconciliation_result.get("reconciled", reconciliation_result.get("matched", False)),
         })
         
         if reconciliation_result.get("error"):
@@ -198,6 +199,10 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
                     and_(
                         Task.task_type == TaskType.BOOKKEEPING.value,
                         Task.status == TaskStatus.LEASED.value,
+                        # Only reset active leases. Queued-for-agent semantics use:
+                        #   status='leased' AND lease_id IS NULL
+                        # and must not be touched by cleanup.
+                        Task.lease_id.is_not(None),
                         or_(
                             Task.lease_expires_at.is_(None),
                             Task.lease_expires_at < now,
@@ -219,6 +224,7 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
                     and_(
                         Task.task_type == TaskType.BOOKKEEPING.value,
                         Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_not(None),
                         Task.leased_by.is_(None),
                     )
                 )
@@ -527,21 +533,42 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
 
 async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
-    """Verify the reconciliation was successful.
-    
-    For MVP, checks if the result indicates success.
-    In production, could verify by querying Xero or checking the result structure.
+    """Verify reconciliation by checking the agent's reported output against expected data.
+
+    Checks:
+    1. Agent reported reconciled: true
+    2. Reconciled amount matches expected amount (within 0.01 tolerance)
+    3. Agent entered a vendor or account code (not blank)
     """
-    # Check if reconciliation was marked as matched
-    matched = result.get("matched", False)
-    
-    if matched:
-        return {"verified": True}
-    else:
+    reconciled = result.get("reconciled", result.get("matched", False))
+    if not reconciled:
         return {
             "verified": False,
-            "error": result.get("notes", "Reconciliation not matched")
+            "error": result.get("notes", "Agent reported reconciliation failed"),
         }
+
+    expected_amount = str(task_data.get("extracted_data", {}).get("amount", ""))
+    reported_amount = str(result.get("amount_reconciled", ""))
+
+    # Amount sanity check — reported amount should match expected
+    if expected_amount and reported_amount:
+        try:
+            if abs(float(expected_amount) - float(reported_amount)) > 0.01:
+                return {
+                    "verified": False,
+                    "error": f"Amount mismatch: expected {expected_amount}, got {reported_amount}",
+                }
+        except (ValueError, TypeError):
+            pass  # Non-numeric amounts, skip check
+
+    # Must have entered a vendor or account code
+    if not result.get("vendor_entered") and not result.get("account_code_entered"):
+        return {
+            "verified": False,
+            "error": "No vendor or account code reported by agent",
+        }
+
+    return {"verified": True, "method": result.get("method", "unknown")}
 
 
 def _capture_recording(result: Dict[str, Any]) -> Dict[str, Any]:

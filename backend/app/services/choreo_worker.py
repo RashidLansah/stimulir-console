@@ -142,34 +142,65 @@ async def _run_step(step, step_id: str, func, *, timeout: Optional[float] = None
     return await step.run(step_id, _wrapped, timeout=timeout)
 
 
-async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
-    """Emit a durable session trace event for the task."""
-    try:
-        async with get_async_session() as db:
-            session_id = UUID(task_id)
-            fork = await ds.get_latest_fork(db, session_id=session_id)
-            if not fork:
-                fork = await ds.create_fork(
-                    db,
-                    session_id=session_id,
-                    created_by="choreo-worker",
-                    reason="choreo_orchestration",
-                )
-                await db.commit()
+_trace_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+_trace_worker_started = False
 
-            await ds.append_event(
-                db,
-                session_id=session_id,
-                fork_id=fork.id,
-                event_type=event_type,
-                actor_type="worker",
-                actor_id="choreo-worker",
-                idempotency_key=f"choreo:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
-                payload=sanitize_for_json(payload or {}),
-            )
-            await db.commit()
-    except Exception as e:
-        logger.warning(f"Failed to emit trace {event_type} for task {task_id}: {e}")
+
+async def _trace_flush_worker():
+    """Background worker that batches trace events and writes them in one DB session."""
+    while True:
+        batch = []
+        # Wait for at least one item
+        try:
+            item = await asyncio.wait_for(_trace_queue.get(), timeout=5.0)
+            batch.append(item)
+        except asyncio.TimeoutError:
+            continue
+        # Drain the rest of the queue (up to 20 per batch)
+        while len(batch) < 20:
+            try:
+                batch.append(_trace_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+
+        # Write all events in one session
+        try:
+            async with get_async_session() as db:
+                for task_id, event_type, payload in batch:
+                    session_id = UUID(task_id)
+                    fork = await ds.get_latest_fork(db, session_id=session_id)
+                    if not fork:
+                        fork = await ds.create_fork(
+                            db,
+                            session_id=session_id,
+                            created_by="choreo-worker",
+                            reason="choreo_orchestration",
+                        )
+                    await ds.append_event(
+                        db,
+                        session_id=session_id,
+                        fork_id=fork.id,
+                        event_type=event_type,
+                        actor_type="worker",
+                        actor_id="choreo-worker",
+                        idempotency_key=f"choreo:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
+                        payload=sanitize_for_json(payload or {}),
+                    )
+                await db.commit()
+        except Exception as e:
+            logger.warning(f"Failed to flush {len(batch)} trace events: {e}")
+
+
+async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    """Queue a trace event for batched writing (non-blocking, saves DB connections)."""
+    global _trace_worker_started
+    if not _trace_worker_started:
+        _trace_worker_started = True
+        asyncio.create_task(_trace_flush_worker())
+    try:
+        _trace_queue.put_nowait((task_id, event_type, payload))
+    except asyncio.QueueFull:
+        logger.warning(f"Trace queue full, dropping {event_type} for task {task_id}")
 
 PLANNED_RESEARCH_STEPS = ["gmail_invoice_search", "gmail_context_search", "calendar_event_search"]
 
@@ -590,17 +621,22 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
     multiple tasks to be leased concurrently (up to concurrency limit).
     Choreo handles distributed coordination via run leasing.
     """
+    # Health/diagnostics: Choreo doesn't expose a "polled" hook, but `_load_task`
+    # is invoked as part of the durable run execution path. Use it as a proxy
+    # signal that the worker is alive and processing.
+    global CHOREO_WORKER_POLL_COUNT, CHOREO_WORKER_LAST_POLL, CHOREO_WORKER_HEARTBEAT
+    CHOREO_WORKER_POLL_COUNT += 1
+    CHOREO_WORKER_LAST_POLL = datetime.utcnow()
+    CHOREO_WORKER_HEARTBEAT = CHOREO_WORKER_LAST_POLL
+
     async with get_async_session() as db:
         from sqlalchemy import select, and_, update, func, text, or_
         now = datetime.utcnow()
 
         try:
-            # Serialize leasing decisions and enforce "one active lease at a time"
-            # for this task type. This prevents races and makes retries non-blocking.
-            await db.execute(
-                text("SELECT pg_advisory_xact_lock(:key)"),
-                {"key": int(settings.CHOREO_LEASE_LOCK_KEY)},
-            )
+            # Cleanup and promotion are idempotent and safe to run without the
+            # advisory lock. Keeping them outside the lock avoids holding the
+            # lock during potentially-slow scans, which can cause Step timeouts.
 
             # Opportunistic cleanup: clear expired lease fields so single-flight
             # check doesn't block. Task stays LEASED (available for re-pickup).
@@ -611,8 +647,14 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                         Task.task_type == TaskType.BANK_TRANSACTION.value,
                         Task.status == TaskStatus.LEASED.value,
                         Task.lease_id.is_not(None),
-                        Task.lease_expires_at.is_not(None),
-                        Task.lease_expires_at < now,
+                        # Only reset active leases. Queued-for-agent tasks use:
+                        #   status='leased' AND lease_id IS NULL
+                        # and must not be touched by cleanup.
+                        or_(
+                            Task.lease_expires_at.is_(None),
+                            Task.lease_expires_at < now,
+                            Task.leased_by.is_(None),
+                        ),
                     )
                 )
                 .values(
@@ -623,6 +665,55 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                 )
             )
 
+            # Guardrail: if anything created/left bank_transaction tasks in legacy
+            # PENDING state, promote them into the Choreo queue.
+            #
+            # Queue semantics:
+            # - queued:  status='leased' AND lease_id IS NULL
+            # - active:  status='leased' AND lease_id IS NOT NULL
+            promoted = await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BANK_TRANSACTION.value,
+                        Task.status == TaskStatus.PENDING.value,
+                        Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                        Task.attempt_count < Task.max_attempts,
+                        Task.deleted_at.is_(None),
+                    )
+                )
+                .values(
+                    status=TaskStatus.LEASED.value,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            if promoted.rowcount:
+                logger.info(
+                    "Promoted %s pending bank_transaction task(s) -> queued leased (load_task guardrail)",
+                    promoted.rowcount,
+                )
+
+            # Serialize leasing decisions and enforce "one active lease at a time"
+            # for this task type. This prevents races and makes retries non-blocking.
+            #
+            # IMPORTANT: use try-lock so we never block long enough to trip Choreo
+            # step timeouts. If the lock is held, we defer and let Choreo retry.
+            locked = (
+                await db.execute(
+                    text("SELECT pg_try_advisory_xact_lock(:key)"),
+                    {"key": int(settings.CHOREO_LEASE_LOCK_KEY)},
+                )
+            ).scalar()
+            if not locked:
+                await db.commit()
+                return {
+                    "deferred": True,
+                    "reason": "lease_lock_busy",
+                }
+
             # If any task is actively leased (not expired), defer.
             leased_count = (
                 await db.execute(
@@ -630,6 +721,8 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                         and_(
                             Task.task_type == TaskType.BANK_TRANSACTION.value,
                             Task.status == TaskStatus.LEASED.value,
+                            Task.lease_id.is_not(None),
+                            Task.leased_by.is_not(None),
                             Task.lease_expires_at.is_not(None),
                             Task.lease_expires_at > now,
                         )
@@ -645,21 +738,17 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                 }
 
             # Step 1: Find and claim task
-            # Prefer the requested task_id, but fallback to next eligible task.
-            # PENDING tasks are eligible, as well as LEASED tasks without a
-            # lease_id (queued for Choreo from injection/webhook, not yet picked up).
+            # Queue semantics:
+            # - status='leased' AND lease_id IS NULL means "queued-for-agent".
+            # - Active execution is status='leased' AND lease_id IS NOT NULL.
+            # This function only pulls from the queued leased rows.
             base_query = (
                 select(Task)
                 .where(
                     and_(
                         Task.task_type == TaskType.BANK_TRANSACTION.value,
-                        or_(
-                            Task.status == TaskStatus.PENDING.value,
-                            and_(
-                                Task.status == TaskStatus.LEASED.value,
-                                Task.lease_id.is_(None),
-                            ),
-                        ),
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_(None),
                         Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                         Task.attempt_count < Task.max_attempts,
                         Task.deleted_at.is_(None),
@@ -683,6 +772,7 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
             if not task:
                 # Task not found or not eligible - this is normal for retries
                 logger.debug(f"Task {task_id}: not found or not eligible for leasing")
+                await db.commit()
                 return None
 
             # Step 4: Atomically claim the task
@@ -709,7 +799,7 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
 
             logger.info(f"Task {task.id} leased successfully (attempt {task.attempt_count})")
 
-            return {
+            task_result = {
                 "requested_task_id": str(task_id) if task_id else None,
                 "id": str(task.id),
                 "task_type": task.task_type,
@@ -720,6 +810,48 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                 "amount": (task.extracted_data or {}).get("amount"),
                 "category": (task.extracted_data or {}).get("category"),
             }
+
+            # Pre-fetch browser context and prompts while we still hold a DB session.
+            # This eliminates 4+ separate get_async_session() calls later in the pipeline,
+            # preventing "Max client connections reached" under load.
+            try:
+                from app.services.research_prompts import get_research_prompts_async
+                prompts = await get_research_prompts_async(db, task.extracted_data or {})
+                # Serialize to dicts for Choreo JSON step checkpointing
+                from dataclasses import asdict
+                task_result["_prompts"] = [asdict(p) for p in prompts]
+            except Exception as e:
+                logger.warning(f"Failed to pre-fetch prompts for task {task.id}: {e}")
+
+            try:
+                from app.models.browser_context import StoredBrowserContext
+                bp_id = task.business_profile_id
+                ctx_result = await db.execute(
+                    select(StoredBrowserContext).where(
+                        StoredBrowserContext.business_profile_id == bp_id
+                    )
+                )
+                stored = ctx_result.scalar_one_or_none()
+                if stored and stored.cookies and not stored.refresh_requested:
+                    COOKIE_MAX_AGE_SECONDS = 3600
+                    age_seconds = (now - (stored.updated_at or stored.created_at)).total_seconds()
+                    if age_seconds <= COOKIE_MAX_AGE_SECONDS:
+                        task_result["_browser_ctx"] = {
+                            "cookies": stored.cookies or [],
+                            "local_storage": [],
+                            "extension_context": {},
+                        }
+                        logger.info(f"Task {task.id}: pre-fetched browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+                    else:
+                        logger.info(f"Task {task.id}: stored cookies stale ({age_seconds:.0f}s), will fetch fresh")
+                        stored.refresh_requested = True
+                        stored.refresh_requested_at = now
+                        stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
+                        await db.commit()
+            except Exception as e:
+                logger.warning(f"Failed to pre-fetch browser context for task {task.id}: {e}")
+
+            return task_result
 
         except Exception as e:
             logger.error(f"Error in _load_task for {task_id}: {e}")
@@ -1001,8 +1133,11 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     extracted_data = task_data.get("extracted_data", {})
     business_profile_id = task_data.get("business_profile_id")
 
-    # Get browser auth context (stored cookies or request from extension)
-    browser_ctx = await _get_browser_context(task_data)
+    # Use pre-fetched browser context from _load_task (saves DB session)
+    browser_ctx = task_data.get("_browser_ctx")
+    if not browser_ctx:
+        # Fallback: fetch from DB (shouldn't happen normally)
+        browser_ctx = await _get_browser_context(task_data)
     cookies = browser_ctx.get("cookies", [])
     local_storage = browser_ctx.get("local_storage", [])
     extension_context = browser_ctx.get("extension_context", {})
@@ -1010,14 +1145,19 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     if not cookies:
         logger.warning(f"Task {task_id}: no auth cookies available — browser research may fail")
 
-    # Build research task description from database prompts (like main branch)
-    async with get_async_session() as db:
-        prompts = await get_research_prompts_async(db, extracted_data)
+    # Use pre-fetched prompts from _load_task (saves DB session)
+    prompts = task_data.get("_prompts")
+    if not prompts:
+        async with get_async_session() as db:
+            prompts = await get_research_prompts_async(db, extracted_data)
 
     if prompts:
         prompt_sections = []
         for p in prompts:
-            prompt_sections.append(f"## Research Task: {p.name}\n{p.prompt.strip()}")
+            # Handle both ResearchPrompt objects and dicts (from Choreo serialization)
+            p_name = p.name if hasattr(p, 'name') else p.get("name", "research")
+            p_prompt = (p.prompt if hasattr(p, 'prompt') else p.get("prompt", "")).strip()
+            prompt_sections.append(f"## Research Task: {p_name}\n{p_prompt}")
         sections_blob = "\n\n---\n\n".join(prompt_sections)
     else:
         # Fallback to basic prompt if no DB prompts
@@ -1150,18 +1290,24 @@ async def _validate_and_retry_output(
 
     # Build strict retry prompt (mirrors legacy retry_description)
     from app.services.browser_use import browser_use_service
-    from app.services.research_prompts import get_research_prompts_async
 
     task_id = task_data.get("id")
     extracted_data = task_data.get("extracted_data", {})
 
-    async with get_async_session() as db:
-        prompts = await get_research_prompts_async(db, extracted_data)
+    # Use pre-fetched prompts from _load_task (saves DB session)
+    prompts = task_data.get("_prompts")
+    if not prompts:
+        from app.services.research_prompts import get_research_prompts_async
+        async with get_async_session() as db:
+            prompts = await get_research_prompts_async(db, extracted_data)
 
     if prompts:
         prompt_sections = []
         for p in prompts:
-            prompt_sections.append(f"## Research Task: {p.name}\n{p.prompt.strip()}")
+            # Handle both ResearchPrompt objects and dicts (from Choreo serialization)
+            p_name = p.name if hasattr(p, 'name') else p.get("name", "research")
+            p_prompt = (p.prompt if hasattr(p, 'prompt') else p.get("prompt", "")).strip()
+            prompt_sections.append(f"## Research Task: {p_name}\n{p_prompt}")
         sections_blob = "\n\n---\n\n".join(prompt_sections)
     else:
         sections_blob = ""
@@ -1187,8 +1333,10 @@ async def _validate_and_retry_output(
         f"{sections_blob}"
     )
 
-    # Get browser context for retry
-    browser_ctx = await _get_browser_context(task_data)
+    # Use pre-fetched browser context (saves DB session)
+    browser_ctx = task_data.get("_browser_ctx")
+    if not browser_ctx:
+        browser_ctx = await _get_browser_context(task_data)
 
     try:
         retry_result = await browser_use_service.execute_task(
@@ -1519,22 +1667,16 @@ async def _finish_and_graduate(
         # GRADUATION: bank_transaction → reconciliation (matches main branch pattern)
         # graduation.py sets bank_transaction to COMPLETED and creates reconciliation
         # as PENDING or NEEDS_CONTEXT. Task never goes to PENDING on happy path.
-        try:
-            research_results = aggregated
-            reconciliation_task = await graduate_to_reconciliation(
-                db=db,
-                bank_transaction_task=task,
-                research_results=research_results,
-            )
-            logger.info(
-                f"Graduated bank_transaction {task_id} -> reconciliation {reconciliation_task.id}"
-            )
-            return  # graduation sets COMPLETED — don't fall through
-        except Exception as e:
-            logger.exception(f"Failed to graduate task {task_id}: {e}")
-            # Graduation failed — fall through to PENDING for human review
-            task.status = TaskStatus.PENDING.value
-            await db.commit()
+        research_results = aggregated
+        reconciliation_task = await graduate_to_reconciliation(
+            db=db,
+            bank_transaction_task=task,
+            research_results=research_results,
+        )
+        logger.info(
+            f"Graduated bank_transaction {task_id} -> reconciliation {reconciliation_task.id}"
+        )
+        return  # graduation sets COMPLETED
 
 
 async def _update_task(
@@ -1829,8 +1971,11 @@ async def _backfill_pending_tasks():
                     Task.status == TaskStatus.LEASED.value,
                     Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                     Task.lease_id.is_not(None),
-                    Task.lease_expires_at.is_not(None),
-                    Task.lease_expires_at < now,
+                    or_(
+                        Task.lease_expires_at.is_(None),
+                        Task.lease_expires_at < now,
+                        Task.leased_by.is_(None),
+                    ),
                 )
             )
             .values(
@@ -1845,19 +1990,44 @@ async def _backfill_pending_tasks():
         if reset_count:
             logger.info(f"Cleared {reset_count} expired leases (tasks stay LEASED for re-pickup)")
 
-        # Step 2: Find all eligible tasks and emit Choreo events
-        # Include PENDING tasks and queued LEASED tasks (no lease_id)
+        # Step 2: Promote eligible legacy PENDING rows into the Choreo queue.
+        # Choreo queue semantics:
+        # - queued:  status='leased' AND lease_id IS NULL
+        # - active:  status='leased' AND lease_id IS NOT NULL
+        promoted = await db.execute(
+            update(Task)
+            .where(
+                and_(
+                    Task.task_type == TaskType.BANK_TRANSACTION.value,
+                    Task.status == TaskStatus.PENDING.value,
+                    Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                    Task.attempt_count < Task.max_attempts,
+                    Task.deleted_at.is_(None),
+                )
+            )
+            .values(
+                status=TaskStatus.LEASED.value,
+                lease_id=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+            )
+        )
+        await db.commit()
+        if promoted.rowcount:
+            logger.info(f"Promoted {promoted.rowcount} legacy pending bank_transaction task(s) -> queued leased")
+
+        # Step 3: Emit Choreo events for queued tasks.
+        # Use a per-startup nonce so we can recover from cases where a prior run
+        # failed before a handler was connected ("No handler registered"), but
+        # still avoid spamming in a tight loop.
+        startup_nonce = uuid.uuid4().hex[:8]
         result = await db.execute(
             select(Task).where(
                 and_(
                     Task.task_type == TaskType.BANK_TRANSACTION.value,
-                    or_(
-                        Task.status == TaskStatus.PENDING.value,
-                        and_(
-                            Task.status == TaskStatus.LEASED.value,
-                            Task.lease_id.is_(None),
-                        ),
-                    ),
+                    Task.status == TaskStatus.LEASED.value,
+                    Task.lease_id.is_(None),
                     Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
@@ -1878,7 +2048,7 @@ async def _backfill_pending_tasks():
                             "triggered_at": datetime.utcnow().isoformat(),
                             "backfill": True,
                         },
-                        idempotency_key=f"research:{task.id}",
+                        idempotency_key=f"startup:{startup_nonce}:{task.id}",
                     )
                 except Exception as e:
                     logger.warning(f"Failed to send backfill event for task {task.id}: {e}")
@@ -1889,15 +2059,16 @@ async def _backfill_pending_tasks():
 
 async def _reset_stale_leases() -> int:
     """
-    Reset stale LEASED tasks to PENDING on worker startup.
+    Clear stale/broken lease fields on worker startup.
 
-    Only resets tasks that were actually leased by a worker (have lease_id)
-    and whose lease has expired. Tasks created as LEASED without a lease_id
-    are "queued" from injection/webhook and should stay LEASED.
+    Only touches tasks that were actively leased (have lease_id). Tasks created
+    as queued-for-agent are:
+      status='leased' AND lease_id IS NULL
+    and must not be touched.
 
     Returns the number of leases cleared.
     """
-    from sqlalchemy import update, and_
+    from sqlalchemy import update, and_, or_
 
     async with get_async_session() as db:
         now = datetime.utcnow()
@@ -1908,8 +2079,11 @@ async def _reset_stale_leases() -> int:
                     Task.task_type == TaskType.BANK_TRANSACTION.value,
                     Task.status == TaskStatus.LEASED.value,
                     Task.lease_id.is_not(None),
-                    Task.lease_expires_at.is_not(None),
-                    Task.lease_expires_at < now,
+                    or_(
+                        Task.lease_expires_at.is_(None),
+                        Task.lease_expires_at < now,
+                        Task.leased_by.is_(None),
+                    ),
                 )
             )
             .values(
@@ -1940,6 +2114,13 @@ async def start_choreo_worker():
     await choreo._register_functions()
     logger.info("Functions registered with Choreo server")
 
+    # Promote legacy pending rows -> queued leased and kick the queue.
+    # This is intentionally best-effort; failures here should not prevent startup.
+    try:
+        await _backfill_pending_tasks()
+    except Exception as e:
+        logger.warning(f"Startup backfill failed: {e}")
+
     # Mark worker as running and set heartbeat for UI diagnostics
     CHOREO_WORKER_RUNNING = True
     CHOREO_WORKER_HEARTBEAT = datetime.utcnow()
@@ -1957,15 +2138,18 @@ async def start_lease_cleanup_worker() -> None:
     inside start_choreo_worker(). It periodically resets expired leases
     so tasks stuck in LEASED state get another chance to be processed.
     """
-    from sqlalchemy import update, and_
+    from sqlalchemy import update, and_, or_
 
     logger.info("Starting independent lease cleanup worker")
     while True:
+        promoted_events: list[tuple[str, str]] = []
         try:
             async with get_async_session() as db:
                 now = datetime.utcnow()
-                # Only reset tasks that were actually leased by a worker (have lease_id)
-                # Clear expired lease fields (task stays LEASED for re-pickup)
+                # Only reset tasks that were actually leased by a worker (have lease_id).
+                # Queued-for-agent tasks are:
+                #   status='leased' AND lease_id IS NULL
+                # and must not be touched by cleanup.
                 result = await db.execute(
                     update(Task)
                     .where(
@@ -1973,8 +2157,11 @@ async def start_lease_cleanup_worker() -> None:
                             Task.task_type == TaskType.BANK_TRANSACTION.value,
                             Task.status == TaskStatus.LEASED.value,
                             Task.lease_id.is_not(None),
-                            Task.lease_expires_at.is_not(None),
-                            Task.lease_expires_at < now,
+                            or_(
+                                Task.lease_expires_at.is_(None),
+                                Task.lease_expires_at < now,
+                                Task.leased_by.is_(None),
+                            ),
                         )
                     )
                     .values(
@@ -1985,10 +2172,64 @@ async def start_lease_cleanup_worker() -> None:
                     )
                 )
                 if result.rowcount > 0:
-                    logger.info(f"Independent cleanup: cleared {result.rowcount} expired leases")
+                    logger.info(f"Independent cleanup: cleared {result.rowcount} broken/expired leases")
+                await db.commit()
+
+                # Guardrail: ensure low-confidence bank_transaction tasks never get
+                # stranded in legacy PENDING. In Choreo mode the worker queue is:
+                #   status='leased' AND lease_id IS NULL
+                # This runs periodically so tasks recover even without a restart.
+                promoted = await db.execute(
+                    update(Task)
+                    .where(
+                        and_(
+                            Task.task_type == TaskType.BANK_TRANSACTION.value,
+                            Task.status == TaskStatus.PENDING.value,
+                            Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                            Task.attempt_count < Task.max_attempts,
+                            Task.deleted_at.is_(None),
+                        )
+                    )
+                    .values(
+                        status=TaskStatus.LEASED.value,
+                        lease_id=None,
+                        leased_by=None,
+                        leased_at=None,
+                        lease_expires_at=None,
+                    )
+                    .returning(Task.id, Task.business_profile_id)
+                )
+                promoted_rows = promoted.all()
+                if promoted_rows:
+                    promoted_events = [(str(tid), str(bpid)) for (tid, bpid) in promoted_rows]
+                    logger.info(
+                        "Independent cleanup: promoted %s pending bank_transaction task(s) -> queued leased",
+                        len(promoted_events),
+                    )
                 await db.commit()
         except Exception as e:
             logger.warning(f"Independent lease cleanup failed: {e}")
+
+        # Send Choreo events outside the DB session so we don't hold a connection
+        # while doing network I/O. Use a per-loop nonce so this can recover from
+        # prior terminal runs (e.g. \"No handler registered\") without spamming
+        # in a tight loop.
+        if promoted_events:
+            loop_nonce = uuid.uuid4().hex[:8]
+            for task_id, business_profile_id in promoted_events:
+                try:
+                    await choreo.send(
+                        "bank_transaction.research_needed",
+                        {
+                            "task_id": task_id,
+                            "business_profile_id": business_profile_id,
+                            "triggered_at": datetime.utcnow().isoformat(),
+                            "promotion": True,
+                        },
+                        idempotency_key=f"cleanup:{loop_nonce}:{task_id}",
+                    )
+                except Exception as e:
+                    logger.warning(f"Independent cleanup: failed to enqueue promoted task {task_id}: {e}")
         await asyncio.sleep(30)  # Run every 30 seconds
 
 
