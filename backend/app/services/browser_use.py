@@ -130,6 +130,13 @@ AUTH_WALL_URL_PATTERNS = [
     'signin', 'sign-in', 'auth/', '/login', '/oauth',
 ]
 
+# Domains that indicate successful authentication — reset auth-wall counter
+AUTH_SAFE_DOMAINS = [
+    'go.xero.com', 'app.xero.com', 'reporting.xero.com',
+    'projects.xero.com', 'payroll.xero.com', 'contacts.xero.com',
+    'bank-feeds.xero.com',
+]
+
 AUTH_WALL_ABORT_THRESHOLD = 3  # Abort after N consecutive auth-wall steps
 
 
@@ -142,23 +149,32 @@ def _make_auth_wall_detector() -> tuple:
 
     async def on_step_end(agent: Any) -> None:
         """Check if agent is stuck at a login page and abort if so."""
+        # Get current page URL first for safe-domain check
+        current_url = ""
+        try:
+            if hasattr(agent, 'browser') and agent.browser:
+                try:
+                    page = await agent.browser.get_current_page()
+                    if page:
+                        current_url = page.url.lower()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # If on a known post-auth domain, reset counter and skip
+        if any(domain in current_url for domain in AUTH_SAFE_DOMAINS):
+            state["consecutive_auth_steps"] = 0
+            return
+
         # Inspect the agent's most recent memory/eval for auth keywords
-        memory_text = ""
+        memory_text = current_url + " "
         try:
             if hasattr(agent, 'state') and hasattr(agent.state, 'last_result'):
                 last_results = agent.state.last_result or []
                 for r in last_results:
                     if hasattr(r, 'error') and r.error:
                         memory_text += str(r.error).lower() + " "
-            # Check current page URL
-            if hasattr(agent, 'browser') and agent.browser:
-                try:
-                    page = await agent.browser.get_current_page()
-                    if page:
-                        url = page.url.lower()
-                        memory_text += url + " "
-                except Exception:
-                    pass
             # Check agent history for recent eval/memory text
             if hasattr(agent, 'history') and hasattr(agent.history, 'history'):
                 recent = agent.history.history[-1:] if agent.history.history else []

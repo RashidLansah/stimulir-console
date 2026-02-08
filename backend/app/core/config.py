@@ -134,6 +134,9 @@ class Settings(BaseSettings):
     BOOKKEEPER_LEASE_LOCK_KEY: int = 438722  # Different from research worker (438721)
     BOOKKEEPER_LEASE_DURATION_SECONDS: int = 600  # 10 minutes
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
+    # Xero login credentials — used when cookies expire and agent needs to type credentials
+    XERO_LOGIN_EMAIL: str = ""
+    XERO_LOGIN_PASSWORD: str = ""
     
     # ============================================
     # OpenCode Execution Configuration

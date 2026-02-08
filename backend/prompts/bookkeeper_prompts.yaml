@@ -14,14 +14,18 @@
   prompt_type: bookkeeper
   label: production
   content: |
-    Navigate to Xero and verify you are logged in.
+    Navigate to Xero and log in if needed.
 
     Steps:
     1. Go to https://login.xero.com/
-    2. If you see a login form, the browser already has session cookies — wait a moment for auto-redirect
-    3. If redirected to the Dashboard or an organization page, you are logged in
-    4. If a login form persists after 5 seconds, you do NOT have valid credentials — do not attempt to type a password
-    5. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion (the browser context may handle it)
+    2. If you are redirected to the Dashboard or an organization page, you are already logged in — skip to step 6
+    3. If you see a login form (Email address + Password fields):
+       {{#if xero_email}}- Click the Email address field and type "{{xero_email}}"
+       - Click the Password field and type "{{xero_password}}"
+       - Click the Log in button (the blue button below the password field)
+       - Wait up to 10 seconds for the page to redirect{{else}}- No credentials available — do not attempt to type a password{{/if}}
+    4. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
+    5. If prompted to select an organization, select the first one available
     6. Confirm you can see the Xero Dashboard or organization selector
 
     Return JSON only:
@@ -29,6 +33,7 @@
       "logged_in": true/false,
       "organization": "Organization Name visible on page",
       "current_url": "the URL you ended up on",
+      "login_method": "cookies|credentials|already_logged_in",
       "notes": "Any relevant observations"
     }
 

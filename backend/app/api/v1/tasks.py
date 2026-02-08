@@ -40,7 +40,7 @@ class TaskBase(BaseModel):
     task_type: str
     summary: str
     status: str
-    confidence_score: float
+    confidence_score: Optional[float] = None
     extracted_data: dict
     business_profile_id: Optional[UUID] = None
 

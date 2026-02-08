@@ -70,7 +70,7 @@ export function TaskFeed() {
         sourceStatus: t.source_status || 'active',
         sourceTaskId: t.source_task_id,
         tags: t.tags || [],
-      })).sort((a: any, b: any) => b.confidence - a.confidence); // Sort high to low confidence
+      })).sort((a: any, b: any) => (b.confidence ?? 0) - (a.confidence ?? 0)); // Sort high to low confidence
 
       // Filter out internal bank_transaction tasks - humans only see reconciliation tasks
       // bank_transaction tasks are processed by the Research Worker and graduate to reconciliation

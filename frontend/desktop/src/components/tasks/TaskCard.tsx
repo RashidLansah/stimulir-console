@@ -23,7 +23,7 @@ export interface Task {
   summary: string;
   amount?: number;
   currency?: string;
-  confidence: number;
+  confidence: number | null;
   status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'needs_human' | 'leased' | 'failed' | 'completed';
   createdAt: string;
   extractedData?: Record<string, any>;
@@ -48,7 +48,8 @@ interface TaskCardProps {
   showDeleteButton?: boolean;
 }
 
-const getConfidenceColor = (score: number) => {
+const getConfidenceColor = (score: number | null) => {
+  if (score === null) return { bg: "bg-gray-100", text: "text-gray-500", border: "border-gray-300" };
   if (score >= 90) return { bg: "bg-green-100", text: "text-green-700", border: "border-green-300" };
   if (score >= 70) return { bg: "bg-yellow-100", text: "text-yellow-700", border: "border-yellow-300" };
   if (score >= 50) return { bg: "bg-orange-100", text: "text-orange-700", border: "border-orange-300" };
@@ -275,7 +276,9 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
       <div className={cn("px-5 py-4 border-t border-border/50", confidenceColors.bg)}>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            {task.confidence >= 70 ? (
+            {task.confidence === null ? (
+              <Minus className={cn("w-5 h-5", confidenceColors.text)} />
+            ) : task.confidence >= 70 ? (
               <TrendingUp className={cn("w-5 h-5", confidenceColors.text)} />
             ) : task.confidence >= 50 ? (
               <Minus className={cn("w-5 h-5", confidenceColors.text)} />
@@ -283,7 +286,9 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               <TrendingDown className={cn("w-5 h-5", confidenceColors.text)} />
             )}
             <span className={cn("font-semibold", confidenceColors.text)}>
-              {parseFloat(task.confidence.toFixed(2))}% Confidence
+              {task.confidence === null 
+                ? "N/A" 
+                : `${parseFloat(task.confidence.toFixed(2))}% Confidence`}
             </span>
           </div>
           <div className="text-xs text-muted-foreground">
@@ -292,16 +297,18 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         </div>
         
         {/* Confidence bar */}
-        <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">
-          <div
-            className={cn("h-full rounded-full transition-all",
-              task.confidence >= 90 ? "bg-green-500" :
-              task.confidence >= 70 ? "bg-yellow-500" :
-              task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
-            )}
-            style={{ width: `${task.confidence}%` }}
-          />
-        </div>
+        {task.confidence !== null && (
+          <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">
+            <div
+              className={cn("h-full rounded-full transition-all",
+                task.confidence >= 90 ? "bg-green-500" :
+                task.confidence >= 70 ? "bg-yellow-500" :
+                task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
+              )}
+              style={{ width: `${task.confidence}%` }}
+            />
+          </div>
+        )}
       </div>
       </div>
 

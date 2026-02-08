@@ -933,17 +933,33 @@ async def _execute_single_worker(request: ExecuteRequest) -> ExecuteResponse:
                 'accounts.google.com', 'login.microsoftonline.com', 'login.live.com',
                 'signin', 'sign-in', 'auth/', '/login', '/oauth',
             ]
+            # Domains that indicate successful authentication — reset auth-wall counter
+            _AUTH_SAFE_DOMAINS = [
+                'go.xero.com', 'app.xero.com', 'reporting.xero.com',
+                'projects.xero.com', 'payroll.xero.com', 'contacts.xero.com',
+                'bank-feeds.xero.com',
+            ]
 
             async def _auth_wall_on_step_end(ag: Any) -> None:
-                memory_text = ""
+                current_url = ""
                 try:
                     if hasattr(ag, 'browser') and ag.browser:
                         try:
                             page = await ag.browser.get_current_page()
                             if page:
-                                memory_text += page.url.lower() + " "
+                                current_url = page.url.lower()
                         except Exception:
                             pass
+                except Exception:
+                    pass
+
+                # If on a known post-auth domain, reset counter and skip
+                if any(domain in current_url for domain in _AUTH_SAFE_DOMAINS):
+                    _auth_wall_state["consecutive"] = 0
+                    return
+
+                memory_text = current_url + " "
+                try:
                     if hasattr(ag, 'history') and hasattr(ag.history, 'history') and ag.history.history:
                         h = ag.history.history[-1]
                         if hasattr(h, 'model_output') and h.model_output:

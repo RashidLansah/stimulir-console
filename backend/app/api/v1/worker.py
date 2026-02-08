@@ -1516,14 +1516,17 @@ async def stream_worker_status(
 
     Note: Uses token query param because EventSource API doesn't support custom headers.
     """
-    # Manually verify token
-    from app.core.supabase import get_supabase
-    supabase = get_supabase()
+    # Manually verify token using AuthService
+    from app.core.auth import AuthService
+    auth_service = AuthService()
+    if not auth_service.is_configured:
+        raise HTTPException(status_code=503, detail=auth_service.init_error or "Auth service not configured")
+    
     try:
-        user_response = supabase.auth.get_user(token)
-        if not user_response or not user_response.user:
+        user = await auth_service.verify_token(token)
+        if not user:
             raise HTTPException(status_code=401, detail="Invalid token")
-        current_user = {"id": user_response.user.id, "email": user_response.user.email}
+        current_user = user
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
 

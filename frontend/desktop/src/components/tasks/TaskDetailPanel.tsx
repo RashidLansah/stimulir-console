@@ -87,7 +87,8 @@ interface TaskDetailPanelProps {
   onCancelContextRequest?: (taskId: string) => void;
 }
 
-const getConfidenceColor = (score: number) => {
+const getConfidenceColor = (score: number | null) => {
+  if (score === null) return { bg: "bg-gray-100", text: "text-gray-500", border: "border-gray-300" };
   if (score >= 90) return { bg: "bg-green-100", text: "text-green-700", border: "border-green-300" };
   if (score >= 70) return { bg: "bg-yellow-100", text: "text-yellow-700", border: "border-yellow-300" };
   if (score >= 50) return { bg: "bg-orange-100", text: "text-orange-700", border: "border-orange-300" };
@@ -260,7 +261,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               <div className="flex items-center justify-between mb-2">
                 <p className="text-sm font-medium">AI Confidence</p>
                 <div className="flex items-center gap-2">
-                  {task.confidence >= 70 ? (
+                  {task.confidence === null ? (
+                    <Minus className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
+                  ) : task.confidence >= 70 ? (
                     <TrendingUp className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
                   ) : task.confidence >= 50 ? (
                     <Minus className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
@@ -268,21 +271,23 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                     <TrendingDown className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
                   )}
                   <span className={cn("text-2xl font-bold", getConfidenceColor(task.confidence).text)}>
-                    {parseFloat(task.confidence.toFixed(2))}%
+                    {task.confidence === null ? 'N/A' : `${parseFloat(task.confidence.toFixed(2))}%`}
                   </span>
                 </div>
               </div>
-              <div className="h-3 bg-white/50 rounded-full overflow-hidden">
-                <div 
-                  className={cn(
-                    "h-full rounded-full transition-all",
-                    task.confidence >= 90 ? "bg-green-500" :
-                    task.confidence >= 70 ? "bg-yellow-500" :
-                    task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
-                  )}
-                  style={{ width: `${task.confidence}%` }}
-                />
-              </div>
+              {task.confidence !== null && (
+                <div className="h-3 bg-white/50 rounded-full overflow-hidden">
+                  <div 
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      task.confidence >= 90 ? "bg-green-500" :
+                      task.confidence >= 70 ? "bg-yellow-500" :
+                      task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
+                    )}
+                    style={{ width: `${task.confidence}%` }}
+                  />
+                </div>
+              )}
             </div>
 
             {/* Extracted Data */}

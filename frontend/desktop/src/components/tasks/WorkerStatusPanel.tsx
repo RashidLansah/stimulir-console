@@ -12,8 +12,8 @@ interface ResearchedTask {
   id: string;
   task_type: string;
   summary: string;
-  confidence_score: number;
-  previous_confidence?: number;
+  confidence_score: number | null;
+  previous_confidence?: number | null;
   researched_at: string;
   status: string;
   execution_mode?: string;
@@ -48,7 +48,7 @@ interface WorkerStatus {
     task_type: string;
     summary: string;
     execution_mode: string;
-    confidence_score: number;
+    confidence_score: number | null;
     leased_at: string;
     lease_expires_at: string;
     leased_by: string;
@@ -58,7 +58,7 @@ interface WorkerStatus {
     id: string;
     task_type: string;
     summary: string;
-    confidence_score: number;
+    confidence_score: number | null;
     created_at: string;
   }>;
   recent_research: Array<ResearchedTask>;
@@ -635,7 +635,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           </>
                         )}
                         <span className="text-xs font-bold text-green-600">
-                          {(selectedTask.confidence_score * 100).toFixed(0)}%
+                          {selectedTask.confidence_score !== null ? `${(selectedTask.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                         </span>
                       </div>
 
@@ -743,7 +743,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                               </span>
                             )}
                             <span className="text-xs text-green-600 font-medium">
-                              {(task.confidence_score * 100).toFixed(0)}%
+                              {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                             </span>
                             <ChevronRight className="w-3 h-3 text-muted-foreground" />
                           </div>
@@ -833,7 +833,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                         </p>
                       </div>
                       <span className="text-xs text-yellow-600 font-medium">
-                        {(task.confidence_score * 100).toFixed(0)}%
+                        {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                       </span>
                     </div>
                   ))}
@@ -862,7 +862,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       </div>
                       <div className="flex items-center gap-1">
                         <span className="text-xs text-green-600 font-medium">
-                          {(task.confidence_score * 100).toFixed(0)}%
+                          {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                         </span>
                         <ChevronRight className="w-3 h-3 text-muted-foreground" />
                         <span className={cn(

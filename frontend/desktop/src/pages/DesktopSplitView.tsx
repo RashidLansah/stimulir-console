@@ -259,7 +259,7 @@ export function DesktopSplitView() {
       const response = await apiClient.get(url);
       const mappedTasks = response.data
         .map(mapTask)
-        .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
+        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0)); // Sort high to low confidence
       setAllTasks(mappedTasks);
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
@@ -288,10 +288,11 @@ export function DesktopSplitView() {
       filtered = filtered.filter(t => filters.type.includes(t.type));
     }
 
-    filtered = filtered.filter(t => 
-      t.confidence >= filters.confidenceRange[0] && 
-      t.confidence <= filters.confidenceRange[1]
-    );
+    filtered = filtered.filter(t => {
+      const confidence = t.confidence ?? 0;
+      return confidence >= filters.confidenceRange[0] && 
+             confidence <= filters.confidenceRange[1];
+    });
 
     setTasks(filtered);
   }, [filters, allTasks, viewMode]);
@@ -307,10 +308,11 @@ export function DesktopSplitView() {
       filtered = filtered.filter(t => filters.type.includes(t.type));
     }
 
-    filtered = filtered.filter(t => 
-      t.confidence >= filters.confidenceRange[0] && 
-      t.confidence <= filters.confidenceRange[1]
-    );
+    filtered = filtered.filter(t => {
+      const confidence = t.confidence ?? 0;
+      return confidence >= filters.confidenceRange[0] && 
+             confidence <= filters.confidenceRange[1];
+    });
 
     return filtered;
   }, [allTasks, filters]);
@@ -463,7 +465,7 @@ export function DesktopSplitView() {
               next.push(updated);
             }
           }
-          return next.sort((a, b) => b.confidence - a.confidence);
+          return next.sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
         });
       }
     };
@@ -504,7 +506,7 @@ export function DesktopSplitView() {
       const fetchedTask = mapTask(response.data);
       setAllTasks(prev => {
         const next = [...prev.filter(t => t.id !== fetchedTask.id), fetchedTask];
-        return next.sort((a, b) => b.confidence - a.confidence);
+        return next.sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
       });
       setSelectedTask(fetchedTask);
       setIsPanelOpen(true);
@@ -836,13 +838,13 @@ export function DesktopSplitView() {
   if (!activeProfile && !loading) {
     return (
       <div className="h-screen flex flex-col bg-background">
-        <header className="bg-card border-b border-border px-6 py-4 flex-shrink-0">
+        <header className="bg-card border-b border-border px-3 sm:px-6 py-3 sm:py-4 flex-shrink-0">
           <div className="flex justify-between items-center">
-            <div className="flex items-center gap-3">
-              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
-              <h1 className="text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
+            <div className="flex items-center gap-2 sm:gap-3">
+              <img src="/icon-48.png" alt="Stimulir" className="w-8 h-8 sm:w-10 sm:h-10 flex-shrink-0" />
+              <h1 className="text-lg sm:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2">
               <NotificationBell onOpenTask={openTaskFromNotification} />
               <UserProfile />
             </div>
@@ -869,55 +871,55 @@ export function DesktopSplitView() {
   return (
     <div className="h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
-      <header className="bg-card border-b border-border px-4 lg:px-6 py-3 lg:py-4 flex-shrink-0">
+      <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
         <div className="flex justify-between items-center gap-2">
-          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0">
+          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
             <img
               src="/icon-48.png"
               alt="Stimulir"
-              className="w-8 h-8 lg:w-10 lg:h-10"
+              className="w-7 h-7 sm:w-8 sm:h-8 lg:w-10 lg:h-10 flex-shrink-0"
             />
-            <h1 className="text-lg lg:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
+            <h1 className="text-base sm:text-lg lg:text-xl font-bold text-foreground whitespace-nowrap hidden sm:block">Stimulir Console</h1>
           </div>
 
-          <div className="flex items-center gap-2 lg:gap-3 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
             <BusinessSwitcher />
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
             {/* View Mode Toggle */}
-            <div className="flex items-center bg-secondary rounded-lg p-1">
+            <div className="flex items-center bg-secondary rounded-lg p-0.5 sm:p-1 flex-shrink-0">
               <button
                 onClick={() => setViewMode('swipe')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
                   viewMode === 'swipe' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
                 title="Swipe view"
               >
-                <Layers className="w-4 h-4" />
+                <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span className="hidden xl:inline">Swipe</span>
               </button>
               <button
                 onClick={() => setViewMode('list')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
                   viewMode === 'list' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
                 title="List view"
               >
-                <LayoutGrid className="w-4 h-4" />
+                <LayoutGrid className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span className="hidden xl:inline">List</span>
               </button>
               <button
                 onClick={() => setViewMode('kanban')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
                   viewMode === 'kanban' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
                 )}
                 title="Kanban view"
               >
-                <KanbanIcon className="h-4 w-4" />
+                <KanbanIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span className="hidden xl:inline">Kanban</span>
               </button>
             </div>
@@ -928,57 +930,57 @@ export function DesktopSplitView() {
               isActive={showLivePopover}
             />
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
-            <div className="hidden lg:flex items-center flex-wrap gap-1.5 2xl:gap-2 text-xs 2xl:text-sm min-w-0 shrink">
+            <div className="hidden xl:flex items-center gap-1 text-xs min-w-0 shrink">
               <button
                 onClick={() => setQuickFilter('pending')}
                 title="Filter: pending"
                 className={cn(
-                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('pending')
                     ? "bg-yellow-500 text-white ring-2 ring-yellow-300"
                     : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
                 )}
               >
-                {laneCounts.pending} <span className="hidden 2xl:inline">pending</span>
+                {laneCounts.pending} <span className="hidden 2xl:inline ml-0.5">pending</span>
               </button>
               <button
                 onClick={() => setQuickFilter('approved')}
                 title="Filter: approved"
                 className={cn(
-                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('approved')
                     ? "bg-green-500 text-white ring-2 ring-green-300"
                     : "bg-green-100 text-green-800 hover:bg-green-200"
                 )}
               >
-                {laneCounts.approved} <span className="hidden 2xl:inline">approved</span>
+                {laneCounts.approved} <span className="hidden 2xl:inline ml-0.5">approved</span>
               </button>
               <button
                 onClick={() => setQuickFilter('rejected')}
                 title="Filter: rejected"
                 className={cn(
-                  "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
                   filters.status.includes('rejected')
                     ? "bg-red-500 text-white ring-2 ring-red-300"
                     : "bg-red-100 text-red-800 hover:bg-red-200"
                 )}
               >
-                {laneCounts.rejected} <span className="hidden 2xl:inline">rejected</span>
+                {laneCounts.rejected} <span className="hidden 2xl:inline ml-0.5">rejected</span>
               </button>
               {laneCounts.needs_context > 0 && (
                 <button
                   onClick={() => setQuickFilter('needs_context')}
                   title="Filter: needs context"
                   className={cn(
-                    "px-2 2xl:px-3 py-0.5 2xl:py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                    "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
                     filters.status.includes('needs_context')
                       ? "bg-blue-500 text-white ring-2 ring-blue-300"
                       : "bg-blue-100 text-blue-800 hover:bg-blue-200"
                   )}
                 >
-                  {laneCounts.needs_context} <span className="hidden 2xl:inline">context</span>
+                  {laneCounts.needs_context} <span className="hidden 2xl:inline ml-0.5">context</span>
                 </button>
               )}
             </div>
@@ -993,28 +995,28 @@ export function DesktopSplitView() {
             <button
               onClick={() => fetchTasks(true)}
               disabled={isRefreshing}
-              className="p-2 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
+              className="p-1.5 sm:p-2 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50 flex-shrink-0"
               title="Refresh tasks"
             >
-              <RefreshCw className={cn("w-5 h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
+              <RefreshCw className={cn("w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
             </button>
 
             <button
               onClick={() => setIsPanelOpen(!isPanelOpen)}
               className={cn(
-                "p-2 rounded-lg transition-colors hidden lg:block",
+                "p-1.5 sm:p-2 rounded-lg transition-colors hidden lg:block flex-shrink-0",
                 isPanelOpen ? "bg-primary text-primary-foreground" : "hover:bg-secondary"
               )}
               title="Toggle detail panel"
             >
               {isPanelOpen ? (
-                <PanelRightClose className="w-5 h-5" />
+                <PanelRightClose className="w-4 h-4 sm:w-5 sm:h-5" />
               ) : (
-                <PanelRightOpen className="w-5 h-5 text-muted-foreground" />
+                <PanelRightOpen className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
               )}
             </button>
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
             <NotificationBell onOpenTask={openTaskFromNotification} />
 

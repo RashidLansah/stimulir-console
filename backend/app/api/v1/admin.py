@@ -1106,7 +1106,7 @@ class AdminTaskOut(BaseModel):
     task_type: str
     summary: str
     status: str
-    confidence_score: float
+    confidence_score: Optional[float] = None
     attempt_count: int
     created_at: datetime
     source_status: Optional[str] = None

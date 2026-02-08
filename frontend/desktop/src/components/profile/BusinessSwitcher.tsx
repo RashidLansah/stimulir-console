@@ -37,20 +37,20 @@ export function BusinessSwitcher() {
     <div className="relative" ref={dropdownRef}>
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center gap-3 px-3 py-2 hover:bg-secondary rounded-lg transition-colors border border-transparent hover:border-border"
+        className="flex items-center gap-2 sm:gap-3 px-2 sm:px-3 py-1.5 sm:py-2 hover:bg-secondary rounded-lg transition-colors border border-transparent hover:border-border"
       >
-        <div className="w-8 h-8 rounded bg-primary/10 flex items-center justify-center text-primary">
-          <Building2 className="w-5 h-5" />
+        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded bg-primary/10 flex items-center justify-center text-primary flex-shrink-0">
+          <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
-        <div className="text-left hidden sm:block">
-          <p className="text-sm font-semibold text-foreground leading-none truncate max-w-[120px]">
+        <div className="text-left hidden sm:block min-w-0">
+          <p className="text-sm font-semibold text-foreground leading-none truncate max-w-[100px] lg:max-w-[120px]">
             {activeProfile?.name || 'Select Business'}
           </p>
           <p className="text-[10px] text-muted-foreground mt-1 uppercase tracking-wider font-bold">
             {activeProfile?.industry || 'Accounting'}
           </p>
         </div>
-        <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform", isOpen && "rotate-180")} />
+        <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform flex-shrink-0", isOpen && "rotate-180")} />
       </button>
 
       <AnimatePresence>

@@ -103,8 +103,39 @@ async def bookkeep_reconciliation(ctx, step):
         if nav_result.get("error"):
             raise RuntimeError(f"Xero navigation failed: {nav_result['error']}")
         
+        # Check for agent completion failure (success: False but no error field)
+        if not nav_result.get("success") and not nav_result.get("error"):
+            output = nav_result.get("output", "")
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
+                "step_name": "xero-login",
+                "reason": "agent_completion_failure",
+                "output_preview": output[:500] if output else "No output",
+            })
+            raise RuntimeError(f"Task {task_id}: Xero login step completed but agent failed to return required JSON output")
+        
+        # Validate JSON output structure before proceeding
+        output = nav_result.get("output", "")
+        try:
+            login_data = json.loads(output) if output else {}
+            required_fields = ["logged_in", "organization", "current_url", "login_method"]
+            missing = [f for f in required_fields if f not in login_data]
+            if missing:
+                await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
+                    "step_name": "xero-login",
+                    "reason": "missing_required_fields",
+                    "missing_fields": missing,
+                    "output_preview": output[:500],
+                })
+                raise RuntimeError(f"Task {task_id}: Missing required fields in login response: {missing}")
+        except json.JSONDecodeError:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
+                "step_name": "xero-login",
+                "reason": "invalid_json_output",
+                "output_preview": output[:500] if output else "No output",
+            })
+            raise RuntimeError(f"Task {task_id}: Agent returned invalid JSON. Output: {output[:200]}")
+        
         # Check for needs_reauth
-        if nav_result.get("needs_reauth"):
             await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
                 "reason": nav_result.get("error", "auth_failure"),
             })
@@ -161,6 +192,19 @@ async def bookkeep_reconciliation(ctx, step):
     
     except Exception as e:
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
+        
+        # Track repeated failures and escalate after 3 attempts
+        attempt_count = task_data.get("attempt_count", 1)
+        if attempt_count >= 3:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_FAILED, {
+                "outcome": "escalated",
+                "reason": "repeated_agent_completion_failure",
+                "attempt_count": attempt_count,
+                "suggested_action": "manual_review_required",
+                "error": str(e)[:500],
+            })
+            logger.error(f"Task {task_id}: Failed {attempt_count} times - escalating to manual review")
+        
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
             "error": str(e)[:500],
         })
@@ -350,18 +394,14 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
         )
         stored = result.scalar_one_or_none()
 
-        if stored and stored.cookies and not stored.refresh_requested:
-            COOKIE_MAX_AGE_SECONDS = 3600  # 1 hour
+        if stored and stored.cookies:
+            COOKIE_MAX_AGE_SECONDS = 3600       # 1 hour — ideal freshness
+            COOKIE_GRACE_PERIOD_SECONDS = 14400  # 4 hours — stale but likely still valid
+
             age_seconds = (datetime.utcnow() - (stored.updated_at or stored.created_at)).total_seconds()
-            if age_seconds > COOKIE_MAX_AGE_SECONDS:
-                logger.warning(
-                    f"Task {task_id}: stored cookies stale ({age_seconds:.0f}s old) — requesting fresh context"
-                )
-                stored.refresh_requested = True
-                stored.refresh_requested_at = datetime.utcnow()
-                stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
-                await db.commit()
-            else:
+
+            if age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
+                # Fresh cookies — use directly
                 logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
                 return {
                     "cookies": stored.cookies or [],
@@ -369,11 +409,35 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
                 }
-        if stored and stored.refresh_requested:
-            logger.info(f"Task {task_id}: stored context needs refresh ({stored.refresh_reason})")
+            elif age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
+                # Stale but likely still valid — use with warning, request refresh in background
+                logger.warning(
+                    f"Task {task_id}: using stale cookies ({age_seconds:.0f}s old) — may still work"
+                )
+                if not stored.refresh_requested:
+                    stored.refresh_requested = True
+                    stored.refresh_requested_at = datetime.utcnow()
+                    stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
+                    await db.commit()
+                return {
+                    "cookies": stored.cookies or [],
+                    "local_storage": [],
+                    "extension_context": {},
+                    "stored_context_id": str(stored.id),
+                    "stale": True,
+                }
+            else:
+                # Ancient cookies (> 4 hours) — fall to slow path
+                logger.warning(
+                    f"Task {task_id}: cookies too old ({age_seconds:.0f}s) — requesting fresh context"
+                )
+                stored.refresh_requested = True
+                stored.refresh_requested_at = datetime.utcnow()
+                stored.refresh_reason = f"ancient_cookies: {age_seconds:.0f}s old"
+                await db.commit()
 
     # === Slow path: BrowserContextRequest (encrypted flow) ===
-    CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
+    CONTEXT_WAIT_TIMEOUT_SECONDS = 60  # 1 minute (extension rarely responds, avoid long waits)
 
     async with get_async_session() as db:
         from app.services.crypto import ContextCrypto
@@ -506,14 +570,20 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         cookies = browser_ctx.get("cookies", [])
         xero_cookies = [c for c in cookies if "xero" in (c.get("domain", "") or "").lower()]
         if not xero_cookies:
-            logger.warning(f"Task {task_id}: no Xero cookies found — cannot automate without auth session")
-            return {
-                "error": "No Xero session cookies available. Please log into Xero in your browser with the extension active.",
-                "needs_reauth": True,
-                "matched": False,
-            }
+            # Check if credentials are available for agent to log in
+            from app.core.config import settings
+            if settings.XERO_LOGIN_EMAIL and settings.XERO_LOGIN_PASSWORD:
+                logger.info(f"Task {task_id}: no Xero cookies but credentials available — agent will log in")
+            else:
+                logger.warning(f"Task {task_id}: no Xero cookies and no credentials — cannot authenticate")
+                return {
+                    "error": "No Xero session cookies or login credentials available.",
+                    "needs_reauth": True,
+                    "matched": False,
+                }
 
-        logger.info(f"Task {task_id}: found {len(xero_cookies)} Xero cookies for browser step '{step_name}'")
+        if xero_cookies:
+            logger.info(f"Task {task_id}: found {len(xero_cookies)} Xero cookies for browser step '{step_name}'")
 
         # Execute via browser-use service
         result = await browser_use_service.execute_task(

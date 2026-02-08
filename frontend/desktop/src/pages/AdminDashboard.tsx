@@ -137,7 +137,7 @@ interface AdminTask {
   task_type: string;
   summary: string;
   status: string;
-  confidence_score: number;
+  confidence_score: number | null;
   attempt_count: number;
   created_at: string;
   source_status: string | null;
@@ -2214,7 +2214,7 @@ export function AdminDashboard() {
                                               {task.status}
                                             </span>
                                             <span className="text-[10px] text-muted-foreground">
-                                              {Math.round(task.confidence_score * 100)}%
+                                              {task.confidence_score !== null ? `${Math.round(task.confidence_score * 100)}%` : 'N/A'}
                                             </span>
                                             {task.attempt_count > 0 && (
                                               <span className="text-[10px] text-purple-600">

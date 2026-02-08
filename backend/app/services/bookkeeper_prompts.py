@@ -50,6 +50,7 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
         Rendered prompt string with variables substituted
     """
     from app.core.database import get_async_session
+    from app.core.config import settings
 
     async with get_async_session() as db:
         if not _CACHE_LOADED:
@@ -65,27 +66,46 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             logger.debug(f"Using default prompt for {step_name}")
 
         # Prepare variables for template rendering
+        # Uses fallback chains to handle both standardized and Xero-native field names
         extracted_data = task_data.get("extracted_data", {})
         research = extracted_data.get("research_results", {})
         matched_inv = extracted_data.get("matched_invoice", {})
+        line_items = extracted_data.get("line_items", [])
+        first_line = line_items[0] if line_items else {}
 
         variables = {
-            "vendor_name": extracted_data.get("vendor_name", ""),
+            "vendor_name": (
+                extracted_data.get("vendor_name")
+                or extracted_data.get("contact_name")
+                or ""
+            ),
             "amount": str(extracted_data.get("amount", "")),
             "currency": extracted_data.get("currency", "GBP"),
-            "description": extracted_data.get("description", ""),
-            "transaction_date": extracted_data.get("transaction_date", ""),
+            "description": (
+                extracted_data.get("description")
+                or first_line.get("description")
+                or extracted_data.get("reference")
+                or ""
+            ),
+            "transaction_date": (
+                extracted_data.get("transaction_date")
+                or extracted_data.get("date", "")
+            ),
             "category": extracted_data.get("category", ""),
             "notes": extracted_data.get("notes", ""),
             # Research-derived fields
             "matched_invoice": "true" if matched_inv else "",
             "invoice_reference": matched_inv.get("invoice_number", ""),
             "account_code": (
-                extracted_data.get("account_code", "")
-                or matched_inv.get("account_code", "")
+                extracted_data.get("account_code")
+                or first_line.get("account_code")
+                or matched_inv.get("account_code")
                 or ""
             ),
             "research_confidence": str(research.get("overall_confidence", "")),
+            # Xero login credentials (from env vars)
+            "xero_email": settings.XERO_LOGIN_EMAIL or "",
+            "xero_password": settings.XERO_LOGIN_PASSWORD or "",
         }
 
         # Render template with variables
@@ -98,23 +118,24 @@ def _get_default_prompt(step_name: str) -> str:
     These are minimal fallbacks — production prompts should be in DB.
     """
     prompts = {
-        "xero_login": """Navigate to Xero and verify you are logged in.
+        "xero_login": """Navigate to Xero and log in if needed.
 
 Steps:
 1. Go to https://login.xero.com/
-2. If you see a login form, the browser already has session cookies — wait a moment for auto-redirect
-3. If redirected to the Dashboard or an organization page, you are logged in
-4. If a login form persists after 5 seconds, you do NOT have valid credentials — do not attempt to type a password
-5. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
+2. If you are redirected to the Dashboard or an organization page, you are already logged in — skip to step 6
+3. If you see a login form (Email address + Password fields):
+   {{#if xero_email}}- Click the Email address field and type "{{xero_email}}"
+    - Click the Password field and type "{{xero_password}}"
+    - Click the Log in button (the blue button below the password field)
+    - Wait up to 10 seconds for the page to redirect{{else}}- No credentials available — call done with logged_in: false and notes explaining that credentials are required{{/if}}
+4. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
+5. If prompted to select an organization, select the first one available
 6. Confirm you can see the Xero Dashboard or organization selector
 
-Return JSON only:
-{
-  "logged_in": true/false,
-  "organization": "Organization Name visible on page",
-  "current_url": "the URL you ended up on",
-  "notes": "Any relevant observations"
-}""",
+Return JSON only by calling the done action with this exact structure:
+ACTION: {"done": {"text": "{\"logged_in\": true, \"organization\": \"Organization Name\", \"current_url\": \"https://...\", \"login_method\": \"cookies|credentials|already_logged_in\", \"notes\": \"Any relevant observations\"}"}}
+
+IMPORTANT: You MUST use the done action to complete this task. Do not just output JSON text.""",
 
         "bank_reconciliation": """Reconcile a bank transaction in Xero for the "Mettle" account.
 
@@ -181,15 +202,16 @@ def _render_template(template: str, variables: Dict[str, Any]) -> str:
     """
     result = template
 
-    # Handle {{#if var}}...{{/if}} conditional blocks
-    def _replace_conditional(match):
+    # Handle {{#if var}}...{{else}}...{{/if}} conditional blocks (else is optional)
+    def _replace_conditional_else(match):
         var_name = match.group(1)
-        content = match.group(2)
-        return content if variables.get(var_name) else ""
+        if_content = match.group(2)
+        else_content = match.group(3) or ""
+        return if_content if variables.get(var_name) else else_content
 
     result = re.sub(
-        r"\{\{#if (\w+)\}\}(.*?)\{\{/if\}\}",
-        _replace_conditional,
+        r"\{\{#if (\w+)\}\}(.*?)(?:\{\{else\}\}(.*?))?\{\{/if\}\}",
+        _replace_conditional_else,
         result,
         flags=re.DOTALL,
     )
