@@ -11,9 +11,25 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-# In-memory cache for prompts
 _PROMPTS_CACHE: Dict[str, str] = {}
 _CACHE_LOADED = False
+
+# Cache Xero credentials at module load time
+_XERO_CREDENTIALS_CACHED = False
+_XERO_LOGIN_EMAIL: str = ""
+_XERO_LOGIN_PASSWORD: str = ""
+
+def _ensure_xero_credentials():
+    """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
+    global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
+    if not _XERO_CREDENTIALS_CACHED:
+        try:
+            from app.core.config import settings
+            _XERO_LOGIN_EMAIL = getattr(settings, "XERO_LOGIN_EMAIL", "") or ""
+            _XERO_LOGIN_PASSWORD = getattr(settings, "XERO_LOGIN_PASSWORD", "") or ""
+            _XERO_CREDENTIALS_CACHED = True
+        except Exception as e:
+            logger.error(f"Failed to cache Xero credentials: {e}")
 
 
 async def load_prompts_from_db(db) -> Dict[str, str]:
@@ -50,23 +66,20 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
         Rendered prompt string with variables substituted
     """
     from app.core.database import get_async_session
-    from app.core.config import settings
+
+    _ensure_xero_credentials()
 
     async with get_async_session() as db:
         if not _CACHE_LOADED:
             await load_prompts_from_db(db)
 
-        # Try to get from cache first
         prompt_key = f"bookkeeper_{step_name}"
         prompt_content = _PROMPTS_CACHE.get(prompt_key)
 
         if not prompt_content:
-            # Fallback to default prompts
             prompt_content = _get_default_prompt(step_name)
             logger.debug(f"Using default prompt for {step_name}")
 
-        # Prepare variables for template rendering
-        # Uses fallback chains to handle both standardized and Xero-native field names
         extracted_data = task_data.get("extracted_data", {})
         research = extracted_data.get("research_results", {})
         matched_inv = extracted_data.get("matched_invoice", {})
@@ -93,7 +106,6 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             ),
             "category": extracted_data.get("category", ""),
             "notes": extracted_data.get("notes", ""),
-            # Research-derived fields
             "matched_invoice": "true" if matched_inv else "",
             "invoice_reference": matched_inv.get("invoice_number", ""),
             "account_code": (
@@ -103,13 +115,69 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
                 or ""
             ),
             "research_confidence": str(research.get("overall_confidence", "")),
-            # Xero login credentials (from env vars)
-            "xero_email": settings.XERO_LOGIN_EMAIL or "",
-            "xero_password": settings.XERO_LOGIN_PASSWORD or "",
+            "xero_email": _XERO_LOGIN_EMAIL,
+            "xero_password": _XERO_LOGIN_PASSWORD,
+            "has_stored_cookies": extracted_data.get("has_stored_cookies", ""),
         }
 
-        # Render template with variables
-        return _render_template(prompt_content, variables)
+        logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
+
+        rendered = _render_template(prompt_content, variables)
+        return _enforce_prompt_guardrails(step_name, rendered, variables)
+
+
+def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: Dict[str, Any]) -> str:
+    """Add deterministic credential/login guardrails to bookkeeper prompts.
+
+    This protects execution when DB prompt versions drift and omit critical
+    login constraints.
+    """
+    if step_name not in {"xero_login", "bank_reconciliation"}:
+        return rendered_prompt
+
+    xero_email = (variables.get("xero_email") or "").strip()
+    xero_password = (variables.get("xero_password") or "").strip()
+    has_credentials = bool(xero_email and xero_password)
+    has_stored_cookies = bool((variables.get("has_stored_cookies") or "").strip())
+
+    credential_section = (
+        f"Email: {xero_email}\nPassword: {xero_password}"
+        if has_credentials
+        else "No valid credentials were provided."
+    )
+    cookie_hint = (
+        "Stored cookies are available. Try cookie-authenticated navigation first, "
+        "then use credentials only if redirected to login."
+        if has_stored_cookies
+        else "Stored cookies are not available. Credentials are required for login."
+    )
+
+    guardrails = f"""
+
+== AUTHENTICATION GUARDRAILS (MANDATORY) ==
+- {cookie_hint}
+- Use ONLY the credentials listed below. Never invent, guess, or substitute credentials.
+- Never use placeholder credentials such as demo@xero.com, demo_password, test@example.com, or any synthetic value.
+- If login remains blocked after one credential attempt, stop and return failure with reauth_required=true.
+- Do not keep retrying login in a loop.
+
+== CREDENTIALS ==
+{credential_section}
+"""
+
+    output_contract = """
+
+== OUTPUT CONTRACT (JSON ONLY) ==
+Return strict JSON. If blocked by auth, return:
+{
+  "reconciled": false,
+  "reauth_required": true,
+  "blocked_reason": "login_wall|missing_credentials",
+  "notes": "short reason"
+}
+"""
+
+    return f"{rendered_prompt.rstrip()}{guardrails}{output_contract}\n"
 
 
 def _get_default_prompt(step_name: str) -> str:
@@ -118,26 +186,50 @@ def _get_default_prompt(step_name: str) -> str:
     These are minimal fallbacks — production prompts should be in DB.
     """
     prompts = {
-        "xero_login": """Navigate to Xero and log in if needed.
+        "xero_login": """Navigate to Xero and log in using the provided credentials.
+
+{{#if has_stored_cookies}}== STORED SESSION COOKIES AVAILABLE ==
+You have stored Xero session cookies. Try accessing Xero directly first.{{/if}}
+
+== CREDENTIALS (use these to log in) ==
+Email: {{xero_email}}
+Password: {{xero_password}}
 
 Steps:
+{{#if has_stored_cookies}}OPTION A (with stored cookies - TRY THIS FIRST):
+1. Navigate directly to https://go.xero.com/ (this should use your stored cookies)
+2. Check the current URL - if you see app.xero.com or go.xero.com dashboard, you're logged in → call done with logged_in: true, login_method: "stored_cookies"
+3. If redirected to login page, proceed to Option B
+
+OPTION B (if Option A fails):{{/if}}
 1. Go to https://login.xero.com/
-2. If you are redirected to the Dashboard or an organization page, you are already logged in — skip to step 6
-3. If you see a login form (Email address + Password fields):
-   {{#if xero_email}}- Click the Email address field and type "{{xero_email}}"
-    - Click the Password field and type "{{xero_password}}"
-    - Click the Log in button (the blue button below the password field)
-    - Wait up to 10 seconds for the page to redirect{{else}}- No credentials available — call done with logged_in: false and notes explaining that credentials are required{{/if}}
-4. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
-5. If prompted to select an organization, select the first one available
-6. Confirm you can see the Xero Dashboard or organization selector
+2. Check the current URL - if redirected to Dashboard or app.xero.com, you're already logged in → call done with logged_in: true
+3. If you see "Use password instead" link, click it first
+4. After clicking "Use password instead", WAIT for password field to appear
+5. FILL IN the Email address field with: {{xero_email}} (do NOT use any other email)
+6. FILL IN the Password field with: {{xero_password}} (use the exact password provided)
+7. Click the "Log in" button
+8. Wait for page redirect (URL changes to app.xero.com or Xero Dashboard)
+9. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
+10. If prompted to select an organization, select the first one
+11. Use get_url() to confirm you're on the Xero Dashboard
 
-Return JSON only by calling the done action with this exact structure:
-ACTION: {"done": {"text": "{\"logged_in\": true, \"organization\": \"Organization Name\", \"current_url\": \"https://...\", \"login_method\": \"cookies|credentials|already_logged_in\", \"notes\": \"Any relevant observations\"}"}}
+CRITICAL: You MUST use the exact credentials provided above. The email is {{xero_email}} and password is {{xero_password}}.
 
-IMPORTANT: You MUST use the done action to complete this task. Do not just output JSON text.""",
+CRITICAL: After clicking "Use password instead", do NOT navigate away until you have:
+- Filled in the password field
+- Clicked the Log in button
+- Seen the page redirect to app.xero.com or xero.com/dashboard
+
+Return JSON using the done action:
+{"action": "done", "result": {"logged_in": true, "organization": "Organization Name", "current_url": "https://...", "login_method": "credentials|already_logged_in", "notes": "Any observations"}}
+
+IMPORTANT: You MUST use the done action to complete this task.""",
 
         "bank_reconciliation": """Reconcile a bank transaction in Xero for the "Mettle" account.
+
+{{#if has_stored_cookies}}== STORED SESSION COOKIES AVAILABLE ==
+You have stored Xero session cookies. You should already be logged in.{{/if}}
 
 == TRANSACTION TO RECONCILE ==
 - Vendor/Payee: {{vendor_name}}
@@ -149,14 +241,22 @@ IMPORTANT: You MUST use the done action to complete this task. Do not just outpu
 {{#if account_code}}- Suggested Account: {{account_code}}{{/if}}
 
 == NAVIGATION ==
-1. Click "Business" in the top menu, then "Bank accounts"
-2. Find the "Mettle" bank account card
-3. Click the blue "Reconcile X items" button on the Mettle card
+{{#if has_stored_cookies}}OPTION A (Direct access with cookies - TRY FIRST):
+1. Navigate directly to https://go.xero.com/Bank/BankAccounts.aspx (Bank accounts page)
+2. If you see the bank accounts page, proceed to step 3 below
+3. If redirected to login, go to Option B
+
+OPTION B (if Option A fails):{{/if}}
+1. Navigate to Xero login at https://login.xero.com/ or via the Xero homepage
+2. Log in with the provided credentials
+3. Navigate to Xero Banking section (look for "Business" menu then "Bank accounts")
+4. Find the "Mettle" bank account card
+5. Click the "Reconcile X items" button on the Mettle card
 
 == FIND THE TRANSACTION ==
-4. Two-panel view: bank statement lines LEFT, matching options RIGHT
+4. You'll see a two-panel view: bank statement lines on LEFT, matching options on RIGHT
 5. Find the line matching amount {{currency}} {{amount}} near date {{transaction_date}}
-6. If not visible, scroll down or use date navigation
+6. If not visible, use get_dom() to see page content or scroll down
 
 == RECONCILE ==
 7. Check the "Match" tab first — if Xero found an existing match, select it and click "Reconcile"
@@ -168,7 +268,7 @@ IMPORTANT: You MUST use the done action to complete this task. Do not just outpu
 9. Click "OK" to reconcile
 
 == SPLIT TRANSACTIONS ==
-If the amount does not match a single item but matches multiple smaller items:
+If the amount doesn't match a single item but matches multiple:
 - Click "Options" above the statement line, select "Split"
 - Allocate portions across account codes
 
@@ -176,18 +276,20 @@ If the amount does not match a single item but matches multiple smaller items:
 If only a partial match exists:
 - Use "Find & Match" tab, search for vendor or amount, select closest match
 
-Return JSON only:
-{
+Return result using the done action:
+{"action": "done", "result": {
   "reconciled": true/false,
   "method": "match|create|split|find_and_match",
   "vendor_entered": "vendor name typed or selected",
   "account_code_entered": "account code selected",
   "amount_reconciled": "exact amount reconciled",
   "description_entered": "description typed",
-  "xero_transaction_url": "URL if visible",
+  "xero_transaction_url": "current URL",
   "items_remaining": "number in Reconcile X items after, if visible",
   "notes": "Any observations"
-}""",
+}}
+
+IMPORTANT: Use the done action to complete this task.""",
     }
 
     return prompts.get(step_name, f"Complete the bookkeeping step: {step_name}")

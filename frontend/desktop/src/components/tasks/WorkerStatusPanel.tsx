@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play } from 'lucide-react';
+import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
@@ -376,6 +376,10 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const workerTone = workerRunning ? 'text-green-600' : 'text-red-600';
   const workerLastTick = status?.worker_last_tick ? formatTimeAgo(status.worker_last_tick) : 'unknown';
   const hasLiveView = Boolean(status?.live_view_enabled && status?.novnc_url);
+  
+  // Check if current task supports timeline view (bank_transaction, bookkeeping)
+  const currentTaskType = status?.currently_executing?.task_type;
+  const supportsTimeline = currentTaskType === 'bank_transaction' || currentTaskType === 'bookkeeping';
 
   return (
     <>
@@ -549,9 +553,17 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           ? "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
                           : "text-muted-foreground/40 cursor-not-allowed"
                       )}
-                      title={hasLiveView ? (showLiveView ? 'Hide live view' : 'Show live view') : 'Live view unavailable'}
+                      title={hasLiveView 
+                        ? (showLiveView 
+                          ? (supportsTimeline ? 'Hide timeline' : 'Hide live view')
+                          : (supportsTimeline ? 'Show timeline' : 'Show live view'))
+                        : (supportsTimeline ? 'Timeline unavailable' : 'Live view unavailable')}
                     >
-                      <Eye className="w-4 h-4" />
+                      {supportsTimeline ? (
+                        <Terminal className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
                     </button>
                     <div className="text-right">
                       <div className={cn("text-xs font-semibold", executionTone)}>{executionStatus}</div>

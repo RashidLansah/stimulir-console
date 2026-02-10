@@ -1,0 +1,21 @@
+{
+  "success": false,
+  "duration_ms": 25,
+  "timeline": [
+    {
+      "step": 1,
+      "action": "connect",
+      "url": "http://lightpanda:9222",
+      "timestamp": "2026-02-08T15:34:34.684Z"
+    },
+    {
+      "step": "error",
+      "action": "exception",
+      "error": "browserType.connectOverCDP: getaddrinfo ENOTFOUND lightpanda\nCall log:\n  - <ws preparing> retrieving websocket url from http://lightpanda:9222\n",
+      "timestamp": "2026-02-08T15:34:34.709Z"
+    }
+  ],
+  "screenshots_count": 0,
+  "error": "browserType.connectOverCDP: getaddrinfo ENOTFOUND lightpanda\nCall log:\n  - <ws preparing> retrieving websocket url from http://lightpanda:9222\n",
+  "timestamp": "2026-02-08T15:34:34.709Z"
+}

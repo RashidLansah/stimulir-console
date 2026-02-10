@@ -4,15 +4,15 @@ from typing import Any, Dict, List, Optional
 from app.core.config import settings
 
 
-class YapperClient:
+class AgentPingClient:
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None):
-        self.base_url = base_url or settings.YAPPER_SERVER_URL
-        self.token = token or settings.YAPPER_TOKEN
+        self.base_url = base_url or settings.AGENT_PING_SERVER_URL
+        self.token = token or settings.AGENT_PING_TOKEN
 
     def _headers(self) -> Dict[str, str]:
         headers: Dict[str, str] = {}
         if self.token:
-            headers["X-Yapper-Token"] = self.token
+            headers["X-Agent-Ping-Token"] = self.token
         return headers
 
     async def send_message(
@@ -35,19 +35,30 @@ class YapperClient:
             "reply_to": reply_to,
         }
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(f"{self.base_url}/v1/messages/send", json=payload, headers=self._headers())
+            resp = await client.post(
+                f"{self.base_url}/v1/messages/send",
+                json=payload,
+                headers=self._headers(),
+            )
             resp.raise_for_status()
             return resp.json()
 
     async def list_sessions(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(f"{self.base_url}/v1/sessions", params={"limit": limit, "offset": offset}, headers=self._headers())
+            resp = await client.get(
+                f"{self.base_url}/v1/sessions",
+                params={"limit": limit, "offset": offset},
+                headers=self._headers(),
+            )
             resp.raise_for_status()
             return resp.json()
 
     async def get_session(self, session_key: str) -> Dict[str, Any]:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(f"{self.base_url}/v1/sessions/{session_key}", headers=self._headers())
+            resp = await client.get(
+                f"{self.base_url}/v1/sessions/{session_key}",
+                headers=self._headers(),
+            )
             resp.raise_for_status()
             return resp.json()
 

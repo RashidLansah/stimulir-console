@@ -730,7 +730,7 @@ export function DesktopSplitView() {
     handleStatusChange(task.id, targetLane);
   }, [canDropInLane, handleStatusChange, selectedTask, addToast]);
 
-  const handleKanbanWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+  const handleKanbanWheel = useCallback((event: WheelEvent) => {
     const container = kanbanScrollRef.current;
     if (!container) return;
 
@@ -749,9 +749,24 @@ export function DesktopSplitView() {
       return;
     }
 
-    event.preventDefault();
+    if (event.cancelable) {
+      event.preventDefault();
+    }
     container.scrollLeft += event.deltaY;
   }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'kanban') {
+      return;
+    }
+    const container = kanbanScrollRef.current;
+    if (!container) return;
+
+    container.addEventListener('wheel', handleKanbanWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleKanbanWheel);
+    };
+  }, [handleKanbanWheel, viewMode]);
 
   const handleKanbanPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -1075,7 +1090,6 @@ export function DesktopSplitView() {
             <div className="flex-1 overflow-hidden">
               <div
                 ref={kanbanScrollRef}
-                onWheel={handleKanbanWheel}
                 onPointerDown={handleKanbanPointerDown}
                 onPointerMove={handleKanbanPointerMove}
                 onPointerUp={handleKanbanPointerUp}

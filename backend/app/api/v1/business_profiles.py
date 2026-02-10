@@ -180,18 +180,16 @@ async def list_business_profiles(
 ):
     """List all business profiles the user belongs to"""
     user_id = uuid.UUID(current_user["id"])
-    
+
     # Check if user is superadmin
     user_result = await db.execute(select(User).where(User.id == user_id))
     db_user = user_result.scalar_one_or_none()
-    
+
     if db_user and db_user.is_superadmin:
-        # Superadmins see everything
         result = await db.execute(
             select(BusinessProfile).offset(skip).limit(limit).order_by(BusinessProfile.created_at.desc())
         )
     else:
-        # Regular users only see profiles they are members of
         result = await db.execute(
             select(BusinessProfile)
             .join(ProfileMember)
@@ -200,29 +198,38 @@ async def list_business_profiles(
             .limit(limit)
             .order_by(BusinessProfile.created_at.desc())
         )
-    
+
     profiles = result.scalars().all()
-    
-    # Add task counts and integration info
+
+    if not profiles:
+        return []
+
+    profile_ids = [p.id for p in profiles]
+
+    # Batch fetch task counts for all profiles
+    task_counts_result = await db.execute(
+        select(Task.business_profile_id, func.count(Task.id))
+        .where(Task.business_profile_id.in_(profile_ids))
+        .group_by(Task.business_profile_id)
+    )
+    task_counts = {row[0]: row[1] for row in task_counts_result.all()}
+
+    # Batch fetch active integrations for all profiles
+    integrations_result = await db.execute(
+        select(NangoConnection)
+        .where(
+            NangoConnection.business_profile_id.in_(profile_ids),
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    integrations_by_profile = {}
+    for conn in integrations_result.scalars().all():
+        if conn.business_profile_id not in integrations_by_profile:
+            integrations_by_profile[conn.business_profile_id] = conn
+
     profile_list = []
     for profile in profiles:
-        task_count_result = await db.execute(
-            select(func.count(Task.id)).where(Task.business_profile_id == profile.id)
-        )
-        task_count = task_count_result.scalar()
-        
-        # Get active integration for this profile (only one allowed per business)
-        integration_result = await db.execute(
-            select(NangoConnection)
-            .where(
-                NangoConnection.business_profile_id == profile.id,
-                NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-            )
-            .order_by(NangoConnection.connected_at.desc())
-            .limit(1)
-        )
-        active_integration = integration_result.scalar_one_or_none()
-        
+        active_integration = integrations_by_profile.get(profile.id)
         integration_data = None
         if active_integration:
             integration_data = {
@@ -231,7 +238,7 @@ async def list_business_profiles(
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
             }
-        
+
         profile_dict = {
             "id": str(profile.id),
             "name": profile.name,
@@ -244,11 +251,11 @@ async def list_business_profiles(
             "created_at": profile.created_at,
             "updated_at": profile.updated_at,
             "version": profile.version,
-            "task_count": task_count,
+            "task_count": task_counts.get(profile.id, 0),
             "integration": integration_data,
         }
         profile_list.append(profile_dict)
-    
+
     return profile_list
 
 @router.get("/{profile_id}", response_model=BusinessProfileOut)

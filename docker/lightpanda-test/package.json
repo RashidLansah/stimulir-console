@@ -1,0 +1,12 @@
+{
+  "name": "lightpanda-xero-test",
+  "version": "1.0.0",
+  "description": "Test Xero compatibility with Lightpanda browser",
+  "main": "test-xero-login.js",
+  "scripts": {
+    "test": "node test-xero-login.js"
+  },
+  "dependencies": {
+    "playwright": "^1.40.0"
+  }
+}

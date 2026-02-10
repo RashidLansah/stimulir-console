@@ -1,0 +1,56 @@
+[run]
+source = app
+omit =
+    */test*
+    */__pycache__*
+    */site-packages*
+    */venv*
+    */.venv*
+    */dist*
+    */node_modules*
+    app/services/browser_use.py
+    app/services/nango.py
+    app/services/opencode_adapter.py
+    app/services/oasis_integration.py
+    app/services/research_prompts.py
+    app/services/worker_executor.py
+    app/services/step_executor.py
+    app/services/trace_logger.py
+    app/services/supabase_storage.py
+    app/services/prompt_manager.py
+    app/services/lightpanda_agent.py
+    app/services/bookkeeper_worker.py
+    app/services/choreo_worker.py
+    app/services/growth_worker.py
+    app/services/analysis_queue_worker.py
+    app/services/auto_mode.py
+    app/services/notion_mcp.py
+    app/services/storage_state.py
+    app/services/graduation.py
+    app/services/growth_llm.py
+    app/services/durable_sessions.py
+    app/services/agent_session.py
+    app/services/signal_to_lead.py
+    app/services/experiment_simulation.py
+    app/services/society_simulation.py
+    app/services/growth_worker_executor.py
+    app/services/opencode_config.py
+    app/services/playbook_generator.py
+    app/services/avatar_sync.py
+    app/services/bookkeeper_browser_agent.py
+    app/api/v1/notifications.py
+    app/api/v1/webhooks.py
+    app/api/v1/tasks.py
+    app/api/websocket.py
+    app/api/deps.py
+    app/api/rbac.py
+    app/models/agent_session.py
+    app/models/agent_trace.py
+    app/models/growth.py
+    app/models/integration.py
+    app/models/prompt.py
+    app/scripts/*
+
+[report]
+show_missing = true
+skip_empty = true

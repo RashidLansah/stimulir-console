@@ -1,0 +1,13 @@
+
+Lightpanda Xero Test Summary
+============================
+Success: false
+Duration: 25ms
+Steps executed: 2
+Screenshots captured: 0
+Error: browserType.connectOverCDP: getaddrinfo ENOTFOUND lightpanda
+Call log:
+  - <ws preparing> retrieving websocket url from http://lightpanda:9222
+
+
+Recommendation: Fall back to Chrome headless for Xero tasks

@@ -4313,14 +4313,14 @@ async def get_browser_service_status(
     import httpx
     from app.core.config import settings
     
-    browser_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
-    novnc_url = settings.GROWTH_NOVNC_URL or settings.NOVNC_URL
+    browser_url = settings.GROWTH_BROWSER_SERVICE_URL
+    novnc_url = settings.GROWTH_NOVNC_URL
     
     if not browser_url:
         return {
             "success": False,
             "configured": False,
-            "message": "No browser service URL configured. Set GROWTH_BROWSER_SERVICE_URL in .env",
+            "message": "GROWTH_BROWSER_SERVICE_URL not configured. Set it in .env",
             "browser_url": None,
             "novnc_url": novnc_url,
         }
@@ -5201,7 +5201,7 @@ async def list_browser_workers(
     import httpx
     from app.core.config import settings
     
-    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
     if not browser_service_url:
         return {"error": "browser_service_not_configured", "workers": [], "pool_stats": {}}
     
@@ -5231,9 +5231,9 @@ async def get_browser_worker(
     import httpx
     from app.core.config import settings
     
-    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
     if not browser_service_url:
-        raise HTTPException(status_code=400, detail="Browser service not configured")
+        raise HTTPException(status_code=400, detail="GROWTH_BROWSER_SERVICE_URL not configured")
     
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -5257,9 +5257,9 @@ async def terminate_browser_worker(
     import httpx
     from app.core.config import settings
     
-    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
     if not browser_service_url:
-        raise HTTPException(status_code=400, detail="Browser service not configured")
+        raise HTTPException(status_code=400, detail="GROWTH_BROWSER_SERVICE_URL not configured")
     
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -6650,13 +6650,13 @@ async def execute_browser_task(
     execution_id = f"browser-{uuid.uuid4().hex[:12]}"
 
     # Get browser service URL - use AGENT service for agent chat (headed with noVNC)
-    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL
 
     if not agent_browser_url:
         return BrowserExecuteResponse(
             success=False,
             status="failed",
-            error="Browser service not configured. Set AGENT_BROWSER_SERVICE_URL in environment.",
+            error="AGENT_BROWSER_SERVICE_URL or GROWTH_BROWSER_SERVICE_URL not configured.",
         )
 
     # Get noVNC URL for live viewing - use AGENT_NOVNC_URL for agent browser service

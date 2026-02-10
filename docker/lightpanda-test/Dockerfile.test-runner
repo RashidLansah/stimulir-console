@@ -1,0 +1,22 @@
+# Test Runner Container (for docker-compose service separation)
+FROM node:20-slim
+
+# Install curl for health checks
+RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy package files
+COPY package.json ./
+RUN npm install
+
+# Copy test script
+COPY test-xero-login.js ./
+
+# Create output directory
+RUN mkdir -p /tmp/lightpanda-test
+
+ENV LIGHTPANDA_URL=http://lightpanda:9222
+ENV OUTPUT_DIR=/tmp/lightpanda-test
+
+CMD ["node", "test-xero-login.js"]

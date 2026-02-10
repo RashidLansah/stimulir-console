@@ -7,16 +7,21 @@ class Settings(BaseSettings):
     
     # Database
     DATABASE_URL: str
-    # Conservative pool defaults for Supabase pooler compatibility.
-    # NOTE: Uvicorn reload can spawn multiple processes; keep these small.
-    # Default to 3; tune down in `backend/.env` if you hit pooler limits.
-    DB_POOL_SIZE: int = 3
-    DB_MAX_OVERFLOW: int = 0
-    DB_POOL_TIMEOUT: int = 10
-    DB_POOL_RECYCLE_SECONDS: int = 1800
+    # Conservative pool settings for Supabase pooler compatibility.
+    # IMPORTANT: Uvicorn --reload spawns multiple worker processes.
+    # With multiple workers, EACH has its own pool. Keep these VERY small.
+    # Formula: max_connections = pool_size + abs(max_overflow) * workers
+    # For Supabase free tier: max 20 connections total
+    # Using ultra-conservative settings to prevent "Max client connections reached"
+    DB_POOL_SIZE: int = 1
+    DB_MAX_OVERFLOW: int = 2  # Was 5, reduced to prevent exhaustion
+    DB_POOL_TIMEOUT: int = 3  # Was 5, faster failure on contention
+    DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
+    DB_POOL_PRE_PING: bool = True  # Verify connections before use
+    DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds (aggressive for Supabase)
     
     # Redis
-    REDIS_URL: str
+    REDIS_URL: str = "redis://localhost:6379"
     
     # HybrIE
     HYBRIE_ENDPOINT: str = "localhost:9090"
@@ -48,11 +53,20 @@ class Settings(BaseSettings):
     # Browser-Use / noVNC Configuration
     # ============================================
     # noVNC URL for live browser view (set via env)
+    # noVNC URL for legacy browser-service (DEPRECATED - no longer used)
+    # Modern tasks use dedicated services with their own VNC URLs:
+    # - AGENT_NOVNC_URL (6082): agent chat
+    # - GROWTH_NOVNC_URL (6081): growth engine
     NOVNC_URL: str = "http://localhost:6080/vnc_lite.html?autoconnect=true"
     # Enable live view feature (requires Docker container with Xvfb + noVNC)
     LIVE_VIEW_ENABLED: bool = True
-    # Optional browser-service URL for remote browser-use execution (e.g., http://browser-service:8001)
-    BROWSER_SERVICE_URL: str = ""
+    # Legacy browser service URL - REMOVED
+    # Research worker now uses choreo_worker with RESEARCH_BROWSER_SERVICE_URL
+    # Other services have their own dedicated URLs:
+    # - GROWTH_BROWSER_SERVICE_URL: growth engine
+    # - AGENT_BROWSER_SERVICE_URL: agent chat
+    # - BOOKKEEPER_BROWSER_SERVICE_URL: Xero automation
+    # - RESEARCH_BROWSER_SERVICE_URL: bank transaction research
     
     # ============================================
     # Growth Engine Configuration
@@ -66,6 +80,10 @@ class Settings(BaseSettings):
     GROWTH_BROWSER_SERVICE_URL: str = ""
     # Dedicated browser service for Auto mode agent workers
     AGENT_BROWSER_SERVICE_URL: str = ""
+    # Dedicated headless browser service for Bookkeeper worker (Xero automation)
+    BOOKKEEPER_BROWSER_SERVICE_URL: str = ""
+    # Dedicated headless browser service for Research worker (bank transaction research)
+    RESEARCH_BROWSER_SERVICE_URL: str = ""
     # noVNC URL for Agent Browser (headed mode with live view)
     AGENT_NOVNC_URL: str = "http://localhost:6082/vnc_lite.html?autoconnect=true"
     # noVNC URL for Growth Engine browser view (headless - not typically used)
@@ -113,13 +131,18 @@ class Settings(BaseSettings):
     CHOREO_OUTBOX_MAX_RETRIES: int = 10
     CHOREO_OUTBOX_RETRY_BASE_SECONDS: int = 5
     CHOREO_OUTBOX_SENDING_TIMEOUT_SECONDS: int = 60
+    # Research function runtime controls
+    CHOREO_RESEARCH_RETRIES: int = 3
+    CHOREO_RESEARCH_CONCURRENCY: int = 1
+    # Reconciliation status gating threshold (0-1 scale)
+    GRADUATION_CONFIDENCE_THRESHOLD: float = 0.6
 
     # ============================================
-    # Yapper Gateway (Two-Way Messaging)
+    # AgentPing Gateway (Two-Way Messaging)
     # ============================================
-    YAPPER_ENABLED: bool = False
-    YAPPER_SERVER_URL: str = "http://localhost:8091"
-    YAPPER_TOKEN: str = ""
+    AGENT_PING_ENABLED: bool = False
+    AGENT_PING_SERVER_URL: str = "http://localhost:8091"
+    AGENT_PING_TOKEN: str = ""
 
     # ============================================
     # Worker Concurrency (legacy - use Choreo instead)
@@ -137,6 +160,10 @@ class Settings(BaseSettings):
     # Xero login credentials — used when cookies expire and agent needs to type credentials
     XERO_LOGIN_EMAIL: str = ""
     XERO_LOGIN_PASSWORD: str = ""
+    # Reauth/context reliability: request fresh extension context before each bookkeeper run.
+    # If fresh context times out, worker may fall back to recent stored cookies.
+    BOOKKEEPER_REQUIRE_FRESH_CONTEXT: bool = True
+    BOOKKEEPER_CONTEXT_WAIT_TIMEOUT_SECONDS: int = 60
     
     # ============================================
     # OpenCode Execution Configuration
@@ -154,6 +181,15 @@ class Settings(BaseSettings):
     DEFAULT_AGENT_MODEL: str = "minimax-m2.1"
     # All models accessed via Nebius AI Studio
     AGENT_MODEL_BASE_URL: str = "https://api.studio.nebius.com/v1"
+    
+    # ============================================
+    # Lightpanda Browser Service (for bookkeeper worker)
+    # Fast headless browser for Xero automation (9x faster than Chrome)
+    # ============================================
+    USE_LIGHTPANDA: bool = True
+    LIGHTPANDA_URL: str = "ws://lightpanda:9222"
+    # Fallback to Chrome headless if Lightpanda fails
+    CHROME_URL: str = "ws://browser-service:9222"
     
     # Environment
     ENVIRONMENT: str = "development"

@@ -343,6 +343,7 @@ class BrowserUseService:
         task_id: str | None = None,
         record_session: bool = True,
         attempt_count: int | None = None,
+        browser_service_url: str | None = None,
     ) -> dict[str, Any]:
         """
         Execute a browser mode task with storage_state injection.
@@ -384,7 +385,8 @@ class BrowserUseService:
             }
 
         # If browser-service URL is configured, execute remotely
-        if settings.BROWSER_SERVICE_URL:
+        service_url = browser_service_url or settings.RESEARCH_BROWSER_SERVICE_URL
+        if service_url:
             return await self._execute_remote(
                 task_description=task_description,
                 storage_state=storage_state,
@@ -393,6 +395,7 @@ class BrowserUseService:
                 task_id=task_id,
                 record_session=record_session,
                 attempt_count=attempt_count,
+                browser_service_url=service_url,
             )
 
         # Local execution (fallback)
@@ -616,6 +619,7 @@ class BrowserUseService:
         task_id: str | None = None,
         record_session: bool = True,
         attempt_count: int | None = None,
+        browser_service_url: str | None = None,
     ) -> dict[str, Any]:
         """
         Execute task via remote browser-service container.
@@ -627,15 +631,17 @@ class BrowserUseService:
         """
         from app.services.supabase_storage import supabase_storage_service
 
-        browser_service_url = settings.BROWSER_SERVICE_URL.rstrip("/")
+        service_url = (browser_service_url or settings.RESEARCH_BROWSER_SERVICE_URL or "").rstrip("/")
         execute_url = f"{browser_service_url}/execute"
         health_url = f"{browser_service_url}/health"
+
+        browser_service_url = service_url
 
         # Quick health check before attempting task (fail fast if service is down)
         try:
             quick_timeout = httpx.Timeout(5.0)  # 5s health check timeout
             async with httpx.AsyncClient(timeout=quick_timeout) as health_client:
-                health_response = await health_client.get(health_url)
+                health_response = await health_client.get(f"{service_url}/health")
                 if health_response.status_code != 200:
                     logger.error(f"Browser-service health check failed: {health_response.status_code}")
                     return {
@@ -657,6 +663,8 @@ class BrowserUseService:
             input_str = json.dumps(user_provided_input, indent=2)
             full_task += f"\n\n## User Provided Input\nThe user has provided the following information in response to your request:\n```json\n{input_str}\n```\nPlease continue with the task using this information."
         full_task += f"\n\n{AGENT_GUI_SYSTEM_PROMPT}"
+
+        execute_url = f"{service_url}/execute"
 
         payload = {
             "task_description": full_task,

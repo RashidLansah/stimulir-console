@@ -418,7 +418,7 @@ class AutoModeOrchestrator:
             platform=classification.parameters.get("platform"),
             use_auth=bool(classification.parameters.get("use_auth")),
             record_session=True,
-            service_url=settings.AGENT_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL,
+            service_url=settings.AGENT_BROWSER_SERVICE_URL,
         )
 
         parsed = parse_browser_result(result)
@@ -477,11 +477,11 @@ class AutoModeOrchestrator:
         logger.info(f"Direct code execution for: {message[:100]}")
 
         # Call browser-service code/generate endpoint
-        service_url = settings.AGENT_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+        service_url = settings.AGENT_BROWSER_SERVICE_URL
         if not service_url:
             return {
                 "success": False,
-                "error": "Browser service URL not configured",
+                "error": "AGENT_BROWSER_SERVICE_URL not configured",
             }
 
         try:
@@ -840,7 +840,7 @@ If attachments are provided, analyze them thoroughly.
             platform=action_log.action_payload.get("platform"),
             use_auth=bool(action_log.action_payload.get("use_auth")),
             record_session=True,
-            service_url=settings.AGENT_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL,
+            service_url=settings.AGENT_BROWSER_SERVICE_URL,
         )
 
         parsed = parse_browser_result(result)

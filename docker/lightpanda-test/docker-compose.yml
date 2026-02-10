@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  lightpanda:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lightpanda-test
+    ports:
+      - "9222:9222"
+    environment:
+      - LIGHTPANDA_URL=http://localhost:9222
+      - OUTPUT_DIR=/tmp/lightpanda-test
+    volumes:
+      - lightpanda-output:/tmp/lightpanda-test
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9222/json/version"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    networks:
+      - lightpanda-test
+
+  # Alternative: Test runner as separate service
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.test-runner
+    container_name: lightpanda-test-runner
+    depends_on:
+      lightpanda:
+        condition: service_healthy
+    environment:
+      - LIGHTPANDA_URL=http://lightpanda:9222
+      - OUTPUT_DIR=/tmp/lightpanda-test
+    volumes:
+      - lightpanda-output:/tmp/lightpanda-test
+    networks:
+      - lightpanda-test
+    command: node test-xero-login.js
+
+volumes:
+  lightpanda-output:
+    driver: local
+
+networks:
+  lightpanda-test:
+    driver: bridge

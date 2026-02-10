@@ -1,6 +1,6 @@
 import apiClient from './client';
 
-export interface YapperSession {
+export interface AgentPingSession {
   session_key: string;
   agent_id: string;
   business_profile_id?: string | null;
@@ -9,7 +9,7 @@ export interface YapperSession {
   updated_at: string;
 }
 
-export interface YapperMessage {
+export interface AgentPingMessage {
   id: string;
   session_key: string;
   direction: 'inbound' | 'outbound';
@@ -19,17 +19,17 @@ export interface YapperMessage {
   created_at: string;
 }
 
-export const yapperChatApi = {
+export const agentPingChatApi = {
   listSessions: async () => {
-    const res = await apiClient.get('/api/v1/yapper/sessions');
-    return res.data as YapperSession[];
+    const res = await apiClient.get('/api/v1/agent-ping/sessions');
+    return res.data as AgentPingSession[];
   },
   getMessages: async (sessionKey: string) => {
-    const res = await apiClient.get(`/api/v1/yapper/sessions/${encodeURIComponent(sessionKey)}/messages`);
-    return res.data as YapperMessage[];
+    const res = await apiClient.get(`/api/v1/agent-ping/sessions/${encodeURIComponent(sessionKey)}/messages`);
+    return res.data as AgentPingMessage[];
   },
   sendMessage: async (sessionKey: string, text: string) => {
-    const res = await apiClient.post('/api/v1/yapper/messages/send', {
+    const res = await apiClient.post('/api/v1/agent-ping/messages/send', {
       session_key: sessionKey,
       text,
     });

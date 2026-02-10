@@ -1,41 +1,58 @@
 from contextlib import asynccontextmanager
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, AsyncEngine
 from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.pool import QueuePool
 from app.core.config import settings
+import asyncio
+import logging
 
-# Ensure async driver is used
+logger = logging.getLogger(__name__)
+
 database_url = settings.DATABASE_URL
 if database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-# Create async engine with connection pool settings
-# Supabase/cloud databases need these for stability
-# Note: If using Supabase pooler (pgbouncer), use port 6543 for transaction mode
-# Port 5432 is session mode which holds connections longer
-engine = create_async_engine(
-    database_url,
-    echo=settings.ENVIRONMENT == "development",
-    future=True,
-    # Connection pool settings - increased for worker concurrency
-    # Keep conservative for Supabase pooler compatibility.
-    # NOTE: Multiple processes (eg uvicorn --reload) multiply these values.
-    pool_size=int(settings.DB_POOL_SIZE),
-    max_overflow=int(settings.DB_MAX_OVERFLOW),
-    pool_timeout=int(settings.DB_POOL_TIMEOUT),
-    # Recycle connections occasionally to avoid stale sockets, but keep it
-    # infrequent to reduce reconnect churn against small pooler limits.
-    pool_recycle=int(settings.DB_POOL_RECYCLE_SECONDS),
-    pool_pre_ping=True,         # Check connection before use
-    connect_args={
-        "timeout": 60,          # Connection timeout
-        "command_timeout": 60,  # Query timeout
-        # CRITICAL: Disable prepared statement caching for Supabase pooler compatibility
-        # Supabase uses PgBouncer/Supavisor which doesn't support prepared statements
-        # in transaction mode. This prevents "column does not exist" errors after migrations.
-        "prepared_statement_cache_size": 0,
+pool_size = settings.DB_POOL_SIZE
+max_overflow = settings.DB_MAX_OVERFLOW
+is_sqlite = database_url.startswith("sqlite")
+
+engine_kwargs = {
+    "echo": settings.ENVIRONMENT == "development",
+    "future": True,
+    "max_identifier_length": 63 if not is_sqlite else 255,
+}
+
+if is_sqlite:
+    from sqlalchemy.pool import StaticPool
+    engine_kwargs["poolclass"] = StaticPool
+else:
+    engine_kwargs["poolclass"] = QueuePool if settings.ENVIRONMENT != "development" else None
+    engine_kwargs["pool_size"] = pool_size
+    engine_kwargs["max_overflow"] = max_overflow
+    engine_kwargs["pool_pre_ping"] = settings.DB_POOL_PRE_PING
+    engine_kwargs["pool_recycle"] = settings.DB_POOL_RECYCLE_SECONDS
+    engine_kwargs["pool_use_lifo"] = True
+    engine_kwargs["connect_args"] = {
+        "timeout": settings.DB_POOL_TIMEOUT,
+        "command_timeout": 30,
         "statement_cache_size": 0,
+        "server_settings": {
+            "idle_in_transaction_session_timeout": "30000",
+        },
     }
-)
+
+engine = create_async_engine(database_url, **engine_kwargs)
+
+def get_pool_status() -> dict:
+    """Get current connection pool status for monitoring."""
+    pool = engine.pool
+    return {
+        "pool_size": getattr(pool, 'size', 0),
+        "pool_checked_out": getattr(pool, '_checked_out', 0),
+        "pool_checked_in": getattr(pool, '_checked_in', 0),
+        "pool_overflow": getattr(pool, 'overflow', 0),
+        "max_overflow": max_overflow,
+    }
 
 # Create async session factory
 AsyncSessionLocal = sessionmaker(

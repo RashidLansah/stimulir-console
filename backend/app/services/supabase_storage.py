@@ -810,6 +810,192 @@ class SupabaseStorageService:
 
         return result
 
+    # =========================================================================
+    # SCREENSHOTS (Lightpanda/Chrome Headless Mode)
+    # =========================================================================
+
+    async def upload_screenshot(
+        self,
+        task_id: str,
+        step_number: int,
+        screenshot_data: bytes,
+        attempt_count: int = 1,
+        executor_type: str = "lightpanda",
+    ) -> str | None:
+        """
+        Upload a step screenshot to Supabase Storage.
+
+        Screenshots are stored in: screenshots/{task_id}/attempt_{attempt_count}/step_{step_number:03d}.png
+
+        Args:
+            task_id: Task ID
+            step_number: Step number within the flow
+            screenshot_data: PNG image bytes
+            attempt_count: Task attempt number (1-indexed)
+            executor_type: Browser used (lightpanda, chrome_headless, etc.)
+
+        Returns:
+            Public URL of the uploaded screenshot, or None on failure.
+        """
+        if not screenshot_data:
+            logger.warning(f"No screenshot data provided for task {task_id}, step {step_number}")
+            return None
+
+        # Ensure bucket exists
+        if not await self.ensure_bucket_exists():
+            logger.error("Cannot upload: bucket does not exist")
+            return None
+
+        # Build path: screenshots/{task_id}/attempt_{n}/step_{xxx}.png
+        folder_path = f"screenshots/{task_id}/attempt_{attempt_count}"
+        file_name = f"step_{step_number:03d}.png"
+        file_path = f"{folder_path}/{file_name}"
+        upload_url = f"{self._storage_url}/object/{RECORDINGS_BUCKET}/{file_path}"
+        file_size_kb = len(screenshot_data) / 1024
+
+        logger.info(f"Uploading screenshot for task {task_id}, step {step_number} ({file_size_kb:.1f} KB, {executor_type})")
+
+        for attempt in range(MAX_RETRIES):
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        upload_url,
+                        headers={
+                            **self._headers,
+                            "Content-Type": "image/png",
+                            "x-upsert": "true",
+                        },
+                        content=screenshot_data,
+                        timeout=60.0,  # 1 minute timeout for screenshots
+                    )
+
+                    if response.status_code in (200, 201):
+                        public_url = f"{self._base_url}/storage/v1/object/public/{RECORDINGS_BUCKET}/{file_path}"
+                        logger.debug(f"Successfully uploaded screenshot: {public_url}")
+                        return public_url
+
+                    logger.warning(
+                        f"Failed to upload screenshot for task {task_id}, step {step_number}: "
+                        f"status={response.status_code} (attempt {attempt + 1}/{MAX_RETRIES})"
+                    )
+
+            except httpx.TimeoutException:
+                logger.warning(f"Timeout uploading screenshot (attempt {attempt + 1}/{MAX_RETRIES})")
+            except Exception as e:
+                logger.warning(f"Error uploading screenshot (attempt {attempt + 1}/{MAX_RETRIES}): {e}")
+
+            # Wait before retry
+            if attempt < MAX_RETRIES - 1:
+                delay = RETRY_DELAYS[attempt]
+                await asyncio.sleep(delay)
+
+        logger.error(f"Failed to upload screenshot for task {task_id}, step {step_number} after {MAX_RETRIES} attempts")
+        return None
+
+    async def upload_screenshots_batch(
+        self,
+        task_id: str,
+        screenshots: list[dict],
+        attempt_count: int = 1,
+        executor_type: str = "lightpanda",
+    ) -> list[str]:
+        """
+        Upload multiple screenshots in batch.
+
+        Args:
+            task_id: Task ID
+            screenshots: List of {"step_number": int, "data": bytes}
+            attempt_count: Task attempt number
+            executor_type: Browser executor type
+
+        Returns:
+            List of public URLs (None for failed uploads)
+        """
+        urls = []
+        for screenshot in screenshots:
+            url = await self.upload_screenshot(
+                task_id=task_id,
+                step_number=screenshot["step_number"],
+                screenshot_data=screenshot["data"],
+                attempt_count=attempt_count,
+                executor_type=executor_type,
+            )
+            urls.append(url)
+        return urls
+
+    async def delete_screenshots(self, task_id: str) -> bool:
+        """
+        Delete all screenshots for a task.
+
+        Args:
+            task_id: Task ID
+
+        Returns:
+            True if deleted successfully (or didn't exist)
+        """
+        try:
+            folder_path = f"screenshots/{task_id}"
+            delete_url = f"{self._storage_url}/object/{RECORDINGS_BUCKET}"
+
+            async with httpx.AsyncClient() as client:
+                response = await client.delete(
+                    delete_url,
+                    headers=self._headers,
+                    params={"prefix": folder_path},
+                )
+
+                if response.status_code in (200, 204, 404):
+                    logger.info(f"Deleted screenshots for task {task_id}")
+                    return True
+
+                logger.error(f"Failed to delete screenshots: {response.status_code}")
+                return False
+
+        except Exception as e:
+            logger.exception(f"Error deleting screenshots for task {task_id}: {e}")
+            return False
+
+    async def get_screenshot_urls(self, task_id: str, attempt_count: int = 1) -> list[str]:
+        """
+        Get all screenshot URLs for a task attempt.
+
+        Args:
+            task_id: Task ID
+            attempt_count: Attempt number
+
+        Returns:
+            List of public URLs for all screenshots
+        """
+        folder_path = f"screenshots/{task_id}/attempt_{attempt_count}"
+        list_url = f"{self._storage_url}/object/list/{RECORDINGS_BUCKET}"
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    list_url,
+                    headers=self._headers,
+                    json={
+                        "prefix": folder_path,
+                        "limit": 100,
+                    },
+                )
+
+                if response.status_code != 200:
+                    return []
+
+                data = response.json()
+                urls = []
+                for item in data.get("items", []):
+                    if item["name"].endswith(".png"):
+                        url = f"{self._base_url}/storage/v1/object/public/{RECORDINGS_BUCKET}/{item['name']}"
+                        urls.append(url)
+
+                return sorted(urls)  # Sort by step number
+
+        except Exception as e:
+            logger.warning(f"Error listing screenshots for task {task_id}: {e}")
+            return []
+
 
 # Singleton instance
 supabase_storage_service = SupabaseStorageService()

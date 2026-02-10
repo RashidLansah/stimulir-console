@@ -16,6 +16,7 @@ from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
+from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.user import ProfileMember, User
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
@@ -587,6 +588,17 @@ async def complete_task(
                 bank_transaction_task=task,
                 research_results=research_results or {},
             )
+            if reconciliation_task.task_type != TaskType.RECONCILIATION.value:
+                logger.warning(
+                    "Graduation skipped for task %s (guarded task_type=%s)",
+                    task.id,
+                    reconciliation_task.task_type,
+                )
+                return CompleteTaskResponse(
+                    success=True,
+                    task_status=task.status,
+                    next_poll_delay_ms=60000
+                )
 
             # Durable session: graduation completed (best-effort)
             try:
@@ -909,7 +921,7 @@ async def get_worker_status(
     )
     tasks_failed = failed_result.scalar() or 0
 
-    browser_service_url = settings.BROWSER_SERVICE_URL.strip() if settings.BROWSER_SERVICE_URL else None
+    browser_service_url = settings.RESEARCH_BROWSER_SERVICE_URL.strip() if settings.RESEARCH_BROWSER_SERVICE_URL else None
     browser_service_ok = None
     if browser_service_url:
         health_url = f"{browser_service_url.rstrip('/')}/health"
@@ -1122,8 +1134,21 @@ class ExecutionDetailResponse(BaseModel):
     leased_by: Optional[str] = None
     attempt_count: int
     timeline: list = []  # Timeline events from browser execution
+    execution_timeline: Optional[list] = None  # Bookkeeper step timeline
+    executor_type: Optional[str] = None  # lightpanda, chrome_headless, browser_use
     last_research_at: Optional[str] = None
     vnc_url: Optional[str] = None  # For live browser view (future)
+    browserExecution: Optional[dict] = None  # Full browser execution with history and screenshots
+    graduation_confidence: Optional[float] = None  # Canonical final confidence (0-1)
+    graduation_threshold: Optional[float] = None  # Active threshold used by policy (0-1)
+    graduation_reason: Optional[str] = None  # threshold_met | below_threshold | invoice_found
+    timeline_state: str = "completed"  # waiting_for_first_step | has_attempt_data | completed
+    timeline_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = "none"
+    timeline_event_count: int = 0
+    timeline_missing_reason: Optional[str] = None
+    flow_steps: list = []  # Concise normalized steps for UI-first rendering
+    customer_flow_steps: list = []  # Customer-facing business milestones
+    customer_flow_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = "none"
 
 
 @router.get("/execution/{task_id}", response_model=ExecutionDetailResponse)
@@ -1153,11 +1178,66 @@ async def get_execution_detail(
         if not role:
             raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
-    # Extract timeline from browser execution history
-    timeline = []
+    timeline: list[dict] = []
+    execution_timeline = task.execution_timeline
     extracted_data = task.extracted_data or {}
     browser_execution = extracted_data.get("browserExecution", {})
-    attempts = browser_execution.get("attempts", [])
+    attempts = browser_execution.get("attempts", []) if isinstance(browser_execution, dict) else []
+    timeline_source_task_id: Optional[str] = None
+    timeline_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = "none"
+    timeline_missing_reason: Optional[str] = None
+    source_task: Optional[Task] = None
+
+    if task.source_task_id:
+        source_result = await db.execute(select(Task).where(Task.id == task.source_task_id))
+        source_task = source_result.scalar_one_or_none()
+        if source_task and source_task.business_profile_id == task.business_profile_id:
+            timeline_source_task_id = str(source_task.id)
+
+    # Deterministic resolution order:
+    # 1) current task browserExecution, 2) source task browserExecution, 3) execution_timeline, 4) durable events.
+    if not attempts and source_task:
+        source_extracted_data = source_task.extracted_data or {}
+        source_browser_execution = source_extracted_data.get("browserExecution", {})
+        source_attempts = source_browser_execution.get("attempts", []) if isinstance(source_browser_execution, dict) else []
+        if source_attempts:
+            browser_execution = source_browser_execution
+            attempts = source_attempts
+
+    if attempts:
+        timeline_source = "browser_execution"
+    elif not execution_timeline and source_task and source_task.execution_timeline:
+        execution_timeline = source_task.execution_timeline
+        timeline_source = "execution_timeline"
+    elif execution_timeline:
+        timeline_source = "execution_timeline"
+
+    def _normalize_confidence(value: object) -> Optional[float]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return None
+        if score > 1.0 and score <= 100.0:
+            score = score / 100.0
+        return max(0.0, min(1.0, score))
+
+    def _classify_research_task(description: str) -> str:
+        text = (description or "").lower()
+        if "invoice" in text:
+            return "gmail_invoice_search"
+        if "calendar" in text or "event" in text:
+            return "calendar_event_search"
+        if "context" in text or "thread" in text or "email" in text:
+            return "gmail_context_search"
+        return "research"
+
+    def _compact_desc(description: str) -> str:
+        text = (description or "").strip()
+        if not text:
+            return "Action"
+        return text if len(text) <= 120 else f"{text[:117]}..."
 
     for attempt in attempts:
         # Add attempt start
@@ -1188,10 +1268,13 @@ async def get_execution_detail(
 
         # Add result
         if attempt.get("research_completed_at"):
+            attempt_score = _normalize_confidence(
+                attempt.get("attempt_confidence", attempt.get("research_confidence"))
+            ) or 0.0
             timeline.append({
                 "type": "complete",
                 "timestamp": attempt["research_completed_at"],
-                "description": f"Research complete - confidence: {attempt.get('research_confidence', 0) * 100:.0f}%",
+                "description": f"Research complete - Attempt score: {attempt_score * 100:.0f}%",
                 "result": attempt.get("result"),
             })
         elif attempt.get("failed_at"):
@@ -1201,24 +1284,426 @@ async def get_execution_detail(
                 "description": f"Research failed: {attempt.get('error', {}).get('reason', 'Unknown error')}",
             })
 
+    if not timeline and not execution_timeline:
+        session_ids: list[UUID] = [task.id]
+        if task.source_task_id and task.source_task_id not in session_ids:
+            session_ids.append(task.source_task_id)
+
+        durable_events: list[DurableSessionEvent] = []
+        for session_id in session_ids:
+            fork_result = await db.execute(
+                select(DurableSessionFork)
+                .where(DurableSessionFork.session_id == session_id)
+                .order_by(DurableSessionFork.created_at.desc())
+                .limit(1)
+            )
+            latest_fork = fork_result.scalar_one_or_none()
+            if not latest_fork:
+                continue
+            event_result = await db.execute(
+                select(DurableSessionEvent)
+                .where(
+                    DurableSessionEvent.session_id == session_id,
+                    DurableSessionEvent.fork_id == latest_fork.id,
+                )
+                .order_by(DurableSessionEvent.seq.asc())
+            )
+            durable_events.extend(event_result.scalars().all())
+
+        seen_event_keys: set[tuple[str, Optional[str], Optional[str]]] = set()
+        for event in sorted(
+            durable_events,
+            key=lambda e: (
+                e.created_at.isoformat() if e.created_at else "",
+                e.seq or 0,
+            ),
+        ):
+            payload = event.payload or {}
+            event_type = event.event_type or "EVENT"
+            dedupe_key = (
+                event_type,
+                event.created_at.isoformat() if event.created_at else None,
+                event.idempotency_key,
+            )
+            if dedupe_key in seen_event_keys:
+                continue
+            seen_event_keys.add(dedupe_key)
+
+            if event_type.endswith("_FAILED"):
+                mapped_type = "error"
+            elif event_type.endswith("_COMPLETED"):
+                mapped_type = "complete"
+            elif event_type.endswith("_STARTED") or event_type == ds.DurableSessionEventTypes.TASK_LEASED:
+                mapped_type = "start"
+            else:
+                mapped_type = "action"
+
+            description = (
+                payload.get("description")
+                or payload.get("step")
+                or payload.get("reason")
+                or payload.get("error")
+                or event_type.replace("_", " ").title()
+            )
+
+            timeline.append(
+                {
+                    "type": mapped_type,
+                    "timestamp": event.created_at.isoformat() if event.created_at else None,
+                    "description": str(description),
+                    "result": payload.get("result"),
+                }
+            )
+
+        if timeline:
+            timeline_source = "durable_events"
+        else:
+            timeline_source = "none"
+            timeline_missing_reason = "no_browser_artifacts_and_no_durable_events"
+
     # Sort timeline by timestamp
     timeline.sort(key=lambda x: x.get("timestamp") or "")
 
     is_executing = task.status == TaskStatus.LEASED.value
+    timeline_state = "completed"
+    if is_executing and not attempts:
+        timeline_state = "waiting_for_first_step"
+        timeline.append({
+            "type": "start",
+            "timestamp": task.leased_at.isoformat() if task.leased_at else None,
+            "description": f"Research attempt #{task.attempt_count or 1} started",
+            "worker_id": task.leased_by,
+        })
+    elif attempts:
+        timeline_state = "has_attempt_data"
+
+    if timeline_source == "none" and execution_timeline:
+        timeline_source = "execution_timeline"
+    elif timeline_source == "none" and timeline:
+        timeline_source = "durable_events"
+
+    timeline_event_count = len(execution_timeline or []) if timeline_source == "execution_timeline" else len(timeline)
+    flow_steps: list[dict] = []
+    flow_index = 1
+
+    # Prefer explicit execution_timeline when available (bookkeeper/lightpanda style).
+    if execution_timeline:
+        for step in execution_timeline:
+            if not isinstance(step, dict):
+                continue
+            flow_steps.append(
+                {
+                    "step_number": step.get("step_number") or flow_index,
+                    "task": "bookkeeping",
+                    "label": _compact_desc(str(step.get("action", "step"))),
+                    "outcome": "success" if step.get("success") else "error",
+                    "source": "execution_timeline",
+                    "timestamp": None,
+                    "details": {
+                        "url": step.get("url"),
+                        "error": step.get("error"),
+                        "duration_ms": step.get("duration_ms"),
+                    },
+                }
+            )
+            flow_index += 1
+    # Build concise research/browser steps from browser attempts.
+    elif attempts:
+        for attempt in attempts:
+            attempt_no = attempt.get("attempt_number") or attempt.get("attempt") or 1
+            flow_steps.append(
+                {
+                    "step_number": flow_index,
+                    "task": "research",
+                    "label": f"Attempt {attempt_no} started",
+                    "outcome": "start",
+                    "source": "browser_execution",
+                    "timestamp": attempt.get("started_at"),
+                    "details": {"worker_id": attempt.get("worker_id")},
+                }
+            )
+            flow_index += 1
+            for event in attempt.get("history", []):
+                if isinstance(event, dict):
+                    description = _compact_desc(str(event.get("description", event.get("type", "action"))))
+                    flow_steps.append(
+                        {
+                            "step_number": flow_index,
+                            "task": _classify_research_task(description),
+                            "label": description,
+                            "outcome": "error" if event.get("type") == "error" else "success",
+                            "source": "browser_execution",
+                            "timestamp": event.get("timestamp"),
+                            "details": {"url": event.get("url")},
+                        }
+                    )
+                    flow_index += 1
+                elif isinstance(event, str):
+                    description = _compact_desc(event)
+                    flow_steps.append(
+                        {
+                            "step_number": flow_index,
+                            "task": _classify_research_task(description),
+                            "label": description,
+                            "outcome": "success",
+                            "source": "browser_execution",
+                            "timestamp": None,
+                            "details": {},
+                        }
+                    )
+                    flow_index += 1
+            if attempt.get("research_completed_at"):
+                flow_steps.append(
+                    {
+                        "step_number": flow_index,
+                        "task": "research",
+                        "label": "Attempt completed",
+                        "outcome": "success",
+                        "source": "browser_execution",
+                        "timestamp": attempt.get("research_completed_at"),
+                        "details": {"result": attempt.get("result")},
+                    }
+                )
+                flow_index += 1
+            elif attempt.get("failed_at"):
+                flow_steps.append(
+                    {
+                        "step_number": flow_index,
+                        "task": "research",
+                        "label": _compact_desc(str(attempt.get("error", {}).get("reason", "Attempt failed"))),
+                        "outcome": "error",
+                        "source": "browser_execution",
+                        "timestamp": attempt.get("failed_at"),
+                        "details": {},
+                    }
+                )
+                flow_index += 1
+    # Fall back to durable event timeline if that's all we have.
+    elif timeline:
+        for event in timeline:
+            description = _compact_desc(str(event.get("description", "event")))
+            flow_steps.append(
+                {
+                    "step_number": flow_index,
+                    "task": "durable_trace",
+                    "label": description,
+                    "outcome": event.get("type") or "action",
+                    "source": "durable_events",
+                    "timestamp": event.get("timestamp"),
+                    "details": {"result": event.get("result")},
+                }
+            )
+            flow_index += 1
+
+    # Graduation metadata for UI clarity (backward-compatible additive fields)
+    research_results = extracted_data.get("research_results", {}) if isinstance(extracted_data, dict) else {}
+    research_results_meta = extracted_data.get("research_results_meta", {}) if isinstance(extracted_data, dict) else {}
+    graduation_confidence = _normalize_confidence(
+        research_results_meta.get("graduation_confidence")
+    )
+    if graduation_confidence is None:
+        graduation_confidence = _normalize_confidence(research_results.get("overall_confidence"))
+    if graduation_confidence is None:
+        graduation_confidence = _normalize_confidence(task.confidence_score)
+
+    graduation_threshold = _normalize_confidence(
+        research_results_meta.get("graduation_threshold")
+    ) or max(0.0, min(1.0, float(settings.GRADUATION_CONFIDENCE_THRESHOLD)))
+
+    graduation_reason = research_results_meta.get("graduation_reason")
+    if not graduation_reason and graduation_confidence is not None:
+        if bool(research_results.get("invoice_found")):
+            graduation_reason = "invoice_found"
+        elif graduation_confidence >= graduation_threshold:
+            graduation_reason = "threshold_met"
+        else:
+            graduation_reason = "below_threshold"
+
+    def _contains_any(value: str, needles: list[str]) -> bool:
+        text = (value or "").lower()
+        return any(needle in text for needle in needles)
+
+    def _to_bool(value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes"}
+        return bool(value)
+
+    def _candidate_timestamps() -> list[str]:
+        values: list[str] = []
+        for item in timeline:
+            timestamp = item.get("timestamp")
+            if timestamp:
+                values.append(str(timestamp))
+        for item in flow_steps:
+            timestamp = item.get("timestamp")
+            if timestamp:
+                values.append(str(timestamp))
+        return values
+
+    candidate_timestamps = sorted(_candidate_timestamps())
+    first_event_ts = candidate_timestamps[0] if candidate_timestamps else None
+
+    # Build customer-facing milestone timeline (6 business labels max).
+    customer_flow_steps: list[dict] = []
+    next_customer_step = 1
+
+    def _push_customer_step(
+        label: str,
+        outcome: str = "complete",
+        timestamp: Optional[str] = None,
+        details: Optional[dict] = None,
+    ) -> None:
+        nonlocal next_customer_step
+        customer_flow_steps.append(
+            {
+                "step_number": next_customer_step,
+                "label": label,
+                "outcome": outcome,
+                "timestamp": timestamp,
+                "details": details or {},
+            }
+        )
+        next_customer_step += 1
+
+    # Milestone 1: Research started
+    started_ts = task.leased_at.isoformat() if task.leased_at else first_event_ts
+    if started_ts or is_executing or timeline or flow_steps:
+        _push_customer_step("Research started", outcome="complete", timestamp=started_ts)
+
+    # Shared signal extraction from normalized flow/timeline.
+    timeline_desc = " ".join(str(event.get("description", "")) for event in timeline).lower()
+    flow_desc = " ".join(str(step.get("label", "")) for step in flow_steps).lower()
+    all_desc = f"{timeline_desc} {flow_desc}"
+
+    opened_gmail_or_calendar = _contains_any(
+        all_desc,
+        ["mail.google.com", "calendar.google.com", "opened gmail", "opened calendar", "gmail", "calendar"],
+    ) or any(
+        _contains_any(str(event.get("url", "")), ["mail.google.com", "calendar.google.com"])
+        for event in timeline
+    )
+    if opened_gmail_or_calendar:
+        _push_customer_step("Opened Gmail/Calendar", outcome="complete", timestamp=first_event_ts)
+
+    searched_invoice = _contains_any(
+        all_desc,
+        [
+            "searched for matching invoice",
+            "invoice search",
+            "gmail_invoice_search",
+            "find invoice",
+            "invoice found",
+            "open the email",
+            "extract invoice details",
+        ],
+    )
+    if searched_invoice:
+        _push_customer_step("Searched for matching invoice", outcome="complete", timestamp=first_event_ts)
+
+    has_comparison_signal = _contains_any(
+        all_desc,
+        [
+            "verify payment amount",
+            "match_quality",
+            "candidate_amount",
+            "compared amount",
+            "compared date",
+            "fx",
+            "currency",
+            "usd",
+            "gbp",
+        ],
+    ) or any(
+        key in (research_results or {})
+        for key in ["match_quality", "candidate_amounts", "candidate_matches", "currency_analysis"]
+    )
+    if has_comparison_signal:
+        fx_note = None
+        if _contains_any(all_desc, ["fx", "currency", "usd", "gbp"]) or "currency_analysis" in (research_results or {}):
+            fx_note = "FX/currency signal detected"
+        _push_customer_step(
+            "Compared amount/date (FX note if needed)",
+            outcome="complete",
+            timestamp=first_event_ts,
+            details={"fx_note": fx_note} if fx_note else {},
+        )
+
+    # Milestone 5: result summary
+    result_label: Optional[str] = None
+    if _to_bool(research_results.get("invoice_found")):
+        result_label = "Result: matched"
+    else:
+        needs_context_flag = _to_bool(extracted_data.get("needs_context"))
+        tags = extracted_data.get("tags") if isinstance(extracted_data.get("tags"), list) else []
+        has_needs_context_tag = any(str(tag).lower() == "needs_context" for tag in tags)
+        if needs_context_flag or has_needs_context_tag or graduation_reason == "below_threshold":
+            result_label = "Result: needs context"
+        elif graduation_reason in {"threshold_met", "invoice_found"}:
+            result_label = "Result: matched"
+        elif timeline or flow_steps:
+            result_label = "Result: no match"
+
+    if result_label:
+        _push_customer_step(result_label, outcome="complete", timestamp=candidate_timestamps[-1] if candidate_timestamps else None)
+
+    # Milestone 6: confidence + reason
+    if graduation_confidence is not None:
+        reason_value = graduation_reason or "computed"
+        threshold_value = graduation_threshold if graduation_threshold is not None else settings.GRADUATION_CONFIDENCE_THRESHOLD
+        _push_customer_step(
+            "Confidence + reason",
+            outcome="complete",
+            timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+            details={
+                "graduation_confidence": graduation_confidence,
+                "graduation_threshold": threshold_value,
+                "graduation_reason": reason_value,
+                "summary": f"{graduation_confidence * 100:.0f}% ({reason_value})",
+            },
+        )
+
+    customer_flow_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = timeline_source
 
     # Determine VNC URL for live view
-    # Only provide VNC URL when:
-    # 1. Task is currently executing (leased)
-    # 2. Execution mode is 'browser'
-    # 3. Live view is enabled in settings
+    # Timeline-first task types (research/bookkeeping) should not auto-route to VNC.
     vnc_url = None
     if (
         is_executing
         and task.execution_mode == "browser"
         and settings.LIVE_VIEW_ENABLED
-        and settings.NOVNC_URL
     ):
-        vnc_url = settings.NOVNC_URL
+        task_type = task.task_type or ""
+        leased_by = (task.leased_by or "").lower()
+        timeline_first_types = {"bank_transaction", "bookkeeping"}
+
+        if task_type not in timeline_first_types:
+            if "agent" in leased_by:
+                vnc_url = settings.AGENT_NOVNC_URL or settings.NOVNC_URL or None
+            elif "growth" in leased_by:
+                vnc_url = settings.GROWTH_NOVNC_URL or None
+            else:
+                vnc_url = settings.NOVNC_URL or None
+
+    logger.info(
+        "execution_detail_live_view task_id=%s task_type=%s status=%s leased_by=%s is_executing=%s attempt_count=%s has_browser_execution=%s timeline_state=%s timeline_source=%s timeline_event_count=%s flow_steps=%s customer_flow_steps=%s timeline_source_task_id=%s graduation_reason=%s vnc_url_set=%s",
+        task.id,
+        task.task_type,
+        task.status,
+        task.leased_by,
+        is_executing,
+        task.attempt_count,
+        bool(attempts),
+        timeline_state,
+        timeline_source,
+        timeline_event_count,
+        len(flow_steps),
+        len(customer_flow_steps),
+        timeline_source_task_id,
+        graduation_reason,
+        bool(vnc_url),
+    )
 
     return ExecutionDetailResponse(
         task_id=str(task.id),
@@ -1232,8 +1717,21 @@ async def get_execution_detail(
         leased_by=task.leased_by,
         attempt_count=task.attempt_count,
         timeline=timeline,
+        execution_timeline=execution_timeline,
+        executor_type=task.executor_type,
         last_research_at=browser_execution.get("last_research_at"),
         vnc_url=vnc_url,
+        browserExecution=browser_execution if browser_execution else None,
+        graduation_confidence=graduation_confidence,
+        graduation_threshold=graduation_threshold,
+        graduation_reason=graduation_reason,
+        timeline_state=timeline_state,
+        timeline_source=timeline_source,
+        timeline_event_count=timeline_event_count,
+        timeline_missing_reason=timeline_missing_reason,
+        flow_steps=flow_steps,
+        customer_flow_steps=customer_flow_steps,
+        customer_flow_source=customer_flow_source,
     )
 
 

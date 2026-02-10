@@ -10,30 +10,24 @@ import {
   TrendingUp,
   TrendingDown,
   Minus,
-  ExternalLink,
   Calendar,
-  Mail,
   Link2,
   User,
   Building2,
   Tag,
   ChevronRight,
+  ChevronDown,
   Check,
   RotateCcw,
-  MessageSquare,
-  Plus,
-  Image,
-  AlertCircle,
-  CheckCircle,
   Trash2,
   Unplug,
   Video
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ContextResponseForm } from '../context/ContextResponseForm';
-import { AgentInputForm } from '../context/AgentInputForm';
+import { useAuth } from '@/lib/auth/auth-context';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
-import apiClient from '@/lib/api/client';
+import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
+import { ExecutionTimeline } from './ExecutionTimeline';
 
 const formatExtractedValue = (value: any) => {
   if (value === null || value === undefined) return '';
@@ -47,36 +41,6 @@ const formatExtractedValue = (value: any) => {
     return String(value);
   }
 };
-
-interface ContextResponse {
-  id: string;
-  context_type: string;
-  title: string;
-  content?: string;
-  url?: string;
-  source: string;
-  created_at: string;
-}
-
-interface ContextRequest {
-  id: string;
-  task_id: string;
-  request_type: string;
-  message: string;
-  status: string;
-  created_at: string;
-  responses: ContextResponse[];
-  // Agent GUI Protocol fields
-  input_schema?: Record<string, any>;
-  requested_by_agent?: boolean;
-  agent_context?: {
-    reason?: string;
-    step?: string;
-    attempts?: number;
-    url?: string;
-    [key: string]: any;
-  };
-}
 
 interface TaskDetailPanelProps {
   task: Task | null;
@@ -109,78 +73,117 @@ const formatCurrency = (amount: number, currency: string = 'GBP') => {
   return `${symbols[currency] || currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-const CONTEXT_TYPE_ICONS: Record<string, React.ReactNode> = {
-  email: <Mail className="w-4 h-4" />,
-  calendar: <Calendar className="w-4 h-4" />,
-  document: <FileText className="w-4 h-4" />,
-  screenshot: <Image className="w-4 h-4" />,
-  note: <MessageSquare className="w-4 h-4" />,
-  link: <Link2 className="w-4 h-4" />,
-};
+interface ExecutionDetailResponse {
+  leased_by?: string | null;
+  timeline: Array<{
+    type: string;
+    timestamp?: string;
+    description: string;
+    url?: string;
+    element?: string;
+    result?: string;
+    worker_id?: string;
+  }>;
+  execution_timeline?: Array<{
+    step_number: number;
+    action: string;
+    success: boolean;
+    duration_ms: number;
+    url?: string;
+    error?: string;
+    data?: Record<string, unknown>;
+  }> | null;
+  executor_type?: string | null;
+  graduation_confidence?: number | null;
+  graduation_threshold?: number | null;
+  graduation_reason?: string | null;
+  timeline_state?: string;
+  timeline_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+  timeline_event_count?: number;
+  timeline_missing_reason?: string | null;
+  flow_steps?: Array<{
+    step_number: number;
+    task: string;
+    label: string;
+    outcome: string;
+    source: string;
+    timestamp?: string | null;
+    details?: Record<string, unknown>;
+  }>;
+  customer_flow_steps?: Array<{
+    step_number: number;
+    label: string;
+    outcome: string;
+    timestamp?: string | null;
+    details?: Record<string, unknown>;
+  }>;
+  customer_flow_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+}
 
-const CONTEXT_TYPE_COLORS: Record<string, string> = {
-  email: "bg-purple-100 text-purple-600",
-  calendar: "bg-blue-100 text-blue-600",
-  document: "bg-orange-100 text-orange-600",
-  screenshot: "bg-green-100 text-green-600",
-  note: "bg-gray-100 text-gray-600",
-  link: "bg-cyan-100 text-cyan-600",
-};
-
-export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContext, onDelete, onCancelContextRequest }: TaskDetailPanelProps) {
-  const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
-  const [loadingContext, setLoadingContext] = useState(false);
-  const [showAddContext, setShowAddContext] = useState<string | null>(null);
+export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
+  const { session } = useAuth();
   const [showVideoReplay, setShowVideoReplay] = useState(false);
-  const [cancellingRequest, setCancellingRequest] = useState(false);
+  const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
+  const [loadingExecution, setLoadingExecution] = useState(false);
+  const [executionFlowCollapsed, setExecutionFlowCollapsed] = useState(false);
 
-  // Fetch context requests when task changes
+  // Fetch execution details when task changes
   useEffect(() => {
     if (task) {
-      fetchContextRequests();
+      fetchExecutionDetail();
+      setExecutionFlowCollapsed(false);
     }
   }, [task?.id]);
 
-  const fetchContextRequests = async () => {
-    if (!task) return;
-    setLoadingContext(true);
+  const fetchExecutionDetail = async () => {
+    if (!task || !session?.access_token) return;
+    setLoadingExecution(true);
     try {
-      const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
-      // Filter out cancelled requests
-      const activeRequests = (response.data || []).filter(
-        (r: ContextRequest) => r.status !== 'cancelled'
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/execution/${task.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
       );
-      setContextRequests(activeRequests);
-    } catch (error) {
-      console.log('No context requests found or error fetching:', error);
-      setContextRequests([]);
-    } finally {
-      setLoadingContext(false);
-    }
-  };
-
-  const handleContextAdded = () => {
-    fetchContextRequests();
-    setShowAddContext(null);
-  };
-
-  const handleCancelContextRequest = async (requestId: string) => {
-    if (!task) return;
-    setCancellingRequest(true);
-    try {
-      await apiClient.delete(`/api/v1/context/requests/${requestId}`);
-      // Immediately remove the cancelled request from local state for instant UI feedback
-      setContextRequests(prev => prev.filter(r => r.id !== requestId));
-      // Notify parent to update task status
-      if (onCancelContextRequest) {
-        onCancelContextRequest(task.id);
+      if (response.ok) {
+        const data = await response.json();
+        setExecutionDetail(data);
       }
     } catch (error) {
-      console.error('Failed to cancel context request:', error);
+      console.log('No execution detail found or error fetching:', error);
     } finally {
-      setCancellingRequest(false);
+      setLoadingExecution(false);
     }
   };
+
+  const hasExecutionTimeline =
+    !!(executionDetail?.timeline && executionDetail.timeline.length > 0) ||
+    !!(executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0) ||
+    !!(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) ||
+    !!(executionDetail?.flow_steps && executionDetail.flow_steps.length > 0) ||
+    !!((executionDetail?.timeline_event_count || 0) > 0);
+  const isWaitingForFirstStep = executionDetail?.timeline_state === 'waiting_for_first_step';
+  const showExecutionFlowSection =
+    loadingExecution ||
+    hasExecutionTimeline ||
+    isWaitingForFirstStep ||
+    executionDetail?.timeline_source === 'durable_events';
+  const executionFlowWorkerLabel =
+    task?.type === 'bookkeeping' || (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper')
+      ? 'Bookkeeper Worker'
+      : 'Research Worker';
+  const timelineSourceLabel =
+    executionDetail?.timeline_source === 'durable_events'
+      ? `Source: ${executionFlowWorkerLabel} (durable trace)`
+      : executionDetail?.timeline_source === 'execution_timeline'
+        ? `Source: ${executionFlowWorkerLabel} (execution timeline)`
+        : executionDetail?.timeline_source === 'browser_execution'
+          ? `Source: ${executionFlowWorkerLabel} (browser execution)`
+          : null;
 
   return (
     <AnimatePresence>
@@ -290,6 +293,29 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               )}
             </div>
 
+            {task.status === 'needs_context' && executionDetail?.graduation_reason && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+                <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+                  Needs Context Reason
+                </p>
+                <p className="mt-1 text-sm text-amber-900">
+                  {executionDetail.graduation_reason === 'below_threshold'
+                    ? 'Graduation score is below the configured threshold.'
+                    : executionDetail.graduation_reason === 'invoice_found'
+                      ? 'Invoice evidence found but additional review is still required.'
+                      : 'Graduation score policy requested human context.'}
+                </p>
+                <p className="mt-1 text-xs text-amber-800/90">
+                  Graduation score: {typeof executionDetail.graduation_confidence === 'number'
+                    ? `${(executionDetail.graduation_confidence * 100).toFixed(0)}%`
+                    : 'N/A'}
+                  {typeof executionDetail.graduation_threshold === 'number'
+                    ? `, threshold: ${(executionDetail.graduation_threshold * 100).toFixed(0)}%`
+                    : ''}
+                </p>
+              </div>
+            )}
+
             {/* Extracted Data */}
             {task.extractedData && Object.keys(task.extractedData).length > 0 && (
               <div>
@@ -330,161 +356,176 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               </div>
             )}
 
-            {/* Related Context - Now shows context requests and responses */}
-            <div>
-              <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                Related Context
-              </h4>
+            {/* Execution Timeline - For research and bookkeeping workers */}
+            {showExecutionFlowSection ? (
               <div className="space-y-3">
-                {/* Context Requests */}
-                {contextRequests.map(request => (
-                  <div key={request.id} className="space-y-2">
-                    {/* Request */}
-                    <div className={cn(
-                      "rounded-xl p-4 border",
-                      request.status === 'fulfilled' 
-                        ? "bg-green-50 border-green-200" 
-                        : "bg-blue-50 border-blue-200"
-                    )}>
-                      <div className="flex items-start gap-3">
-                        <div className={cn(
-                          "p-2 rounded-lg",
-                          request.status === 'fulfilled' ? "bg-green-100" : "bg-blue-100"
-                        )}>
-                          {request.status === 'fulfilled' ? (
-                            <CheckCircle className="w-4 h-4 text-green-600" />
-                          ) : (
-                            <AlertCircle className="w-4 h-4 text-blue-600" />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 mb-1">
-                            <span className={cn(
-                              "text-xs font-medium px-2 py-0.5 rounded-full",
-                              request.status === 'fulfilled' 
-                                ? "bg-green-100 text-green-700" 
-                                : "bg-blue-100 text-blue-700"
-                            )}>
-                              {request.status === 'fulfilled' ? 'Resolved' : 'Pending'}
-                            </span>
-                            <span className="text-xs text-muted-foreground">
-                              {new Date(request.created_at).toLocaleDateString()}
-                            </span>
-                          </div>
-                          <p className="text-sm font-medium text-foreground">{request.message}</p>
-                        </div>
-                      </div>
+                <button
+                  type="button"
+                  onClick={() => setExecutionFlowCollapsed(prev => !prev)}
+                  className="w-full flex items-center justify-between"
+                >
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                      Execution Flow
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-700 text-[11px] font-semibold">
+                      {executionFlowWorkerLabel}
+                    </span>
+                  </div>
+                  {executionFlowCollapsed ? (
+                    <ChevronRight className="w-4 h-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-muted-foreground" />
+                  )}
+                </button>
+                {timelineSourceLabel && (
+                  <div className="text-[11px] text-muted-foreground -mt-2">
+                    {timelineSourceLabel}
+                  </div>
+                )}
 
-                      {/* Responses */}
-                      {request.responses.length > 0 && (
-                        <div className="mt-3 pt-3 border-t border-green-200 space-y-2">
-                          {request.responses.map(response => (
-                            <div 
-                              key={response.id}
-                              className="flex items-center gap-3 px-3 py-2 bg-white/50 rounded-lg"
-                            >
-                              <div className={cn("p-1.5 rounded-lg", CONTEXT_TYPE_COLORS[response.context_type] || "bg-gray-100")}>
-                                {CONTEXT_TYPE_ICONS[response.context_type] || <FileText className="w-4 h-4" />}
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="text-sm font-medium text-foreground truncate">{response.title}</p>
-                                {response.content && (
-                                  <p className="text-xs text-muted-foreground truncate">{response.content}</p>
+                {!executionFlowCollapsed && (
+                  <>
+                    {loadingExecution ? (
+                      <div className="flex items-center justify-center py-8">
+                        <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary"></div>
+                      </div>
+                    ) : (
+                      <>
+                        {isWaitingForFirstStep && (
+                          <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-700">
+                            Research started. First execution step will appear once browser actions are persisted.
+                          </div>
+                        )}
+
+                        {/* Concise normalized flow steps (preferred UI abstraction) */}
+                        {executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0 && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.customer_flow_steps.map((step, index) => (
+                              <div
+                                key={`${step.step_number}-${index}-customer`}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs border",
+                                  step.outcome === 'error'
+                                    ? "bg-red-50 border-red-200"
+                                    : step.outcome === 'start'
+                                      ? "bg-blue-50 border-blue-200"
+                                      : "bg-secondary/30 border-border"
+                                )}
+                              >
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {step.step_number}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{step.label}</p>
+                                  {step.details && typeof step.details.summary === 'string' && (
+                                    <p className="text-[10px] text-muted-foreground truncate">{step.details.summary}</p>
+                                  )}
+                                </div>
+                                {step.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(step.timestamp).toLocaleTimeString()}
+                                  </span>
                                 )}
                               </div>
-                              {response.url && (
-                                <a 
-                                  href={response.url} 
-                                  target="_blank" 
-                                  rel="noopener noreferrer"
-                                  className="p-1 hover:bg-secondary rounded"
-                                >
-                                  <ExternalLink className="w-4 h-4 text-muted-foreground" />
-                                </a>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                            ))}
+                          </div>
+                        )}
 
-                      {/* Add context button for pending requests */}
-                      {request.status !== 'fulfilled' && (
-                        <>
-                          {/* Agent Input Form - for structured agent requests */}
-                          {request.request_type === 'agent_input' && request.input_schema ? (
-                            <div className="mt-3">
-                              <AgentInputForm
-                                request={request}
-                                onResponseAdded={handleContextAdded}
-                                onCancel={() => handleCancelContextRequest(request.id)}
-                              />
-                            </div>
-                          ) : showAddContext === request.id ? (
-                            <div className="mt-3">
-                              <ContextResponseForm
-                                request={request}
-                                onResponseAdded={handleContextAdded}
-                                onCancel={() => setShowAddContext(null)}
-                              />
-                            </div>
-                          ) : (
-                            <div className="mt-3 flex gap-2">
-                              <button
-                                onClick={() => setShowAddContext(request.id)}
-                                className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-white/80 text-blue-700 rounded-lg text-sm font-medium transition-colors"
+                        {/* Legacy normalized flow steps fallback */}
+                        {executionDetail?.flow_steps && executionDetail.flow_steps.length > 0 && !(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.flow_steps.map((step, index) => (
+                              <div
+                                key={`${step.step_number}-${index}`}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs border",
+                                  step.outcome === 'error'
+                                    ? "bg-red-50 border-red-200"
+                                    : step.outcome === 'start'
+                                      ? "bg-blue-50 border-blue-200"
+                                      : "bg-secondary/30 border-border"
+                                )}
                               >
-                                <Plus className="w-4 h-4" />
-                                Add Context
-                              </button>
-                              <button
-                                onClick={() => handleCancelContextRequest(request.id)}
-                                disabled={cancellingRequest}
-                                className="flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-red-50 text-gray-600 hover:text-red-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
-                                title="Cancel this context request"
-                              >
-                                <X className="w-4 h-4" />
-                                Cancel
-                              </button>
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {step.step_number}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{step.label}</p>
+                                  <p className="text-[10px] text-muted-foreground">{step.task}</p>
+                                </div>
+                                {step.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(step.timestamp).toLocaleTimeString()}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
-                {/* Default context from extracted data (if no requests) */}
-                {contextRequests.length === 0 && (
-                  <>
-                    {task.extractedData?.vendor && (
-                      <ContextItem 
-                        icon={<Mail className="w-4 h-4" />}
-                        title={`Email from ${task.extractedData.vendor}`}
-                        subtitle={task.extractedData.description || `Confirmation for ${task.extractedData.category || 'purchase'}`}
-                        type="email"
-                      />
-                    )}
-                    {task.extractedData?.date && (
-                      <ContextItem 
-                        icon={<Calendar className="w-4 h-4" />}
-                        title="Related Calendar Event"
-                        subtitle={`${task.extractedData.date}${task.extractedData.category === 'Travel' ? ' - Business Trip' : ''}`}
-                        type="calendar"
-                      />
-                    )}
-                    {!task.extractedData?.vendor && !task.extractedData?.date && (
-                      <div className="text-center py-6 text-muted-foreground">
-                        <Link2 className="w-8 h-8 mx-auto mb-2 opacity-50" />
-                        <p className="text-sm">No related context found</p>
-                        <p className="text-xs mt-1">Request context or wait for HybrIE-Memory enrichment</p>
-                      </div>
+                        {/* Visual Flow Diagram for Bookkeeping - uses execution_timeline (bookkeeper steps) */}
+                        {task.type === 'bookkeeping' && executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0 && (
+                          <BookkeeperFlowDiagram
+                            phase={task.status === 'booked' ? 'complete' : executionDetail.execution_timeline.length > 7 ? 'reconciliation' : 'login'}
+                            stepResults={executionDetail.execution_timeline.reduce((acc: any, step: any) => ({
+                              ...acc,
+                              [step.step_number]: { success: step.success, duration_ms: step.duration_ms, error: step.error }
+                            }), {})}
+                          />
+                        )}
+
+                        {/* Detailed Timeline List - uses execution_timeline (bookkeeper steps) */}
+                        {executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0 && (
+                          <ExecutionTimeline
+                            timeline={executionDetail.execution_timeline as any}
+                            className="mt-4"
+                          />
+                        )}
+
+                        {/* Browser Events Timeline - for browser execution history */}
+                        {executionDetail?.timeline && executionDetail.timeline.length > 0 && !executionDetail?.execution_timeline?.length && !(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) && !(executionDetail?.flow_steps && executionDetail.flow_steps.length > 0) && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.timeline.map((event, index) => (
+                              <div
+                                key={index}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs",
+                                  event.type === 'complete'
+                                    ? "bg-green-50 border border-green-200"
+                                    : event.type === 'error'
+                                      ? "bg-red-50 border border-red-200"
+                                      : event.type === 'start'
+                                        ? "bg-blue-50 border border-blue-200"
+                                        : "bg-secondary/30 border border-border"
+                                )}
+                              >
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {event.type === 'navigate' ? '🧭' : event.type === 'click' ? '👆' : event.type === 'fill' ? '⌨️' : event.type === 'get_dom' ? '📄' : event.type === 'done' ? '✅' : '•'}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{event.description}</p>
+                                  {event.url && (
+                                    <p className="text-[10px] text-blue-500 truncate">{event.url}</p>
+                                  )}
+                                </div>
+                                {event.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(event.timestamp).toLocaleTimeString()}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}
               </div>
-            </div>
+            ) : null}
 
-            {/* Session Replay Button - Only show if recording exists */}
+            {/* Session Replay Button - Legacy video recording */}
             {task.sessionRecordingUrl && (
               <button
                 onClick={() => setShowVideoReplay(true)}
@@ -507,7 +548,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               </button>
             )}
 
-            {/* Video Replay Modal */}
+            {/* Video Replay Modal - Legacy */}
             {showVideoReplay && task.sessionRecordingUrl && (
               <VideoReplayViewer
                 videoUrl={task.sessionRecordingUrl}
@@ -575,39 +616,12 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                     Reject
                   </button>
                 </div>
-                <button
-                  onClick={() => onRequestContext?.(task)}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-blue-100 hover:bg-blue-200 text-blue-700 rounded-lg text-sm font-medium transition-colors"
-                >
-                  <MessageSquare className="w-4 h-4" />
-                  Request Context
-                </button>
-
               </div>
             )}
           </div>
         </motion.div>
       )}
     </AnimatePresence>
-  );
-}
-
-function ContextItem({ icon, title, subtitle, type }: { icon: React.ReactNode; title: string; subtitle: string; type: string }) {
-  return (
-    <div className="flex items-center gap-3 px-4 py-3 bg-secondary/50 rounded-lg hover:bg-secondary transition-colors cursor-pointer group">
-      <div className={cn(
-        "p-2 rounded-lg",
-        type === 'email' ? "bg-purple-100 text-purple-600" :
-        type === 'calendar' ? "bg-blue-100 text-blue-600" : "bg-gray-100 text-gray-600"
-      )}>
-        {icon}
-      </div>
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-foreground truncate">{title}</p>
-        <p className="text-xs text-muted-foreground truncate">{subtitle}</p>
-      </div>
-      <ExternalLink className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
-    </div>
   );
 }
 

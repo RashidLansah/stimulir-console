@@ -3,7 +3,7 @@
 # Services:
 # - backend: FastAPI backend server
 # - choreo: Durable workflow orchestration server
-# - browser-service: Browser-use with noVNC for live view (verification tasks)
+# - browser-service: Legacy browser-use with noVNC (DEPRECATED - kept as fallback)
 # - growth-browser-service: Browser-use for Growth Engine research (separate container)
 # - db: PostgreSQL database (optional, for local dev)
 
@@ -34,6 +34,41 @@ services:
       timeout: 10s
       retries: 3
 
+  # Agent-Ping - Channel transport daemon
+  agent-ping:
+    image: ghcr.io/tosi-n/agent-ping:0.1.0
+    platform: linux/amd64
+    environment:
+      - RUST_LOG=info
+      - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+      - AGENT_PING_BACKEND_WEBHOOK_URL=http://backend:8000/api/v1/agent-ping/inbound
+      - AGENT_PING_BACKEND_MEDIA_UPLOAD_URL=http://backend:8000/api/v1/agent-ping/media/upload
+      - AGENT_PING_BACKEND_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+    ports:
+      - "8091:8091"
+    volumes:
+      - agent-ping-data:/home/appuser/.agent-ping
+    networks:
+      - stimulir-network
+
+  # Lightpanda Browser Service (DISABLED - using bookkeeper-browser-service instead)
+  # Keeping for reference - can be re-enabled if needed
+  # lightpanda:
+  #   image: lightpanda/browser:nightly
+  #   command: ["lightpanda", "serve", "--host", "0.0.0.0", "--port", "9222"]
+  #   ports:
+  #     - "9222:9222"  # CDP endpoint
+  #   networks:
+  #     - stimulir-network
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         cpus: '1'
+  #         memory: 512M
+  #       reservations:
+  #         cpus: '0.25'
+  #         memory: 128M
+
   # Backend API Server
   backend:
     build:
@@ -45,20 +80,28 @@ services:
       - ./backend/.env
     environment:
       # Service URLs (override .env with container network addresses)
-      - BROWSER_SERVICE_URL=http://browser-service:8888
+      # Legacy BROWSER_SERVICE_URL removed - research now uses choreo_worker with dedicated services
       - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
       - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888
+      - BOOKKEEPER_BROWSER_SERVICE_URL=http://bookkeeper-browser-service:8888
+      - RESEARCH_BROWSER_SERVICE_URL=http://research-browser-service:8888
       - AGENT_CODE_SANDBOX_URL=http://agent-code-sandbox:7777
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
-      # Yapper gateway runs on host port 8091 by default
-      - YAPPER_SERVER_URL=http://host.docker.internal:8091
+      # Lightpanda (DISABLED - using bookkeeper-browser-service instead)
+      # - LIGHTPANDA_URL=ws://lightpanda:9222
+      # - USE_LIGHTPANDA=true
+      # Agent-Ping daemon service
+      - AGENT_PING_SERVER_URL=http://agent-ping:8091
+      - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
     volumes:
       - ./backend:/app
     depends_on:
       - choreo
-      - browser-service
+      - agent-ping
+      - research-browser-service
+      - bookkeeper-browser-service
     networks:
       - stimulir-network
     healthcheck:
@@ -66,37 +109,6 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-
-  # Browser-Use Service (with noVNC) - for verification tasks
-  browser-service:
-    build:
-      context: ./docker/browser-service
-      dockerfile: Dockerfile
-    environment:
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
-      - DISPLAY=:99
-      - VNC_PASSWORD=${VNC_PASSWORD:-none}
-      - HEADLESS=false
-      - ENABLE_WORKER_POOL=false
-      - SERVICE_NAME=verification
-    ports:
-      - "6080:6080"  # noVNC web client
-      - "5901:5900"  # VNC server (optional, for native VNC clients) - mapped to 5901 to avoid conflicts
-      - "8888:8888"  # browser-use API
-    volumes:
-      - /tmp/browser-sessions:/tmp/browser-sessions
-      - /tmp/recordings:/tmp/recordings
-    networks:
-      - stimulir-network
-    # Resource limits for browser instances
-    deploy:
-      resources:
-        limits:
-          cpus: '2'
-          memory: 4G
-        reservations:
-          cpus: '0.5'
-          memory: 1G
 
   # Growth Engine Browser Service (separate from verification)
   # Handles demand radar, lead enrichment, and experiment simulations
@@ -113,6 +125,7 @@ services:
       # Multi-worker mode configuration
       - HEADLESS=true                    # Enable headless mode for parallel workers
       - ENABLE_WORKER_POOL=true          # Enable dynamic worker pool
+      - VNC_ENABLED=false
       - WORKER_POOL_MIN=1                # Minimum workers (always running)
       - WORKER_POOL_MAX=10               # Maximum parallel workers
       - WORKER_IDLE_TIMEOUT=300          # Despawn idle workers after 5 minutes
@@ -135,6 +148,68 @@ services:
           cpus: '1'
           memory: 2G
 
+  # Research Browser Service - Dedicated headless browser for bank transaction research
+  # Single-worker mode, headless with intelligent timeline + screenshot support
+  research-browser-service:
+    build:
+      context: ./docker/research-browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - SERVICE_NAME=research
+      # Single worker, headless - sequential research tasks
+      - HEADLESS=true
+      - ENABLE_WORKER_POOL=false
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
+      # Screenshot retention for timeline display (90 days)
+      - SCREENSHOT_RETENTION_DAYS=90
+    ports:
+      - "8892:8888"  # Dedicated port for research
+    volumes:
+      - /tmp/research-browser-sessions:/tmp/browser-sessions
+      - /tmp/research-recordings:/tmp/recordings
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Bookkeeper Browser Service - Dedicated headless browser for Xero automation
+  # Single-worker mode, simpler config than growth service
+  bookkeeper-browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - SERVICE_NAME=bookkeeper
+      # Single worker, headless - sequential bookkeeping tasks
+      - HEADLESS=true
+      - ENABLE_WORKER_POOL=false
+      - VNC_ENABLED=false
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
+    ports:
+      - "8891:8888"  # Dedicated port for bookkeeper
+    volumes:
+      - /tmp/bookkeeper-browser-sessions:/tmp/browser-sessions
+      - /tmp/bookkeeper-recordings:/tmp/recordings
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
   # Unified Agent Container (Browser + Code Terminal)
   # Dedicated single-worker container with noVNC showing browser + terminal split view
   # Supports multi-model via Nebius AI: MiniMax-M2.1 (primary), Kimi-K2, GLM-4.7
@@ -150,6 +225,7 @@ services:
       # CRITICAL: Single-worker mode with headed browser + terminal for noVNC live view
       - HEADLESS=false
       - ENABLE_WORKER_POOL=false
+      - VNC_ENABLED=true
       # Default model for agent tasks
       - DEFAULT_AGENT_MODEL=minimax-m2.1
     ports:
@@ -223,3 +299,4 @@ networks:
 
 volumes:
   choreo-data:
+  agent-ping-data:

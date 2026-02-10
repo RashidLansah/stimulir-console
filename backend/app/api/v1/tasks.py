@@ -99,6 +99,7 @@ class TaskOut(TaskBase):
     execution_mode: Optional[str] = None  # 'api' or 'browser'
     session_recording_url: Optional[str] = None  # URL to Supabase recording
     session_recording_duration: Optional[float] = None  # Duration in seconds
+    leased_by: Optional[str] = None  # Which worker has the lease (e.g., 'bookkeeper-worker', 'research-worker')
 
     class Config:
         from_attributes = True
@@ -282,8 +283,8 @@ async def update_task(
     # Trigger bookkeeper worker on high-confidence approval
     if (db_task.status == TaskStatus.APPROVED.value and
         db_task.confidence_score is not None and
-        db_task.confidence_score >= 70 and
-        db_task.task_type == TaskType.RECONCILIATION.value):
+        db_task.confidence_score >= 50 and
+        db_task.task_type in (TaskType.INVOICE.value, TaskType.EXPENSE.value, TaskType.RECONCILIATION.value)):
         try:
             # Store original state for recovery on permanent failure
             db_task.extracted_data = db_task.extracted_data or {}

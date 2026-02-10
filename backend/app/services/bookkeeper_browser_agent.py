@@ -1,0 +1,258 @@
+"""
+Bookkeeper Browser Agent - HTTP client for bookkeeper-browser-service
+
+Uses the same browser-use library as growth-browser-service but via HTTP API:
+- Single worker mode (no worker pool)
+- Headless Chrome
+- Stored cookies for authenticated browsing (bypasses bot detection)
+- Credentials as fallback for login
+- Simple retry on session expiry
+
+Usage:
+    agent = BookkeeperBrowserAgent()
+    result = await agent.execute(
+        task="Navigate to Xero and reconcile invoice...",
+        credentials={"email": "...", "password": "..."},
+        task_id="task-uuid",
+        storage_state={"cookies": [...]},  # Stored cookies from browser extension
+    )
+"""
+
+import asyncio
+import json
+import logging
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class BookkeeperBrowserAgent:
+    """
+    HTTP-based browser automation for bookkeeper worker.
+
+    Calls the bookkeeper-browser-service /execute endpoint which runs
+    browser-use with headless Chrome.
+    """
+
+    def __init__(self):
+        self._service_url: str = ""
+        self._retry_delay: float = 2.0
+        self._max_retries: int = 1
+
+    def _get_service_url(self) -> str:
+        """Get browser service URL from settings."""
+        if not self._service_url:
+            self._service_url = settings.BOOKKEEPER_BROWSER_SERVICE_URL or "http://bookkeeper-browser-service:8888"
+        return self._service_url.rstrip("/")
+
+    async def execute(
+        self,
+        task: str,
+        credentials: Dict[str, str],
+        task_id: str,
+        storage_state: Dict[str, Any] = None,
+        record_session: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Execute browser task via bookkeeper-browser-service.
+
+        Args:
+            task: Task description/prompt for the browser agent
+            credentials: Dict with 'email' and 'password' for Xero login
+            task_id: Unique identifier for this task execution
+            storage_state: Dict with cookies/origins for authenticated browsing (bypasses login)
+            record_session: Whether to record browser session
+
+        Returns:
+            {
+                "success": bool,
+                "result": dict | None,  # Agent's final result
+                "history": List[dict],  # Step history for timeline
+                "error": str | None,
+            }
+        """
+        service_url = self._get_service_url()
+        execute_url = f"{service_url}/execute"
+        health_url = f"{service_url}/health"
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+                    health_response = await client.get(health_url)
+                    if health_response.status_code != 200:
+                        logger.error(f"Bookkeeper browser-service unhealthy: {health_response.status_code}")
+                        return {
+                            "success": False,
+                            "result": None,
+                            "history": [],
+                            "error": f"Browser service unhealthy (status {health_response.status_code})",
+                        }
+            except httpx.RequestError as e:
+                logger.error(f"Cannot connect to bookkeeper browser service: {e}")
+                return {
+                    "success": False,
+                    "result": None,
+                    "history": [],
+                    "error": f"Cannot connect to browser service: {e}",
+                }
+
+            payload = {
+                "task_description": task,
+                "storage_state": storage_state or {},  # Use stored cookies to bypass bot detection
+                "extension_context": {
+                    "xero_email": credentials.get("email", ""),
+                    "xero_password": credentials.get("password", ""),
+                },
+                "task_id": task_id,
+                "record_session": record_session,
+                "include_branding": False,
+            }
+
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+                    logger.info(f"Calling bookkeeper browser service: {execute_url} (attempt {attempt + 1})")
+                    response = await client.post(execute_url, json=payload)
+
+                    if response.status_code == 200:
+                        result = response.json()
+                        success = result.get("success", False)
+                        error_reason = result.get("reason", "")
+
+                        if not success and "session" in error_reason.lower():
+                            if attempt < self._max_retries:
+                                logger.info(f"Session expired, retrying in {self._retry_delay}s...")
+                                await asyncio.sleep(self._retry_delay)
+                                continue
+
+                        return self._format_result(result)
+                    else:
+                        error_msg = f"Browser service returned {response.status_code}: {response.text[:500]}"
+                        logger.error(error_msg)
+                        return {
+                            "success": False,
+                            "result": None,
+                            "history": [],
+                            "error": error_msg,
+                        }
+
+            except httpx.TimeoutException as e:
+                logger.error(f"Browser service timeout: {e}")
+                return {
+                    "success": False,
+                    "result": None,
+                    "history": [],
+                    "error": f"Timeout: {e}",
+                }
+            except httpx.RequestError as e:
+                logger.error(f"Browser service request error: {e}")
+                if attempt < self._max_retries:
+                    await asyncio.sleep(self._retry_delay)
+                    continue
+                return {
+                    "success": False,
+                    "result": None,
+                    "history": [],
+                    "error": f"Request error: {e}",
+                }
+
+        return {
+            "success": False,
+            "result": None,
+            "history": [],
+            "error": "Max retries exceeded",
+        }
+
+    def _format_result(self, response: Dict[str, Any]) -> Dict[str, Any]:
+        """Format browser service response into standard result format."""
+        success = response.get("success", False)
+        raw_result = response.get("result")
+        raw_output = response.get("output")
+        if raw_result is None:
+            # Unified browser-service returns `output`; keep backward compatibility.
+            raw_result = raw_output
+        if raw_result is None:
+            raw_result = {}
+        elif isinstance(raw_result, str):
+            # Some runs return JSON text in `output`; parse when possible.
+            parsed: Any = None
+            try:
+                parsed = json.loads(raw_result)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                raw_result = parsed
+            else:
+                raw_result = {"output": raw_result}
+        elif not isinstance(raw_result, dict):
+            raw_result = {"output": str(raw_result)}
+
+        error_text = str(response.get("message") or response.get("reason") or "")
+        result = {
+            "success": success,
+            "result": raw_result,
+            "output": raw_output,
+            "history": self._extract_history(response),
+            "error": None if success else (error_text or "Unknown error"),
+            "blocked_reason": None if success else self._classify_blocked_reason(error_text, raw_result),
+        }
+
+        return result
+
+    def _classify_blocked_reason(self, error_text: str, result_payload: Dict[str, Any]) -> str:
+        """Classify common blocking modes to improve retry/telemetry behavior."""
+        text = (error_text or "").lower()
+        payload_text = str(result_payload.get("output") or result_payload).lower()
+        merged = f"{text}\n{payload_text}"
+
+        if "credentials not configured" in merged or "no credentials" in merged:
+            return "missing_credentials"
+        if "demo@xero.com" in merged or "demo_password" in merged or "placeholder credentials" in merged:
+            return "placeholder_credentials_used"
+        if "login.xero.com" in merged or "requires authentication" in merged or "task blocked" in merged:
+            return "login_wall"
+        if "invalid model output format" in merged or "validation errors for actionmodelunion" in merged:
+            return "model_action_schema_error"
+        return "unknown"
+
+    def _extract_history(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Extract step history from browser service response for timeline."""
+        history = []
+
+        # First check top-level history (from browser-service ExecuteResponse)
+        history = response.get("history", [])
+        if history:
+            logger.debug(f"Extracted {len(history)} history items from top-level 'history'")
+            return history
+
+        # Fallback: check nested result.history
+        result = response.get("result", {})
+        if isinstance(result, dict):
+            history = result.get("history", [])
+            if history:
+                logger.debug(f"Extracted {len(history)} history items from 'result.history'")
+                return history
+
+        # Fallback: check action_history
+        action_history = response.get("action_history", [])
+        if action_history:
+            logger.debug(f"Extracted {len(action_history)} history items from 'action_history'")
+            for step in action_history:
+                history.append({
+                    "type": step.get("type", step.get("action", "unknown")),
+                    "description": step.get("description", step.get("action", "")),
+                    "timestamp": step.get("timestamp", datetime.now().isoformat()),
+                    "success": step.get("success", True),
+                    "error": step.get("error"),
+                })
+
+        logger.debug(f"No history found in response. Keys: {list(response.keys())}")
+
+        return history
+
+
+bookkeeper_browser_agent = BookkeeperBrowserAgent()

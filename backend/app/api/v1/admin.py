@@ -165,47 +165,61 @@ async def list_all_businesses(
     """List all businesses globally with summaries"""
     result = await db.execute(select(BusinessProfile).order_by(BusinessProfile.created_at.desc()))
     profiles = result.scalars().all()
-    
+
+    if not profiles:
+        return []
+
+    profile_ids = [p.id for p in profiles]
+
+    member_counts_result = await db.execute(
+        select(ProfileMember.profile_id, func.count(ProfileMember.id))
+        .where(ProfileMember.profile_id.in_(profile_ids))
+        .group_by(ProfileMember.profile_id)
+    )
+    member_counts = {row[0]: row[1] for row in member_counts_result.all()}
+
+    task_counts_result = await db.execute(
+        select(Task.business_profile_id, func.count(Task.id))
+        .where(
+            Task.business_profile_id.in_(profile_ids),
+            Task.deleted_at.is_(None),
+            ~and_(
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.COMPLETED.value
+            )
+        )
+        .group_by(Task.business_profile_id)
+    )
+    task_counts = {row[0]: row[1] for row in task_counts_result.all()}
+
+    owners_result = await db.execute(
+        select(ProfileMember.profile_id, User.email)
+        .join(User, ProfileMember.user_id == User.id)
+        .where(
+            ProfileMember.profile_id.in_(profile_ids),
+            ProfileMember.role == UserRole.OWNER.value
+        )
+    )
+    owners_by_profile = {}
+    for profile_id, email in owners_result.all():
+        if profile_id not in owners_by_profile:
+            owners_by_profile[profile_id] = email
+
+    integrations_result = await db.execute(
+        select(NangoConnection)
+        .where(
+            NangoConnection.business_profile_id.in_(profile_ids),
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    integrations_by_profile = {}
+    for conn in integrations_result.scalars().all():
+        if conn.business_profile_id not in integrations_by_profile:
+            integrations_by_profile[conn.business_profile_id] = conn
+
     summaries = []
     for p in profiles:
-        # Get member count
-        m_count = (await db.execute(
-            select(func.count(ProfileMember.id)).where(ProfileMember.profile_id == p.id)
-        )).scalar()
-        
-        # Get task count - all verification tasks, excluding completed sources.
-        t_count = (await db.execute(
-            select(func.count(Task.id)).where(
-                Task.business_profile_id == p.id,
-                Task.deleted_at.is_(None),
-                ~and_(
-                    Task.task_type == TaskType.BANK_TRANSACTION.value,
-                    Task.status == TaskStatus.COMPLETED.value
-                )
-            )
-        )).scalar()
-        
-        # Get owner email
-        owner_result = await db.execute(
-            select(User.email)
-            .join(ProfileMember)
-            .where(ProfileMember.profile_id == p.id, ProfileMember.role == UserRole.OWNER.value)
-            .limit(1)
-        )
-        owner_email = owner_result.scalar_one_or_none()
-        
-        # Get active integration (only one per business)
-        integration_result = await db.execute(
-            select(NangoConnection)
-            .where(
-                NangoConnection.business_profile_id == p.id,
-                NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-            )
-            .order_by(NangoConnection.connected_at.desc())
-            .limit(1)
-        )
-        active_integration = integration_result.scalar_one_or_none()
-        
+        active_integration = integrations_by_profile.get(p.id)
         integration_data = None
         if active_integration:
             integration_data = {
@@ -214,17 +228,17 @@ async def list_all_businesses(
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
             }
-        
+
         summaries.append({
             "id": p.id,
             "name": p.name,
-            "owner_email": owner_email,
-            "member_count": m_count or 0,
-            "task_count": t_count or 0,
+            "owner_email": owners_by_profile.get(p.id),
+            "member_count": member_counts.get(p.id, 0),
+            "task_count": task_counts.get(p.id, 0),
             "created_at": p.created_at,
             "integration": integration_data
         })
-        
+
     return summaries
 
 @router.post("/impersonate/{user_id}")
@@ -1114,6 +1128,10 @@ class AdminTaskOut(BaseModel):
     last_error_trace: Optional[str] = None
     last_error_at: Optional[datetime] = None
     last_error_step: Optional[str] = None
+    # Step executor fields (Lightpanda/Chrome)
+    executor_type: Optional[str] = None
+    execution_timeline: Optional[List[Dict[str, Any]]] = None
+    screenshot_urls: Optional[List[str]] = None
 
 
 @router.get("/businesses/{business_id}/tasks", response_model=List[AdminTaskOut])
@@ -1530,7 +1548,7 @@ async def get_worker_overview(
         )
     ]
 
-    browser_service_url = settings.BROWSER_SERVICE_URL.strip() if settings.BROWSER_SERVICE_URL else None
+    browser_service_url = settings.RESEARCH_BROWSER_SERVICE_URL.strip() if settings.RESEARCH_BROWSER_SERVICE_URL else None
     browser_service_ok = None
     if browser_service_url:
         health_url = f"{browser_service_url.rstrip('/')}/health"
@@ -1541,8 +1559,10 @@ async def get_worker_overview(
         except httpx.RequestError:
             browser_service_ok = False
 
-    live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
-    novnc_url = settings.NOVNC_URL or None
+    # Overlord worker popover live view is intentionally disabled for now.
+    # Task-level live/timeline views remain available in worker/task APIs.
+    live_view_enabled = False
+    novnc_url = None
 
     result = await db.execute(select(BusinessProfile).order_by(BusinessProfile.created_at.desc()))
     profiles = result.scalars().all()
@@ -1789,7 +1809,7 @@ async def inject_test_bank_transactions(
         await db.flush()  # Persist vendor_patterns update
 
     # Deterministic test transactions - 3 fixed entries that cycle
-    # 2 real vendors (low value) + 1 high-value placeholder
+    # 2 real vendors (low value) + 2 high-value placeholders
     test_transactions = [
         {
             "contact_name": "Supabase",
@@ -1802,14 +1822,24 @@ async def inject_test_bank_transactions(
             "date": "2025-12-28T10:00:00",  # 28 Dec - matches real invoice date
         },
         {
-            "contact_name": "Figma",
-            "contact_id": "FIGM001",
-            "amount": 21.60,
+            "contact_name": "Anthropic, PBC",
+            "contact_id": "ANTHROPIC001",
+            "amount": 90.00,
             "currency": "GBP",
-            "description": "Design tool subscription - monthly",
+            "description": "Claude.ai Max plan subscription",
             "txn_type": "SPEND",
             "category": "Software",
-            "date": "2026-01-11T10:00:00",  # 11 Jan - matches real invoice date
+            "date": "2025-12-25T10:00:00",  # 25 Dec - matches real invoice date
+        },
+        {
+            "contact_name": "Apple (LinkedIn Premium)",
+            "contact_id": "APPLE-LINKEDIN001",
+            "amount": 49.99,
+            "currency": "GBP",
+            "description": "LinkedIn Premium Business subscription",
+            "txn_type": "SPEND",
+            "category": "Software",
+            "date": "2025-12-25T10:00:00",  # 25 Dec - matches real invoice date
         },
         {
             "contact_name": "Enterprise Solutions Ltd",
@@ -1904,6 +1934,139 @@ async def inject_test_bank_transactions(
         tasks_created=len(created_tasks),
         task_ids=task_ids,
         message=f"Successfully injected {len(created_tasks)} test bank transaction(s) for {profile.name}"
+    )
+
+
+# =============================================================================
+# INJECT CUSTOM TASK (Manual Task Creation)
+# =============================================================================
+
+class LineItem(BaseModel):
+    description: str
+    amount: float
+    account_code: str = "6001"
+    tax_type: str = "OUTPUT"
+
+class InjectCustomTaskRequest(BaseModel):
+    vendor_name: str = Field(..., description="Vendor/Payee name")
+    amount: float = Field(..., description="Transaction amount")
+    currency: str = Field(default="GBP", description="Currency code")
+    transaction_date: str = Field(..., description="Transaction date (ISO format)")
+    reference: str = Field(default="", description="Reference number")
+    category: str = Field(default="Software", description="Category")
+    description: str = Field(default="", description="Description")
+    account_code: str = Field(default="6001", description="Account code")
+    line_items: list[LineItem] = Field(default=[], description="Line items for the transaction")
+    tags: list[str] = Field(default=[], description="Tags for the task")
+
+class InjectCustomTaskResponse(BaseModel):
+    success: bool
+    task_id: str
+    task_summary: str
+    message: str
+
+@router.post("/workers/{business_id}/inject-custom-task", response_model=InjectCustomTaskResponse)
+async def inject_custom_bank_transaction(
+    business_id: uuid.UUID,
+    request: InjectCustomTaskRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Inject a custom bank transaction task for manual testing.
+
+    Creates a single invoice task with the provided details. Useful for
+    testing specific vendor reconciliation scenarios.
+
+    Line items are automatically created from the request, or can be
+    specified explicitly. If no line items are provided, a single line
+    item is created from the main transaction details.
+    """
+    # Verify business exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    # Generate transaction ID and contact ID
+    transaction_id = f"CUSTOM-{uuid.uuid4().hex[:8].upper()}"
+    contact_id = request.vendor_name.upper().replace(" ", "")[:10] + f"-{uuid.uuid4().hex[:4].upper()}"
+
+    # Build line items from request
+    line_items = []
+    if request.line_items:
+        for item in request.line_items:
+            line_items.append({
+                "description": item.description,
+                "amount": item.amount,
+                "account_code": item.account_code,
+                "tax_type": item.tax_type
+            })
+    elif request.amount > 0:
+        # Create single line item from main transaction
+        line_items.append({
+            "description": request.description or f"{request.vendor_name} transaction",
+            "amount": request.amount,
+            "account_code": request.account_code,
+            "tax_type": "OUTPUT"
+        })
+
+    # Build extracted_data
+    extracted_data = {
+        "xero_transaction_id": transaction_id,
+        "transaction_type": "SPEND",
+        "contact_name": request.vendor_name,
+        "contact_id": contact_id,
+        "amount": request.amount,
+        "currency": request.currency,
+        "category": request.category,
+        "date": request.transaction_date,
+        "reference": request.reference,
+        "bank_account": "Mettle",
+        "line_items": line_items,
+        "source": "admin_manual_injection",
+        "is_manual_test": True,
+        "tags": request.tags,
+        "research_results": {
+            "overall_confidence": 1.0,
+            "invoice_found": True,
+            "context_found": False,
+            "manual_injection": True,
+            "source": "manual_admin_injection"
+        }
+    }
+
+    # Create the task (bank transaction type for direct reconciliation testing)
+    task = Task(
+        task_type=TaskType.BANK_TRANSACTION.value,
+        status=TaskStatus.VERIFIED.value,  # Auto-verify for testing
+        summary=f"{request.vendor_name} - {request.amount} {request.currency}",
+        extracted_data=extracted_data,
+        business_profile_id=business_id,
+        source_task_id=None,
+        confidence_score=1.0,
+    )
+    db.add(task)
+    await db.commit()
+    await db.refresh(task)
+
+    # Emit Choreo event for the new task
+    from app.core.config import settings
+    if settings.CHOREO_ENABLED:
+        try:
+            from app.services.choreo_worker import emit_research_event
+            await emit_research_event(str(task.id), str(business_id))
+            logger.info(f"Sent Choreo event for manually injected task {task.id}")
+        except Exception as e:
+            logger.warning(f"Failed to send Choreo event for injected task: {e}")
+
+    return InjectCustomTaskResponse(
+        success=True,
+        task_id=str(task.id),
+        task_summary=task.summary,
+        message=f"Successfully created task for {request.vendor_name} ({request.amount} {request.currency})"
     )
 
 

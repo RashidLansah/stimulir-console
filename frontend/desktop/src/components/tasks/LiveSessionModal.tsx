@@ -14,11 +14,18 @@ import {
   Type,
   ExternalLink,
   Zap,
-  Monitor
+  Monitor,
+  Terminal,
+  LayoutGrid,
+  SplitSquareHorizontal
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Task } from './TaskCard';
 import { useAuth } from '@/lib/auth/auth-context';
+import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
+import { ExecutionTimeline } from './ExecutionTimeline';
+import { ResearchTimeline } from './ResearchTimeline';
+import { ScreenshotViewer } from './ScreenshotViewer';
 
 interface ExecutionDetail {
   task_id: string;
@@ -39,9 +46,50 @@ interface ExecutionDetail {
     element?: string;
     result?: string;
     worker_id?: string;
+    screenshot_url?: string;
   }>;
+  browserExecution?: {
+    attempts: Array<{
+      attempt_number: number;
+      research_confidence?: number;
+      attempt_confidence?: number;
+      attempt_confidence_source?: 'agent_output' | 'aggregated' | string;
+      history: Array<{
+        type: string;
+        description: string;
+        step_number: number;
+        screenshot_url?: string;
+        url?: string;
+        is_done?: boolean;
+        error?: string;
+        extracted_content?: string;
+      }>;
+    }>;
+  };
+  execution_timeline?: Array<{
+    step_number: number;
+    action: string;
+    success: boolean;
+    duration_ms: number;
+    url?: string;
+    error?: string;
+    data?: Record<string, unknown>;
+  }> | null;
+  executor_type?: string | null;
   last_research_at: string | null;
   vnc_url: string | null;
+  graduation_confidence?: number | null;
+  graduation_threshold?: number | null;
+  graduation_reason?: string | null;
+  timeline_state?: 'waiting_for_first_step' | 'has_attempt_data' | 'completed' | string;
+  customer_flow_steps?: Array<{
+    step_number: number;
+    label: string;
+    outcome: string;
+    timestamp?: string | null;
+    details?: Record<string, unknown>;
+  }>;
+  customer_flow_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
 }
 
 interface LiveSessionModalProps {
@@ -58,6 +106,12 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const [error, setError] = useState<string | null>(null);
   const [elapsedTime, setElapsedTime] = useState(0);
   const [showVnc, setShowVnc] = useState(false);
+  const [viewMode, setViewMode] = useState<'timeline' | 'split' | 'screenshots'>('timeline');
+  const [selectedAttempt, setSelectedAttempt] = useState(1);
+  const [selectedStep, setSelectedStep] = useState(0);
+  const resolvedTaskType = executionDetail?.task_type || task.type;
+  const isBookkeeperTask = resolvedTaskType === 'bookkeeping';
+  const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
 
   // Fetch execution details
   const fetchExecutionDetail = async () => {
@@ -96,6 +150,9 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setExecutionDetail(null);
       setLoading(true);
       setShowVnc(false);
+      setViewMode('timeline');
+      setSelectedAttempt(1);
+      setSelectedStep(0);
       return;
     }
 
@@ -110,12 +167,18 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
     return () => clearInterval(interval);
   }, [isOpen, task?.id, session?.access_token]);
 
-  // Auto-show browser when VNC is available and task is executing
+  // Auto-show browser only for non-timeline tasks.
   useEffect(() => {
+    if (isTimelineTask) {
+      if (showVnc) {
+        setShowVnc(false);
+      }
+      return;
+    }
     if (executionDetail?.vnc_url && executionDetail?.is_executing && !showVnc) {
       setShowVnc(true);
     }
-  }, [executionDetail?.vnc_url, executionDetail?.is_executing]);
+  }, [executionDetail?.vnc_url, executionDetail?.is_executing, isTimelineTask, showVnc]);
 
   // Handle Escape key to close modal
   useEffect(() => {
@@ -168,6 +231,24 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   };
   const isExecuting = executionDetail?.is_executing ?? false;
   const hasVnc = !!executionDetail?.vnc_url;
+  const hasExecutionTimeline = !!(executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0);
+  const hasScreenshots = !!(executionDetail?.browserExecution?.attempts?.some(attempt =>
+    attempt.history?.some(step => step.screenshot_url)
+  ));
+  const hasBrowserExecution = !!executionDetail?.browserExecution?.attempts?.length;
+  const browserAttempts = executionDetail?.browserExecution?.attempts || [];
+  const shouldShowViewModes = isTimelineTask || hasBrowserExecution;
+  const canUseBrowserViews = hasScreenshots;
+  const currentAttempt = browserAttempts.find(a => a.attempt_number === selectedAttempt);
+  const totalSteps = currentAttempt?.history?.length || 0;
+  const waitingForFirstStep = executionDetail?.timeline_state === 'waiting_for_first_step';
+  const customerFlowSteps = executionDetail?.customer_flow_steps || [];
+
+  useEffect(() => {
+    if (!canUseBrowserViews && viewMode !== 'timeline') {
+      setViewMode('timeline');
+    }
+  }, [canUseBrowserViews, viewMode]);
 
   // Use portal to render modal at document.body level, escaping any stacking context
   const modalContent = (
@@ -250,11 +331,77 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                   <span className="text-xs text-muted-foreground">
                     Attempt #{executionDetail?.attempt_count || 1}
                   </span>
+                  {typeof executionDetail?.graduation_confidence === 'number' && (
+                    <span className="text-xs text-muted-foreground">
+                      Graduation score: {(executionDetail.graduation_confidence * 100).toFixed(0)}%
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {/* Toggle VNC view */}
-                  {hasVnc && (
+                  {/* View Mode Toggle - timeline tasks always show controls. */}
+                  {shouldShowViewModes && (
+                    <div className="flex items-center gap-0.5 px-1 py-0.5 bg-secondary rounded-lg pointer-events-auto">
+                      <button
+                        onClick={(e) => { e.stopPropagation(); setShowVnc(false); setViewMode('timeline'); }}
+                        type="button"
+                        className={cn(
+                          "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors cursor-pointer",
+                          viewMode === 'timeline' 
+                            ? "bg-primary/10 text-primary" 
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        Timeline
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!canUseBrowserViews) return;
+                          setShowVnc(false);
+                          setViewMode('split');
+                        }}
+                        type="button"
+                        disabled={!canUseBrowserViews}
+                        title={canUseBrowserViews ? 'Split timeline and screenshots' : 'Available after first browser step screenshot.'}
+                        className={cn(
+                          "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
+                          canUseBrowserViews ? "cursor-pointer" : "cursor-not-allowed opacity-50",
+                          viewMode === 'split' 
+                            ? "bg-primary/10 text-primary" 
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <SplitSquareHorizontal className="w-3.5 h-3.5" />
+                        Split
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!canUseBrowserViews) return;
+                          setShowVnc(false);
+                          setViewMode('screenshots');
+                        }}
+                        type="button"
+                        disabled={!canUseBrowserViews}
+                        title={canUseBrowserViews ? 'Screenshot grid' : 'Available after first browser step screenshot.'}
+                        className={cn(
+                          "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
+                          canUseBrowserViews ? "cursor-pointer" : "cursor-not-allowed opacity-50",
+                          viewMode === 'screenshots' 
+                            ? "bg-primary/10 text-primary" 
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5" />
+                        Grid
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Toggle VNC view - only for non-timeline tasks with VNC */}
+                  {hasVnc && !isTimelineTask && !hasBrowserExecution && (
                     <button
                       onClick={(e) => { e.stopPropagation(); setShowVnc(!showVnc); }}
                       type="button"
@@ -266,6 +413,14 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                       <Monitor className="w-3.5 h-3.5" />
                       {showVnc ? 'Show Timeline' : 'Show Browser'}
                     </button>
+                  )}
+
+                  {/* Bookkeeper execution type badge */}
+                  {isBookkeeperTask && executionDetail?.executor_type && (
+                    <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-primary/10 text-primary">
+                      <Terminal className="w-3.5 h-3.5" />
+                      {executionDetail.executor_type === 'lightpanda' ? 'Lightpanda' : executionDetail.executor_type === 'chrome_headless' ? 'Chrome' : 'Browser'}
+                    </div>
                   )}
 
                   {/* Escape hint */}
@@ -293,6 +448,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     )}>
                       {((executionDetail?.confidence_score || task.confidence || 0) * 100).toFixed(0)}% conf
                     </span>
+                    {executionDetail?.graduation_reason && (
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-secondary text-muted-foreground capitalize">
+                        {executionDetail.graduation_reason.replace('_', ' ')}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -319,7 +479,135 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                       </button>
                     </div>
                   </div>
-                ) : showVnc && hasVnc ? (
+                ) : viewMode === 'split' && hasBrowserExecution ? (
+                  /* Split View - Timeline + Screenshot */
+                  <div className="flex-1 flex">
+                    {/* Left: Timeline */}
+                    <div className="w-72 border-r border-border shrink-0">
+                      {/* Attempt Tabs */}
+                      {browserAttempts.length > 1 && (
+                        <div className="flex border-b border-border">
+                          {browserAttempts.map((attempt) => (
+                            <button
+                              key={attempt.attempt_number}
+                              onClick={() => {
+                                setSelectedAttempt(attempt.attempt_number);
+                                setSelectedStep(0);
+                              }}
+                              className={cn(
+                                "flex-1 px-3 py-1.5 text-xs font-medium border-b-2 transition-colors",
+                                selectedAttempt === attempt.attempt_number
+                                  ? "border-primary text-primary"
+                                  : "border-transparent text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              Attempt {attempt.attempt_number}
+                              {typeof (attempt.attempt_confidence ?? attempt.research_confidence) === 'number' && (
+                                <span className="ml-1 text-[10px]">
+                                  Attempt score {(((attempt.attempt_confidence ?? attempt.research_confidence) || 0) * 100).toFixed(0)}%
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <ResearchTimeline
+                        attempts={browserAttempts}
+                        selectedAttempt={selectedAttempt}
+                        selectedStep={selectedStep}
+                        onSelectStep={setSelectedStep}
+                        onHoverStep={() => {}}
+                        isExecuting={isExecuting}
+                      />
+                    </div>
+                    {/* Right: Screenshot Viewer */}
+                    <div className="flex-1 min-w-0">
+                      <ScreenshotViewer
+                        attempts={browserAttempts}
+                        selectedAttempt={selectedAttempt}
+                        selectedStep={selectedStep}
+                        onSelectStep={setSelectedStep}
+                        isExecuting={isExecuting}
+                      />
+                    </div>
+                  </div>
+                ) : viewMode === 'screenshots' && hasBrowserExecution ? (
+                  /* Screenshot Grid View */
+                  <div className="flex-1 overflow-y-auto p-4 bg-secondary/10">
+                    <div className="space-y-4">
+                      {/* Attempt Tabs */}
+                      {browserAttempts.length > 1 && (
+                        <div className="flex gap-1">
+                          {browserAttempts.map((attempt) => (
+                            <button
+                              key={attempt.attempt_number}
+                              onClick={() => {
+                                setSelectedAttempt(attempt.attempt_number);
+                                setSelectedStep(0);
+                              }}
+                              className={cn(
+                                "px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+                                selectedAttempt === attempt.attempt_number
+                                  ? "bg-primary text-primary-foreground"
+                                  : "bg-secondary text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              Attempt {attempt.attempt_number}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-foreground">Execution Screenshots</h3>
+                        <span className="text-xs text-muted-foreground">
+                          {browserAttempts.length} attempt(s) • {totalSteps} steps
+                        </span>
+                      </div>
+
+                      {/* Screenshot Grid */}
+                      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
+                        {browserAttempts.map((attempt) => (
+                          attempt.history?.map((step, stepIdx) => (
+                            step.screenshot_url && (
+                              <button
+                                key={`${attempt.attempt_number}-${stepIdx}`}
+                                onClick={() => {
+                                  setSelectedAttempt(attempt.attempt_number);
+                                  setSelectedStep(stepIdx);
+                                  setViewMode('split');
+                                }}
+                                className="relative group rounded-lg overflow-hidden border border-border bg-card shadow-sm text-left transition-all hover:ring-2 hover:ring-primary"
+                              >
+                                <img
+                                  src={step.screenshot_url}
+                                  alt={step.description || `Step ${stepIdx + 1}`}
+                                  className="w-full h-32 object-cover"
+                                />
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
+                                  <div className="absolute bottom-0 left-0 right-0 p-2">
+                                    <p className="text-xs text-white line-clamp-2">
+                                      {step.description || `Step ${stepIdx + 1}`}
+                                    </p>
+                                  </div>
+                                </div>
+                                <div className="absolute top-1 right-1 px-1.5 py-0.5 bg-black/60 rounded text-[10px] text-white">
+                                  {attempt.attempt_number}.{stepIdx + 1}
+                                </div>
+                              </button>
+                            )
+                          ))
+                        ))}
+                      </div>
+
+                      {!browserAttempts.some(a => a.history?.some(s => s.screenshot_url)) && (
+                        <div className="text-center py-8">
+                          <p className="text-sm text-muted-foreground">No screenshots available</p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : showVnc && hasVnc && !isTimelineTask ? (
                   /* noVNC View - iframe in lower stacking context */
                   <div className="flex-1 bg-black relative overflow-hidden" style={{ zIndex: 1 }}>
                     <iframe
@@ -329,10 +617,122 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                       title="Live Browser Session"
                     />
                   </div>
+                ) : isTimelineTask && hasExecutionTimeline ? (
+                  /* Timeline Task Flow View */
+                  <div className="flex-1 overflow-y-auto p-4">
+                    <div className="space-y-4">
+                      {/* Phase indicator */}
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-foreground">Execution Flow</h3>
+                        {executionDetail?.executor_type && (
+                          <span className="text-xs text-muted-foreground capitalize">
+                            via {executionDetail.executor_type.replace('_', ' ')}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Visual Flow Diagram */}
+                      <BookkeeperFlowDiagram
+                        phase={
+                          executionDetail?.status === 'booked' ? 'complete' :
+                          executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 7 ? 'reconciliation' : 'login'
+                        }
+                        stepResults={executionDetail!.execution_timeline!.reduce((acc, step) => ({
+                          ...acc,
+                          [step.step_number]: {
+                            success: step.success,
+                            duration_ms: step.duration_ms,
+                            error: step.error
+                          }
+                        }), {} as Record<number, { success: boolean; duration_ms: number; error?: string }>)}
+                      />
+
+                      {/* Detailed Timeline */}
+                      <div className="mt-4">
+                        <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-2">
+                          Step Details
+                        </h4>
+                        <ExecutionTimeline
+                          timeline={executionDetail!.execution_timeline!}
+                        />
+                      </div>
+
+                      {/* Executing indicator */}
+                      {isExecuting && (
+                        <div className="flex gap-3 p-3 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 dark:bg-blue-950/20">
+                          <div className="flex-shrink-0 w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center">
+                            <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
+                          </div>
+                          <div className="flex-1">
+                            <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
+                              Bookkeeping in progress...
+                            </p>
+                            <p className="text-xs text-blue-600/70 dark:text-blue-400/70 mt-0.5">
+                              Executing Xero reconciliation steps
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 ) : (
                   /* Timeline View */
                   <div className="flex-1 overflow-y-auto p-4">
-                    {executionDetail?.timeline && executionDetail.timeline.length > 0 ? (
+                    {waitingForFirstStep && (
+                      <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
+                        <p className="text-xs font-medium text-blue-800">
+                          Research started; first browser step has not been persisted yet.
+                        </p>
+                      </div>
+                    )}
+                    {customerFlowSteps.length > 0 ? (
+                      <div className="space-y-3 max-w-2xl mx-auto">
+                        {customerFlowSteps.map((step) => (
+                          <div
+                            key={`customer-flow-${step.step_number}`}
+                            className={cn(
+                              "flex gap-3 p-3 rounded-lg border transition-all",
+                              step.outcome === 'error'
+                                ? "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
+                                : step.outcome === 'start'
+                                  ? "bg-blue-50 border-blue-200 dark:bg-blue-950/30 dark:border-blue-800"
+                                  : "bg-secondary/30 border-border"
+                            )}
+                          >
+                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-card border border-border flex items-center justify-center text-[11px] font-semibold">
+                              {step.step_number}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <p className="text-sm font-medium text-foreground">{step.label}</p>
+                              {step.details && typeof step.details.summary === 'string' && (
+                                <p className="text-xs text-muted-foreground mt-1">{step.details.summary}</p>
+                              )}
+                            </div>
+                            {step.timestamp && (
+                              <span className="text-[10px] text-muted-foreground font-mono flex-shrink-0">
+                                {formatTimestamp(step.timestamp)}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+
+                        {isExecuting && (
+                          <div className="flex gap-3 p-3 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 dark:bg-blue-950/20">
+                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center">
+                              <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
+                            </div>
+                            <div className="flex-1">
+                              <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
+                                Research in progress...
+                              </p>
+                              <p className="text-xs text-blue-600/70 dark:text-blue-400/70 mt-0.5">
+                                Milestones update as more evidence is persisted.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : executionDetail?.timeline && executionDetail.timeline.length > 0 ? (
                       <div className="space-y-3 max-w-2xl mx-auto">
                         {executionDetail.timeline.map((event, index) => (
                           <div
@@ -395,11 +795,19 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                       <div className="flex-1 flex items-center justify-center h-full">
                         <div className="text-center">
                           <Search className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-                          <p className="text-sm font-medium text-foreground">No research activity yet</p>
+                          <p className="text-sm font-medium text-foreground">
+                            {isTimelineTask ? 'No execution timeline yet' : 'No research activity yet'}
+                          </p>
                           <p className="text-xs text-muted-foreground mt-1">
-                            {isExecuting
-                              ? "Research is starting..."
-                              : "This task hasn't been researched yet"}
+                            {waitingForFirstStep
+                              ? "Research started; first browser step has not been persisted yet."
+                              : isExecuting
+                              ? isTimelineTask
+                                ? "Execution started. Timeline steps will appear after the first browser action."
+                                : "Research is starting..."
+                              : isTimelineTask
+                                ? "This task hasn't been processed yet"
+                                : "This task hasn't been researched yet"}
                           </p>
                         </div>
                       </div>

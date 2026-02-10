@@ -198,24 +198,15 @@ class WorkerExecutor:
                 logger.warning(f"Reset {result.rowcount} stale leased tasks")
 
     async def _check_browser_service(self) -> bool:
-        """Check if the browser service container is available."""
-        if not settings.BROWSER_SERVICE_URL:
-            logger.warning("BROWSER_SERVICE_URL not configured - browser mode will use local execution")
-            return True  # Local execution fallback
-
-        health_url = f"{settings.BROWSER_SERVICE_URL.rstrip('/')}/health"
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(health_url)
-                if response.status_code == 200:
-                    logger.info(f"Browser service is healthy at {settings.BROWSER_SERVICE_URL}")
-                    return True
-                else:
-                    logger.warning(f"Browser service returned status {response.status_code}")
-                    return False
-        except httpx.RequestError as e:
-            logger.warning(f"Cannot connect to browser service at {settings.BROWSER_SERVICE_URL}: {e}")
-            return False
+        """Check if browser service is available (LEGACY - not used when CHOREO_ENABLED=true).
+        
+        This method is part of the legacy WorkerExecutor and is only active when
+        CHOREO_ENABLED=false. When choreo is enabled, research uses choreo_worker.py
+        which has its own browser service configuration via RESEARCH_BROWSER_SERVICE_URL.
+        """
+        # Legacy: BROWSER_SERVICE_URL is no longer used
+        # Research now uses RESEARCH_BROWSER_SERVICE_URL via choreo_worker
+        return True  # Skip service check - choreo handles browser service selection
 
     async def stop(self):
         """Stop the worker loop gracefully."""
@@ -1790,6 +1781,13 @@ class WorkerExecutor:
                     bank_transaction_task=task,
                     research_results=research_results,
                 )
+                if reconciliation_task.task_type != TaskType.RECONCILIATION.value:
+                    logger.warning(
+                        "Graduation skipped for task %s (guarded task_type=%s)",
+                        task.id,
+                        reconciliation_task.task_type,
+                    )
+                    return
 
                 # Durable session: propagate session metadata to reconciliation extracted_data (easy lookup)
                 try:

@@ -27,7 +27,7 @@
     <instructions>
     1. Go to https://mail.google.com
     2. Click the search bar and search: `{{vendor_name}} after:{{date_range_start}} before:{{date_range_end}}`
-    3. If results found: click the most relevant email, read it, extract details below
+    3. If results found: click the most relevant email, open it, and extract details below
     4. If no results: try `from:{{vendor_name}}` OR `{{vendor_name}} invoice`
     5. Stop after finding a match or trying 3 searches max
 
@@ -35,6 +35,12 @@
     - Do NOT use `subject:` prefix - Gmail default search is broader
     - Currency may differ between bank ({{currency}}) and invoice email - match by vendor name
     - Click the email to open it before extracting details
+    - Prioritize emails where BOTH date and amount are closest to transaction
+    - Rank candidate invoices by: (1) amount closeness, (2) date closeness, (3) vendor/domain match
+    - If multiple invoices exist, explicitly pick the best candidate and explain why it best matches this transaction
+    - If amount is in a different currency (e.g. USD vs {{currency}}), include approximate conversion in notes
+    - When currency differs, estimate converted amount and include whether it is within a reasonable tolerance
+    - If no exact invoice match exists, still return top candidate invoices with amount/date evidence
     </instructions>
 
     <output_format>
@@ -49,6 +55,19 @@
         "amount_found": "...",
         "attachments": ["..."]
       },
+      "candidate_matches": [
+        {
+          "invoice_number": "...",
+          "amount_found": "...",
+          "currency": "...",
+          "email_date": "...",
+          "amount_delta": "absolute difference vs transaction amount (in transaction currency if converted)",
+          "date_delta_days": "difference in days vs transaction date",
+          "fx_estimate": "optional converted amount approximation when currency differs",
+          "match_notes": "why this candidate is close (date, amount, FX approximation)"
+        }
+      ],
+      "best_match_reason": "why top candidate was selected",
       "search_queries_tried": ["..."],
       "notes": "Brief observation"
     }

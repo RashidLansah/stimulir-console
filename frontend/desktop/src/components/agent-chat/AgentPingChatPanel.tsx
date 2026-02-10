@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
-import { yapperChatApi, type YapperMessage, type YapperSession } from '@/lib/api/yapper-chat';
+import {
+  agentPingChatApi,
+  type AgentPingMessage,
+  type AgentPingSession,
+} from '@/lib/api/agent-ping-chat';
 
-export function YapperChatPanel() {
-  const [sessions, setSessions] = useState<YapperSession[]>([]);
-  const [activeSession, setActiveSession] = useState<YapperSession | null>(null);
-  const [messages, setMessages] = useState<YapperMessage[]>([]);
+export function AgentPingChatPanel() {
+  const [sessions, setSessions] = useState<AgentPingSession[]>([]);
+  const [activeSession, setActiveSession] = useState<AgentPingSession | null>(null);
+  const [messages, setMessages] = useState<AgentPingMessage[]>([]);
   const [input, setInput] = useState('');
 
   useEffect(() => {
     const load = async () => {
-      const list = await yapperChatApi.listSessions();
+      const list = await agentPingChatApi.listSessions();
       setSessions(list);
       if (!activeSession && list.length) {
         setActiveSession(list[0]);
@@ -21,7 +25,7 @@ export function YapperChatPanel() {
   useEffect(() => {
     if (!activeSession) return;
     const load = async () => {
-      const list = await yapperChatApi.getMessages(activeSession.session_key);
+      const list = await agentPingChatApi.getMessages(activeSession.session_key);
       setMessages(list);
     };
     load();
@@ -29,13 +33,13 @@ export function YapperChatPanel() {
 
   const onSend = async () => {
     if (!activeSession || !input.trim()) return;
-    await yapperChatApi.sendMessage(activeSession.session_key, input.trim());
+    await agentPingChatApi.sendMessage(activeSession.session_key, input.trim());
     setInput('');
-    const list = await yapperChatApi.getMessages(activeSession.session_key);
+    const list = await agentPingChatApi.getMessages(activeSession.session_key);
     setMessages(list);
   };
 
-  const sessionLabel = (session: YapperSession) => {
+  const sessionLabel = (session: AgentPingSession) => {
     const route = session.last_route || {};
     const channel = route.channel || 'channel';
     const peer = route.peer_id || session.session_key;

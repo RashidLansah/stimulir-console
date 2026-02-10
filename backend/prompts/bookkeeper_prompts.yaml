@@ -44,6 +44,13 @@
   content: |
     Reconcile a bank transaction in Xero for the "Mettle" account.
 
+    == AUTHENTICATION GUARDRAILS ==
+    - Use stored cookies first when available.
+    - If redirected to login, use ONLY provided credentials (xero_email/xero_password).
+    - NEVER invent or substitute credentials (for example demo@xero.com, demo_password).
+    - If login fails once with provided credentials, stop and return reauth_required=true.
+    - Do not loop on repeated login attempts.
+
     == TRANSACTION TO RECONCILE ==
     - Vendor/Payee: {{vendor_name}}
     - Amount: {{currency}} {{amount}}

@@ -195,13 +195,13 @@ async def execute_growth_browser_task(
     """
     from app.services.supabase_storage import supabase_storage_service
     
-    browser_service_url = service_url or settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    browser_service_url = service_url or settings.GROWTH_BROWSER_SERVICE_URL
     
     if not browser_service_url:
         logger.warning("No browser service URL configured for growth tasks")
         return {
             "error": "browser_service_not_configured",
-            "message": "Set GROWTH_BROWSER_SERVICE_URL, BROWSER_SERVICE_URL, or AGENT_BROWSER_SERVICE_URL",
+            "message": "Set GROWTH_BROWSER_SERVICE_URL in .env",
         }
     
     execute_url = f"{browser_service_url.rstrip('/')}/execute"

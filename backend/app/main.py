@@ -13,6 +13,8 @@ from app.api.v1.api import api_router
 from app.api import deps
 from app.services import WorkerExecutor
 from app.services.growth_worker_executor import GrowthWorkerExecutor
+from asyncpg.exceptions import CannotConnectNowError
+from sqlalchemy.exc import DisconnectionError, OperationalError
 
 # Configure logging so app/choreo loggers output to stderr (visible in uvicorn)
 logging.basicConfig(
@@ -118,7 +120,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown: stop the workers
+    # Shutdown: stop the workers first
     logger.info("Stopping workers...")
     if worker_task:
         worker_task.cancel()
@@ -165,6 +167,12 @@ async def lifespan(app: FastAPI):
 
     logger.info("Workers stopped")
 
+    # Shutdown: close database connections
+    logger.info("Closing database connections...")
+    from app.core.database import engine
+    await engine.dispose()
+    logger.info("Database connections closed")
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     openapi_url=f"{settings.API_V1_STR}/openapi.json",
@@ -180,6 +188,23 @@ class DevExceptionMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         except HTTPException:
             raise
+        except (CannotConnectNowError, DisconnectionError, OperationalError) as e:
+            logger.error(
+                "Database connection error while handling %s %s: %s",
+                request.method,
+                request.url.path,
+                str(e),
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "success": False,
+                    "error": {
+                        "code": "service_unavailable",
+                        "message": "Database temporarily unavailable, please retry",
+                    },
+                },
+            )
         except Exception as e:
             logger.error(
                 "Unhandled error while handling %s %s",
@@ -226,7 +251,7 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 
 @app.get("/health")
 def health_check():
-    """Health check endpoint with worker status."""
+    """Health check endpoint with worker status and connection pool monitoring."""
     from app.services.choreo_worker import (
         CHOREO_WORKER_RUNNING,
         CHOREO_WORKER_HEARTBEAT,
@@ -234,21 +259,33 @@ def health_check():
         CHOREO_WORKER_POLL_COUNT,
         CHOREO_WORKER_LAST_POLL,
     )
+    from app.core.database import get_pool_status, engine
 
-    # Get worker status with poll verification
+    pool_status = None
+    db_healthy = False
+    try:
+        pool_status = get_pool_status()
+        db_healthy = True
+    except Exception as e:
+        logger.warning(f"Database health check failed: {e}")
+
     worker_status = "disabled"
     if settings.CHOREO_ENABLED:
         if CHOREO_WORKER_RUNNING:
             if CHOREO_WORKER_POLL_COUNT > 0:
                 worker_status = "running"
             else:
-                worker_status = "starting"  # Started but hasn't polled yet
+                worker_status = "starting"
         else:
             worker_status = "stopped"
 
     return {
         "status": "ok",
         "version": "0.1.0",
+        "database": {
+            "healthy": db_healthy,
+            "pool": pool_status,
+        },
         "choreo_worker": {
             "enabled": settings.CHOREO_ENABLED,
             "status": worker_status,

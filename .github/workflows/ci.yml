@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Create virtual environment
+        working-directory: backend
+        run: python -m venv venv
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install pytest pytest-asyncio httpx aiosqlite coverage ruff
+          pip install -e .
+
+      - name: Run pytest
+        working-directory: backend
+        env:
+          DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          SUPABASE_URL: "https://test.supabase.co"
+          SUPABASE_ANON_KEY: "test-key"
+          SUPABASE_SERVICE_ROLE_KEY: "test-service-key"
+          SECRET_KEY: "test-secret-key"
+          CONTEXT_ENCRYPTION_KEY: "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
+        run: |
+          source venv/bin/activate
+          pytest tests/ -v --tb=short --no-cov
+
+      - name: Generate coverage report
+        working-directory: backend
+        env:
+          DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          SUPABASE_URL: "https://test.supabase.co"
+          SUPABASE_ANON_KEY: "test-key"
+          SUPABASE_SERVICE_ROLE_KEY: "test-service-key"
+          SECRET_KEY: "test-secret-key"
+          CONTEXT_ENCRYPTION_KEY: "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
+        run: |
+          source venv/bin/activate
+          coverage run --source=app -m pytest tests/ --no-cov -q
+          coverage report --include='app/core/config.py,app/core/auth.py,app/core/database.py,app/models/task.py,app/models/user.py,app/services/crypto.py,app/services/intent_router.py' --fail-under=88 --show-missing
+
+      - name: Run Python linting
+        working-directory: backend
+        run: ruff check .
+
+  frontend-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/desktop/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend/desktop
+        run: npm ci
+
+      - name: Run Vitest
+        working-directory: frontend/desktop
+        run: npm run test -- --reporter=verbose
+
+      - name: Run TypeScript linting
+        working-directory: frontend/desktop
+        run: npm run lint

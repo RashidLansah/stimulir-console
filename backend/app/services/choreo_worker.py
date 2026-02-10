@@ -39,8 +39,6 @@ LEASE_HEARTBEAT_SECONDS = 30
 # Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
 # Tasks below this threshold are queued for research.
 LOW_CONFIDENCE_THRESHOLD = 50
-CHOREO_DEFER_DELAY_SECONDS = 15
-CHOREO_DEFER_MAX = 20
 
 STEP_TIMEOUTS = {
     "load-task": 30,
@@ -64,10 +62,7 @@ CHOREO_WORKER_LAST_ERROR: Optional[str] = None
 CHOREO_WORKER_RESTART_COUNT = 0
 CHOREO_WORKER_POLL_COUNT = 0
 CHOREO_WORKER_LAST_POLL: Optional[datetime] = None
-
-
-class DeferredTaskError(Exception):
-    """Raised when a task is deferred due to lock contention."""
+_DUPLICATE_ENQUEUE_DROPS = 0
 
 
 def sanitize_for_json(
@@ -202,6 +197,39 @@ async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str,
     except asyncio.QueueFull:
         logger.warning(f"Trace queue full, dropping {event_type} for task {task_id}")
 
+
+def _is_duplicate_enqueue_error(exc: Exception) -> bool:
+    """Best-effort detection for idempotency duplicate enqueue responses."""
+    msg = str(exc).lower()
+    return (
+        "idempot" in msg
+        or "duplicate" in msg
+        or "already exists" in msg
+        or "already queued" in msg
+        or "already processed" in msg
+    )
+
+
+def _log_duplicate_enqueue_drop(source: str, task_id: str, idempotency_key: str) -> None:
+    """Emit a one-line counter-style log for dropped duplicate enqueue attempts."""
+    global _DUPLICATE_ENQUEUE_DROPS
+    _DUPLICATE_ENQUEUE_DROPS += 1
+    logger.info(
+        "enqueue_dedup_drop count=%s source=%s task_id=%s key=%s",
+        _DUPLICATE_ENQUEUE_DROPS,
+        source,
+        task_id,
+        idempotency_key,
+    )
+
+
+def _is_step_persistence_error(exc: Exception) -> bool:
+    """Classify orchestration step persistence failures (HTTP 500 on /steps/*)."""
+    msg = str(exc).lower()
+    return "persist step" in msg or (
+        "500 internal server error" in msg and "/steps/" in msg
+    )
+
 PLANNED_RESEARCH_STEPS = ["gmail_invoice_search", "gmail_context_search", "calendar_event_search"]
 
 
@@ -292,12 +320,9 @@ async def _emit_per_step_traces(
 @choreo.function(
     "research-bank-transaction",
     trigger="bank_transaction.research_needed",
-    retries=3,
+    retries=settings.CHOREO_RESEARCH_RETRIES,
     timeout=600,  # 10 minutes for browser research
-    # Single-flight per task type (bank_transaction) for robustness.
-    # If we want parallelism later, do it by sharding on business_profile_id
-    # with explicit keys, not by racing leases.
-    concurrency=1,
+    concurrency=settings.CHOREO_RESEARCH_CONCURRENCY,
 )
 async def research_bank_transaction(ctx, step):
     """
@@ -308,8 +333,8 @@ async def research_bank_transaction(ctx, step):
     """
     task_id = ctx.data.get("task_id")
     business_profile_id = ctx.data.get("business_profile_id")
-    defer_count = int(ctx.data.get("defer_count") or 0)
     requested_task_id = task_id
+    leased_task_id: Optional[str] = None
     current_step: Optional[str] = None
 
     logger.info(f"Starting research for bank transaction task {task_id}")
@@ -318,25 +343,19 @@ async def research_bank_transaction(ctx, step):
     try:
         # Step 1: Load task from database (marks as LEASED)
         current_step = "load-task"
+        async def _load_and_capture():
+            nonlocal leased_task_id
+            loaded = await _load_task(task_id, allow_fallback=True)
+            if isinstance(loaded, dict):
+                leased_task_id = loaded.get("id") or leased_task_id
+            return loaded
+
         task_data = await _run_step(
             step,
             current_step,
-            lambda: _load_task(task_id, allow_fallback=True),
+            _load_and_capture,
             timeout=STEP_TIMEOUTS["load-task"],
         )
-        if isinstance(task_data, dict) and task_data.get("deferred"):
-            next_defer = defer_count + 1
-            if next_defer <= CHOREO_DEFER_MAX:
-                asyncio.create_task(_requeue_task(task_id, business_profile_id, next_defer))
-                logger.info(f"Task {task_id} deferred (count={next_defer}), requeue scheduled")
-            else:
-                logger.warning(f"Task {task_id} exceeded defer max ({CHOREO_DEFER_MAX})")
-            # Raise to trigger Choreo retry instead of returning success.
-            # Choreo will retry immediately (no backoff on first few retries),
-            # and the background _requeue_task will fire a fresh event.
-            raise DeferredTaskError(
-                f"Task {task_id}: temporarily deferred (count={next_defer}), choreo will retry"
-            )
 
         if not task_data:
             # Task not loadable — either doesn't exist, already completed,
@@ -381,6 +400,18 @@ async def research_bank_transaction(ctx, step):
             "has_output": bool(research_result and research_result.get("output")),
         })
 
+        # IMMEDIATELY store execution timeline for frontend timeline view
+        # This bypasses choreo step persistence which may fail, ensuring timeline is available
+        if research_result and research_result.get("history"):
+            try:
+                await _store_browser_execution_artifacts_immediate(
+                    task_id=task_id,
+                    research_result=research_result,
+                )
+                logger.info(f"Task {task_id}: stored execution timeline for frontend timeline view")
+            except Exception as e:
+                logger.warning(f"Task {task_id}: failed to store execution timeline: {e}")
+
         # Trace: RAW_OUTPUT_CAPTURED (matches legacy _finish_research)
         raw_output = research_result.get("output") if research_result else None
         await _emit_trace(task_id, ds.DurableSessionEventTypes.RAW_OUTPUT_CAPTURED, {
@@ -388,15 +419,32 @@ async def research_bank_transaction(ctx, step):
             "output_type": type(raw_output).__name__ if raw_output is not None else None,
         })
 
-        # Check for needs_reauth — raise to trigger choreo retry.
-        # Stored context was already marked for refresh in _execute_browser_research,
-        # so the next attempt will get fresh cookies from the extension (slow path).
-        # Legacy marked the task as needs_human (non-recoverable), but with choreo
-        # retry + cookie refresh, the next attempt can succeed automatically.
+        # Check for needs_reauth.
+        # Policy: retry once with refreshed context, then terminalize as needs_human.
         if isinstance(research_result, dict) and research_result.get("needs_reauth"):
+            reauth_reason = str(research_result.get("error") or research_result.get("reason") or "auth_failure")
+            terminalized = await _handle_auth_wall_retry_policy(
+                task_id=task_id,
+                reason=reauth_reason,
+                attempt_count=task_data.get("attempt_count"),
+                run_id=getattr(ctx, "run_id", None),
+            )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
-                "reason": research_result.get("error", "auth_failure"),
+                "reason": reauth_reason,
+                "task_id": task_id,
+                "attempt_count": task_data.get("attempt_count"),
+                "retry_exhausted": terminalized,
             })
+            if terminalized:
+                logger.warning(
+                    "Task %s: auth wall persisted after refresh retry; marked needs_human/needs_reauth",
+                    task_id,
+                )
+                return {
+                    "task_id": task_id,
+                    "outcome": "needs_reauth",
+                    "retry_exhausted": True,
+                }
             logger.warning(f"Task {task_id}: needs re-auth — raising for choreo retry with fresh cookies")
             raise RuntimeError(
                 f"Task {task_id}: auth failure detected — retry after cookie refresh"
@@ -465,6 +513,17 @@ async def research_bank_transaction(ctx, step):
             "context_found": aggregated.get("context_found"),
             "calendar_event_found": aggregated.get("calendar_event_found"),
         })
+
+        attempt_confidence, attempt_confidence_source = _extract_attempt_confidence(research_result)
+        if abs(attempt_confidence - confidence) > 0.2:
+            logger.warning(
+                "attempt_final_confidence_divergence task_id=%s attempt=%s attempt_confidence=%s final_confidence=%s source=%s",
+                task_id,
+                task_data.get("attempt_count"),
+                attempt_confidence,
+                confidence,
+                attempt_confidence_source,
+            )
 
         # Trace: CHECKPOINT_CREATED (matches legacy _finish_research)
         await _emit_trace(task_id, ds.DurableSessionEventTypes.CHECKPOINT_CREATED, {
@@ -550,20 +609,42 @@ async def research_bank_transaction(ctx, step):
         }
 
     except Exception as e:
-        if isinstance(e, DeferredTaskError):
-            logger.info(f"Task {task_id} deferred; choreo will retry")
-            raise
-
-        logger.error(f"Research failed for task {task_id}: {e}")
-        trace = traceback.format_exc()
         run_id = getattr(ctx, "run_id", None)
-        if task_id:
-            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
+        error_class = type(e).__name__
+        persistence_error = _is_step_persistence_error(e)
+        failed_task_id = leased_task_id or task_id
+
+        logger.error(
+            "research_run_failed task_id=%s run_id=%s step=%s error_class=%s retry_owner=choreo persistence_error=%s error=%s",
+            failed_task_id,
+            str(run_id) if run_id else None,
+            current_step,
+            error_class,
+            persistence_error,
+            str(e)[:500],
+        )
+
+        if persistence_error and current_step == "load-task" and leased_task_id:
+            rolled_back = await _rollback_load_task_attempt(
+                leased_task_id,
+                error=str(e),
+                run_id=run_id,
+            )
+            logger.warning(
+                "load_task_persistence_rollback task_id=%s run_id=%s rolled_back=%s retry_owner=choreo",
+                leased_task_id,
+                str(run_id) if run_id else None,
+                rolled_back,
+            )
+
+        trace = traceback.format_exc()
+        if failed_task_id:
+            await _emit_trace(failed_task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
                 "error": str(e)[:500],
                 "step": current_step,
                 "run_id": str(run_id) if run_id else None,
             })
-            await _fail_task(task_id, str(e), trace=trace, run_id=run_id, step_id=current_step)
+            await _fail_task(failed_task_id, str(e), trace=trace, run_id=run_id, step_id=current_step)
         raise
     finally:
         if heartbeat_task:
@@ -630,7 +711,7 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
     CHOREO_WORKER_HEARTBEAT = CHOREO_WORKER_LAST_POLL
 
     async with get_async_session() as db:
-        from sqlalchemy import select, and_, update, func, text, or_
+        from sqlalchemy import select, and_, update, or_
         now = datetime.utcnow()
 
         try:
@@ -695,47 +776,6 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                     "Promoted %s pending bank_transaction task(s) -> queued leased (load_task guardrail)",
                     promoted.rowcount,
                 )
-
-            # Serialize leasing decisions and enforce "one active lease at a time"
-            # for this task type. This prevents races and makes retries non-blocking.
-            #
-            # IMPORTANT: use try-lock so we never block long enough to trip Choreo
-            # step timeouts. If the lock is held, we defer and let Choreo retry.
-            locked = (
-                await db.execute(
-                    text("SELECT pg_try_advisory_xact_lock(:key)"),
-                    {"key": int(settings.CHOREO_LEASE_LOCK_KEY)},
-                )
-            ).scalar()
-            if not locked:
-                await db.commit()
-                return {
-                    "deferred": True,
-                    "reason": "lease_lock_busy",
-                }
-
-            # If any task is actively leased (not expired), defer.
-            leased_count = (
-                await db.execute(
-                    select(func.count(Task.id)).where(
-                        and_(
-                            Task.task_type == TaskType.BANK_TRANSACTION.value,
-                            Task.status == TaskStatus.LEASED.value,
-                            Task.lease_id.is_not(None),
-                            Task.leased_by.is_not(None),
-                            Task.lease_expires_at.is_not(None),
-                            Task.lease_expires_at > now,
-                        )
-                    )
-                )
-            ).scalar() or 0
-            if leased_count > 0:
-                await db.commit()
-                return {
-                    "deferred": True,
-                    "reason": "single_flight_active_lease",
-                    "active_leases": int(leased_count),
-                }
 
             # Step 1: Find and claim task
             # Queue semantics:
@@ -889,24 +929,6 @@ def _start_task_lease_heartbeat(task_id: str, leased_by: str) -> asyncio.Task:
             return
 
     return asyncio.create_task(_heartbeat())
-
-
-async def _requeue_task(task_id: str, business_profile_id: Optional[str], defer_count: int) -> None:
-    await asyncio.sleep(CHOREO_DEFER_DELAY_SECONDS)
-    payload = {
-        "task_id": str(task_id),
-        "business_profile_id": str(business_profile_id) if business_profile_id else None,
-        "triggered_at": datetime.utcnow().isoformat(),
-        "defer_count": defer_count,
-    }
-    try:
-        await choreo.send(
-            "bank_transaction.research_needed",
-            payload,
-            idempotency_key=f"defer:{task_id}:{defer_count}",
-        )
-    except Exception as e:
-        logger.warning(f"Failed to requeue task {task_id} (defer_count={defer_count}): {e}")
 
 
 async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1120,9 +1142,8 @@ async def _mark_stored_context_needs_refresh(
 
 async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Execute browser-based research for the task.
+    Execute browser-based research for the task using dedicated research-browser-service.
 
-    Uses BrowserUseService with verification browser service (noVNC) for live view.
     Builds research prompt from database prompts and uses browser auth context
     from StoredBrowserContext (fast) or BrowserContextRequest (encrypted polling).
     """
@@ -1172,11 +1193,27 @@ Look for pricing pages or invoices that match {currency} {amount}."""
         "Research a bank transaction. Execute each task below, then return ONE JSON object.\n\n"
         "OUTPUT FORMAT (JSON only, no prose):\n"
         "{\n"
-        '  "gmail_invoice_search": { ... },\n'
+        '  "gmail_invoice_search": {\n'
+        '    "found_invoice": true/false,\n'
+        '    "invoice_details": {\n'
+        '      "email_subject": "...",\n'
+        '      "email_from": "...",\n'
+        '      "email_date": "...",\n'
+        '      "invoice_number": "...",\n'
+        '      "amount_found": "..."\n'
+        "    },\n"
+        '    "candidate_matches": [\n'
+        '      {"invoice_number": "...", "amount_found": "...", "currency": "...", "email_date": "...", "match_notes": "..."}\n'
+        "    ],\n"
+        '    "search_queries_tried": ["..."],\n'
+        '    "notes": "..."\n'
+        "  },\n"
         '  "gmail_context_search": { ... } | null,\n'
         '  "calendar_event_search": { ... } | null,\n'
         '  "overall_confidence": 0.0-1.0\n'
         "}\n\n"
+        "For Gmail invoice search, rank candidates by date + amount closeness. "
+        "If bank currency and invoice currency differ, include approximate converted equivalence in notes/candidate match notes.\n\n"
         f"{sections_blob}"
     )
 
@@ -1189,6 +1226,7 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             task_id=task_id,
             record_session=True,
             attempt_count=task_data.get("attempt_count", 1),
+            browser_service_url=settings.RESEARCH_BROWSER_SERVICE_URL or None,
         )
         # Check for auth failure in result (detect_auth_failure_in_result sets needs_reauth
         # in _execute_remote, but we also need to mark stored context for refresh here)
@@ -1320,6 +1358,7 @@ async def _validate_and_retry_output(
         '    "found_invoice": true/false,\n'
         '    "confidence": 0.0-1.0,\n'
         '    "invoice_details": { "email_subject": "...", "invoice_number": "...", "amount_found": "..." },\n'
+        '    "candidate_matches": [{"invoice_number": "...", "amount_found": "...", "currency": "...", "email_date": "...", "match_notes": "..."}],\n'
         '    "search_queries_tried": ["..."],\n'
         '    "notes": "..."\n'
         "  },\n"
@@ -1329,7 +1368,7 @@ async def _validate_and_retry_output(
         '  "notes": "..."\n'
         "}\n\n"
         "Set optional tasks to null if not searched. "
-        "If you searched but found nothing, set found_invoice: false (do NOT omit the key).\n\n"
+        "If you searched but found nothing, set found_invoice: false (do NOT omit the key) and still fill candidate_matches when near candidates exist.\n\n"
         f"{sections_blob}"
     )
 
@@ -1347,6 +1386,7 @@ async def _validate_and_retry_output(
             task_id=task_id,
             record_session=True,
             attempt_count=(task_data.get("attempt_count", 1)),
+            browser_service_url=settings.RESEARCH_BROWSER_SERVICE_URL or None,
         )
 
         retry_output = retry_result.get("output") if retry_result else None
@@ -1401,6 +1441,29 @@ def _aggregate_results(task_data: Dict[str, Any], research_result: Dict[str, Any
         # We must distinguish "Found invoice #123" from "No invoices found".
         import re
 
+        def _extract_markdown_invoice_candidates(text: str) -> list[dict]:
+            candidates: list[dict] = []
+            # Capture markdown rows like:
+            # | MZDVRE-00014 | $25.00 | Dec 28, 2025 | Due |
+            pattern = re.compile(
+                r"\|\s*([A-Za-z0-9\-_]{4,})\s*\|\s*([$£€]?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*\|\s*([^|]+?)\s*\|",
+                re.IGNORECASE,
+            )
+            for invoice_number, amount_found, email_date in pattern.findall(text):
+                amount_text = amount_found.strip()
+                currency = "USD" if "$" in amount_text else ("GBP" if "£" in amount_text else None)
+                candidates.append(
+                    {
+                        "invoice_number": invoice_number.strip(),
+                        "amount_found": amount_text,
+                        "currency": currency,
+                        "email_date": email_date.strip(),
+                    }
+                )
+            return candidates[:5]
+
+        extracted_candidates = _extract_markdown_invoice_candidates(raw_output)
+
         negative_invoice_patterns = [
             r'no\s+(?:matching\s+)?invoices?\s+(?:found|located|discovered)',
             r'no\s+results?\s+(?:found|returned)',
@@ -1450,12 +1513,20 @@ def _aggregate_results(task_data: Dict[str, Any], research_result: Dict[str, Any
                     "email_from": from_match.group(1).strip() if from_match else None,
                     "source": "prose_extraction",
                 },
+                "candidate_matches": extracted_candidates,
             }
             logger.info(f"_aggregate_results: prose extraction found invoice evidence: {prose_output['gmail_invoice_search']}")
         elif has_negative:
             # Explicitly mark as not found — don't leave ambiguous
+            amount_match = re.search(r'([$£€]?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?)', raw_output, re.IGNORECASE)
             prose_output["gmail_invoice_search"] = {
                 "found_invoice": False,
+                "invoice_details": {
+                    "amount_found": amount_match.group(1).strip() if amount_match else None,
+                    "source": "prose_extraction",
+                },
+                "candidate_matches": extracted_candidates,
+                "notes": raw_output[:1200],
                 "source": "prose_extraction",
             }
             logger.info(f"_aggregate_results: prose extraction — negative match, no invoice: {prose_output['gmail_invoice_search']}")
@@ -1565,6 +1636,130 @@ def _compute_confidence(aggregated: Dict[str, Any]) -> float:
     return round(float(confidence), 2)
 
 
+def _coerce_unit_confidence(value: Any) -> Optional[float]:
+    """Normalize confidence to 0-1 range (accepts 0-100 inputs)."""
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        score = float(value)
+    except (ValueError, TypeError):
+        return None
+
+    if score > 1.0 and score <= 100.0:
+        score = score / 100.0
+    score = max(0.0, min(1.0, score))
+    return round(score, 2)
+
+
+def _extract_attempt_confidence(research_result: Dict[str, Any]) -> tuple[float, str]:
+    """Best-effort attempt-local confidence from raw model output."""
+    if not isinstance(research_result, dict):
+        return 0.0, "agent_output"
+
+    output = research_result.get("output")
+    parsed_output: Any = output
+    if isinstance(output, str):
+        try:
+            from app.services.research_prompts import _try_parse_json
+            parsed_output = _try_parse_json(output)
+        except Exception:
+            parsed_output = output
+
+    if isinstance(parsed_output, dict):
+        for key in ("overall_confidence", "confidence"):
+            parsed_score = _coerce_unit_confidence(parsed_output.get(key))
+            if parsed_score is not None:
+                return parsed_score, "agent_output"
+
+    fallback_score = _coerce_unit_confidence(research_result.get("confidence"))
+    if fallback_score is not None:
+        return fallback_score, "agent_output"
+
+    return 0.0, "agent_output"
+
+
+def _upsert_browser_execution_attempt(
+    attempts: list[Dict[str, Any]],
+    attempt_payload: Dict[str, Any],
+) -> None:
+    """Insert or update by attempt_number to avoid duplicate attempt records."""
+    attempt_number = attempt_payload.get("attempt_number")
+    if attempt_number is None:
+        attempts.append(attempt_payload)
+        return
+
+    for existing in attempts:
+        if existing.get("attempt_number") != attempt_number:
+            continue
+
+        for key, value in attempt_payload.items():
+            if value is None:
+                continue
+            if key == "history" and not value:
+                continue
+            existing[key] = value
+        return
+
+    attempts.append(attempt_payload)
+
+
+async def _store_browser_execution_artifacts_immediate(
+    task_id: str,
+    research_result: Dict[str, Any],
+) -> None:
+    """Store browser execution timeline immediately after research completes.
+
+    This bypasses choreo step persistence which may fail, ensuring the frontend
+    can display the timeline even if choreo server returns errors.
+    """
+    from sqlalchemy import select
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(Task).where(Task.id == UUID(task_id))
+        )
+        task = result.scalar_one_or_none()
+        if not task:
+            logger.warning(f"Task {task_id}: not found when storing execution timeline")
+            return
+
+        now = datetime.utcnow()
+        existing_data = task.extracted_data or {}
+        browser_execution = existing_data.get("browserExecution", {})
+        attempts = browser_execution.get("attempts", [])
+        attempt_confidence, attempt_confidence_source = _extract_attempt_confidence(research_result)
+
+        attempt_payload = {
+            "attempt_number": task.attempt_count,
+            "worker_id": "choreo-worker",
+            "started_at": task.leased_at.isoformat() if task.leased_at else None,
+            "research_completed_at": now.isoformat(),
+            "result": "research_complete",
+            "output": sanitize_for_json(research_result.get("output")),
+            "history": sanitize_for_json(research_result.get("history")),
+            "suggested_category": (
+                research_result.get("output", {}).get("category")
+                if isinstance(research_result.get("output"), dict)
+                else None
+            ),
+            # Backward compatibility for existing UIs that read research_confidence.
+            "research_confidence": attempt_confidence,
+            "attempt_confidence": attempt_confidence,
+            "attempt_confidence_source": attempt_confidence_source,
+        }
+
+        _upsert_browser_execution_attempt(attempts, attempt_payload)
+
+        browser_execution["attempts"] = attempts
+        browser_execution["last_research_at"] = now.isoformat()
+        browser_execution["research_count"] = len(attempts)
+        existing_data["browserExecution"] = browser_execution
+        task.extracted_data = existing_data
+
+        await db.commit()
+        logger.info(f"Task {task_id}: stored execution timeline with {len(research_result.get('history', []))} steps")
+
+
 async def _store_browser_execution_artifacts(
     task_id: str,
     research_result: Dict[str, Any],
@@ -1588,8 +1783,12 @@ async def _store_browser_execution_artifacts(
         existing_data = task.extracted_data or {}
         browser_execution = existing_data.get("browserExecution", {})
         attempts = browser_execution.get("attempts", [])
+        attempt_confidence, attempt_confidence_source = _extract_attempt_confidence(research_result)
+        if attempt_confidence_source != "agent_output":
+            attempt_confidence = confidence
+            attempt_confidence_source = "aggregated"
 
-        attempts.append({
+        attempt_payload = {
             "attempt_number": task.attempt_count,
             "worker_id": "choreo-worker",
             "started_at": task.leased_at.isoformat() if task.leased_at else None,
@@ -1602,8 +1801,14 @@ async def _store_browser_execution_artifacts(
                 if isinstance(research_result.get("output"), dict)
                 else None
             ),
-            "research_confidence": confidence,
-        })
+            # Backward compatibility for existing UIs that read research_confidence.
+            "research_confidence": attempt_confidence,
+            "attempt_confidence": attempt_confidence,
+            "attempt_confidence_source": attempt_confidence_source,
+            "aggregated_confidence": confidence,
+        }
+
+        _upsert_browser_execution_attempt(attempts, attempt_payload)
 
         browser_execution["attempts"] = attempts
         browser_execution["last_research_at"] = now.isoformat()
@@ -1641,6 +1846,17 @@ async def _finish_and_graduate(
 
         # Update task with research results
         existing_data = task.extracted_data or {}
+        # Clear auth-wall markers after successful research completion.
+        for key in (
+            "auth_blocked",
+            "reauth_required",
+            "auth_reauth_retry_exhausted",
+            "auth_reauth_retry_count",
+            "reauth_reason",
+            "reauth_detected_at",
+            "last_reauth_attempt_count",
+        ):
+            existing_data.pop(key, None)
         existing_data["research_results"] = aggregated
         existing_data["research_completed_at"] = datetime.utcnow().isoformat()
         task.extracted_data = existing_data
@@ -1673,6 +1889,13 @@ async def _finish_and_graduate(
             bank_transaction_task=task,
             research_results=research_results,
         )
+        if reconciliation_task.task_type != TaskType.RECONCILIATION.value:
+            logger.warning(
+                "Task %s graduation skipped by guard (task_type=%s)",
+                task_id,
+                reconciliation_task.task_type,
+            )
+            return
         logger.info(
             f"Graduated bank_transaction {task_id} -> reconciliation {reconciliation_task.id}"
         )
@@ -1744,6 +1967,52 @@ async def _record_task_error(
         task.last_error_run_id = str(run_id) if run_id else None
         task.last_error_step = step_id
         await db.commit()
+
+
+async def _rollback_load_task_attempt(
+    task_id: str,
+    *,
+    error: str,
+    run_id: Optional[Any],
+) -> bool:
+    """Undo lease/attempt changes when load-task step persistence fails pre-execution."""
+    async with get_async_session() as db:
+        from sqlalchemy import select
+        try:
+            result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+            task = result.scalar_one_or_none()
+            if not task:
+                return False
+
+            if task.status != TaskStatus.LEASED.value:
+                return False
+
+            if (task.attempt_count or 0) > 0:
+                task.attempt_count -= 1
+
+            # Keep queued semantics (LEASED + no active lease fields)
+            task.lease_id = None
+            task.leased_by = None
+            task.leased_at = None
+            task.lease_expires_at = None
+            await db.commit()
+            logger.warning(
+                "load_task_attempt_rolled_back task_id=%s run_id=%s retry_owner=choreo reason=%s new_attempt_count=%s",
+                task_id,
+                str(run_id) if run_id else None,
+                error[:200],
+                task.attempt_count,
+            )
+            return True
+        except Exception as rollback_error:
+            await db.rollback()
+            logger.warning(
+                "load_task_attempt_rollback_failed task_id=%s run_id=%s error=%s",
+                task_id,
+                str(run_id) if run_id else None,
+                rollback_error,
+            )
+            return False
 
 
 async def _fail_task(
@@ -1826,6 +2095,68 @@ async def _mark_exhausted_task_failed(task_id: str) -> None:
                 f"Task {task_id} marked FAILED — attempts exhausted "
                 f"({task.attempt_count}/{task.max_attempts}) but was stuck in {task.status}"
             )
+
+
+async def _handle_auth_wall_retry_policy(
+    task_id: str,
+    *,
+    reason: str,
+    attempt_count: Optional[int],
+    run_id: Optional[Any],
+) -> bool:
+    """Retry once on auth-wall, then mark task as explicit reauth-needed."""
+    async with get_async_session() as db:
+        from sqlalchemy import select
+        result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = result.scalar_one_or_none()
+        if not task:
+            return False
+
+        now = datetime.utcnow()
+        existing_data = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+        previous_count_raw = existing_data.get("auth_reauth_retry_count", 0)
+        try:
+            previous_count = int(previous_count_raw)
+        except (TypeError, ValueError):
+            previous_count = 0
+        retry_count = previous_count + 1
+
+        existing_data["auth_reauth_retry_count"] = retry_count
+        existing_data["reauth_reason"] = reason
+        existing_data["reauth_detected_at"] = now.isoformat()
+        existing_data["last_reauth_attempt_count"] = attempt_count
+
+        retry_exhausted = retry_count >= 2
+        if retry_exhausted:
+            existing_data["auth_blocked"] = True
+            existing_data["reauth_required"] = True
+            existing_data["auth_reauth_retry_exhausted"] = True
+            task.status = TaskStatus.NEEDS_HUMAN.value
+            task.lease_id = None
+            task.leased_by = None
+            task.leased_at = None
+            task.lease_expires_at = None
+            task.last_error = reason[:1000]
+            task.last_error_at = now
+            task.last_error_run_id = str(run_id) if run_id else None
+            task.last_error_step = "browser-research"
+
+            tags = list(task.tags or [])
+            if "needs_reauth" not in tags:
+                tags.append("needs_reauth")
+            task.tags = tags
+
+        task.extracted_data = existing_data
+        await db.commit()
+
+        logger.warning(
+            "auth_wall_policy task_id=%s attempt_count=%s auth_retry_count=%s retry_exhausted=%s",
+            task_id,
+            attempt_count,
+            retry_count,
+            retry_exhausted,
+        )
+        return retry_exhausted
 
 
 async def _set_needs_context(
@@ -1915,6 +2246,12 @@ async def _create_reconciliation_task(
                 bank_transaction_task=source_task,
                 research_results=research_results,
             )
+            if reconciliation_task.task_type != TaskType.RECONCILIATION.value:
+                logger.warning(
+                    "Skipping reconciliation event source_task=%s reason=auth_blocked_or_guarded",
+                    source_task_id,
+                )
+                return ""
             return str(reconciliation_task.id)
 
         return ""
@@ -2017,11 +2354,8 @@ async def _backfill_pending_tasks():
         if promoted.rowcount:
             logger.info(f"Promoted {promoted.rowcount} legacy pending bank_transaction task(s) -> queued leased")
 
-        # Step 3: Emit Choreo events for queued tasks.
-        # Use a per-startup nonce so we can recover from cases where a prior run
-        # failed before a handler was connected ("No handler registered"), but
-        # still avoid spamming in a tight loop.
-        startup_nonce = uuid.uuid4().hex[:8]
+        # Step 3: Emit Choreo events for queued tasks with deterministic idempotency.
+        # Key is scoped by task + attempt_count so restarts don't fan out duplicates.
         result = await db.execute(
             select(Task).where(
                 and_(
@@ -2039,6 +2373,7 @@ async def _backfill_pending_tasks():
         if tasks:
             logger.info(f"Backfilling {len(tasks)} eligible tasks into Choreo")
             for task in tasks:
+                idempotency_key = f"startup:{task.id}:{task.attempt_count}"
                 try:
                     await choreo.send(
                         "bank_transaction.research_needed",
@@ -2047,11 +2382,19 @@ async def _backfill_pending_tasks():
                             "business_profile_id": str(task.business_profile_id),
                             "triggered_at": datetime.utcnow().isoformat(),
                             "backfill": True,
+                            "attempt_count": task.attempt_count,
                         },
-                        idempotency_key=f"startup:{startup_nonce}:{task.id}",
+                        idempotency_key=idempotency_key,
                     )
                 except Exception as e:
-                    logger.warning(f"Failed to send backfill event for task {task.id}: {e}")
+                    if _is_duplicate_enqueue_error(e):
+                        _log_duplicate_enqueue_drop(
+                            source="startup_backfill",
+                            task_id=str(task.id),
+                            idempotency_key=idempotency_key,
+                        )
+                    else:
+                        logger.warning(f"Failed to send backfill event for task {task.id}: {e}")
             logger.info(f"Backfill complete: emitted events for {len(tasks)} tasks")
         else:
             logger.info("No pending low-confidence tasks to backfill")
@@ -2142,7 +2485,7 @@ async def start_lease_cleanup_worker() -> None:
 
     logger.info("Starting independent lease cleanup worker")
     while True:
-        promoted_events: list[tuple[str, str]] = []
+        promoted_events: list[tuple[str, str, int]] = []
         try:
             async with get_async_session() as db:
                 now = datetime.utcnow()
@@ -2197,11 +2540,11 @@ async def start_lease_cleanup_worker() -> None:
                         leased_at=None,
                         lease_expires_at=None,
                     )
-                    .returning(Task.id, Task.business_profile_id)
+                    .returning(Task.id, Task.business_profile_id, Task.attempt_count)
                 )
                 promoted_rows = promoted.all()
                 if promoted_rows:
-                    promoted_events = [(str(tid), str(bpid)) for (tid, bpid) in promoted_rows]
+                    promoted_events = [(str(tid), str(bpid), int(attempt or 0)) for (tid, bpid, attempt) in promoted_rows]
                     logger.info(
                         "Independent cleanup: promoted %s pending bank_transaction task(s) -> queued leased",
                         len(promoted_events),
@@ -2211,12 +2554,10 @@ async def start_lease_cleanup_worker() -> None:
             logger.warning(f"Independent lease cleanup failed: {e}")
 
         # Send Choreo events outside the DB session so we don't hold a connection
-        # while doing network I/O. Use a per-loop nonce so this can recover from
-        # prior terminal runs (e.g. \"No handler registered\") without spamming
-        # in a tight loop.
+        # while doing network I/O.
         if promoted_events:
-            loop_nonce = uuid.uuid4().hex[:8]
-            for task_id, business_profile_id in promoted_events:
+            for task_id, business_profile_id, attempt_count in promoted_events:
+                idempotency_key = f"cleanup:{task_id}:{attempt_count}"
                 try:
                     await choreo.send(
                         "bank_transaction.research_needed",
@@ -2225,11 +2566,19 @@ async def start_lease_cleanup_worker() -> None:
                             "business_profile_id": business_profile_id,
                             "triggered_at": datetime.utcnow().isoformat(),
                             "promotion": True,
+                            "attempt_count": attempt_count,
                         },
-                        idempotency_key=f"cleanup:{loop_nonce}:{task_id}",
+                        idempotency_key=idempotency_key,
                     )
                 except Exception as e:
-                    logger.warning(f"Independent cleanup: failed to enqueue promoted task {task_id}: {e}")
+                    if _is_duplicate_enqueue_error(e):
+                        _log_duplicate_enqueue_drop(
+                            source="lease_cleanup",
+                            task_id=task_id,
+                            idempotency_key=idempotency_key,
+                        )
+                    else:
+                        logger.warning(f"Independent cleanup: failed to enqueue promoted task {task_id}: {e}")
         await asyncio.sleep(30)  # Run every 30 seconds
 
 

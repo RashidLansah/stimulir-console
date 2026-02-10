@@ -806,6 +806,19 @@ export function TracesViewer() {
                       </div>
                     ) : traceDetails[trace.id] ? (
                       <div className="border-t border-border">
+                        <div className="px-4 py-3 border-b border-border bg-secondary/20">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
+                              <Database className="w-3 h-3" />
+                              Raw Durable Trace (Admin)
+                            </span>
+                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Customer Milestones (Task Details / Live)
+                            </span>
+                          </div>
+                        </div>
+
                         {/* Error Message */}
                         {trace.error_message && (
                           <div className="p-4 bg-red-500/10 border-b border-red-500/20">
@@ -907,6 +920,9 @@ export function TracesViewer() {
                             <h4 className="text-sm font-medium flex items-center gap-2">
                               <Database className="w-4 h-4" />
                               Durable Session
+                              <span className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                                Raw trace
+                              </span>
                             </h4>
 
                             {(() => {

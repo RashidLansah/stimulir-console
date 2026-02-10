@@ -371,7 +371,7 @@ class GrowthWorkerExecutor:
     
     async def _check_browser_service(self) -> bool:
         """Check if the growth browser service is available."""
-        browser_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+        browser_url = settings.GROWTH_BROWSER_SERVICE_URL
         if not browser_url:
             return False
         

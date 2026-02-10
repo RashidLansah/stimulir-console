@@ -29,12 +29,10 @@ FRONTEND_PORT="${STIMULIR_FRONTEND_PORT:-5174}"
 BACKEND_PORT="${STIMULIR_BACKEND_PORT:-8000}"
 
 # Browser service ports
-BROWSER_SERVICE_PORT=8888
-BROWSER_NOVNC_PORT=6080
-GROWTH_BROWSER_SERVICE_PORT=8889
-GROWTH_BROWSER_NOVNC_PORT=6081
+RESEARCH_BROWSER_SERVICE_PORT=8892
+BOOKKEEPER_BROWSER_SERVICE_PORT=8891
 AGENT_BROWSER_SERVICE_PORT=8890
-AGENT_BROWSER_NOVNC_PORT=6082
+GROWTH_BROWSER_SERVICE_PORT=8889
 
 # Choreo orchestration
 CHOREO_PORT=8080
@@ -125,40 +123,6 @@ start_choreo() {
 
     log_error "Choreo failed to start within 60 seconds"
     log_info "Check logs with: docker-compose logs choreo"
-    return 1
-}
-
-# Build and start browser-service (for verification tasks)
-start_browser_service() {
-    log_section "Browser Service (Verification)"
-    log_info "Building browser-service container..."
-    cd "$PROJECT_ROOT"
-
-    # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
-
-    # Build the browser-service
-    docker-compose build browser-service
-
-    log_info "Starting browser-service container..."
-    docker-compose up -d browser-service
-
-    # Wait for service to be ready
-    log_info "Waiting for browser-service to be ready..."
-    local max_attempts=30
-    local attempt=0
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-            log_success "browser-service is ready (API: http://localhost:$BROWSER_SERVICE_PORT)"
-            log_info "noVNC Live View: http://localhost:$BROWSER_NOVNC_PORT/vnc_lite.html?autoconnect=true"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "browser-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs browser-service"
     return 1
 }
 
@@ -260,9 +224,68 @@ start_agent_browser_service() {
     return 1
 }
 
-# Start all browser services
+# Start Bookkeeper Browser Service (headless browser for bookkeeper worker)
+start_bookkeeper_browser_service() {
+    log_section "Bookkeeper Browser Service"
+    log_info "Starting bookkeeper-browser-service..."
+    cd "$PROJECT_ROOT"
+
+    # Export env vars for docker-compose
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+
+    # Build and start the bookkeeper-browser-service
+    docker-compose build bookkeeper-browser-service
+    docker-compose up -d bookkeeper-browser-service
+
+    log_info "Waiting for bookkeeper-browser-service to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -sf http://localhost:8891/health > /dev/null 2>&1; then
+            log_success "bookkeeper-browser-service is ready (API: http://localhost:8891)"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "bookkeeper-browser-service failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs bookkeeper-browser-service"
+    return 1
+}
+
+# Start Research Browser Service (headless browser for bank transaction research)
+start_research_browser_service() {
+    log_section "Research Browser Service"
+    log_info "Starting research-browser-service..."
+    cd "$PROJECT_ROOT"
+
+    # Export env vars for docker-compose
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+
+    # Build and start the research-browser-service
+    docker-compose build research-browser-service
+    docker-compose up -d research-browser-service
+
+    log_info "Waiting for research-browser-service to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -sf http://localhost:8892/health > /dev/null 2>&1; then
+            log_success "research-browser-service is ready (API: http://localhost:8892)"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "research-browser-service failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs research-browser-service"
+    return 1
+}
+
+# Start all browser services (legacy browser-service removed)
 start_all_browser_services() {
-    start_browser_service
     start_growth_browser_service
     start_agent_browser_service
 }
@@ -371,26 +394,11 @@ show_status() {
     fi
 
     echo ""
-    echo -e "${CYAN}Verification Services:${NC}"
-    
-    # Browser service status
-    if curl -s http://localhost:$BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-        echo -e "  browser-service API:  ${GREEN}✓ Running${NC} (http://localhost:$BROWSER_SERVICE_PORT)"
-    else
-        echo -e "  browser-service API:  ${RED}✗ Not running${NC}"
-    fi
-
-    # noVNC status
-    if curl -s "http://localhost:$BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
-        echo -e "  noVNC Live View:      ${GREEN}✓ Running${NC} (http://localhost:$BROWSER_NOVNC_PORT)"
-    else
-        echo -e "  noVNC Live View:      ${YELLOW}○ Not available${NC}"
-    fi
-
-    echo ""
     echo -e "${CYAN}Growth Engine Services:${NC}"
     
-    # Growth browser service status
+    # Growth browser service status (port 8889)
+    GROWTH_BROWSER_SERVICE_PORT=8889
+    GROWTH_BROWSER_NOVNC_PORT=6081
     if curl -s http://localhost:$GROWTH_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
         echo -e "  growth-browser API:   ${GREEN}✓ Running${NC} (http://localhost:$GROWTH_BROWSER_SERVICE_PORT)"
     else
@@ -462,15 +470,31 @@ show_status() {
     fi
 
     echo ""
+    echo -e "${CYAN}Task Processing Services:${NC}"
+
+    # Bookkeeper browser service status
+    if curl -sf "http://localhost:8891/health" > /dev/null 2>&1; then
+        echo -e "  Bookkeeper Browser:   ${GREEN}✓ Running${NC} (http://localhost:8891)"
+    else
+        echo -e "  Bookkeeper Browser:   ${RED}✗ Not running${NC}"
+    fi
+
+    # Research browser service status
+    if curl -sf "http://localhost:8892/health" > /dev/null 2>&1; then
+        echo -e "  Research Browser:     ${GREEN}✓ Running${NC} (http://localhost:8892)"
+    else
+        echo -e "  Research Browser:     ${RED}✗ Not running${NC}"
+    fi
+
+    echo ""
     echo "=========================================="
     echo ""
     echo "Quick Links:"
     echo "  - Frontend App:        http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     echo "  - Backend API Docs:    http://localhost:${BACKEND_PORT}/docs"
     echo "  - Choreo Server:       http://localhost:${CHOREO_PORT}/health"
-    echo "  - Verification noVNC:  http://localhost:${BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
-    echo "  - Growth noVNC:        http://localhost:${GROWTH_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
-    echo "  - Agent noVNC:         http://localhost:${AGENT_BROWSER_NOVNC_PORT}/vnc_lite.html?autoconnect=true"
+    echo "  - Agent noVNC:         http://localhost:6082/vnc_lite.html?autoconnect=true (port 8890)"
+    echo "  - Growth noVNC:        http://localhost:6081/vnc_lite.html?autoconnect=true (port 8889)"
     echo "  - OASIS API:           http://localhost:9010/health"
     echo ""
     echo "Growth Engine (Admin):"
@@ -529,10 +553,11 @@ usage() {
     echo ""
     echo "Individual Services:"
     echo "  choreo        Start Choreo orchestration server"
-    echo "  browser       Start only browser-service (verification)"
     echo "  growth        Start only growth-browser-service (demand radar)"
     echo "  browsers      Start all browser services"
     echo "  agent         Start agent browser service (Auto mode)"
+    echo "  bookkeeper    Start bookkeeper browser service (reconciliation)"
+    echo "  research      Start research browser service (bank transaction research)"
     echo "  oasis         Start oasis simulation service"
     echo "  backend       Start only backend API"
     echo "  frontend      Start only frontend dev server"
@@ -560,6 +585,8 @@ main() {
             check_docker
             check_env
             start_choreo
+            start_bookkeeper_browser_service
+            start_research_browser_service
             start_all_browser_services
             start_simulation_services
             start_backend
@@ -576,6 +603,8 @@ main() {
             check_docker
             check_env
             start_choreo
+            start_bookkeeper_browser_service
+            start_research_browser_service
             start_all_browser_services
             start_simulation_services
             start_backend
@@ -589,12 +618,6 @@ main() {
         logs)
             shift
             show_logs "$@"
-            ;;
-        browser)
-            check_docker
-            check_env
-            start_browser_service
-            show_status
             ;;
         growth)
             check_docker
@@ -612,6 +635,25 @@ main() {
             check_docker
             check_env
             start_agent_browser_service
+            show_status
+            ;;
+        lightpanda)
+            log_warn "Lightpanda is deprecated. Use 'bookkeeper' instead."
+            check_docker
+            check_env
+            start_bookkeeper_browser_service
+            show_status
+            ;;
+        bookkeeper)
+            check_docker
+            check_env
+            start_bookkeeper_browser_service
+            show_status
+            ;;
+        research)
+            check_docker
+            check_env
+            start_research_browser_service
             show_status
             ;;
         oasis)

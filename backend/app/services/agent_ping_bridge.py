@@ -4,7 +4,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.yapper_client import YapperClient
+from app.services.agent_ping_client import AgentPingClient
 from app.services.trace_logger import ChatTraceLogger
 from app.services.growth_llm import GrowthLLMClient
 
@@ -31,7 +31,11 @@ def _format_attachments(attachments: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _build_prompt(history: List[Dict[str, str]], text: Optional[str], attachments: List[Dict[str, Any]]) -> str:
+def _build_prompt(
+    history: List[Dict[str, str]],
+    text: Optional[str],
+    attachments: List[Dict[str, Any]],
+) -> str:
     parts = []
     for msg in history:
         role = msg.get("role", "user")
@@ -54,12 +58,12 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
     business_profile_id = payload.get("business_profile_id")
 
     if not session_key:
-        logger.warning("Yapper inbound missing session_key")
+        logger.warning("AgentPing inbound missing session_key")
         return
 
     history: List[Dict[str, str]] = []
     try:
-        client = YapperClient()
+        client = AgentPingClient()
         messages = await client.get_messages(session_key)
         for msg in reversed(messages[:10]):
             role = "assistant" if msg.get("direction") == "outbound" else "user"
@@ -67,7 +71,7 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
             if content:
                 history.append({"role": role, "content": content})
     except Exception as e:
-        logger.warning(f"Failed to fetch Yapper history: {e}")
+        logger.warning(f"Failed to fetch AgentPing history: {e}")
 
     prompt = _build_prompt(history, text, attachments)
 
@@ -80,13 +84,13 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         try:
             profile_uuid = UUID(business_profile_id)
         except ValueError:
-            logger.warning("Invalid business_profile_id in Yapper inbound payload")
+            logger.warning("Invalid business_profile_id in AgentPing inbound payload")
 
-    async with ChatTraceLogger(db, business_profile_id=profile_uuid, context_type="yapper") as trace:
+    async with ChatTraceLogger(db, business_profile_id=profile_uuid, context_type="agent_ping") as trace:
         if text:
             await trace.log_user_message(text)
         await trace.log_assistant_message(content or "")
 
     if content:
-        client = YapperClient()
+        client = AgentPingClient()
         await client.send_message(session_key=session_key, text=content, attachments=[])

@@ -13,11 +13,14 @@ export default defineConfig({
   server: {
     // Prefer 5174 to avoid conflicts with other local Vite apps using the default 5173.
     port: 5174,
+    strictPort: true,
     host: '127.0.0.1',
     // HMR configuration - explicitly set port to match dev server
     hmr: {
       overlay: true,
+      host: '127.0.0.1',
       port: 5174,
+      clientPort: 5174,
     },
     // Only watch frontend files, ignore backend changes
     watch: {

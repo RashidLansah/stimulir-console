@@ -223,7 +223,6 @@ export function AdminDashboard() {
   const [queuePauseLoading, setQueuePauseLoading] = useState(false);
   const [injectingTestTasks, setInjectingTestTasks] = useState(false);
   const [injectTestCount, setInjectTestCount] = useState<number>(3);
-  const [showLiveView, setShowLiveView] = useState(false);
 
   // Business task management state
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
@@ -510,7 +509,6 @@ export function AdminDashboard() {
 
   const closeWorkerPopover = () => {
     setSelectedWorkerBusiness(null);
-    setShowLiveView(false);
   };
 
   // Fetch task stats for a business
@@ -739,15 +737,6 @@ export function AdminDashboard() {
     }
   };
 
-  // Reset worker popover state when business changes
-  useEffect(() => {
-    if (selectedWorkerBusiness) {
-      setShowLiveView(false);
-    } else {
-      setShowLiveView(false);
-    }
-  }, [selectedWorkerBusiness?.business_id]);
-
   // Fetch task stats when business detail opens
   useEffect(() => {
     if (selectedBusiness) {
@@ -859,8 +848,6 @@ export function AdminDashboard() {
   });
   const totalContextPending = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_pending, 0);
   const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
-  const hasLiveView = Boolean(workerOverview?.live_view_enabled && workerOverview?.novnc_url);
-
   // Only show loading screen on FIRST EVER visit (no cached verification)
   // If user was previously verified as superadmin, skip loading entirely
   if ((loading && !stats && !hasCachedVerification) || shouldShowLoading) {
@@ -1772,35 +1759,9 @@ export function AdminDashboard() {
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
                     Live View
                   </h3>
-                  {hasLiveView ? (
-                    <div className="space-y-3">
-                      {!showLiveView && (
-                        <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
-                          Live view is hidden. Use the button below to show it.
-                        </div>
-                      )}
-                      {showLiveView && workerOverview?.novnc_url && (
-                        <div className="rounded-xl border border-border overflow-hidden bg-black">
-                          <iframe
-                            title="Live browser view"
-                            src={workerOverview.novnc_url}
-                            className="w-full h-72"
-                            loading="lazy"
-                            allow="fullscreen"
-                          />
-                        </div>
-                      )}
-                      {showLiveView && (
-                        <p className="text-xs text-muted-foreground">
-                          If the stream is blank, verify the browser-service and noVNC container are running.
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
-                      Live view is disabled or no URL is configured.
-                    </div>
-                  )}
+                  <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
+                    Live view is disabled in Overlord.
+                  </div>
                 </div>
 
                 <div>
@@ -1857,19 +1818,6 @@ export function AdminDashboard() {
                         ))}
                       </select>
                     </div>
-                    <button
-                      onClick={() => setShowLiveView((prev) => !prev)}
-                      disabled={!hasLiveView}
-                      className={cn(
-                        "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
-                        showLiveView
-                          ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
-                          : "bg-secondary text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      <Eye className="w-4 h-4" />
-                      {showLiveView ? 'Hide' : 'Live View'}
-                    </button>
                   </div>
                 </div>
               </div>

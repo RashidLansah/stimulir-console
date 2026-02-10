@@ -3,28 +3,29 @@
 Follows the same patterns as choreo_worker.py:
 - Checkpointed durable steps via Choreo
 - Advisory lock for single-flight execution (separate key from research worker)
-- Browser automation via browser_use_service
+- Browser automation via bookkeeper-browser-service (headless Chrome via HTTP)
 - Durable session traces for observability
 - Automatic retries via Choreo
 
 Flow:
-1. Task approved with 70%+ confidence → status becomes 'bookkeeping'
+1. Task approved with 50%+ confidence → status becomes 'bookkeeping'
 2. Choreo event emitted → triggers bookkeep_reconciliation function
-3. Worker leases task → executes Xero automation → marks as 'booked' or 'failed'
+3. Worker leases task → executes Xero automation via HTTP API → marks as 'booked' or 'failed'
 """
 import asyncio
 import logging
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
-from uuid import UUID
 import uuid
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+from uuid import UUID
 
-from app.services.choreo_runtime import choreo
+from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
+from app.services.choreo_runtime import choreo
 # Outbox removed - using direct Choreo event sending
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,51 @@ BOOKKEEPER_WORKER_RUNNING = False
 BOOKKEEPER_WORKER_HEARTBEAT: Optional[datetime] = None
 BOOKKEEPER_WORKER_LAST_ERROR: Optional[str] = None
 
+# Cache Xero credentials at module load time to avoid reload issues
+_XERO_CREDENTIALS_CACHED = False
+_XERO_LOGIN_EMAIL: str = ""
+_XERO_LOGIN_PASSWORD: str = ""
+
+def _ensure_xero_credentials():
+    """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
+    global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
+    if not _XERO_CREDENTIALS_CACHED:
+        try:
+            _XERO_LOGIN_EMAIL = getattr(settings, "XERO_LOGIN_EMAIL", "") or ""
+            _XERO_LOGIN_PASSWORD = getattr(settings, "XERO_LOGIN_PASSWORD", "") or ""
+            _XERO_CREDENTIALS_CACHED = True
+            logger.debug("Xero credentials cached successfully")
+        except Exception as e:
+            logger.error(f"Failed to cache Xero credentials: {e}")
+
 # Shared Choreo client is initialized in choreo_runtime.py
+
+
+def _sanitize_cookies(cookies: list) -> list:
+    """Sanitize cookies to be compatible with Playwright's storageState format.
+    
+    Playwright expects:
+    - sameSite: "Strict" | "Lax" | "None" (capitalized, or omitted)
+    - All required fields present
+    """
+    sanitized = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+            
+        # Fix sameSite value
+        same_site = cookie.get("sameSite", "").lower()
+        if same_site in ("strict", "lax", "none"):
+            cookie["sameSite"] = same_site.capitalize()
+        elif not same_site or same_site not in ("Strict", "Lax", "None"):
+            # Remove invalid sameSite field
+            cookie.pop("sameSite", None)
+        
+        # Ensure required fields exist
+        if "name" in cookie and "value" in cookie and "domain" in cookie:
+            sanitized.append(cookie)
+    
+    return sanitized
 
 
 @choreo.function(
@@ -86,63 +131,7 @@ async def bookkeep_reconciliation(ctx, step):
             "task_type": "bookkeeping",
         })
         
-        # Step 2: Navigate to Xero dashboard
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
-            "step": "browser-navigate-xero",
-        })
-        nav_result = await step.run(
-            "browser-navigate-xero",
-            lambda: _execute_browser_step(task_data, "xero_login")
-        )
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
-            "step": "browser-navigate-xero",
-            "success": not nav_result.get("error"),
-            "has_output": bool(nav_result.get("output")),
-        })
-        
-        if nav_result.get("error"):
-            raise RuntimeError(f"Xero navigation failed: {nav_result['error']}")
-        
-        # Check for agent completion failure (success: False but no error field)
-        if not nav_result.get("success") and not nav_result.get("error"):
-            output = nav_result.get("output", "")
-            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
-                "step_name": "xero-login",
-                "reason": "agent_completion_failure",
-                "output_preview": output[:500] if output else "No output",
-            })
-            raise RuntimeError(f"Task {task_id}: Xero login step completed but agent failed to return required JSON output")
-        
-        # Validate JSON output structure before proceeding
-        output = nav_result.get("output", "")
-        try:
-            login_data = json.loads(output) if output else {}
-            required_fields = ["logged_in", "organization", "current_url", "login_method"]
-            missing = [f for f in required_fields if f not in login_data]
-            if missing:
-                await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
-                    "step_name": "xero-login",
-                    "reason": "missing_required_fields",
-                    "missing_fields": missing,
-                    "output_preview": output[:500],
-                })
-                raise RuntimeError(f"Task {task_id}: Missing required fields in login response: {missing}")
-        except json.JSONDecodeError:
-            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
-                "step_name": "xero-login",
-                "reason": "invalid_json_output",
-                "output_preview": output[:500] if output else "No output",
-            })
-            raise RuntimeError(f"Task {task_id}: Agent returned invalid JSON. Output: {output[:200]}")
-        
-        # Check for needs_reauth
-            await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
-                "reason": nav_result.get("error", "auth_failure"),
-            })
-            logger.warning(f"Task {task_id}: needs re-auth — raising for choreo retry")
-            raise RuntimeError(f"Task {task_id}: auth failure detected — retry after cookie refresh")
-        
-        # Step 3: Perform bank reconciliation
+        # Step 2: Xero Login via browser-use AI agent
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {
             "step_name": "bank-reconciliation",
         })
@@ -150,6 +139,11 @@ async def bookkeep_reconciliation(ctx, step):
             "bank-reconciliation",
             lambda: _execute_browser_step(task_data, "bank_reconciliation")
         )
+        
+        # Store execution history in extracted_data for frontend timeline
+        if reconciliation_result.get("history"):
+            await _store_execution_timeline(task_id, reconciliation_result["history"])
+        
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "bank-reconciliation",
             "matched": reconciliation_result.get("reconciled", reconciliation_result.get("matched", False)),
@@ -192,6 +186,16 @@ async def bookkeep_reconciliation(ctx, step):
     
     except Exception as e:
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
+        error_text = str(e)
+        lowered = error_text.lower()
+        if "credentials not configured" in lowered:
+            blocked_reason = "missing_credentials"
+        elif "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
+            blocked_reason = "login_wall"
+        elif "invalid model output format" in lowered or "actionmodelunion" in lowered:
+            blocked_reason = "model_action_schema_error"
+        else:
+            blocked_reason = "unknown"
         
         # Track repeated failures and escalate after 3 attempts
         attempt_count = task_data.get("attempt_count", 1)
@@ -201,14 +205,18 @@ async def bookkeep_reconciliation(ctx, step):
                 "reason": "repeated_agent_completion_failure",
                 "attempt_count": attempt_count,
                 "suggested_action": "manual_review_required",
-                "error": str(e)[:500],
+                "error": error_text[:500],
+                "blocked_reason": blocked_reason,
             })
             logger.error(f"Task {task_id}: Failed {attempt_count} times - escalating to manual review")
         
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
-            "error": str(e)[:500],
+            "error": error_text[:500],
+            "blocked_reason": blocked_reason,
+            "attempt_count": attempt_count,
+            "retryable": attempt_count < 3,
         })
-        await _fail_task(task_id, str(e))
+        await _fail_task(task_id, error_text)
         raise
     finally:
         if heartbeat_task:
@@ -385,7 +393,16 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
     bp_id = UUID(business_profile_id)
     XERO_DOMAINS = [".xero.com"]
 
-    # === Fast path: StoredBrowserContext ===
+    # Fresh-context policy:
+    # - When enabled, always request fresh context from extension first.
+    # - Keep a short-lived stored-cookie fallback to avoid total hard-fail on timeout.
+    REQUIRE_FRESH_CONTEXT = bool(getattr(settings, "BOOKKEEPER_REQUIRE_FRESH_CONTEXT", True))
+    CONTEXT_WAIT_TIMEOUT_SECONDS = int(getattr(settings, "BOOKKEEPER_CONTEXT_WAIT_TIMEOUT_SECONDS", 60))
+    COOKIE_MAX_AGE_SECONDS = 3600        # 1 hour — ideal freshness
+    COOKIE_GRACE_PERIOD_SECONDS = 14400  # 4 hours — stale but still potentially usable as fallback
+    fallback_context: Optional[Dict[str, Any]] = None
+
+    # === Fast path: StoredBrowserContext (or fallback capture) ===
     async with get_async_session() as db:
         result = await db.execute(
             select(StoredBrowserContext).where(
@@ -395,12 +412,16 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
         stored = result.scalar_one_or_none()
 
         if stored and stored.cookies:
-            COOKIE_MAX_AGE_SECONDS = 3600       # 1 hour — ideal freshness
-            COOKIE_GRACE_PERIOD_SECONDS = 14400  # 4 hours — stale but likely still valid
-
             age_seconds = (datetime.utcnow() - (stored.updated_at or stored.created_at)).total_seconds()
+            fallback_context = {
+                "cookies": stored.cookies or [],
+                "local_storage": [],
+                "extension_context": {},
+                "stored_context_id": str(stored.id),
+                "stale": age_seconds > COOKIE_MAX_AGE_SECONDS,
+            }
 
-            if age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
+            if not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
                 # Fresh cookies — use directly
                 logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
                 return {
@@ -409,7 +430,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
                 }
-            elif age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
+            elif not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
                 # Stale but likely still valid — use with warning, request refresh in background
                 logger.warning(
                     f"Task {task_id}: using stale cookies ({age_seconds:.0f}s old) — may still work"
@@ -427,17 +448,33 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "stale": True,
                 }
             else:
-                # Ancient cookies (> 4 hours) — fall to slow path
-                logger.warning(
-                    f"Task {task_id}: cookies too old ({age_seconds:.0f}s) — requesting fresh context"
-                )
+                # Fresh-context mode or ancient cookies: always request new context.
+                if REQUIRE_FRESH_CONTEXT:
+                    logger.info(
+                        f"Task {task_id}: fresh-context policy enabled — requesting new browser context "
+                        f"(existing cookies age={age_seconds:.0f}s)"
+                    )
+                else:
+                    # Ancient cookies (> 4 hours) — fall to slow path
+                    logger.warning(
+                        f"Task {task_id}: cookies too old ({age_seconds:.0f}s) — requesting fresh context"
+                    )
                 stored.refresh_requested = True
                 stored.refresh_requested_at = datetime.utcnow()
-                stored.refresh_reason = f"ancient_cookies: {age_seconds:.0f}s old"
+                stored.refresh_reason = f"fresh_context_policy: {age_seconds:.0f}s old" if REQUIRE_FRESH_CONTEXT else f"ancient_cookies: {age_seconds:.0f}s old"
                 await db.commit()
 
+    if REQUIRE_FRESH_CONTEXT and not fallback_context:
+        logger.warning(
+            f"Task {task_id}: fresh-context policy enabled but no stored context exists — waiting for extension provision"
+        )
+
     # === Slow path: BrowserContextRequest (encrypted flow) ===
-    CONTEXT_WAIT_TIMEOUT_SECONDS = 60  # 1 minute (extension rarely responds, avoid long waits)
+    # Create request and wait up to configured timeout.
+    # This path is now preferred when REQUIRE_FRESH_CONTEXT=True.
+    #
+    # NOTE: Keep request status as PENDING so extension auto-provide flow can fulfill it.
+    # NEEDS_REAUTH status is still used by explicit reauth endpoint when auth-wall is detected.
 
     async with get_async_session() as db:
         from app.services.crypto import ContextCrypto
@@ -497,6 +534,23 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 await db.commit()
                 reason = "timeout"
             logger.warning(f"Task {task_id}: context request {reason}")
+            if fallback_context and fallback_context.get("cookies"):
+                if REQUIRE_FRESH_CONTEXT:
+                    logger.warning(
+                        "Task %s: fresh-context policy active; refusing stale-cookie fallback after %s",
+                        task_id,
+                        reason,
+                    )
+                else:
+                    logger.warning(
+                        "Task %s: falling back to stored cookies after fresh-context request %s",
+                        task_id,
+                        reason,
+                    )
+                    return {
+                        **fallback_context,
+                        "context_status": f"fallback_after_{reason}",
+                    }
             return {"cookies": [], "local_storage": [], "extension_context": {}, "context_status": reason}
 
         # Decrypt the provided context
@@ -545,58 +599,100 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Dict[str, Any]:
-    """Execute browser automation step using browser_use_service.
-    
+    """Execute browser automation step using bookkeeper_browser_agent.
+
     Args:
         task_data: Task data including id, business_profile_id, extracted_data
         step_name: The step to execute (e.g., "xero_login", "bank_reconciliation")
-        
+
     Returns:
         Result dict from browser automation
     """
-    from app.services.browser_use import browser_use_service
+    from app.services.bookkeeper_browser_agent import bookkeeper_browser_agent
     from app.services.bookkeeper_prompts import get_bookkeeper_prompt_async
-    
+
     task_id = task_data.get("id")
-    
+
     try:
-        # Get the prompt for this step
+        _ensure_xero_credentials()
+        if not _XERO_LOGIN_EMAIL or not _XERO_LOGIN_PASSWORD:
+            logger.warning(f"Task {task_id}: no Xero credentials configured")
+            return {
+                "error": "Xero credentials not configured in environment variables",
+                "needs_reauth": True,
+                "matched": False,
+                "blocked_reason": "missing_credentials",
+            }
+
+        # Get stored browser context (cookies) for Xero - this bypasses bot detection
+        browser_ctx = await _get_browser_context(task_data)
+        storage_state = {}
+        has_stored_cookies = False
+        if browser_ctx and browser_ctx.get("cookies"):
+            # Fix cookie format: add url field for proper Playwright injection
+            cookies = browser_ctx["cookies"]
+            for cookie in cookies:
+                if "url" not in cookie and "domain" in cookie:
+                    domain = cookie.get("domain", "")
+                    # Clean domain (remove leading dot)
+                    if domain.startswith("."):
+                        domain = domain[1:]
+                    cookie["url"] = f"https://{domain}/"
+            
+            storage_state = {
+                "cookies": cookies,
+                "origins": []  # Required by Playwright storage_state format
+            }
+            has_stored_cookies = True
+            logger.info(f"Task {task_id}: using {len(cookies)} stored cookies for Xero (with url fields fixed)")
+        else:
+            logger.warning(f"Task {task_id}: no stored Xero cookies found - will attempt credential login")
+
+        # Add has_stored_cookies to task_data for prompt template
+        task_data = dict(task_data)  # Make a copy
+        if "extracted_data" not in task_data:
+            task_data["extracted_data"] = {}
+        task_data["extracted_data"]["has_stored_cookies"] = "true" if has_stored_cookies else ""
+
         prompt = await get_bookkeeper_prompt_async(step_name, task_data)
 
-        # Get browser context (cookies, etc.)
-        browser_ctx = await _get_browser_context(task_data)
+        logger.info(f"Task {task_id}: executing step '{step_name}' with bookkeeper_browser_agent")
 
-        # Check if we have Xero-specific cookies before attempting automation
-        cookies = browser_ctx.get("cookies", [])
-        xero_cookies = [c for c in cookies if "xero" in (c.get("domain", "") or "").lower()]
-        if not xero_cookies:
-            # Check if credentials are available for agent to log in
-            from app.core.config import settings
-            if settings.XERO_LOGIN_EMAIL and settings.XERO_LOGIN_PASSWORD:
-                logger.info(f"Task {task_id}: no Xero cookies but credentials available — agent will log in")
-            else:
-                logger.warning(f"Task {task_id}: no Xero cookies and no credentials — cannot authenticate")
-                return {
-                    "error": "No Xero session cookies or login credentials available.",
-                    "needs_reauth": True,
-                    "matched": False,
-                }
-
-        if xero_cookies:
-            logger.info(f"Task {task_id}: found {len(xero_cookies)} Xero cookies for browser step '{step_name}'")
-
-        # Execute via browser-use service
-        result = await browser_use_service.execute_task(
-            task_description=prompt,
-            cookies=browser_ctx.get("cookies", []),
-            local_storage=browser_ctx.get("local_storage", []),
-            extension_context=browser_ctx.get("extension_context", {}),
+        result = await bookkeeper_browser_agent.execute(
+            task=prompt,
+            credentials={
+                "email": _XERO_LOGIN_EMAIL,
+                "password": _XERO_LOGIN_PASSWORD,
+            },
             task_id=task_id,
-            record_session=True,
-            attempt_count=task_data.get("attempt_count", 1),
+            storage_state=storage_state,  # Pass stored cookies to bypass bot detection
         )
-        
-        return result or {}
+
+        if result.get("success"):
+            task_result = result.get("result") or {}
+            if not isinstance(task_result, dict):
+                task_result = {"output": task_result}
+            # History is at top level of response, not inside result
+            task_result["history"] = result.get("history", [])
+            if result.get("output") is not None:
+                task_result["output"] = result.get("output")
+            logger.info(f"Task {task_id}: browser completed, history has {len(task_result.get('history', []))} steps")
+            return task_result
+        else:
+            blocked_reason = result.get("blocked_reason") or "unknown"
+            logger.warning(
+                "Task %s: browser failed blocked_reason=%s error=%s",
+                task_id,
+                blocked_reason,
+                result.get("message", result.get("error", "Unknown")),
+            )
+            return {
+                "error": result.get("message", result.get("error", "Unknown error")),
+                "matched": False,
+                "history": result.get("history", []),
+                "blocked_reason": blocked_reason,
+            }
+
     except Exception as e:
         logger.error(f"Browser step {step_name} failed for task {task_id}: {e}")
         return {"error": str(e), "matched": False}
@@ -700,13 +796,24 @@ async def _fail_task(task_id: str, error: str) -> None:
             logger.warning(f"Task {task_id} not found when failing")
             return
         
+        blocked_reason = "unknown"
+        lowered = (error or "").lower()
+        if "credentials not configured" in lowered:
+            blocked_reason = "missing_credentials"
+        elif "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
+            blocked_reason = "login_wall"
+        elif "invalid model output format" in lowered or "actionmodelunion" in lowered:
+            blocked_reason = "model_action_schema_error"
+
         # Check if max attempts exceeded
         if task.attempt_count >= task.max_attempts:
             task.status = TaskStatus.FAILED.value
             logger.warning(f"Task {task_id} marked as FAILED (max attempts exceeded)")
+            status_transition = "leased->failed"
         else:
             task.status = TaskStatus.BOOKKEEPING.value
             logger.info(f"Task {task_id} returned to BOOKKEEPING for retry (attempt {task.attempt_count}/{task.max_attempts})")
+            status_transition = "leased->bookkeeping"
         
         # Clear lease fields
         task.lease_id = None
@@ -719,10 +826,59 @@ async def _fail_task(task_id: str, error: str) -> None:
             task.extracted_data = {}
         existing_data = task.extracted_data
         existing_data["bookkeeper_error"] = error[:500]  # Truncate
+        existing_data["bookkeeper_error_meta"] = {
+            "blocked_reason": blocked_reason,
+            "attempt_count": task.attempt_count,
+            "retryable": task.status != TaskStatus.FAILED.value,
+            "captured_at": datetime.utcnow().isoformat(),
+        }
         existing_data["failed_at"] = datetime.utcnow().isoformat()
         task.extracted_data = existing_data
         
         await db.commit()
+        logger.warning(
+            "bookkeeper_failure_summary task_id=%s blocked_reason=%s attempt_count=%s status_transition=%s",
+            task_id,
+            blocked_reason,
+            task.attempt_count,
+            status_transition,
+        )
+
+
+async def _store_execution_timeline(task_id: str, history: List[Dict[str, Any]]) -> None:
+    """Store execution timeline in task.extracted_data for frontend display."""
+    logger.info(f"_store_execution_timeline called for task {task_id} with {len(history)} history items")
+    try:
+        async with get_async_session() as db:
+            result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+            task = result.scalar_one_or_none()
+            if not task:
+                logger.warning(f"Task {task_id} not found for timeline storage")
+                return
+            
+            # Initialize extracted_data if needed
+            if not task.extracted_data:
+                task.extracted_data = {}
+            
+            # Store in browserExecution.attempts[].history format (for frontend compatibility)
+            if "browserExecution" not in task.extracted_data:
+                task.extracted_data["browserExecution"] = {"attempts": []}
+            
+            attempt_entry = {
+                "attempt": task.attempt_count,
+                "timestamp": datetime.utcnow().isoformat(),
+                "history": history,
+            }
+            task.extracted_data["browserExecution"]["attempts"].append(attempt_entry)
+            
+            # Trigger JSONB update
+            from sqlalchemy.orm.attributes import flag_modified
+            flag_modified(task, "extracted_data")
+            
+            await db.commit()
+            logger.info(f"✓ Stored {len(history)} timeline events for task {task_id}")
+    except Exception as e:
+        logger.error(f"Failed to store timeline for task {task_id}: {e}")
 
 
 async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
