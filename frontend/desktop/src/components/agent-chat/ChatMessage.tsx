@@ -7,7 +7,7 @@ import React, { useState, memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import { oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { cn } from '@/lib/utils';
 import {
   User,
@@ -25,9 +25,12 @@ import {
   Eye,
   EyeOff,
   Code,
+  FileCode2,
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment, BrowserExecutionStep } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
+import { parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 
 interface ChatMessageProps {
   message: ChatMessageType;
@@ -40,6 +43,7 @@ interface ChatMessageProps {
   onToggleBrowserView?: () => void;
   /** Whether this is a browser mode message */
   isBrowserMode?: boolean;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
 }
 
 export function ChatMessage({
@@ -51,6 +55,7 @@ export function ChatMessage({
   showBrowserView,
   onToggleBrowserView,
   isBrowserMode = false,
+  onOpenArtifact,
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -58,6 +63,13 @@ export function ChatMessage({
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
   const isError = message.status === 'error';
+  const inlineArtifacts = isAssistant ? parseArtifactsFromText(message.content || '') : [];
+  const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
+  const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
+  const artifactOnlyNotice =
+    isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
+      ? `Generated ${inlineArtifacts.length} artifact${inlineArtifacts.length > 1 ? 's' : ''}. Open it from the card below.`
+      : '';
 
   const handleCopy = () => {
     navigator.clipboard.writeText(message.content);
@@ -159,9 +171,13 @@ export function ChatMessage({
         )}
 
         {/* Message content */}
-        <div className="prose prose-sm dark:prose-invert max-w-none prose-p:my-2 prose-headings:my-3 prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5 prose-pre:my-2 prose-code:before:content-none prose-code:after:content-none">
-          {message.content ? (
-            <MarkdownContent content={message.content} />
+        <div className="prose prose-neutral max-w-none text-[15px] leading-7 prose-headings:mb-2 prose-headings:mt-5 prose-headings:font-semibold prose-p:my-3 prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-muted-foreground prose-strong:font-semibold prose-code:rounded prose-code:bg-secondary/70 prose-code:px-1.5 prose-code:py-0.5 prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-3 prose-pre:overflow-x-auto prose-a:text-primary prose-a:no-underline hover:prose-a:underline">
+          {visibleContent ? (
+            <MarkdownContent content={visibleContent} />
+          ) : isArtifactStreaming ? (
+            <p className="text-sm text-muted-foreground">Generating visual artifact...</p>
+          ) : artifactOnlyNotice ? (
+            <p className="text-sm text-muted-foreground">{artifactOnlyNotice}</p>
           ) : isStreaming ? (
             <div className="flex items-center gap-1 text-muted-foreground">
               <span className="animate-pulse">...</span>
@@ -183,6 +199,32 @@ export function ChatMessage({
             traceId={message.traceId}
             isExecuting={isStreaming && !message.content}
           />
+        )}
+
+        {inlineArtifacts.length > 0 && (
+          <div className="space-y-2">
+            {inlineArtifacts.map((artifact, index) => (
+              <button
+                key={`${artifact.identifier || artifact.id || index}`}
+                type="button"
+                onClick={() => onOpenArtifact?.(artifact)}
+                className="flex w-full items-start gap-3 rounded-lg border border-border bg-card px-3 py-2 text-left hover:bg-secondary/40"
+              >
+                <div className="mt-0.5 rounded-md bg-secondary p-1.5 text-muted-foreground">
+                  <FileCode2 className="h-3.5 w-3.5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-foreground">
+                    {artifact.title || artifact.identifier || 'Generated artifact'}
+                  </p>
+                  <p className="truncate text-xs text-muted-foreground">
+                    {artifact.type || 'text/markdown'}
+                  </p>
+                </div>
+                <span className="text-xs font-medium text-primary">Open</span>
+              </button>
+            ))}
+          </div>
         )}
 
         {/* Tool Calls */}
@@ -300,11 +342,11 @@ function CollapsibleCodeBlock({
       {expanded && (
         <div className="border-t border-border">
           <SyntaxHighlighter
-            style={oneDark as { [key: string]: React.CSSProperties }}
+            style={oneLight as { [key: string]: React.CSSProperties }}
             language={language}
             PreTag="div"
             className="!rounded-none !my-0 text-sm"
-            customStyle={{ margin: 0, borderRadius: 0 }}
+            customStyle={{ margin: 0, borderRadius: 0, background: '#f8fafc' }}
           >
             {code}
           </SyntaxHighlighter>
@@ -372,10 +414,11 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
 
           return (
             <SyntaxHighlighter
-              style={oneDark as { [key: string]: React.CSSProperties }}
+              style={oneLight as { [key: string]: React.CSSProperties }}
               language={match ? match[1] : 'text'}
               PreTag="div"
-              className="rounded-lg text-sm !my-2"
+              className="rounded-lg border border-border text-sm !my-2"
+              customStyle={{ background: '#f8fafc' }}
             >
               {String(children).replace(/\n$/, '')}
             </SyntaxHighlighter>

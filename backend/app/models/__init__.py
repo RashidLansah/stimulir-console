@@ -26,6 +26,12 @@ from app.models.agent_trace import (
     ToolCallStatus,
     DebugSeverity
 )
+from app.models.business_operation import (
+    BusinessOperation,
+    BusinessOperationDomain,
+    BusinessOperationType,
+    BusinessOperationThreadType,
+)
 
 # Durable session (append-only session log + forks)
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent

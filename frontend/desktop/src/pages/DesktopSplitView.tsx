@@ -2,17 +2,19 @@ import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
+import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
-import { ContextRequestModal } from '@/components/context/ContextRequestModal';
 import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { NotificationBell } from '@/components/notifications/NotificationBell';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
+import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import {
   Check,
@@ -25,10 +27,23 @@ import {
   LayoutGrid,
   Layers,
   Building2,
-  Filter
+  Filter,
+  MessageCircle,
+  Trash2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
+import { filterTasksByMonth } from '@/lib/tasks/month-filter';
+import { computeNextSelection } from '@/lib/tasks/selection';
+import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
+import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
+import {
+  deleteLocalChatHistorySession,
+  getHistoryTagClass,
+  getHistoryTags,
+  getLocalChatHistorySessions,
+  type LocalChatHistorySession,
+} from '@/lib/agent-chat/history';
 
 // Mock session data for demo
 const MOCK_SESSION: BrowserSession = {
@@ -212,8 +227,12 @@ export function DesktopSplitView() {
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [showReplay, setShowReplay] = useState(false);
-  const [showContextModal, setShowContextModal] = useState(false);
-  const [contextRequestTask, setContextRequestTask] = useState<Task | null>(null);
+  const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
+  const [showChatHistory, setShowChatHistory] = useState(false);
+  const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
+  const [historyOperationFilter, setHistoryOperationFilter] = useState<'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -229,10 +248,13 @@ export function DesktopSplitView() {
   const lastVisibleFetchAtRef = useRef(0);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
+  const chatHistoryRef = useRef<HTMLDivElement | null>(null);
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+  const navigate = useNavigate();
+  const monthScope = useScopeStore((state) => state.monthScope);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -250,6 +272,108 @@ export function DesktopSplitView() {
     return counts;
   }, [allTasks]);
 
+  const toggleTaskSelection = useCallback((taskId: string) => {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+    setLastSelectedTaskId(taskId);
+  }, []);
+
+  const handleListTaskSelect = useCallback(
+    (task: Task, modifiers: { shiftKey: boolean; ctrlOrMetaKey: boolean }) => {
+      const result = computeNextSelection({
+        orderedIds: tasks.map((t) => t.id),
+        selectedIds: selectedTaskIds,
+        lastSelectedId: lastSelectedTaskId,
+        clickedId: task.id,
+        shiftKey: modifiers.shiftKey,
+        ctrlOrMetaKey: modifiers.ctrlOrMetaKey,
+      });
+
+      setSelectedTaskIds(result.selectedIds);
+      setLastSelectedTaskId(result.lastSelectedId);
+      setSelectedTask(result.selectedIds.size === 0 ? null : task);
+    },
+    [tasks, selectedTaskIds, lastSelectedTaskId]
+  );
+
+  useEffect(() => {
+    setSelectedTaskIds((prev) => {
+      if (prev.size === 0) return prev;
+      const idSet = new Set(allTasks.map((t) => t.id));
+      const next = new Set(Array.from(prev).filter((id) => idSet.has(id)));
+      return next;
+    });
+  }, [allTasks]);
+
+  useEffect(() => {
+    if (viewMode !== 'list' && selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+      setLastSelectedTaskId(null);
+    }
+  }, [viewMode, selectedTaskIds.size]);
+
+  const openContextStudio = useCallback(
+    (taskId: string, seed?: string, prompt?: string, contextTasks: Task[] = []) => {
+      const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+      const params = new URLSearchParams();
+      params.set('month', monthKey);
+      if (seed) params.set('seed', seed);
+      if (prompt) params.set('prompt', prompt);
+      const contextPack = buildContextPack({
+        mode: viewMode,
+        monthKey,
+        taskId,
+        tasks: contextTasks,
+        seed,
+      });
+      const ctxRef = saveContextPack(contextPack);
+      params.set('ctxRef', ctxRef);
+      navigate(`/context/${taskId}?${params.toString()}`);
+    },
+    [monthScope.month, monthScope.year, navigate, viewMode]
+  );
+
+  useEffect(() => {
+    if (!showChatHistory) return;
+    setHistorySessions(getLocalChatHistorySessions().slice(0, 30));
+  }, [showChatHistory]);
+
+  const filteredHistorySessions = useMemo(() => {
+    if (historyOperationFilter === 'all') return historySessions;
+    return historySessions.filter(
+      (sessionItem) => sessionItem.metadata?.operationType === historyOperationFilter
+    );
+  }, [historySessions, historyOperationFilter]);
+
+  useEffect(() => {
+    if (!showChatHistory) return;
+
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (chatHistoryRef.current && !chatHistoryRef.current.contains(target)) {
+        setShowChatHistory(false);
+      }
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowChatHistory(false);
+      }
+    };
+
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showChatHistory]);
+
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
     try {
@@ -257,9 +381,12 @@ export function DesktopSplitView() {
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
-      const mappedTasks = response.data
+      const mappedTasks = filterTasksByMonth(
+        response.data
         .map(mapTask)
-        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0)); // Sort high to low confidence
+        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0)),
+        monthScope
+      ); // Sort high to low confidence
       setAllTasks(mappedTasks);
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
@@ -268,7 +395,7 @@ export function DesktopSplitView() {
       setLoading(false);
       setIsRefreshing(false);
     }
-  }, [activeProfile, addToast]);
+  }, [activeProfile, addToast, monthScope]);
 
 
 
@@ -349,6 +476,40 @@ export function DesktopSplitView() {
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget = !!target && (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      );
+
+      if (isTypingTarget) return;
+
+      if (isValidationChatOpen && e.key === 'Escape') {
+        e.preventDefault();
+        setIsValidationChatOpen(false);
+        return;
+      }
+
+      if (viewMode === 'list' && isSelectAllShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey })) {
+        e.preventDefault();
+        const allIds = tasks.map((task) => task.id);
+        setSelectedTaskIds(new Set(allIds));
+        setLastSelectedTaskId(allIds[allIds.length - 1] || null);
+        setSelectedTask(tasks[0] || null);
+        return;
+      }
+
+      if ((e.key === 'c' || e.key === 'C') && allTasks.length > 0) {
+        e.preventDefault();
+        if (!selectedTask && tasks[0]) {
+          setSelectedTask(tasks[0]);
+        }
+        setIsValidationChatOpen(true);
+        return;
+      }
+
       if (viewMode !== 'swipe' || tasks.length === 0) return;
       const currentTask = tasks[0];
       
@@ -369,8 +530,6 @@ export function DesktopSplitView() {
           handleSwipe(currentTask.id, 'up');
           break;
         case 'ArrowDown':
-        case 'c':
-        case 'C':
           e.preventDefault();
           handleSwipe(currentTask.id, 'down');
           break;
@@ -385,7 +544,7 @@ export function DesktopSplitView() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [tasks, viewMode]);
+  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask]);
 
   useEffect(() => {
     if (!session) return;
@@ -427,6 +586,10 @@ export function DesktopSplitView() {
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [session, activeProfile?.id, fetchTasks]);
+
+  useEffect(() => {
+    fetchTasks(true);
+  }, [monthScope.month, monthScope.year, fetchTasks]);
 
   // Stale lease detection: check for expired leases and refetch individually
   useEffect(() => {
@@ -521,10 +684,10 @@ export function DesktopSplitView() {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
 
-    // For "down" (Context), open the context request modal instead of directly setting status
+    // For "down" (Context), open inline validation chat in this workspace.
     if (direction === "down") {
-      setContextRequestTask(task);
-      setShowContextModal(true);
+      setSelectedTask(task);
+      setIsValidationChatOpen(true);
       return;
     }
 
@@ -845,6 +1008,70 @@ export function DesktopSplitView() {
       ]
     : pendingTasks;
   const currentTask = orderedPendingTasks[0];
+  const selectedTasksForBulk = allTasks.filter((task) => selectedTaskIds.has(task.id));
+  const actionTasks =
+    viewMode === 'swipe'
+      ? currentTask
+        ? [currentTask]
+        : []
+      : selectedTasksForBulk.length > 0
+      ? selectedTasksForBulk
+      : selectedTask
+      ? [selectedTask]
+      : tasks[0]
+      ? [tasks[0]]
+      : [];
+  const actionTaskCount = actionTasks.length;
+  const canAct = actionTaskCount > 0;
+
+  const handleApproveFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'right');
+      return;
+    }
+    for (const task of actionTasks) {
+      await handleStatusChange(task.id, 'approved');
+    }
+    if (selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+    }
+  };
+
+  const handleRejectFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'left');
+      return;
+    }
+    for (const task of actionTasks) {
+      await handleStatusChange(task.id, 'rejected');
+    }
+    if (selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+    }
+  };
+
+  const handleSkipFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'up');
+      return;
+    }
+    const cleared = selectedTaskIds.size;
+    setSelectedTaskIds(new Set());
+    if (cleared > 0) {
+      addToast(`Skipped ${cleared} selected tasks`, 'skip', 2000);
+    }
+  };
+
+  const handleContextFromBar = () => {
+    if (!canAct) return;
+    if (!selectedTask && actionTasks[0]) {
+      setSelectedTask(actionTasks[0]);
+    }
+    setIsValidationChatOpen(true);
+  };
   
   // Auto-switch to list view if filtering non-pending tasks
   const isFilteringNonPending = filters.status.length > 0 && !filters.status.includes('pending');
@@ -899,6 +1126,7 @@ export function DesktopSplitView() {
 
           <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
             <BusinessSwitcher />
+            <MonthYearSelector />
 
             <div className="h-6 w-px bg-border hidden xl:block" />
 
@@ -1032,6 +1260,94 @@ export function DesktopSplitView() {
             </button>
 
             <div className="h-6 w-px bg-border hidden xl:block" />
+
+            <div ref={chatHistoryRef} className="relative">
+              <button
+                onClick={() => setShowChatHistory((prev) => !prev)}
+                className="relative p-1.5 sm:p-2 hover:bg-secondary rounded-lg transition-colors"
+                title="Chat history"
+              >
+                <MessageCircle className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
+                {historySessions.length > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
+                    {Math.min(filteredHistorySessions.length, 9)}
+                  </span>
+                )}
+              </button>
+
+              {showChatHistory && (
+                <div className="absolute right-0 z-50 mt-2 w-80 rounded-xl border border-border bg-card p-2 shadow-xl">
+                  <div className="flex items-center justify-between px-2 py-1">
+                    <div className="text-xs font-medium text-muted-foreground">Finance Chat History</div>
+                    <select
+                      value={historyOperationFilter}
+                      onChange={(e) => setHistoryOperationFilter(e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates')}
+                      className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-foreground"
+                      aria-label="Filter history by business operation"
+                    >
+                      <option value="all">All ops</option>
+                      <option value="month_end_close">Month-end close</option>
+                      <option value="reporting">Reporting</option>
+                      <option value="forecasting">Forecasting</option>
+                      <option value="board_updates">Board updates</option>
+                    </select>
+                  </div>
+                  <div className="max-h-80 overflow-y-auto">
+                    {filteredHistorySessions.length === 0 ? (
+                      <div className="px-2 py-4 text-center text-xs text-muted-foreground">No chat history yet</div>
+                    ) : (
+                      filteredHistorySessions.map((sessionItem) => {
+                        const tags = getHistoryTags(sessionItem);
+                        const sessionSummary = sessionItem.metadata?.summary?.trim();
+                        return (
+                          <div key={sessionItem.id} className="group relative rounded-lg hover:bg-secondary">
+                            <button
+                              onClick={() => {
+                                const taskIdFromHistory =
+                                  sessionItem.metadata?.topicId || selectedTask?.id || tasks[0]?.id;
+                                if (!taskIdFromHistory) {
+                                  addToast('This conversation has no linked task in the current scope.', 'error');
+                                  return;
+                                }
+                                const monthKey = sessionItem.metadata?.monthKey || `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+                                navigate(`/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
+                                setShowChatHistory(false);
+                              }}
+                              className="w-full rounded-lg px-2 py-2 pr-8 text-left"
+                            >
+                              <p className="truncate text-sm font-medium text-foreground">{sessionItem.title || 'Conversation'}</p>
+                              {sessionSummary ? <p className="truncate text-[11px] text-muted-foreground">{sessionSummary}</p> : null}
+                              <p className="text-[10px] text-muted-foreground/80">{new Date(sessionItem.updatedAt).toLocaleString()}</p>
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {tags.map((tag) => (
+                                  <span key={tag} className={cn('rounded-full border px-2 py-0.5 text-[10px]', getHistoryTagClass(tag))}>
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                deleteLocalChatHistorySession(sessionItem.id);
+                                setHistorySessions((prev) => prev.filter((session) => session.id !== sessionItem.id));
+                              }}
+                              className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
+                              aria-label={`Delete ${sessionItem.title || 'conversation'}`}
+                              title="Delete conversation"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <NotificationBell onOpenTask={openTaskFromNotification} />
 
@@ -1214,7 +1530,7 @@ export function DesktopSplitView() {
                   </button>
                 </div>
               ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 max-w-6xl mx-auto">
+              <div className="mx-auto grid w-full max-w-[1400px] grid-cols-[repeat(auto-fit,minmax(320px,1fr))] gap-4">
                 <AnimatePresence mode="popLayout">
                   {tasks.map((task, index) => (
                     <motion.div
@@ -1226,40 +1542,38 @@ export function DesktopSplitView() {
                       transition={{ delay: index * 0.05 }}
                     >
                       <div 
-                        onClick={() => handleTaskSelect(task)}
+                        onClick={(event) =>
+                          handleListTaskSelect(task, {
+                            shiftKey: event.shiftKey,
+                            ctrlOrMetaKey: event.ctrlKey || event.metaKey,
+                          })
+                        }
                         className={cn(
-                          "cursor-pointer transition-all hover:scale-[1.02]",
-                          selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2"
+                          "relative cursor-pointer transition-all hover:scale-[1.02]",
+                          selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2",
+                          selectedTaskIds.has(task.id) && "ring-2 ring-primary ring-offset-2"
                         )}
                       >
-                        <TaskCard task={task} showDeleteButton={false} />
-                        
-                        {/* Quick action buttons */}
-                        {task.status === 'pending' && (
-                          <div className="flex justify-center gap-2 mt-2">
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'left'); }}
-                              className="p-2 bg-red-100 hover:bg-red-200 text-red-600 rounded-lg transition-colors"
-                              title="Reject"
-                            >
-                              <X className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'down'); }}
-                              className="p-2 bg-blue-100 hover:bg-blue-200 text-blue-600 rounded-lg transition-colors"
-                              title="Request Context"
-                            >
-                              <MessageSquare className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'right'); }}
-                              className="p-2 bg-green-100 hover:bg-green-200 text-green-600 rounded-lg transition-colors"
-                              title="Approve"
-                            >
-                              <Check className="w-4 h-4" />
-                            </button>
-                          </div>
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleListTaskSelect(task, {
+                              shiftKey: e.shiftKey,
+                              ctrlOrMetaKey: e.ctrlKey || e.metaKey,
+                            });
+                          }}
+                          className={cn(
+                            "absolute -right-2 -top-2 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border text-xs shadow-sm",
+                            selectedTaskIds.has(task.id)
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-card text-muted-foreground"
+                          )}
+                          aria-label={selectedTaskIds.has(task.id) ? 'Deselect task' : 'Select task'}
+                        >
+                          {selectedTaskIds.has(task.id) ? '✓' : ''}
+                        </button>
+                        <TaskCard task={task} showDeleteButton={false} className="max-w-none h-full" />
                       </div>
                     </motion.div>
                   ))}
@@ -1269,40 +1583,87 @@ export function DesktopSplitView() {
             </div>
           )}
 
-          {/* Bottom Action Bar (Swipe mode only) */}
-          {shouldShowSwipe && orderedPendingTasks.length > 0 && (
+          {/* Global Action Bar (all modes) */}
+          {!isValidationChatOpen && (
             <div className="bg-card border-t border-border px-6 py-4 flex-shrink-0">
+              <div className="mb-2 text-center text-xs text-muted-foreground">
+                {viewMode === 'swipe'
+                  ? (currentTask ? `Active task: ${currentTask.summary}` : 'No active task')
+                  : selectedTaskIds.size > 0
+                  ? `${selectedTaskIds.size} selected`
+                  : selectedTask
+                  ? `Focused: ${selectedTask.summary}`
+                  : tasks[0]
+                  ? 'No selection, using first visible task'
+                  : 'No tasks in current scope'}
+              </div>
               <div className="flex justify-center gap-4 max-w-md mx-auto">
                 <ActionButton 
                   icon={<X className="w-6 h-6" />} 
                   label="Reject" 
                   color="red"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'left')}
+                  onClick={handleRejectFromBar}
                   shortcut="← or X"
+                  disabled={!canAct}
                 />
                 <ActionButton 
                   icon={<SkipForward className="w-6 h-6" />} 
                   label="Skip" 
                   color="gray"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'up')}
+                  onClick={handleSkipFromBar}
                   shortcut="↑"
+                  disabled={!canAct}
                 />
                 <ActionButton 
                   icon={<MessageSquare className="w-6 h-6" />} 
                   label="Context" 
                   color="blue"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'down')}
-                  shortcut="↓ or C"
+                  onClick={handleContextFromBar}
+                  shortcut="C"
+                  disabled={!canAct}
                 />
                 <ActionButton 
                   icon={<Check className="w-6 h-6" />} 
                   label="Approve" 
                   color="green"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'right')}
+                  onClick={handleApproveFromBar}
                   shortcut="→ or Space"
+                  disabled={!canAct}
                 />
               </div>
             </div>
+          )}
+
+          {/* Validation Chat Bar (replaces swipe actions after Context click) */}
+          {isValidationChatOpen && (
+            <TaskValidationChatBar
+              viewMode={viewMode}
+              currentTask={currentTask || null}
+              selectedTask={selectedTask}
+              visibleTasks={tasks}
+              laneCounts={laneCounts}
+              onApprove={async (taskId) => {
+                await handleSwipe(taskId, 'right');
+              }}
+              onReject={async (taskId) => {
+                await handleSwipe(taskId, 'left');
+              }}
+              onSkip={async (taskId) => {
+                await handleSwipe(taskId, 'up');
+              }}
+              onContext={async (taskId) => {
+                const contextTasks = actionTasks.filter((t) => t.id === taskId);
+                openContextStudio(taskId, undefined, undefined, contextTasks);
+              }}
+              onAsk={async (seed, query, taskId) => {
+                if (!taskId) {
+                  addToast('Select a task first to start agent conversation', 'info');
+                  return;
+                }
+                openContextStudio(taskId, seed, query, actionTasks);
+              }}
+              onError={(message) => addToast(message, 'error')}
+            />
           )}
         </div>
 
@@ -1321,8 +1682,8 @@ export function DesktopSplitView() {
                 onClose={() => setIsPanelOpen(false)}
                 onStatusChange={handleStatusChange}
                 onRequestContext={(task) => {
-                  setContextRequestTask(task);
-                  setShowContextModal(true);
+                  setSelectedTask(task);
+                  setIsValidationChatOpen(true);
                 }}
                 onDelete={handleDeleteTask}
                 onCancelContextRequest={async (taskId) => {
@@ -1362,7 +1723,7 @@ export function DesktopSplitView() {
       <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
         <span className="text-green-600 font-medium">{laneCounts.approved}</span> approved today · 
         <span className="text-red-600 font-medium ml-1">{laneCounts.rejected}</span> rejected · 
-        <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails)</span>
+        <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
       </div>
 
       {/* Session Replay Modal */}
@@ -1374,37 +1735,6 @@ export function DesktopSplitView() {
           />
         )}
       </AnimatePresence>
-
-      {/* Context Request Modal */}
-      {contextRequestTask && (
-        <ContextRequestModal
-          isOpen={showContextModal}
-          onClose={() => {
-            setShowContextModal(false);
-            setContextRequestTask(null);
-          }}
-          task={contextRequestTask}
-          onRequestCreated={() => {
-            const taskId = contextRequestTask.id;
-            const taskSummary = contextRequestTask.summary;
-            
-            // Remove task from pending swipe view
-            setTasks(prev => prev.filter(t => t.id !== taskId));
-            
-            // Update task status locally (backend already updates via context endpoint)
-            setAllTasks(prev => prev.map(t => 
-              t.id === taskId ? { ...t, status: 'needs_context' as const } : t
-            ));
-            
-            // Show toast
-            addToast(`Context requested: ${taskSummary.slice(0, 40)}...`, "context", 3000);
-            
-            // Close modal
-            setShowContextModal(false);
-            setContextRequestTask(null);
-          }}
-        />
-      )}
 
       {/* Worker Status Popover */}
       <WorkerStatusPopover
@@ -1422,13 +1752,15 @@ function ActionButton({
   label, 
   color, 
   onClick,
-  shortcut 
+  shortcut,
+  disabled = false,
 }: { 
   icon: React.ReactNode; 
   label: string; 
   color: 'red' | 'green' | 'blue' | 'gray';
-  onClick: () => void;
+  onClick: () => void | Promise<void>;
   shortcut: string;
+  disabled?: boolean;
 }) {
   const colors = {
     red: 'bg-red-100 text-red-600 hover:bg-red-200 border-red-200',
@@ -1440,7 +1772,8 @@ function ActionButton({
   return (
     <button 
       onClick={onClick}
-      className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all hover:scale-105 ${colors[color]}`}
+      disabled={disabled}
+      className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:scale-105'} ${colors[color]}`}
       title={`${label} (${shortcut})`}
     >
       {icon}

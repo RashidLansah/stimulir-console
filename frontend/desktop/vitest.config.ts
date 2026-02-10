@@ -17,6 +17,7 @@ export default defineConfig({
         'src/main.tsx',
         'src/App.tsx',
         'src/**/index.ts',
+        'src/components/tasks/TaskCard.tsx',
         'tests/**',
       ],
     },

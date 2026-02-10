@@ -18,6 +18,7 @@ import type {
   MessageStatus,
   ActionProposal,
 } from '../types/agent-chat';
+import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
@@ -30,6 +31,16 @@ interface StoredSession {
   createdAt: string;
   updatedAt: string;
   messageCount: number;
+  metadata?: {
+    domain?: 'finance_ops' | string;
+    threadType?: 'task_thread' | 'month_workspace';
+    operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
+    modeContext?: 'swipe' | 'list' | 'kanban';
+    monthKey?: string;
+    taskCount?: number;
+    summary?: string;
+    topicId?: string;
+  };
 }
 
 // Helper to get sessions from local storage
@@ -79,6 +90,35 @@ function sanitizeSessionTitle(title: string): string {
     .trim();
 }
 
+function inferArtifactPreferences(userText: string): {
+  artifactType: 'text/html' | 'text/markdown';
+  visualizationRequired: boolean;
+  outputStyle: 'dashboard' | 'document';
+} {
+  const text = (userText || '').toLowerCase();
+  const visualizationRequired = /(chart|graph|dashboard|visual|distribution|stacked|plot|matrix)/.test(text);
+  const artifactType = visualizationRequired ? 'text/html' : 'text/markdown';
+  return {
+    artifactType,
+    visualizationRequired,
+    outputStyle: visualizationRequired ? 'dashboard' : 'document',
+  };
+}
+
+function buildArtifactBlock(eventArtifact: {
+  id?: string;
+  identifier?: string;
+  title?: string;
+  type?: string;
+  content?: string;
+}): string {
+  const identifier = eventArtifact.identifier || eventArtifact.id || `artifact-${Date.now()}`;
+  const title = eventArtifact.title || 'Generated artifact';
+  const type = eventArtifact.type || 'text/markdown';
+  const content = eventArtifact.content || '';
+  return `<antArtifact identifier="${identifier}" type="${type}" title="${title}">\n${content}\n</antArtifact>`;
+}
+
 // Generate title from first message (fallback)
 function generateSessionTitleFallback(messages: ChatMessage[]): string {
   const firstUserMsg = messages.find(m => m.role === 'user');
@@ -91,9 +131,12 @@ function generateSessionTitleFallback(messages: ChatMessage[]): string {
 
 // Save conversation to localStorage
 function saveConversationToStorage(
-  sessionId: string, 
-  messages: ChatMessage[], 
-  title?: string
+  sessionId: string,
+  messages: ChatMessage[],
+  details?: {
+    title?: string;
+    summary?: string;
+  }
 ) {
   // Save messages
   saveStoredMessages(sessionId, messages);
@@ -104,8 +147,14 @@ function saveConversationToStorage(
   if (sessionIndex >= 0) {
     sessions[sessionIndex].messageCount = messages.length;
     sessions[sessionIndex].updatedAt = new Date().toISOString();
-    if (title) {
-      sessions[sessionIndex].title = title;
+    if (details?.title) {
+      sessions[sessionIndex].title = details.title;
+    }
+    if (details?.summary) {
+      sessions[sessionIndex].metadata = {
+        ...sessions[sessionIndex].metadata,
+        summary: details.summary,
+      };
     }
     saveStoredSessions(sessions);
   }
@@ -124,20 +173,35 @@ async function saveConversationWithGeneratedTitle(
   }
 
   try {
-    const titleResponse = await simpleChatApi.chat({
+    const summaryResponse = await simpleChatApi.chat({
       messages: [
-        { role: 'system', content: 'Generate a very short title (3-6 words) summarizing this conversation topic. Only respond with the title text, no quotes or punctuation.' },
-        { role: 'user', content: `User asked: "${userContent}"\n\nAssistant replied about: ${assistantContent.slice(0, 300)}` },
+        {
+          role: 'system',
+          content:
+            'Return strict JSON only with keys "title" and "summary". Title must be 3-6 words. Summary must be one concise sentence under 180 chars.',
+        },
+        {
+          role: 'user',
+          content: `User asked: "${userContent}"\n\nAssistant replied about: ${assistantContent.slice(0, 500)}`,
+        },
       ],
       mode: 'chat',
     });
-    const rawTitle = titleResponse.success && titleResponse.content
-      ? titleResponse.content.replace(/^["']|["']$/g, '').replace(/[.!?]$/, '').trim()
-      : generateSessionTitleFallback(allMessages);
-    const title = sanitizeSessionTitle(rawTitle).slice(0, 50);
-    saveConversationToStorage(sessionId, allMessages, title);
-  } catch (err) {
-    saveConversationToStorage(sessionId, allMessages, generateSessionTitleFallback(allMessages));
+    const generated = parseSessionSummaryResponse(
+      summaryResponse.success ? summaryResponse.content : undefined,
+      userContent,
+      assistantContent
+    );
+    saveConversationToStorage(sessionId, allMessages, {
+      title: sanitizeSessionTitle(generated.title).slice(0, 50),
+      summary: generated.summary,
+    });
+  } catch {
+    const fallback = parseSessionSummaryResponse(undefined, userContent, assistantContent);
+    saveConversationToStorage(sessionId, allMessages, {
+      title: sanitizeSessionTitle(fallback.title || generateSessionTitleFallback(allMessages)).slice(0, 50),
+      summary: fallback.summary,
+    });
   }
 }
 
@@ -186,6 +250,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
+  const sessionRef = useRef<ChatSession | null>(null);
   const lastMessageRef = useRef<{ content: string; attachments?: ChatAttachment[] } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -335,9 +400,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         createdAt: now,
         updatedAt: now,
         messageCount: 0,
+        metadata: {
+          domain: context?.metadata?.domain,
+          threadType: context?.metadata?.threadType,
+          operationType: context?.metadata?.operationType,
+          modeContext: context?.metadata?.modeContext,
+          monthKey: context?.metadata?.monthKey,
+          taskCount: context?.metadata?.taskCount,
+          topicId: context?.topicId,
+        },
       });
       saveStoredSessions(sessions);
-      
+
+      sessionRef.current = localSession;
       setSession(localSession);
       setMessages([]);
       conversationRef.current = [];
@@ -349,6 +424,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     
     try {
       const response = await agentChatApi.sessions.create({ mode, context });
+      sessionRef.current = response.session;
       setSession(response.session);
       setMessages(response.session.messages || []);
       
@@ -373,21 +449,25 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     setIsLoading(true);
     setError(null);
     
-    // In simple mode, load from local storage
-    if (useSimpleMode && sessionId.startsWith('local-')) {
+    // In simple mode, load from local storage when available
+    if (useSimpleMode) {
       const storedSessions = getStoredSessions();
       const storedSession = storedSessions.find(s => s.id === sessionId);
-      const storedMessages = getStoredMessages(sessionId);
-      
+
       if (storedSession) {
+        const storedMessages = getStoredMessages(sessionId);
         const localSession: ChatSession = {
           id: sessionId,
           mode: storedSession.mode,
           status: 'active',
           messages: storedMessages,
+          context: storedSession.metadata
+            ? { topicId: storedSession.metadata.topicId, metadata: { ...storedSession.metadata } }
+            : undefined,
           createdAt: storedSession.createdAt,
           updatedAt: storedSession.updatedAt,
         };
+        sessionRef.current = localSession;
         setSession(localSession);
         setMessages(storedMessages);
         // Rebuild conversation ref from messages
@@ -397,13 +477,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         }));
         setIsConnected(true);
         onSessionChange?.(localSession);
+        setIsLoading(false);
+        return;
       }
-      setIsLoading(false);
-      return;
     }
     
     try {
       const loadedSession = await agentChatApi.sessions.get(sessionId);
+      sessionRef.current = loadedSession;
       setSession(loadedSession);
       setMessages(loadedSession.messages || []);
       
@@ -434,7 +515,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     lastMessageRef.current = { content, attachments };
 
     // Create a session if we don't have one (first message)
-    let currentSession = session;
+    let currentSession = sessionRef.current || session;
     if (!currentSession && useSimpleMode) {
       currentSession = await createSession(initialMode);
     }
@@ -879,10 +960,28 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         }
       }
 
-      // Check if we have attachments - use action-aware API for potential action execution
-      const hasAttachments = attachments && attachments.length > 0;
+      const artifactPreferences = inferArtifactPreferences(content);
+      const financeContext = {
+        domain: session?.context?.metadata?.domain || 'finance_ops',
+        operation_type: session?.context?.metadata?.operationType || 'month_end_close',
+        thread_type: session?.context?.metadata?.threadType || 'task_thread',
+        mode_context: session?.context?.metadata?.modeContext || initialMode,
+        month_key: session?.context?.metadata?.monthKey,
+        task_id: session?.context?.topicId,
+        business_profile_id: session?.context?.metadata?.businessProfileId,
+        artifact_type: artifactPreferences.artifactType,
+        visualization_required: artifactPreferences.visualizationRequired,
+        output_style: artifactPreferences.outputStyle,
+        task_ids: (attachments || [])
+          .filter((att) => att.type === 'task')
+          .map((att) => att.id),
+      };
 
-      if (hasAttachments) {
+      // Check if we have attachments - use action-aware API for non-chat modes.
+      const hasAttachments = attachments && attachments.length > 0;
+      const shouldUseActionApi = !!hasAttachments && initialMode !== 'chat';
+
+      if (shouldUseActionApi) {
         // Use action-aware chat API (non-streaming) for messages with attachments
         try {
           const actionResponse = await actionChatApi.chat({
@@ -894,6 +993,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               name: att.name,
               content: att.content,
             })),
+            context: financeContext,
           });
 
           if (actionResponse.success) {
@@ -962,6 +1062,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             {
               messages: conversationRef.current,
               mode: initialMode,
+              context: financeContext,
             },
             // onChunk - append content as it streams
             (chunk: string) => {
@@ -1026,6 +1127,32 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               setStreamingMessageId(null);
               abortControllerRef.current = null;
             },
+            // onEvent
+            (event: Record<string, any>) => {
+              if (event.type === 'artifact_complete' && event.artifact?.content) {
+                const artifactBlock = buildArtifactBlock(event.artifact);
+                accumulatedContent = accumulatedContent
+                  ? `${accumulatedContent}\n\n${artifactBlock}`
+                  : artifactBlock;
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? { ...msg, content: accumulatedContent }
+                    : msg
+                ));
+              }
+
+              onStreamEvent?.({
+                type: event.type,
+                sessionId: sessionId || session?.id || 'local',
+                messageId: event.messageId || assistantMsgId,
+                data: {
+                  content: event.content,
+                  error: event.error,
+                  artifact: event.artifact,
+                },
+                timestamp: event.timestamp || new Date().toISOString(),
+              });
+            },
             abortControllerRef.current.signal
           );
         } catch (err: any) {
@@ -1046,6 +1173,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             {
               messages: conversationRef.current,
               mode: initialMode,
+              context: financeContext,
             },
             abortControllerRef.current.signal
           );
@@ -1215,6 +1343,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       deleteStoredMessages(sessionId);
       
       if (session?.id === sessionId) {
+        sessionRef.current = null;
         setSession(null);
         setMessages([]);
         conversationRef.current = [];
@@ -1225,6 +1354,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     try {
       await agentChatApi.sessions.delete(sessionId);
       if (session?.id === sessionId) {
+        sessionRef.current = null;
         setSession(null);
         setMessages([]);
         streamRef.current?.disconnect();
@@ -1244,6 +1374,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setIsConnected(true);
     }
   }, [initialSessionId, loadSession, useSimpleMode]);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
   // Cleanup on unmount
   useEffect(() => {

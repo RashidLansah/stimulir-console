@@ -22,6 +22,7 @@ export type AttachmentType =
   | 'lead' 
   | 'signal' 
   | 'playbook' 
+  | 'task'
   | 'artifact'
   | 'screenshot';
 
@@ -158,6 +159,7 @@ export interface ChatSession {
     playbookId?: string;
     topicId?: string;
     url?: string;
+    metadata?: Record<string, any>;
   };
   browserWorkerId?: string;
   createdAt: string;
@@ -191,6 +193,7 @@ export interface SendMessageRequest {
     playbookId?: string;
     topicId?: string;
     url?: string;
+    metadata?: Record<string, any>;
   };
 }
 
@@ -210,6 +213,7 @@ export interface CreateSessionRequest {
     playbookId?: string;
     topicId?: string;
     url?: string;
+    metadata?: Record<string, any>;
   };
 }
 
@@ -228,6 +232,10 @@ export type StreamEventType =
   | 'tool_start'
   | 'tool_progress'
   | 'tool_complete'
+  | 'artifact_start'
+  | 'artifact_delta'
+  | 'artifact_complete'
+  | 'artifact_error'
   | 'error'
   | 'session_update'
   | 'browser_screenshot';
@@ -242,6 +250,13 @@ export interface StreamEvent {
     error?: string;
     session?: Partial<ChatSession>;
     screenshot?: string; // base64
+    artifact?: {
+      id?: string;
+      identifier?: string;
+      title?: string;
+      type?: string;
+      content?: string;
+    };
   };
   timestamp: string;
 }

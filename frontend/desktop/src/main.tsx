@@ -7,6 +7,7 @@ import { DesktopSplitView } from './pages/DesktopSplitView'
 import { SessionReplay } from './pages/SessionReplay'
 import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
+import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
 import { IntegrationsCallback } from './pages/IntegrationsCallback'
@@ -53,6 +54,10 @@ const router = createBrowserRouter([
       {
         path: "admin/:tab?",
         element: <RequireAuth><AdminDashboard /></RequireAuth>,
+      },
+      {
+        path: "context/:taskId",
+        element: <RequireAuth><ContextStudio /></RequireAuth>,
       },
       {
         // Redirect old /integrations route to /profiles (integrations are now in profile editor)

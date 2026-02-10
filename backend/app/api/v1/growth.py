@@ -5799,7 +5799,7 @@ async def chat_completion(
     
     last_user_message = user_messages[-1].content
     logger.info(f"User message: {last_user_message[:100]}...")
-    
+
     # Check if LLM is configured
     nebius_key = os.getenv('NEBIUS_API_KEY')
     if not nebius_key:
@@ -5874,7 +5874,7 @@ async def chat_completion_stream(
     
     last_user_message = user_messages[-1].content
     logger.info(f"User message (stream): {last_user_message[:100]}...")
-    
+
     # Check if LLM is configured
     nebius_key = os.getenv('NEBIUS_API_KEY')
     if not nebius_key:

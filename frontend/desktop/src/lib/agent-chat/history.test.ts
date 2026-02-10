@@ -1,0 +1,155 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  deleteLocalChatHistorySession,
+  getHistoryTagClass,
+  getHistoryTags,
+  getLocalChatHistorySessions,
+} from './history';
+
+describe('chat history helpers', () => {
+  beforeEach(() => {
+    const store: Record<string, string> = {};
+    Object.defineProperty(window, 'localStorage', {
+      writable: true,
+      value: {
+        getItem: (key: string) => store[key] ?? null,
+        setItem: (key: string, value: string) => {
+          store[key] = value;
+        },
+        removeItem: (key: string) => {
+          delete store[key];
+        },
+        clear: () => {
+          Object.keys(store).forEach((key) => delete store[key]);
+        },
+      },
+    });
+  });
+
+  it('sorts sessions by updated date descending', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: '1',
+          mode: 'chat',
+          title: 'A',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+          messageCount: 1,
+          metadata: { domain: 'finance_ops' },
+        },
+        {
+          id: '2',
+          mode: 'chat',
+          title: 'B',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-01',
+          messageCount: 1,
+          metadata: { domain: 'finance_ops' },
+        },
+      ])
+    );
+
+    const sessions = getLocalChatHistorySessions();
+    expect(sessions[0].id).toBe('2');
+  });
+
+  it('filters out non-finance sessions', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'finance',
+          mode: 'chat',
+          title: 'Finance',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-03',
+          messageCount: 1,
+          metadata: { domain: 'finance_ops' },
+        },
+        {
+          id: 'growth',
+          mode: 'chat',
+          title: 'Growth',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-04',
+          messageCount: 1,
+          metadata: { domain: 'growth_engine' },
+        },
+      ])
+    );
+
+    const sessions = getLocalChatHistorySessions();
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].id).toBe('finance');
+  });
+
+  it('retains finance session summaries in metadata', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'finance-summary',
+          mode: 'chat',
+          title: 'Month-End Checklist',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-02-04',
+          messageCount: 2,
+          metadata: {
+            domain: 'finance_ops',
+            summary: 'User asked for close priorities; agent suggested reconciliation first.',
+          },
+        },
+      ])
+    );
+
+    const sessions = getLocalChatHistorySessions();
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].metadata?.summary).toContain('close priorities');
+  });
+
+  it('builds readable tags from metadata', () => {
+    const tags = getHistoryTags({
+      id: '1',
+      mode: 'chat',
+      title: 'Test',
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-02',
+      messageCount: 2,
+      metadata: {
+        domain: 'finance_ops',
+        threadType: 'task_thread',
+        operationType: 'month_end_close',
+        modeContext: 'list',
+        monthKey: '2026-02',
+        taskCount: 3,
+      },
+    });
+
+    expect(tags).toEqual(['Task Thread', 'month end close', 'list', '2026-02', '3 tasks']);
+  });
+
+  it('returns color class for known tags', () => {
+    expect(getHistoryTagClass('Task Thread')).toContain('bg-blue-100');
+    expect(getHistoryTagClass('board updates')).toContain('bg-rose-100');
+  });
+
+  it('deletes a local history session and its messages', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        { id: 's1', mode: 'chat', title: 'Session 1', createdAt: '2026-01-01', updatedAt: '2026-01-02', messageCount: 2 },
+        { id: 's2', mode: 'chat', title: 'Session 2', createdAt: '2026-01-01', updatedAt: '2026-01-03', messageCount: 3 },
+      ])
+    );
+    localStorage.setItem('stimulir_chat_messages_s1', '[{"id":"m1"}]');
+
+    deleteLocalChatHistorySession('s1');
+
+    const sessions = JSON.parse(localStorage.getItem('stimulir_chat_sessions') || '[]');
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].id).toBe('s2');
+    expect(localStorage.getItem('stimulir_chat_messages_s1')).toBeNull();
+  });
+});

@@ -117,6 +117,12 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
   const isSourceDisconnected = task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired';
   const isBrowserMode = task.executionMode === 'browser';
   const isExecuting = task.isExecuting || task.status === 'leased';
+  const extracted = task.extractedData || {};
+
+  const vendor = typeof extracted.vendor === 'string' && extracted.vendor.trim() ? extracted.vendor : null;
+  const category = typeof extracted.category === 'string' && extracted.category.trim() ? extracted.category : null;
+  const extractedDate = typeof extracted.date === 'string' && extracted.date.trim() ? extracted.date : null;
+  const description = typeof extracted.description === 'string' && extracted.description.trim() ? extracted.description : null;
 
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -134,7 +140,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     <>
       <div
         className={cn(
-          "w-full max-w-md bg-card rounded-xl shadow-lg border-2 overflow-hidden relative",
+          "relative flex h-full w-full max-w-md flex-col overflow-hidden rounded-xl border-2 bg-card shadow-lg",
           confidenceColors.border,
           isSourceDisconnected && "opacity-75",
           isExecuting && "ring-2 ring-blue-400 ring-offset-2",
@@ -270,46 +276,36 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         </div>
 
       {/* Body */}
-      <div className="px-5 py-4 space-y-4">
+      <div className="flex-1 px-5 py-4 space-y-4 min-h-[240px]">
         {/* Amount */}
-        {task.amount && (
-          <div className="flex justify-between items-center">
-            <span className="text-muted-foreground">Amount</span>
-            <span className="text-2xl font-bold text-foreground">
-              {formatCurrency(task.amount, task.currency)}
-            </span>
-          </div>
-        )}
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">Amount</span>
+          <span className="text-right text-xl font-bold text-foreground sm:text-2xl">
+            {typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency) : 'N/A'}
+          </span>
+        </div>
 
         {/* Extracted Data */}
-        {task.extractedData && (
-          <div className="grid grid-cols-2 gap-3">
-            {task.extractedData.vendor && (
-              <div className="bg-secondary/50 rounded-lg p-3">
-                <p className="text-xs text-muted-foreground">Vendor</p>
-                <p className="text-sm font-medium text-foreground truncate">{task.extractedData.vendor}</p>
-              </div>
-            )}
-            {task.extractedData.category && (
-              <div className="bg-secondary/50 rounded-lg p-3">
-                <p className="text-xs text-muted-foreground">Category</p>
-                <p className="text-sm font-medium text-foreground truncate">{task.extractedData.category}</p>
-              </div>
-            )}
-            {task.extractedData.date && (
-              <div className="bg-secondary/50 rounded-lg p-3">
-                <p className="text-xs text-muted-foreground">Date</p>
-                <p className="text-sm font-medium text-foreground">{task.extractedData.date}</p>
-              </div>
-            )}
-            {task.extractedData.description && (
-              <div className="bg-secondary/50 rounded-lg p-3 col-span-2">
-                <p className="text-xs text-muted-foreground">Description</p>
-                <p className="text-sm font-medium text-foreground">{task.extractedData.description}</p>
-              </div>
-            )}
+        <div className="grid grid-cols-2 gap-3">
+          <div className={cn('rounded-lg p-3', vendor ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
+            <p className="text-xs text-muted-foreground">Vendor</p>
+            <p className={cn('text-sm', vendor ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{vendor || 'Not available'}</p>
           </div>
-        )}
+          <div className={cn('rounded-lg p-3', category ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
+            <p className="text-xs text-muted-foreground">Category</p>
+            <p className={cn('text-sm', category ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{category || 'Not available'}</p>
+          </div>
+          <div className={cn('rounded-lg p-3', extractedDate ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
+            <p className="text-xs text-muted-foreground">Date</p>
+            <p className={cn('text-sm', extractedDate ? 'font-medium text-foreground' : 'text-muted-foreground')}>{extractedDate || 'Not available'}</p>
+          </div>
+          <div className={cn('col-span-2 rounded-lg p-3', description ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
+            <p className="text-xs text-muted-foreground">Description</p>
+            <p className={cn('text-sm', description ? 'font-medium text-foreground' : 'text-muted-foreground')}>
+              {description || 'No extracted context'}
+            </p>
+          </div>
+        </div>
       </div>
 
       {/* Footer - Confidence */}

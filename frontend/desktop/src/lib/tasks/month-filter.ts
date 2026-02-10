@@ -1,0 +1,14 @@
+import type { Task } from '@/components/tasks/TaskCard';
+
+export interface MonthScope {
+  year: number;
+  month: number;
+}
+
+export function filterTasksByMonth(tasks: Task[], scope: MonthScope): Task[] {
+  return tasks.filter((task) => {
+    const date = new Date(task.createdAt);
+    if (Number.isNaN(date.getTime())) return false;
+    return date.getFullYear() === scope.year && date.getMonth() + 1 === scope.month;
+  });
+}

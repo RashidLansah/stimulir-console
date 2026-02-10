@@ -23,9 +23,10 @@ import type {
 
 const AGENT_CHAT_BASE = '/api/v1/agent-chat';
 const GROWTH_CHAT_BASE = '/api/v1/growth';
+const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
 
 // =============================================================================
-// SIMPLE CHAT API (uses /api/v1/growth/chat)
+// SIMPLE CHAT API (uses /api/v1/finance-chat/chat)
 // =============================================================================
 
 export interface SimpleChatMessage {
@@ -53,7 +54,7 @@ export const simpleChatApi = {
    * @param signal - Optional AbortSignal for cancellation
    */
   chat: async (request: SimpleChatRequest, signal?: AbortSignal): Promise<SimpleChatResponse> => {
-    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat`, request, { signal });
+    const res = await apiClient.post(`${FINANCE_CHAT_BASE}/chat`, request, { signal });
     return res.data;
   },
 
@@ -70,10 +71,11 @@ export const simpleChatApi = {
     onChunk: (content: string) => void,
     onDone: () => void,
     onError: (error: string) => void,
+    onEvent?: (event: Record<string, any>) => void,
     signal?: AbortSignal,
   ): Promise<void> => {
     const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    const url = `${baseUrl}${GROWTH_CHAT_BASE}/chat/stream`;
+    const url = `${baseUrl}${FINANCE_CHAT_BASE}/chat/stream`;
     
     // Get auth token from Supabase session (same as apiClient)
     const { data: { session } } = await supabase.auth.getSession();
@@ -139,6 +141,8 @@ export const simpleChatApi = {
               } else if (data.type === 'error') {
                 onError(data.error || 'Unknown streaming error');
                 return;
+              } else {
+                onEvent?.(data);
               }
             } catch (e) {
               // Skip malformed JSON

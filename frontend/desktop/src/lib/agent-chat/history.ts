@@ -1,0 +1,82 @@
+export interface ChatHistoryMeta {
+  domain?: 'finance_ops' | string;
+  threadType?: 'task_thread' | 'month_workspace';
+  modeContext?: 'swipe' | 'list' | 'kanban';
+  monthKey?: string;
+  taskCount?: number;
+  operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
+  summary?: string;
+  topicId?: string;
+}
+
+export interface LocalChatHistorySession {
+  id: string;
+  mode: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  metadata?: ChatHistoryMeta;
+}
+
+const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
+const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+const FINANCE_DOMAIN = 'finance_ops';
+
+export function getLocalChatHistorySessions(): LocalChatHistorySession[] {
+  try {
+    const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
+
+    // Finance console must only show finance-operated sessions,
+    // never growth-engine or unrelated chat histories.
+    const financeOnly = parsed.filter((session) => session.metadata?.domain === FINANCE_DOMAIN);
+
+    return [...financeOnly].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function getHistoryTags(session: LocalChatHistorySession): string[] {
+  const tags: string[] = [];
+  if (session.metadata?.threadType === 'task_thread') tags.push('Task Thread');
+  if (session.metadata?.threadType === 'month_workspace') tags.push('Month Workspace');
+  if (session.metadata?.operationType) tags.push(session.metadata.operationType.replaceAll('_', ' '));
+  if (session.metadata?.modeContext) tags.push(session.metadata.modeContext);
+  if (session.metadata?.monthKey) tags.push(session.metadata.monthKey);
+  if (typeof session.metadata?.taskCount === 'number') tags.push(`${session.metadata.taskCount} tasks`);
+  return tags;
+}
+
+export function getHistoryTagClass(tag: string): string {
+  const normalized = tag.toLowerCase();
+
+  if (normalized === 'task thread') return 'bg-blue-100 text-blue-700 border-blue-200';
+  if (normalized === 'month workspace') return 'bg-emerald-100 text-emerald-700 border-emerald-200';
+  if (normalized === 'swipe') return 'bg-indigo-100 text-indigo-700 border-indigo-200';
+  if (normalized === 'list') return 'bg-violet-100 text-violet-700 border-violet-200';
+  if (normalized === 'kanban') return 'bg-cyan-100 text-cyan-700 border-cyan-200';
+  if (normalized === 'month end close') return 'bg-amber-100 text-amber-700 border-amber-200';
+  if (normalized === 'reporting') return 'bg-sky-100 text-sky-700 border-sky-200';
+  if (normalized === 'forecasting') return 'bg-purple-100 text-purple-700 border-purple-200';
+  if (normalized === 'board updates') return 'bg-rose-100 text-rose-700 border-rose-200';
+  if (/^\d{4}-\d{2}$/.test(normalized)) return 'bg-slate-100 text-slate-700 border-slate-200';
+  if (/\d+\s+tasks/.test(normalized)) return 'bg-orange-100 text-orange-700 border-orange-200';
+
+  return 'bg-secondary text-muted-foreground border-border';
+}
+
+export function deleteLocalChatHistorySession(sessionId: string): void {
+  try {
+    const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
+    const sessions = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
+    const nextSessions = sessions.filter((session) => session.id !== sessionId);
+    localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(nextSessions));
+    localStorage.removeItem(`${CHAT_MESSAGES_KEY}_${sessionId}`);
+  } catch {
+    // noop
+  }
+}

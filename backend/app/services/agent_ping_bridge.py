@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -86,7 +87,18 @@ async def handle_inbound(db: AsyncSession, payload: Dict[str, Any]) -> None:
         except ValueError:
             logger.warning("Invalid business_profile_id in AgentPing inbound payload")
 
-    async with ChatTraceLogger(db, business_profile_id=profile_uuid, context_type="agent_ping") as trace:
+    current_month_key = datetime.utcnow().strftime("%Y-%m")
+
+    async with ChatTraceLogger(
+        db,
+        business_profile_id=profile_uuid,
+        context_type="agent_ping",
+        business_operation_domain="finance_accounting",
+        business_operation_type="reporting",
+        business_operation_thread_type="month_workspace",
+        business_operation_month_key=current_month_key,
+        business_operation_mode_context="list",
+    ) as trace:
         if text:
             await trace.log_user_message(text)
         await trace.log_assistant_message(content or "")
