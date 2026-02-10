@@ -10,6 +10,7 @@ Shared runtime is centralized in runtime.py to keep model/browser behavior
 consistent across worker contexts.
 """
 import asyncio
+import json
 import logging
 import uuid
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi import Query
 from pydantic import BaseModel
 
 from runtime import WorkerRuntime, WorkerRuntimeConfig
@@ -63,6 +65,20 @@ class ExecuteResponse(BaseModel):
     message: str | None = None
 
 
+class ProbeAuthRequest(BaseModel):
+    provider: str = "xero"
+    task_id: str | None = None
+    storage_state: dict | None = None
+
+
+class ProbeAuthResponse(BaseModel):
+    provider: str
+    authenticated: bool
+    final_url: str | None = None
+    blocked_reason: str | None = None
+    message: str | None = None
+
+
 def _normalize_history(result: Any) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
     steps = getattr(result, "history", None)
@@ -80,6 +96,126 @@ def _normalize_history(result: Any) -> list[dict[str, Any]]:
     return history
 
 
+def _history_contains_login_xero(history: list[dict[str, Any]]) -> bool:
+    for step in history:
+        text = f"{step.get('description', '')} {step.get('url', '')}".lower()
+        if "login.xero.com" in text:
+            return True
+    return False
+
+
+def _is_xero_authenticated(final_url: str | None) -> bool:
+    if not final_url:
+        return False
+    url = final_url.lower()
+    if "login.xero.com" in url:
+        return False
+    if "/identity/user/login" in url:
+        return False
+    # go.xero.com (and app.xero.com) are acceptable authenticated landing pages.
+    if "go.xero.com" in url or "app.xero.com" in url:
+        return True
+    return False
+
+
+def _coerce_json(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return value
+        try:
+            return json.loads(text)
+        except Exception:
+            return value
+    return value
+
+
+async def _detect_waf_from_page(page: Any) -> bool:
+    try:
+        content = await page.content()
+    except Exception:
+        return False
+    lowered = (content or "").lower()
+    return (
+        "access denied" in lowered
+        or "akamai" in lowered
+        or "edgesuite" in lowered
+        or "captcha" in lowered
+        or "bot detection" in lowered
+        or "challenge" in lowered
+    )
+
+
+def _infer_success_from_output(output: Any) -> bool:
+    """Infer success for shared browser-service responses.
+
+    browser-use's "done" can mean completion even when the task failed. For our
+    worker callers, success implies a non-empty final output.
+    """
+    if output is None:
+        return False
+    if isinstance(output, str) and not output.strip():
+        return False
+
+    coerced = _coerce_json(output)
+    if isinstance(coerced, dict):
+        if coerced.get("success") is False:
+            return False
+        if coerced.get("reauth_required") or coerced.get("blocked_reason"):
+            return False
+        return True
+
+    return True
+
+
+async def _classify_xero_probe_page(page: Any) -> tuple[bool, str | None, str | None]:
+    """Return (authenticated, blocked_reason, final_url).
+
+    This is intentionally deterministic + LLM-free:
+    - Use final URL + minimal DOM/content heuristics
+    - Detect WAF/challenge pages to fast-fail to takeover
+    """
+    final_url: str | None = None
+    try:
+        final_url = getattr(page, "url", None)
+    except Exception:
+        final_url = None
+
+    # First: URL-based decision.
+    if _is_xero_authenticated(final_url):
+        # Guard against false positives where the URL hasn't redirected yet.
+        # If a password field exists, treat as unauthenticated.
+        try:
+            pwd = await page.query_selector('input[type="password"], input[name*="pass" i], #password')
+            if pwd is not None:
+                return False, "login_wall", str(final_url) if final_url else None
+        except Exception:
+            pass
+        return True, None, str(final_url) if final_url else None
+
+    # If we're on login pages, it's unauthenticated.
+    if final_url and ("login.xero.com" in final_url.lower() or "/identity/user/login" in final_url.lower()):
+        return False, "login_wall", str(final_url)
+
+    # Content-based WAF detection (fallback).
+    try:
+        content = await page.content()
+        lowered = (content or "").lower()
+        if (
+            "access denied" in lowered
+            or "akamai" in lowered
+            or "edgesuite" in lowered
+            or "captcha" in lowered
+            or "bot detection" in lowered
+            or "challenge" in lowered
+        ):
+            return False, "waf_block", str(final_url) if final_url else None
+    except Exception:
+        pass
+
+    return False, None, str(final_url) if final_url else None
+
+
 @app.get("/health")
 async def health_check():
     return {
@@ -91,11 +227,108 @@ async def health_check():
     }
 
 
+@app.get("/probe-auth", response_model=ProbeAuthResponse)
+async def probe_auth(
+    provider: str = Query("xero"),
+    task_id: str | None = Query(None),
+):
+    """Probe auth status for a provider using a previously-saved storage state.
+
+    This endpoint is intentionally LLM-free. If you need to supply a storage_state
+    directly, use POST /probe-auth instead.
+    """
+    if (provider or "").lower() != "xero":
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+    if not task_id:
+        raise HTTPException(status_code=400, detail="task_id is required for GET probe")
+
+    storage_state_path = str(runtime.config.sessions_dir / f"{task_id}.json")
+    if not Path(storage_state_path).exists():
+        raise HTTPException(status_code=404, detail="storage_state not found for task_id")
+
+    browser = None
+    try:
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+        page = await runtime.open_page_for_capture(browser)
+        if page and hasattr(page, "goto"):
+            await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+            # Give redirects a chance to complete. Some Xero sessions redirect after initial paint.
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+
+            authenticated, blocked_reason, final_url = await _classify_xero_probe_page(page)
+            return ProbeAuthResponse(
+                provider="xero",
+                authenticated=authenticated,
+                blocked_reason=blocked_reason,
+                final_url=final_url,
+            )
+
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None)
+    except Exception as e:
+        logger.exception("probe_auth failed: %s", e)
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None, message=str(e))
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+
+
+@app.post("/probe-auth", response_model=ProbeAuthResponse)
+async def probe_auth_post(request: ProbeAuthRequest):
+    """Probe auth status for a provider, accepting storage_state directly (LLM-free)."""
+    provider = (request.provider or "").lower()
+    if provider != "xero":
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+
+    task_id = request.task_id or str(uuid.uuid4())
+    browser = None
+    storage_state_path = None
+    try:
+        storage_state_path = runtime.save_storage_state(task_id, request.storage_state)
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+        page = await runtime.open_page_for_capture(browser)
+        if page and hasattr(page, "goto"):
+            await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+
+            authenticated, blocked_reason, final_url = await _classify_xero_probe_page(page)
+            return ProbeAuthResponse(
+                provider="xero",
+                authenticated=authenticated,
+                blocked_reason=blocked_reason,
+                final_url=final_url,
+            )
+
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None)
+    except Exception as e:
+        logger.exception("probe_auth_post failed: %s", e)
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None, message=str(e))
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+        if storage_state_path:
+            runtime.cleanup_storage_state(task_id)
+
+
 @app.post("/execute", response_model=ExecuteResponse)
 async def execute_task(request: ExecuteRequest):
     task_id = request.task_id or str(uuid.uuid4())
     browser = None
     storage_state_path = None
+    policy_login_blocked = {"hit": False, "urls": []}
 
     cookie_count = (
         len(request.storage_state.get("cookies", []))
@@ -114,20 +347,88 @@ async def execute_task(request: ExecuteRequest):
     try:
         storage_state_path = runtime.save_storage_state(task_id, request.storage_state)
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
-        await runtime.open_page_for_capture(browser)
+        page = await runtime.open_page_for_capture(browser)
 
         llm = runtime.build_llm(request.model)
+        task_description = request.task_description
+        policy_block_login_xero = bool((request.extension_context or {}).get("policy_block_login_xero"))
+
+        # Deterministic runtime policy: block navigation/requests to Xero login if told to.
+        # This avoids relying on the model to respect prompt-only constraints.
+        if policy_block_login_xero and page is not None and hasattr(page, "route"):
+            try:
+                async def _route_guard(route, req):  # type: ignore[no-redef]
+                    try:
+                        url = str(getattr(req, "url", "") or "")
+                        if "login.xero.com" in url.lower():
+                            policy_login_blocked["hit"] = True
+                            policy_login_blocked["urls"].append(url)
+                            await route.abort()
+                            return
+                    except Exception:
+                        # If anything goes wrong, fall back to allow the request.
+                        pass
+                    await route.continue_()
+
+                # Broad match with explicit check in handler (safer across Playwright versions).
+                await page.route("**/*", _route_guard)
+            except Exception:
+                logger.exception("Failed to install login.xero.com route guard (policy_block_login_xero)")
+
+        if policy_block_login_xero:
+            task_description = (
+                "RUNTIME POLICY: Navigate directly to https://go.xero.com/ (or deep links under go.xero.com) using stored cookies. "
+                "Do not navigate to login.xero.com or attempt any credential entry. "
+                "If login is required, finish immediately with reauth_required=true.\n\n"
+                + task_description
+            )
+
         agent = runtime.build_agent(
-            task=request.task_description,
+            task=task_description,
             llm=llm,
             browser=browser,
         )
         result = await agent.run(max_steps=30)
+        history = _normalize_history(result)
+
+        # Enforce policy even if history doesn't contain URLs (route guard is preferred).
+        if policy_block_login_xero and policy_login_blocked["hit"]:
+            return ExecuteResponse(
+                success=False,
+                output={
+                    "reauth_required": True,
+                    "blocked_reason": "policy_login_blocked",
+                    "policy_urls": policy_login_blocked["urls"][:5],
+                },
+                history=history,
+                task_id=task_id,
+                message="policy_login_blocked",
+            )
+
+        if policy_block_login_xero and _history_contains_login_xero(history):
+            return ExecuteResponse(
+                success=False,
+                output={"reauth_required": True, "blocked_reason": "policy_login_blocked"},
+                history=history,
+                task_id=task_id,
+                message="policy_login_blocked",
+            )
+
+        output = result.final_result() if hasattr(result, "final_result") else str(result)
+        # Prefer explicit result.success when present; otherwise infer from output shape.
+        success_attr = getattr(result, "success", None)
+        success = bool(success_attr) if isinstance(success_attr, bool) else _infer_success_from_output(output)
+
+        # If the run doesn't produce usable output but the current page is clearly a WAF/challenge,
+        # surface it as an auth-block so callers trigger takeover rather than treating it as a
+        # generic model/schema failure.
+        if not success and page is not None and await _detect_waf_from_page(page):
+            output = {"reauth_required": True, "blocked_reason": "waf_block"}
 
         return ExecuteResponse(
-            success=result.is_done() if hasattr(result, "is_done") else True,
-            output=result.final_result() if hasattr(result, "final_result") else str(result),
-            history=_normalize_history(result),
+            success=success,
+            output=_coerce_json(output),
+            history=history,
             task_id=task_id,
         )
     except Exception as e:
@@ -159,4 +460,3 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(app, host="0.0.0.0", port=8888)
-

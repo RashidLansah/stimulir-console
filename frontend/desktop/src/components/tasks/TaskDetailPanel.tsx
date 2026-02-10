@@ -118,6 +118,12 @@ interface ExecutionDetailResponse {
     details?: Record<string, unknown>;
   }>;
   customer_flow_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+  auth_state?: 'authenticated' | 'unauthenticated' | 'unknown';
+  reauth_handoff_required?: boolean;
+  blocked_reason?: string | null;
+  context_freshness_seconds?: number | null;
+  context_quality_score?: number | null;
+  browser_context_request_id?: string | null;
 }
 
 export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
@@ -126,6 +132,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
   const [loadingExecution, setLoadingExecution] = useState(false);
   const [executionFlowCollapsed, setExecutionFlowCollapsed] = useState(false);
+  const [takeoverLoading, setTakeoverLoading] = useState(false);
 
   // Fetch execution details when task changes
   useEffect(() => {
@@ -184,6 +191,36 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
         : executionDetail?.timeline_source === 'browser_execution'
           ? `Source: ${executionFlowWorkerLabel} (browser execution)`
           : null;
+  const authState = executionDetail?.auth_state || 'unknown';
+  const reauthRequired = !!executionDetail?.reauth_handoff_required;
+
+  const runTakeoverAction = async (action: 'start' | 'complete') => {
+    if (!executionDetail?.browser_context_request_id || !session?.access_token) return;
+    setTakeoverLoading(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const endpoint =
+        action === 'start'
+          ? `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/start`
+          : `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/complete`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: action === 'complete' ? JSON.stringify({ context_metadata: {} }) : undefined,
+      });
+      if (!response.ok) {
+        throw new Error(`Takeover ${action} failed`);
+      }
+      await fetchExecutionDetail();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      setTakeoverLoading(false);
+    }
+  };
 
   return (
     <AnimatePresence>
@@ -313,6 +350,56 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                     ? `, threshold: ${(executionDetail.graduation_threshold * 100).toFixed(0)}%`
                     : ''}
                 </p>
+              </div>
+            )}
+
+            {executionDetail && (
+              <div className="rounded-xl border border-border bg-secondary/20 px-4 py-3 space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Auth State
+                </p>
+                <div className="flex items-center gap-2 text-sm">
+                  <span className={cn(
+                    "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
+                    authState === 'authenticated'
+                      ? 'bg-green-100 text-green-700'
+                      : authState === 'unauthenticated'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-gray-100 text-gray-700'
+                  )}>
+                    {authState}
+                  </span>
+                  {executionDetail.blocked_reason && (
+                    <span className="text-xs text-muted-foreground">
+                      blocked: {executionDetail.blocked_reason}
+                    </span>
+                  )}
+                  {typeof executionDetail.context_quality_score === 'number' && (
+                    <span className="text-xs text-muted-foreground">
+                      quality: {executionDetail.context_quality_score}
+                    </span>
+                  )}
+                </div>
+                {reauthRequired && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!executionDetail.browser_context_request_id || takeoverLoading}
+                      onClick={() => runTakeoverAction('start')}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-100 text-amber-800 hover:bg-amber-200 disabled:opacity-60"
+                    >
+                      Start Takeover
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!executionDetail.browser_context_request_id || takeoverLoading}
+                      onClick={() => runTakeoverAction('complete')}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
+                    >
+                      Resume Automation
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

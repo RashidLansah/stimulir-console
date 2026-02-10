@@ -39,6 +39,7 @@ LEASE_HEARTBEAT_SECONDS = 30
 BOOKKEEPER_WORKER_RUNNING = False
 BOOKKEEPER_WORKER_HEARTBEAT: Optional[datetime] = None
 BOOKKEEPER_WORKER_LAST_ERROR: Optional[str] = None
+AUTH_WALL_BLOCK_REASONS = {"waf_block", "login_wall", "policy_login_blocked"}
 
 # Cache Xero credentials at module load time to avoid reload issues
 _XERO_CREDENTIALS_CACHED = False
@@ -85,6 +86,91 @@ def _sanitize_cookies(cookies: list) -> list:
             sanitized.append(cookie)
     
     return sanitized
+
+
+def _classify_blocked_reason(text: str) -> str:
+    lowered = (text or "").lower()
+    if "credentials not configured" in lowered or "missing_credentials" in lowered:
+        return "missing_credentials"
+    if (
+        "access denied" in lowered
+        or "edgesuite" in lowered
+        or "akamai" in lowered
+        or "captcha" in lowered
+        or "challenge" in lowered
+        or "bot detection" in lowered
+    ):
+        return "waf_block"
+    if "policy_login_blocked" in lowered:
+        return "policy_login_blocked"
+    if "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
+        return "login_wall"
+    if "invalid model output format" in lowered or "actionmodelunion" in lowered:
+        return "model_action_schema_error"
+    return "unknown"
+
+
+def _compute_context_quality(
+    cookies: list[dict[str, Any]],
+    *,
+    context_age_seconds: Optional[float],
+    required_domains: list[str],
+) -> tuple[int, str]:
+    """Compute a coarse 0-100 quality score for session context."""
+    if not cookies:
+        return 0, "no_cookies"
+
+    min_cookie_count = int(getattr(settings, "BOOKKEEPER_CONTEXT_MIN_COOKIE_COUNT", 40))
+    max_age_seconds = int(getattr(settings, "BOOKKEEPER_CONTEXT_MAX_AGE_SECONDS", 1800))
+
+    domains_present = {str(cookie.get("domain", "")).lower() for cookie in cookies if isinstance(cookie, dict)}
+    domain_hits = 0
+    for required in required_domains:
+        required_norm = required.lower().lstrip(".")
+        if any(required_norm in domain for domain in domains_present):
+            domain_hits += 1
+
+    cookie_score = min(60, int((len(cookies) / max(min_cookie_count, 1)) * 60))
+    domain_score = int((domain_hits / max(len(required_domains), 1)) * 30)
+    freshness_score = 10
+    freshness_reason = "fresh"
+    if context_age_seconds is None:
+        freshness_score = 5
+        freshness_reason = "age_unknown"
+    elif context_age_seconds > max_age_seconds:
+        freshness_score = 0
+        freshness_reason = "stale"
+
+    score = max(0, min(100, cookie_score + domain_score + freshness_score))
+    reason = "ok" if score >= 70 and freshness_reason == "fresh" else freshness_reason
+    if domain_hits == 0:
+        reason = "missing_domains"
+    elif len(cookies) < min_cookie_count:
+        reason = "low_cookie_count"
+    return score, reason
+
+
+def decide_xero_login_policy(
+    *,
+    probe_authenticated: bool,
+    probe_blocked_reason: Optional[str],
+    login_attempted: bool,
+) -> tuple[str, bool, bool, Optional[str]]:
+    """Return (auth_state, allow_login, requires_handoff, blocked_reason).
+
+    Policy:
+    - If probe indicates WAF/challenge -> immediate handoff (compliance-safe)
+    - If probe indicates authenticated -> disallow any login navigation
+    - If probe indicates unauthenticated -> allow exactly one controlled login attempt
+    - If that one attempt has already been consumed -> handoff
+    """
+    if probe_blocked_reason in {"waf_block"}:
+        return "unauthenticated", False, True, "waf_block"
+    if probe_authenticated:
+        return "authenticated", False, False, None
+    if login_attempted:
+        return "unauthenticated", False, True, "login_wall"
+    return "unauthenticated", True, False, None
 
 
 @choreo.function(
@@ -148,7 +234,25 @@ async def bookkeep_reconciliation(ctx, step):
             "step_name": "bank-reconciliation",
             "matched": reconciliation_result.get("reconciled", reconciliation_result.get("matched", False)),
         })
-        
+
+        blocked_reason = str(reconciliation_result.get("blocked_reason") or "")
+        if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_REQUESTED, {
+                "reason": blocked_reason,
+                "reauth_handoff_required": True,
+            })
+            await _mark_task_needs_human_takeover(
+                task_id,
+                blocked_reason=blocked_reason,
+                error=str(reconciliation_result.get("error") or "Authentication wall detected"),
+            )
+            return {
+                "task_id": task_id,
+                "outcome": "needs_human",
+                "blocked_reason": blocked_reason,
+                "steps_completed": step.get_completed_steps(),
+            }
+
         if reconciliation_result.get("error"):
             raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
         
@@ -187,15 +291,7 @@ async def bookkeep_reconciliation(ctx, step):
     except Exception as e:
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
         error_text = str(e)
-        lowered = error_text.lower()
-        if "credentials not configured" in lowered:
-            blocked_reason = "missing_credentials"
-        elif "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
-            blocked_reason = "login_wall"
-        elif "invalid model output format" in lowered or "actionmodelunion" in lowered:
-            blocked_reason = "model_action_schema_error"
-        else:
-            blocked_reason = "unknown"
+        blocked_reason = _classify_blocked_reason(error_text)
         
         # Track repeated failures and escalate after 3 attempts
         attempt_count = task_data.get("attempt_count", 1)
@@ -419,6 +515,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 "extension_context": {},
                 "stored_context_id": str(stored.id),
                 "stale": age_seconds > COOKIE_MAX_AGE_SECONDS,
+                "context_age_seconds": age_seconds,
             }
 
             if not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
@@ -429,6 +526,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "local_storage": [],
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
+                    "context_age_seconds": age_seconds,
                 }
             elif not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
                 # Stale but likely still valid — use with warning, request refresh in background
@@ -446,6 +544,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
                     "stale": True,
+                    "context_age_seconds": age_seconds,
                 }
             else:
                 # Fresh-context mode or ancient cookies: always request new context.
@@ -595,6 +694,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 "recentHistory": context_metadata.get("recentHistory", []),
             },
             "context_request_id": str(request_id),
+            "context_age_seconds": 0.0,
         }
 
 
@@ -613,6 +713,16 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
     task_id = task_data.get("id")
 
+    def _extract_existing_flag(name: str) -> bool:
+        extracted = task_data.get("extracted_data") or {}
+        if not isinstance(extracted, dict):
+            return False
+        return bool(extracted.get(name))
+
+    def _now_iso() -> str:
+        return datetime.utcnow().isoformat()
+
+
     try:
         _ensure_xero_credentials()
         if not _XERO_LOGIN_EMAIL or not _XERO_LOGIN_PASSWORD:
@@ -628,6 +738,18 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         browser_ctx = await _get_browser_context(task_data)
         storage_state = {}
         has_stored_cookies = False
+        auth_state = "unknown"
+        allow_login = True
+        context_quality_score = 0
+        context_quality_reason = "unknown"
+        context_age_seconds: Optional[float] = None
+        probe_authenticated: Optional[bool] = None
+        probe_final_url: Optional[str] = None
+        probe_message: Optional[str] = None
+        probe_blocked_reason: Optional[str] = None
+
+        xero_login_attempted = _extract_existing_flag("xero_login_attempted")
+        xero_login_attempted_set_this_run = False
         if browser_ctx and browser_ctx.get("cookies"):
             # Fix cookie format: add url field for proper Playwright injection
             cookies = browser_ctx["cookies"]
@@ -644,15 +766,78 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "origins": []  # Required by Playwright storage_state format
             }
             has_stored_cookies = True
+            context_age_seconds = browser_ctx.get("context_age_seconds")
+            context_quality_score, context_quality_reason = _compute_context_quality(
+                cookies,
+                context_age_seconds=context_age_seconds,
+                required_domains=[".xero.com", "login.xero.com", "go.xero.com"],
+            )
             logger.info(f"Task {task_id}: using {len(cookies)} stored cookies for Xero (with url fields fixed)")
+
+            # Deterministic auth probe (LLM-free).
+            probe = await bookkeeper_browser_agent.probe_auth(task_id=task_id, storage_state=storage_state)
+            probe_authenticated = bool(probe.get("authenticated"))
+            probe_final_url = probe.get("final_url")
+            probe_blocked_reason = probe.get("blocked_reason")
+            probe_message = probe.get("message") or probe.get("error")
+
+            auth_state, allow_login, requires_handoff, terminal_blocked_reason = decide_xero_login_policy(
+                probe_authenticated=probe_authenticated,
+                probe_blocked_reason=probe_blocked_reason,
+                login_attempted=xero_login_attempted,
+            )
+            if requires_handoff:
+                return {
+                    "error": "Xero authentication required; previous login attempt already made.",
+                    "matched": False,
+                    "history": [],
+                    "blocked_reason": terminal_blocked_reason or "login_wall",
+                    "auth_state": auth_state,
+                    "context_quality_score": context_quality_score,
+                    "context_freshness_seconds": int(context_age_seconds) if context_age_seconds is not None else None,
+                    "reauth_handoff_required": True,
+                }
         else:
             logger.warning(f"Task {task_id}: no stored Xero cookies found - will attempt credential login")
+            auth_state = "unauthenticated"
+            allow_login = True
 
         # Add has_stored_cookies to task_data for prompt template
         task_data = dict(task_data)  # Make a copy
         if "extracted_data" not in task_data:
             task_data["extracted_data"] = {}
         task_data["extracted_data"]["has_stored_cookies"] = "true" if has_stored_cookies else ""
+        task_data["extracted_data"]["auth_state"] = auth_state
+        task_data["extracted_data"]["allow_login"] = "true" if allow_login else "false"
+        task_data["extracted_data"]["context_quality_score"] = context_quality_score
+        task_data["extracted_data"]["context_quality_reason"] = context_quality_reason
+        if context_age_seconds is not None:
+            task_data["extracted_data"]["context_freshness_seconds"] = int(context_age_seconds)
+        if browser_ctx and browser_ctx.get("context_request_id"):
+            task_data["extracted_data"]["browser_context_request_id"] = str(browser_ctx.get("context_request_id"))
+
+        if has_stored_cookies:
+            task_data["extracted_data"]["auth_state_probe"] = {
+                "authenticated": bool(probe_authenticated),
+                "final_url": probe_final_url,
+                "blocked_reason": probe_blocked_reason,
+                "message": probe_message,
+                "ts": _now_iso(),
+            }
+
+        # Persist attempt tracking before running the agent to avoid login loops across retries.
+        if has_stored_cookies and not probe_authenticated and allow_login and not xero_login_attempted:
+            task_data["extracted_data"]["xero_login_attempted"] = True
+            xero_login_attempted_set_this_run = True
+            async with get_async_session() as db:
+                result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+                task = result.scalar_one_or_none()
+                if task:
+                    existing = task.extracted_data or {}
+                    if isinstance(existing, dict):
+                        existing.update(task_data["extracted_data"])
+                        task.extracted_data = existing
+                        await db.commit()
 
         prompt = await get_bookkeeper_prompt_async(step_name, task_data)
 
@@ -666,6 +851,9 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             },
             task_id=task_id,
             storage_state=storage_state,  # Pass stored cookies to bypass bot detection
+            auth_state=auth_state,
+            allow_login=allow_login,
+            record_session=True,
         )
 
         if result.get("success"):
@@ -676,10 +864,29 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             task_result["history"] = result.get("history", [])
             if result.get("output") is not None:
                 task_result["output"] = result.get("output")
+            task_result["auth_state"] = auth_state
+            task_result["context_quality_score"] = context_quality_score
+            task_result["context_freshness_seconds"] = int(context_age_seconds) if context_age_seconds is not None else None
+            task_result["reauth_handoff_required"] = False
             logger.info(f"Task {task_id}: browser completed, history has {len(task_result.get('history', []))} steps")
             return task_result
         else:
             blocked_reason = result.get("blocked_reason") or "unknown"
+
+            # If we pre-marked "xero_login_attempted" but the run failed due to model action
+            # schema issues, roll back the attempt marker so a subsequent retry can still
+            # perform the single allowed login attempt.
+            if xero_login_attempted_set_this_run and blocked_reason == "model_action_schema_error":
+                try:
+                    async with get_async_session() as db:
+                        dbres = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+                        task = dbres.scalar_one_or_none()
+                        if task and isinstance(task.extracted_data, dict) and task.extracted_data.get("xero_login_attempted"):
+                            task.extracted_data.pop("xero_login_attempted", None)
+                            await db.commit()
+                except Exception:
+                    logger.exception("Task %s: failed to roll back xero_login_attempted after schema error", task_id)
+
             logger.warning(
                 "Task %s: browser failed blocked_reason=%s error=%s",
                 task_id,
@@ -691,6 +898,10 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "matched": False,
                 "history": result.get("history", []),
                 "blocked_reason": blocked_reason,
+                "auth_state": auth_state,
+                "context_quality_score": context_quality_score,
+                "context_freshness_seconds": int(context_age_seconds) if context_age_seconds is not None else None,
+                "reauth_handoff_required": blocked_reason in AUTH_WALL_BLOCK_REASONS,
             }
 
     except Exception as e:
@@ -796,17 +1007,15 @@ async def _fail_task(task_id: str, error: str) -> None:
             logger.warning(f"Task {task_id} not found when failing")
             return
         
-        blocked_reason = "unknown"
-        lowered = (error or "").lower()
-        if "credentials not configured" in lowered:
-            blocked_reason = "missing_credentials"
-        elif "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
-            blocked_reason = "login_wall"
-        elif "invalid model output format" in lowered or "actionmodelunion" in lowered:
-            blocked_reason = "model_action_schema_error"
+        blocked_reason = _classify_blocked_reason(error)
 
+        # Auth-wall style failures should hand off to human immediately.
+        if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            task.status = TaskStatus.NEEDS_HUMAN.value
+            logger.warning("Task %s marked NEEDS_HUMAN due to blocked_reason=%s", task_id, blocked_reason)
+            status_transition = "leased->needs_human"
         # Check if max attempts exceeded
-        if task.attempt_count >= task.max_attempts:
+        elif task.attempt_count >= task.max_attempts:
             task.status = TaskStatus.FAILED.value
             logger.warning(f"Task {task_id} marked as FAILED (max attempts exceeded)")
             status_transition = "leased->failed"
@@ -832,6 +1041,8 @@ async def _fail_task(task_id: str, error: str) -> None:
             "retryable": task.status != TaskStatus.FAILED.value,
             "captured_at": datetime.utcnow().isoformat(),
         }
+        existing_data["auth_state"] = "unauthenticated" if blocked_reason in AUTH_WALL_BLOCK_REASONS else existing_data.get("auth_state", "unknown")
+        existing_data["reauth_handoff_required"] = blocked_reason in AUTH_WALL_BLOCK_REASONS
         existing_data["failed_at"] = datetime.utcnow().isoformat()
         task.extracted_data = existing_data
         
@@ -842,6 +1053,42 @@ async def _fail_task(task_id: str, error: str) -> None:
             blocked_reason,
             task.attempt_count,
             status_transition,
+        )
+
+
+async def _mark_task_needs_human_takeover(task_id: str, *, blocked_reason: str, error: str) -> None:
+    """Transition task to explicit human handoff when auth wall is detected."""
+    async with get_async_session() as db:
+        result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = result.scalar_one_or_none()
+        if not task:
+            logger.warning("Task %s not found for needs_human transition", task_id)
+            return
+
+        task.status = TaskStatus.NEEDS_HUMAN.value
+        task.lease_id = None
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+
+        existing_data = task.extracted_data or {}
+        existing_data["bookkeeper_error"] = error[:500]
+        existing_data["bookkeeper_error_meta"] = {
+            "blocked_reason": blocked_reason,
+            "attempt_count": task.attempt_count,
+            "retryable": False,
+            "captured_at": datetime.utcnow().isoformat(),
+        }
+        existing_data["reauth_handoff_required"] = True
+        existing_data["auth_state"] = "unauthenticated"
+        existing_data["failed_at"] = datetime.utcnow().isoformat()
+        task.extracted_data = existing_data
+        await db.commit()
+
+        logger.warning(
+            "bookkeeper_handoff_required task_id=%s blocked_reason=%s status_transition=leased->needs_human",
+            task_id,
+            blocked_reason,
         )
 
 

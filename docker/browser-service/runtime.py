@@ -151,21 +151,21 @@ class WorkerRuntime:
             await session.close()
 
     def build_agent(self, task: str, llm: Any, browser: Any) -> Any:
+        # Prefer supplying a controller when available (more consistent action parsing).
+        kwargs: Dict[str, Any] = {
+            "task": task,
+            "llm": llm,
+            "browser": browser,
+            "use_vision": False,
+        }
+        if Controller is not None:
+            kwargs["controller"] = Controller()
+
         try:
-            return Agent(
-                task=task,
-                llm=llm,
-                browser=browser,
-                use_vision=False,
-            )
+            return Agent(**kwargs)
         except TypeError:
-            kwargs: Dict[str, Any] = {
-                "task": task,
-                "llm": llm,
-                "browser": browser,
-            }
-            if Controller is not None:
-                kwargs["controller"] = Controller()
+            kwargs.pop("controller", None)
+            kwargs.pop("use_vision", None)
             return Agent(**kwargs)
 
     def build_llm(self, requested_model: Optional[str]) -> Any:
@@ -181,4 +181,3 @@ class WorkerRuntime:
             api_key=self.config.nebius_api_key,
             base_url=self.config.model_base_url,
         )
-

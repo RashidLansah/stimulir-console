@@ -14,11 +14,34 @@ interface ArtifactPaneProps {
   onExpand: () => void;
 }
 
+function getHumanReadableType(type: string): string {
+  switch (type) {
+    case 'text/markdown':
+      return 'Document';
+    case 'text/html':
+      return 'Rich content';
+    case 'image/svg+xml':
+      return 'SVG graphic';
+    case 'application/vnd.ant.mermaid':
+      return 'Diagram';
+    case 'application/vnd.ant.react':
+      return 'Interactive';
+    default:
+      return type;
+  }
+}
+
+function looksLikeMarkdownInHtml(html: string): boolean {
+  const hasMarkdownPatterns = /\*\*[^*]+\*\*|^#{1,6}\s|^\-\s|\n\n/m.test(html);
+  const hasHtmlTags = /<(p|div|h[1-6]|ul|ol|table|strong|em)\b/i.test(html);
+  return hasMarkdownPatterns && !hasHtmlTags;
+}
+
 const markdownComponents: Components = {
   table({ children, ...props }) {
     return (
       <div className="my-3 w-full overflow-x-auto">
-        <table className="min-w-[560px] border-collapse border border-border text-sm" {...props}>
+        <table className="min-w-[560px] border-collapse border border-[hsl(var(--chat-border,30_15%_90%))] text-sm" {...props}>
           {children}
         </table>
       </div>
@@ -26,21 +49,21 @@ const markdownComponents: Components = {
   },
   th({ children, ...props }) {
     return (
-      <th className="border border-border bg-secondary px-3 py-2 text-left font-medium" {...props}>
+      <th className="border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 px-3 py-2 text-left font-medium" {...props}>
         {children}
       </th>
     );
   },
   td({ children, ...props }) {
     return (
-      <td className="border border-border px-3 py-2 align-top" {...props}>
+      <td className="border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 align-top" {...props}>
         {children}
       </td>
     );
   },
   pre({ children, ...props }) {
     return (
-      <pre className="my-3 max-w-full overflow-x-auto rounded-lg border border-border bg-secondary/30 p-3 text-xs" {...props}>
+      <pre className="my-3 max-w-full overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-3 text-xs" {...props}>
         {children}
       </pre>
     );
@@ -54,7 +77,7 @@ const markdownComponents: Components = {
     const isInline = !className;
     if (isInline) {
       return (
-        <code className="break-words rounded bg-secondary px-1 py-0.5" {...props}>
+        <code className="break-words rounded-md bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-1.5 py-0.5" {...props}>
           {children}
         </code>
       );
@@ -67,7 +90,7 @@ const markdownComponents: Components = {
     );
   },
   img({ ...props }) {
-    return <img className="h-auto max-w-full" {...props} alt={props.alt || 'Artifact image'} />;
+    return <img className="h-auto max-w-full rounded-lg" {...props} alt={props.alt || 'Artifact image'} />;
   },
 };
 
@@ -88,7 +111,7 @@ function MermaidArtifact({ content }: { content: string }) {
         }
       } catch (error) {
         if (!cancelled && ref.current) {
-          ref.current.innerHTML = `<pre class=\"text-xs text-red-600\">${String(error)}</pre>`;
+          ref.current.innerHTML = `<pre class="text-xs text-red-600">${String(error)}</pre>`;
         }
       }
     };
@@ -99,7 +122,7 @@ function MermaidArtifact({ content }: { content: string }) {
     };
   }, [content]);
 
-  return <div ref={ref} className="h-full w-full overflow-auto rounded-lg border border-border bg-white p-3" />;
+  return <div ref={ref} className="h-full w-full overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4" />;
 }
 
 export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps) {
@@ -113,37 +136,39 @@ export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps)
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card">
-      <div className="flex items-center justify-between border-b border-border px-3 py-2">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-semibold text-foreground">{artifact.title}</p>
-          <p className="text-xs text-muted-foreground">
-            {artifact.type} · v{artifact.version}
+    <div className="flex h-full min-h-0 flex-col bg-[hsl(var(--chat-surface,0_0%_100%))]">
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold tracking-tight text-foreground">{artifact.title}</p>
+          <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+            {getHumanReadableType(artifact.type)} · Version {artifact.version}
           </p>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 ml-3">
           <button
             type="button"
             onClick={onExpand}
-            className="rounded-md p-1.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
-            title="Expand artifact"
+            className="rounded-lg p-2 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+            title="Expand"
           >
             <Expand className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
-            title="Close artifact"
+            className="rounded-lg p-2 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+            title="Close"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      <div className="min-h-0 min-w-0 flex-1 overflow-auto p-3">
+      {/* Content */}
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-4">
         {artifact.type === 'text/markdown' && (
-          <div className="prose prose-sm max-w-none min-w-0 break-words">
+          <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
               {artifact.content}
             </ReactMarkdown>
@@ -151,15 +176,23 @@ export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps)
         )}
 
         {artifact.type === 'text/html' && (
-          <div
-            className="min-w-0 break-words overflow-x-auto rounded-lg border border-border bg-white p-4 text-[15px] leading-6 text-foreground [&_img]:h-auto [&_img]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_th]:whitespace-nowrap"
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-          />
+          looksLikeMarkdownInHtml(artifact.content) ? (
+            <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                {artifact.content}
+              </ReactMarkdown>
+            </div>
+          ) : (
+            <div
+              className="min-w-0 break-words overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-5 text-[15px] leading-7 text-foreground [&_img]:h-auto [&_img]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_th]:whitespace-nowrap"
+              dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+            />
+          )
         )}
 
         {artifact.type === 'image/svg+xml' && (
           <div
-            className="min-w-0 overflow-auto rounded-lg border border-border bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
+            className="min-w-0 overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
             dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
           />
         )}
@@ -175,7 +208,7 @@ export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps)
         {!['text/markdown', 'text/html', 'image/svg+xml', 'application/vnd.ant.mermaid', 'application/vnd.ant.react'].includes(
           artifact.type
         ) && (
-          <pre className="overflow-auto rounded-lg border border-border bg-secondary/30 p-3 text-xs text-foreground">
+          <pre className="overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
             {artifact.content}
           </pre>
         )}
@@ -192,20 +225,20 @@ interface ArtifactFullscreenProps {
 
 export function ArtifactFullscreen({ artifact, onExit, onClose }: ArtifactFullscreenProps) {
   return (
-    <div className="fixed inset-0 z-50 bg-background">
+    <div className="fixed inset-0 z-50 bg-[hsl(var(--chat-bg,30_25%_98%))]">
       <div className="flex h-full flex-col">
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-5 py-3 shadow-[var(--chat-shadow-sm)]">
           <div>
-            <p className="text-sm font-semibold text-foreground">{artifact.title}</p>
-            <p className="text-xs text-muted-foreground">
-              {artifact.type} · v{artifact.version}
+            <p className="text-sm font-semibold tracking-tight text-foreground">{artifact.title}</p>
+            <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+              {getHumanReadableType(artifact.type)} · Version {artifact.version}
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onExit}
-              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-1.5 text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
             >
               <Minimize2 className="h-3.5 w-3.5" />
               Exit fullscreen
@@ -213,7 +246,7 @@ export function ArtifactFullscreen({ artifact, onExit, onClose }: ArtifactFullsc
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-1.5 text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
             >
               <X className="h-3.5 w-3.5" />
               Close

@@ -1,0 +1,275 @@
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { ChatMessage } from './ChatMessage';
+import type { ChatMessage as ChatMessageType } from '@/lib/types/agent-chat';
+
+vi.mock('./ThinkingBlock', () => ({
+  ThinkingBlock: () => <div data-testid="thinking-block" />,
+}));
+
+function makeMessage(overrides: Partial<ChatMessageType> = {}): ChatMessageType {
+  return {
+    id: 'msg-1',
+    sessionId: 'session-1',
+    role: 'assistant',
+    content: 'Hello, I can help with that.',
+    status: 'complete',
+    createdAt: '2026-02-10T12:00:00Z',
+    ...overrides,
+  };
+}
+
+describe('ChatMessage', () => {
+  describe('layout and structure', () => {
+    it('renders assistant message with Stimulir label', () => {
+      render(<ChatMessage message={makeMessage()} />);
+      expect(screen.getByText('Stimulir')).toBeTruthy();
+    });
+
+    it('renders user message with You label', () => {
+      render(<ChatMessage message={makeMessage({ role: 'user' })} />);
+      expect(screen.getByText('You')).toBeTruthy();
+    });
+
+    it('renders avatar with S for assistant', () => {
+      const { container } = render(<ChatMessage message={makeMessage()} />);
+      const avatar = container.querySelector('.rounded-lg');
+      expect(avatar?.textContent).toBe('S');
+    });
+
+    it('renders avatar with Y for user', () => {
+      const { container } = render(<ChatMessage message={makeMessage({ role: 'user' })} />);
+      const avatar = container.querySelector('.rounded-lg');
+      expect(avatar?.textContent).toBe('Y');
+    });
+
+    it('applies warm background for assistant messages', () => {
+      const { container } = render(<ChatMessage message={makeMessage()} />);
+      const outer = container.firstChild as HTMLElement;
+      expect(outer.className).toContain('chat-bg-assistant');
+    });
+
+    it('applies white background for user messages', () => {
+      const { container } = render(<ChatMessage message={makeMessage({ role: 'user' })} />);
+      const outer = container.firstChild as HTMLElement;
+      expect(outer.className).toContain('chat-bg-user');
+    });
+
+    it('applies centered max-width container', () => {
+      const { container } = render(<ChatMessage message={makeMessage()} />);
+      const inner = container.querySelector('.max-w-3xl');
+      expect(inner).toBeTruthy();
+    });
+  });
+
+  describe('streaming state', () => {
+    it('shows Thinking indicator when streaming', () => {
+      render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
+      expect(screen.getByText('Thinking')).toBeTruthy();
+    });
+
+    it('shows animated pulse dot when streaming', () => {
+      const { container } = render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
+      const dot = container.querySelector('.animate-pulse.rounded-full');
+      expect(dot).toBeTruthy();
+    });
+
+    it('shows streaming cursor when streaming with content', () => {
+      const { container } = render(
+        <ChatMessage message={makeMessage({ content: 'partial', status: 'streaming' })} isStreaming />
+      );
+      // Cursor is a narrow animated span with rounded-full and animate-pulse classes
+      const cursor = container.querySelector('span.animate-pulse.rounded-full');
+      expect(cursor).toBeTruthy();
+    });
+  });
+
+  describe('error state', () => {
+    it('shows error indicator for error messages', () => {
+      render(<ChatMessage message={makeMessage({ status: 'error' })} />);
+      expect(screen.getByText('Error')).toBeTruthy();
+    });
+
+    it('applies red background tint for errors', () => {
+      const { container } = render(<ChatMessage message={makeMessage({ status: 'error' })} />);
+      const outer = container.firstChild as HTMLElement;
+      expect(outer.className).toContain('bg-red-50');
+    });
+
+    it('shows retry button for error messages with onRetry', () => {
+      const onRetry = vi.fn();
+      render(<ChatMessage message={makeMessage({ status: 'error' })} onRetry={onRetry} />);
+      expect(screen.getByText('Retry')).toBeTruthy();
+    });
+  });
+
+  describe('actions', () => {
+    it('renders copy button for assistant messages (hidden by default via opacity)', () => {
+      render(<ChatMessage message={makeMessage()} />);
+      expect(screen.getByText('Copy')).toBeTruthy();
+    });
+
+    it('does not render actions while streaming', () => {
+      render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
+      expect(screen.queryByText('Copy')).toBeNull();
+    });
+
+    it('handles copy button click', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      render(<ChatMessage message={makeMessage({ content: 'Copy me' })} />);
+      fireEvent.click(screen.getByText('Copy'));
+      expect(writeText).toHaveBeenCalledWith('Copy me');
+    });
+  });
+
+  describe('token display', () => {
+    it('shows token count when present', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({ tokens: { total: 1234, prompt: 500, completion: 734 } })}
+        />
+      );
+      expect(screen.getByText('1,234 tokens')).toBeTruthy();
+    });
+
+    it('does not show tokens while streaming', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({ tokens: { total: 100, prompt: 50, completion: 50 }, status: 'streaming' })}
+          isStreaming
+        />
+      );
+      expect(screen.queryByText('100 tokens')).toBeNull();
+    });
+  });
+
+  describe('timestamp format', () => {
+    it('formats timestamp as HH:MM without seconds', () => {
+      render(<ChatMessage message={makeMessage({ createdAt: '2026-02-10T14:30:45Z' })} />);
+      // Should show only hours and minutes
+      const timeElements = screen.getAllByText(/\d{1,2}:\d{2}/);
+      expect(timeElements.length).toBeGreaterThan(0);
+      // Should NOT contain seconds pattern like "14:30:45"
+      expect(screen.queryByText(/\d{1,2}:\d{2}:\d{2}/)).toBeNull();
+    });
+  });
+
+  describe('markdown content', () => {
+    it('renders markdown content through MarkdownContent', () => {
+      render(<ChatMessage message={makeMessage({ content: 'Hello **world**' })} />);
+      expect(screen.getByText('world')).toBeTruthy();
+    });
+
+    it('applies chat-prose class to content area', () => {
+      const { container } = render(<ChatMessage message={makeMessage()} />);
+      const prose = container.querySelector('.chat-prose');
+      expect(prose).toBeTruthy();
+    });
+  });
+
+  describe('artifact cards', () => {
+    it('renders artifact cards for messages with artifacts', () => {
+      const content = `Some text\n<antArtifact identifier="report" title="Monthly Report" type="text/markdown"># Report</antArtifact>\nMore text`;
+      render(<ChatMessage message={makeMessage({ content })} />);
+      expect(screen.getByText('Monthly Report')).toBeTruthy();
+    });
+
+    it('calls onOpenArtifact when artifact card is clicked', () => {
+      const onOpen = vi.fn();
+      const content = `<antArtifact identifier="report" title="Test Report" type="text/markdown"># R</antArtifact>`;
+      render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={onOpen} />);
+      fireEvent.click(screen.getByText('Test Report'));
+      expect(onOpen).toHaveBeenCalledTimes(1);
+      expect(onOpen).toHaveBeenCalledWith(
+        expect.objectContaining({ identifier: 'report', title: 'Test Report' })
+      );
+    });
+
+    it('applies rounded-2xl styling to artifact cards', () => {
+      const content = `<antArtifact identifier="a" title="Art" type="text/markdown">x</antArtifact>`;
+      const { container } = render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
+      const card = container.querySelector('.rounded-2xl');
+      expect(card).toBeTruthy();
+    });
+  });
+
+  describe('tool calls', () => {
+    it('renders tool calls when present', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            toolCalls: [
+              { id: 'tool-1', name: 'search_docs', arguments: { q: 'test' }, status: 'completed' },
+            ],
+          })}
+        />
+      );
+      expect(screen.getByText('search_docs')).toBeTruthy();
+    });
+
+    it('shows expanded tool call content when toggled', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            toolCalls: [
+              { id: 'tool-1', name: 'search', arguments: { query: 'hello' }, status: 'completed', output: 'result' },
+            ],
+          })}
+        />
+      );
+      fireEvent.click(screen.getByText('search'));
+      expect(screen.getByText('Arguments')).toBeTruthy();
+      expect(screen.getByText('Output')).toBeTruthy();
+    });
+  });
+
+  describe('attachments', () => {
+    it('renders attachment badges when present', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            role: 'user',
+            attachments: [
+              { id: 'a1', type: 'file', name: 'report.pdf' },
+            ],
+          })}
+        />
+      );
+      expect(screen.getByText('report.pdf')).toBeTruthy();
+    });
+  });
+
+  describe('browser mode', () => {
+    it('shows browser view toggle when in browser mode', () => {
+      render(
+        <ChatMessage
+          message={makeMessage()}
+          isBrowserMode
+          onToggleBrowserView={vi.fn()}
+        />
+      );
+      expect(screen.getByTitle('Show browser view')).toBeTruthy();
+    });
+  });
+
+  describe('thinking block', () => {
+    it('renders ThinkingBlock when thinking is present', () => {
+      render(
+        <ChatMessage message={makeMessage({ thinking: 'Let me analyze...' })} />
+      );
+      expect(screen.getByTestId('thinking-block')).toBeTruthy();
+    });
+
+    it('renders ThinkingBlock when browser steps are present', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            browserSteps: [{ action: 'navigate', description: 'Go to page', success: true }],
+          })}
+        />
+      );
+      expect(screen.getByTestId('thinking-block')).toBeTruthy();
+    });
+  });
+});

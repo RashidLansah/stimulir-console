@@ -118,6 +118,8 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             "xero_email": _XERO_LOGIN_EMAIL,
             "xero_password": _XERO_LOGIN_PASSWORD,
             "has_stored_cookies": extracted_data.get("has_stored_cookies", ""),
+            "auth_state": extracted_data.get("auth_state", "unknown"),
+            "allow_login": extracted_data.get("allow_login", "true"),
         }
 
         logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
@@ -139,6 +141,8 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
     xero_password = (variables.get("xero_password") or "").strip()
     has_credentials = bool(xero_email and xero_password)
     has_stored_cookies = bool((variables.get("has_stored_cookies") or "").strip())
+    auth_state = (variables.get("auth_state") or "unknown").strip().lower()
+    allow_login = str(variables.get("allow_login", "true")).strip().lower() in {"true", "1", "yes"}
 
     credential_section = (
         f"Email: {xero_email}\nPassword: {xero_password}"
@@ -156,6 +160,8 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 
 == AUTHENTICATION GUARDRAILS (MANDATORY) ==
 - {cookie_hint}
+- auth_state={auth_state}; allow_login={str(allow_login).lower()}
+- If auth_state=authenticated OR allow_login=false: NEVER navigate to login.xero.com and NEVER attempt credential entry.
 - Use ONLY the credentials listed below. Never invent, guess, or substitute credentials.
 - Never use placeholder credentials such as demo@xero.com, demo_password, test@example.com, or any synthetic value.
 - If login remains blocked after one credential attempt, stop and return failure with reauth_required=true.
@@ -167,12 +173,13 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 
     output_contract = """
 
-== OUTPUT CONTRACT (JSON ONLY) ==
-Return strict JSON. If blocked by auth, return:
+== OUTPUT CONTRACT (FINAL RESPONSE JSON ONLY) ==
+- Your final response MUST be a single JSON object (no markdown, no surrounding text).
+- If blocked by auth, return:
 {
   "reconciled": false,
   "reauth_required": true,
-  "blocked_reason": "login_wall|missing_credentials",
+  "blocked_reason": "login_wall|waf_block|missing_credentials",
   "notes": "short reason"
 }
 """
@@ -221,10 +228,14 @@ CRITICAL: After clicking "Use password instead", do NOT navigate away until you 
 - Clicked the Log in button
 - Seen the page redirect to app.xero.com or xero.com/dashboard
 
-Return JSON using the done action:
-{"action": "done", "result": {"logged_in": true, "organization": "Organization Name", "current_url": "https://...", "login_method": "credentials|already_logged_in", "notes": "Any observations"}}
-
-IMPORTANT: You MUST use the done action to complete this task.""",
+Return a single JSON object as your final response:
+{
+  "logged_in": true,
+  "organization": "Organization Name",
+  "current_url": "https://...",
+  "login_method": "credentials|already_logged_in",
+  "notes": "Any observations"
+}""",
 
         "bank_reconciliation": """Reconcile a bank transaction in Xero for the "Mettle" account.
 
@@ -276,8 +287,8 @@ If the amount doesn't match a single item but matches multiple:
 If only a partial match exists:
 - Use "Find & Match" tab, search for vendor or amount, select closest match
 
-Return result using the done action:
-{"action": "done", "result": {
+Return a single JSON object as your final response:
+{
   "reconciled": true/false,
   "method": "match|create|split|find_and_match",
   "vendor_entered": "vendor name typed or selected",
@@ -287,9 +298,7 @@ Return result using the done action:
   "xero_transaction_url": "current URL",
   "items_remaining": "number in Reconcile X items after, if visible",
   "notes": "Any observations"
-}}
-
-IMPORTANT: Use the done action to complete this task.""",
+}""",
     }
 
     return prompts.get(step_name, f"Complete the bookkeeping step: {step_name}")

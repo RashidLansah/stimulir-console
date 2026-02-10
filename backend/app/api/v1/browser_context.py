@@ -102,6 +102,51 @@ class BrowserContextAuditCreate(BaseModel):
     decline_reason: Optional[str] = None
 
 
+class TakeoverStartResponse(BaseModel):
+    request_id: UUID
+    takeover_session_id: str
+    status: str
+    expires_at: datetime
+
+
+class TakeoverCompleteRequest(BaseModel):
+    context_metadata: dict = {}
+
+
+class TakeoverCompleteResponse(BaseModel):
+    request_id: UUID
+    status: str
+    resumed: bool
+
+
+async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> None:
+    """Resume a task after manual takeover has completed."""
+    existing = task.extracted_data or {}
+    existing["reauth_handoff_required"] = False
+    existing["auth_state"] = "authenticated"
+    existing["takeover_completed_at"] = datetime.utcnow().isoformat()
+    task.extracted_data = existing
+
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    if settings.CHOREO_ENABLED:
+        task.status = TaskStatus.LEASED.value
+        try:
+            if task.task_type == TaskType.BOOKKEEPING.value:
+                from app.services.bookkeeper_worker import emit_bookkeeping_event
+                await emit_bookkeeping_event(str(task.id), str(task.business_profile_id), db=db)
+            else:
+                from app.services.choreo_worker import emit_research_event
+                await emit_research_event(str(task.id), str(task.business_profile_id), db=db)
+        except Exception as e:
+            logger.warning(f"Failed to requeue choreo task after takeover for task {task.id}: {e}")
+    else:
+        task.status = TaskStatus.PENDING.value
+
+
 @router.post("/", response_model=CreateBrowserContextResponse)
 async def create_browser_context_request(
     request_data: CreateBrowserContextRequest,
@@ -420,6 +465,104 @@ async def mark_needs_reauth(
     await db.commit()
 
     return {"status": "needs_reauth", "request_id": str(request_id)}
+
+
+@router.post("/{request_id}/takeover/start", response_model=TakeoverStartResponse)
+async def start_takeover(
+    request_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Start manual takeover for a context request."""
+    result = await db.execute(
+        select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+    )
+    context_request = result.scalar_one_or_none()
+    if not context_request:
+        raise HTTPException(status_code=404, detail="Context request not found")
+
+    role = await rbac.get_user_role_in_profile(context_request.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    if context_request.expires_at and context_request.expires_at < datetime.utcnow():
+        context_request.status = BrowserContextRequestStatus.EXPIRED.value
+        await db.commit()
+        raise HTTPException(status_code=400, detail="Context request has expired")
+
+    takeover_session_id = str(uuid.uuid4())
+    expires_at = datetime.utcnow() + timedelta(seconds=CONTEXT_REQUEST_TTL_SECONDS)
+    context_request.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
+    context_request.expires_at = expires_at
+    context_request.decline_reason = "manual_takeover_in_progress"
+    metadata = context_request.context_metadata or {}
+    metadata["takeover_session_id"] = takeover_session_id
+    metadata["takeover_started_at"] = datetime.utcnow().isoformat()
+    context_request.context_metadata = metadata
+
+    task = await db.get(Task, context_request.task_id)
+    if task:
+        existing = task.extracted_data or {}
+        existing["reauth_handoff_required"] = True
+        existing["auth_state"] = "unauthenticated"
+        existing["blocked_reason"] = existing.get("blocked_reason") or "login_wall"
+        existing["takeover_session_id"] = takeover_session_id
+        task.extracted_data = existing
+        task.status = TaskStatus.NEEDS_HUMAN.value
+        task.lease_id = None
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+
+    await db.commit()
+
+    return TakeoverStartResponse(
+        request_id=request_id,
+        takeover_session_id=takeover_session_id,
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=expires_at,
+    )
+
+
+@router.post("/{request_id}/takeover/complete", response_model=TakeoverCompleteResponse)
+async def complete_takeover(
+    request_id: UUID,
+    payload: TakeoverCompleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Complete manual takeover and resume automation."""
+    result = await db.execute(
+        select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+    )
+    context_request = result.scalar_one_or_none()
+    if not context_request:
+        raise HTTPException(status_code=404, detail="Context request not found")
+
+    role = await rbac.get_user_role_in_profile(context_request.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    metadata = context_request.context_metadata or {}
+    metadata.update(payload.context_metadata or {})
+    metadata["takeover_completed_at"] = datetime.utcnow().isoformat()
+    context_request.context_metadata = metadata
+    context_request.status = BrowserContextRequestStatus.PROVIDED.value
+    context_request.provided_at = datetime.utcnow()
+    context_request.decline_reason = None
+
+    resumed = False
+    task = await db.get(Task, context_request.task_id)
+    if task:
+        await _resume_task_from_takeover(task, db)
+        resumed = True
+
+    await db.commit()
+    return TakeoverCompleteResponse(
+        request_id=request_id,
+        status=context_request.status,
+        resumed=resumed,
+    )
 
 
 @router.post("/audit")

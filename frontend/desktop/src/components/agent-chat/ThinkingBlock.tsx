@@ -2,12 +2,6 @@
  * ThinkingBlock Component
  *
  * Collapsible block for displaying LLM thinking and browser execution steps.
- * Styled like ChatGPT's "Thought for X seconds" expandable section.
- *
- * Features:
- * - Collapsed: Shows "Navigated in X seconds" with sparkle icon
- * - Expanded: Shows thinking process and execution steps
- * - Link to full trace in Traces tab
  */
 
 import React, { useState } from 'react';
@@ -21,7 +15,6 @@ import {
   Type,
   Eye,
   Download,
-  CheckCircle,
   XCircle,
   ExternalLink,
   Clock,
@@ -29,15 +22,10 @@ import {
 import type { BrowserExecutionStep } from '@/lib/api/agent-chat';
 
 interface ThinkingBlockProps {
-  /** LLM thinking/reasoning text */
   thinking?: string;
-  /** Duration of thinking in milliseconds */
   thinkingDurationMs?: number;
-  /** Browser execution steps */
   steps?: BrowserExecutionStep[];
-  /** Trace ID for linking to full trace */
   traceId?: string;
-  /** Whether this is currently executing */
   isExecuting?: boolean;
 }
 
@@ -85,56 +73,52 @@ export function ThinkingBlock({
 
   return (
     <div className="my-2">
-      {/* Collapsed Header - Click to expand */}
+      {/* Collapsed Header */}
       <button
         onClick={() => setIsExpanded(!isExpanded)}
         className={cn(
-          "w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left transition-colors",
-          "bg-secondary/30 hover:bg-secondary/50",
-          "text-sm text-muted-foreground"
+          "w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-left transition-all",
+          "bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:bg-[hsl(var(--chat-accent,27_55%_63%))]/10",
+          "text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]"
         )}
       >
-        {/* Expand/Collapse Icon */}
         {isExpanded ? (
           <ChevronDown className="w-4 h-4 flex-shrink-0" />
         ) : (
           <ChevronRight className="w-4 h-4 flex-shrink-0" />
         )}
 
-        {/* Sparkle Icon */}
         <Sparkles
           className={cn(
             "w-4 h-4 flex-shrink-0",
-            isExecuting && "animate-pulse text-primary"
+            isExecuting && "animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]"
           )}
         />
 
-        {/* Status Text */}
         <span className="flex-1">
           {isExecuting ? (
-            <span className="text-primary">Navigating...</span>
+            <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">Navigating...</span>
           ) : (
             <>
               Navigated
               {thinkingDurationMs && (
-                <span className="text-muted-foreground/70">
+                <span className="opacity-60">
                   {' '}in {formatDuration(thinkingDurationMs)}
                 </span>
               )}
               {stepCount > 0 && (
-                <span className="text-muted-foreground/70">
-                  {' '}• {stepCount} step{stepCount !== 1 ? 's' : ''}
+                <span className="opacity-60">
+                  {' '}&middot; {stepCount} step{stepCount !== 1 ? 's' : ''}
                 </span>
               )}
             </>
           )}
         </span>
 
-        {/* Status Badge */}
         {!isExecuting && stepCount > 0 && (
           <span
             className={cn(
-              "px-1.5 py-0.5 rounded text-xs",
+              "px-2 py-0.5 rounded-lg text-xs font-medium",
               hasErrors
                 ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400"
                 : "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
@@ -147,14 +131,14 @@ export function ThinkingBlock({
 
       {/* Expanded Content */}
       {isExpanded && (
-        <div className="mt-2 pl-4 border-l-2 border-secondary/50 space-y-3">
+        <div className="mt-2 pl-4 border-l-2 border-[hsl(var(--chat-accent,27_55%_63%))]/20 space-y-3">
           {/* Thinking Section */}
           {thinking && (
-            <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
                 Thinking
               </div>
-              <div className="text-sm text-muted-foreground bg-secondary/20 rounded-lg p-3 whitespace-pre-wrap">
+              <div className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 rounded-xl p-3 whitespace-pre-wrap">
                 {thinking}
               </div>
             </div>
@@ -162,8 +146,8 @@ export function ThinkingBlock({
 
           {/* Steps Section */}
           {steps && steps.length > 0 && (
-            <div className="space-y-1">
-              <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
                 Steps
               </div>
               <div className="space-y-1">
@@ -173,12 +157,11 @@ export function ThinkingBlock({
                     <div
                       key={index}
                       className={cn(
-                        "flex items-start gap-2 px-3 py-2 rounded-lg text-sm",
-                        "bg-secondary/20",
+                        "flex items-start gap-2 px-3 py-2 rounded-xl text-sm",
+                        "bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50",
                         !step.success && "bg-red-50 dark:bg-red-900/10"
                       )}
                     >
-                      {/* Step Icon */}
                       <div
                         className={cn(
                           "flex-shrink-0 w-5 h-5 rounded-full flex items-center justify-center mt-0.5",
@@ -194,24 +177,23 @@ export function ThinkingBlock({
                         )}
                       </div>
 
-                      {/* Step Content */}
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="font-medium capitalize">
                             {step.action}
                           </span>
                           {step.duration_ms && (
-                            <span className="text-xs text-muted-foreground flex items-center gap-1">
+                            <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/60 flex items-center gap-1">
                               <Clock className="w-3 h-3" />
                               {step.duration_ms}ms
                             </span>
                           )}
                         </div>
-                        <div className="text-muted-foreground truncate">
+                        <div className="text-[hsl(var(--chat-muted,30_10%_55%))] truncate">
                           {step.description}
                         </div>
                         {step.url && (
-                          <div className="text-xs text-primary truncate">
+                          <div className="text-xs text-[hsl(var(--chat-accent,27_55%_63%))] truncate">
                             {step.url}
                           </div>
                         )}
@@ -232,7 +214,7 @@ export function ThinkingBlock({
           {traceId && (
             <a
               href={`/admin/traces?id=${traceId}`}
-              className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+              className="inline-flex items-center gap-1 text-xs text-[hsl(var(--chat-accent,27_55%_63%))] hover:underline"
             >
               <ExternalLink className="w-3 h-3" />
               View full trace

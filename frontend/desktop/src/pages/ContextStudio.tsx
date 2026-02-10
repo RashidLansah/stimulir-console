@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { GripVertical, Send, Sparkles, X } from 'lucide-react';
+import { GripVertical, Send, X } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
+import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
 import { ArtifactPane, ArtifactFullscreen } from '@/components/context-studio/ArtifactPane';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
@@ -17,13 +18,13 @@ import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack
 function attachmentStatusClasses(status: string): string {
   switch (status) {
     case 'approved':
-      return 'border-green-300 bg-green-50 text-green-800';
+      return 'border-green-200 bg-green-50 text-green-800';
     case 'rejected':
-      return 'border-red-300 bg-red-50 text-red-800';
+      return 'border-red-200 bg-red-50 text-red-800';
     case 'needs_context':
-      return 'border-blue-300 bg-blue-50 text-blue-800';
+      return 'border-blue-200 bg-blue-50 text-blue-800';
     default:
-      return 'border-border bg-secondary/40 text-foreground';
+      return 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground';
   }
 }
 
@@ -44,6 +45,100 @@ function toMonthKey(year: number, month: number): string {
 function makeArtifactId(taskId: string, monthKey: string, parsed: ParsedArtifactPayload): string {
   const base = parsed.identifier || parsed.id || `artifact-${Date.now()}`;
   return `${taskId}:${monthKey}:${base}`;
+}
+
+/* Shared: attached tasks + input compositor (used in both split and chat-only modes) */
+function ChatInputArea({
+  frozenContext,
+  input,
+  setInput,
+  handleSend,
+  isLoading,
+}: {
+  frozenContext: ContextPack | null;
+  input: string;
+  setInput: (v: string) => void;
+  handleSend: () => void;
+  isLoading: boolean;
+}) {
+  return (
+    <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
+      {frozenContext && frozenContext.tasks.length > 0 && (
+        <div className="mx-auto mb-4 max-w-3xl">
+          <div className="mb-2.5 flex items-center gap-2">
+            <div className="h-px flex-1 bg-[hsl(var(--chat-border,30_15%_90%))]" />
+            <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+              {frozenContext.tasks.length} attached {frozenContext.tasks.length === 1 ? 'task' : 'tasks'}
+            </span>
+            <div className="h-px flex-1 bg-[hsl(var(--chat-border,30_15%_90%))]" />
+          </div>
+          <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1 scrollbar-hide">
+            {frozenContext.tasks.map((task) => (
+              <div
+                key={task.id}
+                className={cn(
+                  "min-w-[220px] max-w-[260px] rounded-2xl border p-3 text-xs shadow-[var(--chat-shadow-sm)]",
+                  attachmentStatusClasses(task.status)
+                )}
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="rounded-lg bg-background/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">
+                    {task.type.replace('_', ' ')}
+                  </span>
+                  <span className="text-[10px] font-semibold capitalize">{task.status.replace('_', ' ')}</span>
+                </div>
+                <p className="line-clamp-2 text-[13px] font-medium leading-snug text-foreground">{task.summary}</p>
+                {formatAttachmentAmount(task.amount, task.currency) && (
+                  <p className="mt-1.5 text-xs font-semibold text-foreground/70">
+                    {formatAttachmentAmount(task.amount, task.currency)}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="mx-auto max-w-3xl">
+        <div className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]">
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+            rows={1}
+            placeholder="Message Stimulir..."
+            className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
+            style={{ fontFamily: 'var(--font-chat)' }}
+          />
+          <button
+            type="button"
+            onClick={handleSend}
+            disabled={isLoading || !input.trim()}
+            className={cn(
+              "inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all",
+              input.trim()
+                ? "bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0"
+                : "bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed"
+            )}
+          >
+            {isLoading ? (
+              <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+        <p className="mt-2 text-center text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/40">
+          Stimulir may make mistakes. Verify important information.
+        </p>
+      </div>
+    </div>
+  );
 }
 
 export function ContextStudio() {
@@ -297,15 +392,36 @@ export function ContextStudio() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleExitStudio]);
 
+  /* Chat messages list (shared between split and chat-only) */
+  const chatMessages = (
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[hsl(var(--chat-bg,30_25%_98%))]">
+      {messages.map((msg, index) => (
+        <ChatMessage
+          key={msg.id}
+          message={msg}
+          isStreaming={isStreaming && index === messages.length - 1 && msg.role === 'assistant'}
+          onOpenArtifact={handleInlineOpenArtifact}
+        />
+      ))}
+      <div ref={endRef} />
+    </div>
+  );
+
   return (
-    <div className="h-screen bg-background">
+    <div className="context-studio h-screen bg-[hsl(var(--chat-bg,30_25%_98%))]">
       <div className="flex h-full flex-col">
-        <header className="flex items-center justify-between border-b border-border px-4 py-3">
+        {/* Header */}
+        <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-5 py-3 shadow-[var(--chat-shadow-sm)]">
           <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-[hsl(var(--chat-accent,27_55%_63%))] to-[hsl(27,45%,55%)] text-white text-sm font-bold">
+              S
+            </div>
             <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-foreground">Context Studio</p>
-              <p className="truncate text-xs text-muted-foreground">
-                {activeProfile?.name || 'Business'} · Task {taskId} · {monthKey}
+              <p className="truncate text-sm font-semibold tracking-tight text-foreground">
+                {activeProfile?.name || 'Stimulir'}
+              </p>
+              <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+                {monthKey}
               </p>
             </div>
           </div>
@@ -318,7 +434,7 @@ export function ContextStudio() {
                   const latest = artifacts[0];
                   if (latest) openArtifact(latest.id);
                 }}
-                className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-secondary"
+                className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
               >
                 Artifacts ({artifacts.length})
               </button>
@@ -326,15 +442,16 @@ export function ContextStudio() {
             <button
               type="button"
               onClick={handleExitStudio}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-secondary hover:text-foreground"
-              aria-label="Exit chat"
-              title="Exit chat"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+              aria-label="Close"
+              title="Close"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </header>
 
+        {/* Main content */}
         <div className="min-h-0 flex-1">
           {mode === 'artifact_fullscreen' && openArtifactRecord ? (
             <ArtifactFullscreen
@@ -359,80 +476,20 @@ export function ContextStudio() {
                 className="min-h-0"
               >
                 <div className="flex h-full min-h-0 flex-col">
-                  <div className="border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">Agent chat</div>
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    {messages.map((msg, index) => (
-                      <ChatMessage
-                        key={msg.id}
-                        message={msg}
-                        isStreaming={isStreaming && index === messages.length - 1 && msg.role === 'assistant'}
-                        onOpenArtifact={handleInlineOpenArtifact}
-                      />
-                    ))}
-                    <div ref={endRef} />
-                  </div>
-                  <div className="border-t border-border p-3">
-                    {frozenContext && frozenContext.tasks.length > 0 && (
-                      <div className="mb-3">
-                        <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                          Attached Tasks ({frozenContext.tasks.length})
-                        </p>
-                        <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
-                        {frozenContext.tasks.map((task) => (
-                          <div
-                            key={task.id}
-                            className={`min-w-[240px] max-w-[280px] rounded-xl border p-2 text-xs shadow-sm ${attachmentStatusClasses(task.status)}`}
-                          >
-                            <div className="mb-1 flex items-center justify-between gap-2">
-                              <span className="rounded-full bg-background/70 px-2 py-0.5 font-semibold uppercase tracking-wide">
-                                {task.type.replace('_', ' ')}
-                              </span>
-                              <span className="text-[11px] font-semibold">{task.status.replace('_', ' ')}</span>
-                            </div>
-                            <p className="line-clamp-2 text-sm font-medium text-foreground">{task.summary}</p>
-                            {formatAttachmentAmount(task.amount, task.currency) && (
-                              <p className="mt-1 text-xs font-semibold text-foreground/80">
-                                {formatAttachmentAmount(task.amount, task.currency)}
-                              </p>
-                            )}
-                          </div>
-                        ))}
-                        </div>
-                      </div>
-                    )}
-                    <div className="flex items-end gap-2 rounded-2xl border border-border/80 bg-gradient-to-r from-card via-card to-secondary/20 p-2.5 shadow-sm transition-shadow focus-within:shadow-md focus-within:ring-2 focus-within:ring-primary/20">
-                      <div className="mb-1 ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-primary/10 text-primary">
-                        <Sparkles className="h-3.5 w-3.5" />
-                      </div>
-                      <textarea
-                        value={input}
-                        onChange={(e) => setInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault();
-                            handleSend();
-                          }
-                        }}
-                        rows={1}
-                        placeholder="Ask about this task, request context, or generate monthly outcomes..."
-                        className="max-h-40 min-h-[38px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] text-foreground outline-none placeholder:text-muted-foreground/90"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleSend}
-                        disabled={isLoading || !input.trim()}
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm transition-transform hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0"
-                      >
-                        {isLoading ? <Sparkles className="h-4 w-4 animate-pulse" /> : <Send className="h-4 w-4" />}
-                      </button>
-                    </div>
-                  </div>
+                  {chatMessages}
+                  <ChatInputArea
+                    frozenContext={frozenContext}
+                    input={input}
+                    setInput={setInput}
+                    handleSend={handleSend}
+                    isLoading={isLoading}
+                  />
                 </div>
               </Panel>
-              <Separator className="group relative h-full w-6 cursor-col-resize touch-none bg-transparent">
-                <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border/70 transition-colors group-hover:bg-primary/70" />
-                <div className="pointer-events-none absolute left-1/2 top-1/2 flex h-16 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-card/95 text-muted-foreground shadow-sm transition-all group-hover:border-primary/40 group-hover:text-primary">
-                  <GripVertical className="h-4 w-4" />
+              <Separator className="group relative h-full w-5 cursor-col-resize touch-none bg-transparent">
+                <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[hsl(var(--chat-border,30_15%_90%))] transition-colors group-hover:bg-[hsl(var(--chat-accent,27_55%_63%))]/50" />
+                <div className="pointer-events-none absolute left-1/2 top-1/2 flex h-12 w-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] shadow-[var(--chat-shadow-sm)] transition-all group-hover:border-[hsl(var(--chat-accent,27_55%_63%))]/40 group-hover:text-[hsl(var(--chat-accent,27_55%_63%))]">
+                  <GripVertical className="h-3 w-3" />
                 </div>
               </Separator>
               <Panel defaultSize={(1 - splitRatio) * 100} minSize={22} className="min-h-0">
@@ -445,74 +502,14 @@ export function ContextStudio() {
             </Group>
           ) : (
             <div className="flex h-full min-h-0 flex-col">
-              <div className="border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">Agent chat</div>
-              <div className="min-h-0 flex-1 overflow-y-auto">
-                {messages.map((msg, index) => (
-                  <ChatMessage
-                    key={msg.id}
-                    message={msg}
-                    isStreaming={isStreaming && index === messages.length - 1 && msg.role === 'assistant'}
-                    onOpenArtifact={handleInlineOpenArtifact}
-                  />
-                ))}
-                <div ref={endRef} />
-              </div>
-              <div className="border-t border-border p-3">
-                {frozenContext && frozenContext.tasks.length > 0 && (
-                  <div className="mb-3">
-                    <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      Attached Tasks ({frozenContext.tasks.length})
-                    </p>
-                    <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
-                    {frozenContext.tasks.map((task) => (
-                      <div
-                        key={task.id}
-                        className={`min-w-[240px] max-w-[280px] rounded-xl border p-2 text-xs shadow-sm ${attachmentStatusClasses(task.status)}`}
-                      >
-                        <div className="mb-1 flex items-center justify-between gap-2">
-                          <span className="rounded-full bg-background/70 px-2 py-0.5 font-semibold uppercase tracking-wide">
-                            {task.type.replace('_', ' ')}
-                          </span>
-                          <span className="text-[11px] font-semibold">{task.status.replace('_', ' ')}</span>
-                        </div>
-                        <p className="line-clamp-2 text-sm font-medium text-foreground">{task.summary}</p>
-                        {formatAttachmentAmount(task.amount, task.currency) && (
-                          <p className="mt-1 text-xs font-semibold text-foreground/80">
-                            {formatAttachmentAmount(task.amount, task.currency)}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                    </div>
-                  </div>
-                )}
-                <div className="flex items-end gap-2 rounded-2xl border border-border/80 bg-gradient-to-r from-card via-card to-secondary/20 p-2.5 shadow-sm transition-shadow focus-within:shadow-md focus-within:ring-2 focus-within:ring-primary/20">
-                  <div className="mb-1 ml-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-primary/10 text-primary">
-                    <Sparkles className="h-3.5 w-3.5" />
-                  </div>
-                  <textarea
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        handleSend();
-                      }
-                    }}
-                    rows={1}
-                    placeholder="Ask about this task, request context, or generate monthly outcomes..."
-                    className="max-h-40 min-h-[38px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[15px] text-foreground outline-none placeholder:text-muted-foreground/90"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleSend}
-                    disabled={isLoading || !input.trim()}
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm transition-transform hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0"
-                  >
-                    {isLoading ? <Sparkles className="h-4 w-4 animate-pulse" /> : <Send className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
+              {chatMessages}
+              <ChatInputArea
+                frozenContext={frozenContext}
+                input={input}
+                setInput={setInput}
+                handleSend={handleSend}
+                isLoading={isLoading}
+              />
             </div>
           )}
         </div>

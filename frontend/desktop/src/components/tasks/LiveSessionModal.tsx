@@ -90,6 +90,12 @@ interface ExecutionDetail {
     details?: Record<string, unknown>;
   }>;
   customer_flow_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+  auth_state?: 'authenticated' | 'unauthenticated' | 'unknown';
+  reauth_handoff_required?: boolean;
+  blocked_reason?: string | null;
+  context_freshness_seconds?: number | null;
+  context_quality_score?: number | null;
+  browser_context_request_id?: string | null;
 }
 
 interface LiveSessionModalProps {
@@ -109,6 +115,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const [viewMode, setViewMode] = useState<'timeline' | 'split' | 'screenshots'>('timeline');
   const [selectedAttempt, setSelectedAttempt] = useState(1);
   const [selectedStep, setSelectedStep] = useState(0);
+  const [takeoverLoading, setTakeoverLoading] = useState(false);
+  const [takeoverStarted, setTakeoverStarted] = useState(false);
   const resolvedTaskType = executionDetail?.task_type || task.type;
   const isBookkeeperTask = resolvedTaskType === 'bookkeeping';
   const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
@@ -153,6 +161,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setViewMode('timeline');
       setSelectedAttempt(1);
       setSelectedStep(0);
+      setTakeoverLoading(false);
+      setTakeoverStarted(false);
       return;
     }
 
@@ -243,6 +253,43 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const totalSteps = currentAttempt?.history?.length || 0;
   const waitingForFirstStep = executionDetail?.timeline_state === 'waiting_for_first_step';
   const customerFlowSteps = executionDetail?.customer_flow_steps || [];
+  const authState = executionDetail?.auth_state || 'unknown';
+  const reauthRequired = !!executionDetail?.reauth_handoff_required;
+  const canTakeover = !!executionDetail?.browser_context_request_id;
+
+  const runTakeoverAction = async (action: 'start' | 'complete') => {
+    if (!session?.access_token || !executionDetail?.browser_context_request_id) return;
+    setTakeoverLoading(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const endpoint =
+        action === 'start'
+          ? `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/start`
+          : `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/complete`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: action === 'complete' ? JSON.stringify({ context_metadata: {} }) : undefined,
+      });
+      if (!response.ok) {
+        throw new Error(`Takeover ${action} failed`);
+      }
+      if (action === 'start') {
+        setTakeoverStarted(true);
+      }
+      if (action === 'complete') {
+        setTakeoverStarted(false);
+      }
+      await fetchExecutionDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Takeover ${action} failed`);
+    } finally {
+      setTakeoverLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!canUseBrowserViews && viewMode !== 'timeline') {
@@ -678,6 +725,48 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                 ) : (
                   /* Timeline View */
                   <div className="flex-1 overflow-y-auto p-4">
+                    {reauthRequired && (
+                      <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+                        <p className="text-xs font-medium text-amber-800">
+                          Re-authentication required ({executionDetail?.blocked_reason || 'auth challenge'}). Automation is paused.
+                        </p>
+                        <div className="mt-2 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!canTakeover || takeoverLoading}
+                            onClick={() => runTakeoverAction('start')}
+                            className={cn(
+                              "px-2.5 py-1 text-xs rounded-md font-medium",
+                              canTakeover && !takeoverLoading
+                                ? "bg-amber-100 text-amber-800 hover:bg-amber-200"
+                                : "bg-secondary text-muted-foreground cursor-not-allowed"
+                            )}
+                            title={canTakeover ? 'Start manual takeover' : 'No context request available for takeover'}
+                          >
+                            {takeoverLoading ? 'Starting…' : 'Start Takeover'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canTakeover || takeoverLoading || (!takeoverStarted && authState !== 'authenticated')}
+                            onClick={() => runTakeoverAction('complete')}
+                            className={cn(
+                              "px-2.5 py-1 text-xs rounded-md font-medium",
+                              canTakeover && !takeoverLoading
+                                ? "bg-green-100 text-green-800 hover:bg-green-200"
+                                : "bg-secondary text-muted-foreground cursor-not-allowed"
+                            )}
+                            title="Resume automation after manual login"
+                          >
+                            {takeoverLoading ? 'Resuming…' : 'Resume Automation'}
+                          </button>
+                          {typeof executionDetail?.context_quality_score === 'number' && (
+                            <span className="text-[11px] text-amber-700">
+                              Context quality: {executionDetail.context_quality_score}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     {waitingForFirstStep && (
                       <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
                         <p className="text-xs font-medium text-blue-800">

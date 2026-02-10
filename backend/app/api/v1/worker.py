@@ -1149,6 +1149,12 @@ class ExecutionDetailResponse(BaseModel):
     flow_steps: list = []  # Concise normalized steps for UI-first rendering
     customer_flow_steps: list = []  # Customer-facing business milestones
     customer_flow_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = "none"
+    auth_state: Literal["authenticated", "unauthenticated", "unknown"] = "unknown"
+    reauth_handoff_required: bool = False
+    blocked_reason: Optional[str] = None
+    context_freshness_seconds: Optional[int] = None
+    context_quality_score: Optional[int] = None
+    browser_context_request_id: Optional[str] = None
 
 
 @router.get("/execution/{task_id}", response_model=ExecutionDetailResponse)
@@ -1666,6 +1672,28 @@ async def get_execution_detail(
 
     customer_flow_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = timeline_source
 
+    bookkeeper_error_meta = extracted_data.get("bookkeeper_error_meta", {}) if isinstance(extracted_data, dict) else {}
+    blocked_reason = None
+    if isinstance(bookkeeper_error_meta, dict):
+        blocked_reason = bookkeeper_error_meta.get("blocked_reason")
+    if not blocked_reason and isinstance(research_results_meta, dict):
+        blocked_reason = research_results_meta.get("blocked_reason")
+
+    auth_state_raw = extracted_data.get("auth_state", "unknown") if isinstance(extracted_data, dict) else "unknown"
+    auth_state = str(auth_state_raw).lower()
+    if auth_state not in {"authenticated", "unauthenticated", "unknown"}:
+        auth_state = "unknown"
+    reauth_handoff_required = bool(extracted_data.get("reauth_handoff_required", False)) if isinstance(extracted_data, dict) else False
+    context_freshness_seconds = extracted_data.get("context_freshness_seconds") if isinstance(extracted_data, dict) else None
+    context_quality_score = extracted_data.get("context_quality_score") if isinstance(extracted_data, dict) else None
+    browser_context_request_id = None
+    if isinstance(extracted_data, dict):
+        browser_context_request_id = (
+            extracted_data.get("browser_context_request_id")
+            or extracted_data.get("context_request_id")
+            or extracted_data.get("resume_context_request_id")
+        )
+
     # Determine VNC URL for live view
     # Timeline-first task types (research/bookkeeping) should not auto-route to VNC.
     vnc_url = None
@@ -1732,6 +1760,12 @@ async def get_execution_detail(
         flow_steps=flow_steps,
         customer_flow_steps=customer_flow_steps,
         customer_flow_source=customer_flow_source,
+        auth_state=auth_state,  # type: ignore[arg-type]
+        reauth_handoff_required=reauth_handoff_required,
+        blocked_reason=blocked_reason,
+        context_freshness_seconds=context_freshness_seconds,
+        context_quality_score=context_quality_score,
+        browser_context_request_id=str(browser_context_request_id) if browser_context_request_id else None,
     )
 
 

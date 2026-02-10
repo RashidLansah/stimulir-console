@@ -56,6 +56,8 @@ class BookkeeperBrowserAgent:
         credentials: Dict[str, str],
         task_id: str,
         storage_state: Dict[str, Any] = None,
+        auth_state: str = "unknown",
+        allow_login: bool = True,
         record_session: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -107,6 +109,9 @@ class BookkeeperBrowserAgent:
                 "extension_context": {
                     "xero_email": credentials.get("email", ""),
                     "xero_password": credentials.get("password", ""),
+                    "auth_state": auth_state,
+                    "allow_login": allow_login,
+                    "policy_block_login_xero": auth_state == "authenticated" and not allow_login,
                 },
                 "task_id": task_id,
                 "record_session": record_session,
@@ -119,17 +124,28 @@ class BookkeeperBrowserAgent:
                     response = await client.post(execute_url, json=payload)
 
                     if response.status_code == 200:
-                        result = response.json()
-                        success = result.get("success", False)
-                        error_reason = result.get("reason", "")
+                        raw = response.json()
+                        formatted = self._format_result(raw)
 
-                        if not success and "session" in error_reason.lower():
+                        # Retry once on transient action schema failures to reduce flakiness.
+                        if (
+                            not formatted.get("success")
+                            and formatted.get("blocked_reason") == "model_action_schema_error"
+                            and attempt < self._max_retries
+                        ):
+                            logger.info("Schema error detected, retrying in %ss...", self._retry_delay)
+                            await asyncio.sleep(self._retry_delay)
+                            continue
+
+                        # Keep legacy session-expiry retry behavior.
+                        error_reason = str(raw.get("reason", ""))
+                        if not formatted.get("success") and "session" in error_reason.lower():
                             if attempt < self._max_retries:
                                 logger.info(f"Session expired, retrying in {self._retry_delay}s...")
                                 await asyncio.sleep(self._retry_delay)
                                 continue
 
-                        return self._format_result(result)
+                        return formatted
                     else:
                         error_msg = f"Browser service returned {response.status_code}: {response.text[:500]}"
                         logger.error(error_msg)
@@ -166,6 +182,34 @@ class BookkeeperBrowserAgent:
             "history": [],
             "error": "Max retries exceeded",
         }
+
+    async def probe_auth(self, *, task_id: str, storage_state: Dict[str, Any]) -> Dict[str, Any]:
+        """Probe provider auth status (LLM-free)."""
+        service_url = self._get_service_url()
+        probe_url = f"{service_url}/probe-auth"
+        health_url = f"{service_url}/health"
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+                health = await client.get(health_url)
+                if health.status_code != 200:
+                    return {"authenticated": False, "final_url": None, "error": "browser_service_unhealthy"}
+
+                res = await client.post(
+                    probe_url,
+                    json={"provider": "xero", "task_id": task_id, "storage_state": storage_state},
+                )
+                if res.status_code != 200:
+                    return {"authenticated": False, "final_url": None, "error": f"probe_http_{res.status_code}"}
+                payload = res.json() or {}
+                return {
+                    "authenticated": bool(payload.get("authenticated")),
+                    "final_url": payload.get("final_url"),
+                    "blocked_reason": payload.get("blocked_reason"),
+                    "message": payload.get("message"),
+                }
+        except Exception as e:
+            return {"authenticated": False, "final_url": None, "error": str(e)}
 
     def _format_result(self, response: Dict[str, Any]) -> Dict[str, Any]:
         """Format browser service response into standard result format."""
@@ -211,6 +255,17 @@ class BookkeeperBrowserAgent:
 
         if "credentials not configured" in merged or "no credentials" in merged:
             return "missing_credentials"
+        if (
+            "access denied" in merged
+            or "edgesuite" in merged
+            or "akamai" in merged
+            or "captcha" in merged
+            or "challenge" in merged
+            or "bot detection" in merged
+        ):
+            return "waf_block"
+        if "policy_login_blocked" in merged:
+            return "policy_login_blocked"
         if "demo@xero.com" in merged or "demo_password" in merged or "placeholder credentials" in merged:
             return "placeholder_credentials_used"
         if "login.xero.com" in merged or "requires authentication" in merged or "task blocked" in merged:

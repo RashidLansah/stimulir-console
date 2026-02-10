@@ -164,6 +164,12 @@ class Settings(BaseSettings):
     # If fresh context times out, worker may fall back to recent stored cookies.
     BOOKKEEPER_REQUIRE_FRESH_CONTEXT: bool = True
     BOOKKEEPER_CONTEXT_WAIT_TIMEOUT_SECONDS: int = 60
+    # Session quality gates for Xero browser context
+    BOOKKEEPER_CONTEXT_MIN_COOKIE_COUNT: int = 40
+    BOOKKEEPER_CONTEXT_MAX_AGE_SECONDS: int = 1800
+    # Auth-wall handling: avoid retry loops, hand off to human quickly
+    BOOKKEEPER_AUTH_WALL_MAX_RETRIES: int = 0
+    BOOKKEEPER_SESSION_WARMUP_ENABLED: bool = True
     
     # ============================================
     # OpenCode Execution Configuration

@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Lora:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 @import "tailwindcss";
 
 @theme {
@@ -30,6 +30,7 @@
 @layer base {
   :root {
     --font-sans: "Manrope", "Avenir Next", "Segoe UI", sans-serif;
+    --font-chat: "Lora", "Georgia", ui-serif, serif;
     --font-mono: "IBM Plex Mono", "SFMono-Regular", Menlo, monospace;
     --background: 0 0% 100%;
     --foreground: 222.2 84% 4.9%;
@@ -96,6 +97,37 @@
   samp {
     font-family: var(--font-mono);
   }
+}
+
+/* Context Studio scoped design tokens */
+.context-studio {
+  --chat-bg: 30 25% 98%;
+  --chat-bg-assistant: 30 20% 96%;
+  --chat-bg-user: 0 0% 100%;
+  --chat-border: 30 15% 90%;
+  --chat-surface: 0 0% 100%;
+  --chat-accent: 27 55% 63%;
+  --chat-accent-soft: 27 40% 94%;
+  --chat-muted: 30 10% 55%;
+  --chat-shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.03), 0 1px 3px 0 rgb(0 0 0 / 0.05);
+  --chat-shadow-md: 0 2px 4px -1px rgb(0 0 0 / 0.04), 0 4px 6px -1px rgb(0 0 0 / 0.06);
+  --chat-shadow-lg: 0 4px 6px -2px rgb(0 0 0 / 0.03), 0 10px 15px -3px rgb(0 0 0 / 0.06), 0 20px 25px -5px rgb(0 0 0 / 0.04);
+}
+
+.context-studio .chat-prose {
+  font-family: var(--font-chat);
+  font-size: 16px;
+  line-height: 1.75;
+  letter-spacing: -0.01em;
+}
+
+.context-studio .chat-prose strong {
+  font-weight: 600;
+}
+
+.context-studio .chat-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
 }
 
 @layer utilities {
