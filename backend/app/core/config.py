@@ -1,9 +1,16 @@
 from pydantic_settings import BaseSettings
 from typing import Optional
+from app.core.secrets_loader import preload_secrets_into_env
+
+# Populate process environment from AWS Secrets Manager before Settings resolves fields.
+preload_secrets_into_env()
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Stimulir Console"
     API_V1_STR: str = "/api/v1"
+    # Runtime role controls which process responsibilities are enabled.
+    # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
+    APP_ROLE: str = "all"
     
     # Database
     DATABASE_URL: str
@@ -136,6 +143,9 @@ class Settings(BaseSettings):
     CHOREO_RESEARCH_CONCURRENCY: int = 1
     # Reconciliation status gating threshold (0-1 scale)
     GRADUATION_CONFIDENCE_THRESHOLD: float = 0.6
+    # Worker runtime kit feature flags
+    WORKER_RUNTIME_DURABLE_ENABLED: bool = False
+    WORKER_RUNTIME_SESSION_ENABLED: bool = False
 
     # ============================================
     # AgentPing Gateway (Two-Way Messaging)
@@ -143,6 +153,21 @@ class Settings(BaseSettings):
     AGENT_PING_ENABLED: bool = False
     AGENT_PING_SERVER_URL: str = "http://localhost:8091"
     AGENT_PING_TOKEN: str = ""
+
+    # ============================================
+    # Notification Delivery (APNs + Email fallback)
+    # ============================================
+    AWS_REGION: str = "eu-west-2"
+    AWS_SNS_APNS_PLATFORM_ARN: str = ""
+    AWS_SES_FROM_EMAIL: str = "hello@stimulir.com"
+    USE_AWS_SECRETS_MANAGER: bool = False
+    AWS_SECRETS_MANAGER_SECRET_IDS: str = ""
+    NOTIFICATION_DISPATCHER_ENABLED: bool = False
+    NOTIFICATION_DISPATCHER_POLL_INTERVAL_SECONDS: int = 5
+    NOTIFICATION_DISPATCHER_BATCH_SIZE: int = 25
+    NOTIFICATION_DISPATCHER_MAX_ATTEMPTS: int = 6
+    NOTIFICATION_DISPATCHER_RETRY_BASE_SECONDS: int = 10
+    NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK: bool = True
 
     # ============================================
     # Worker Concurrency (legacy - use Choreo instead)
