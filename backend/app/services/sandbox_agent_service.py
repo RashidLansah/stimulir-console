@@ -6,7 +6,6 @@ import json
 import logging
 import re
 import shlex
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, AsyncIterator, Dict, List, Optional
 from urllib.parse import quote
@@ -15,6 +14,12 @@ from uuid import uuid4
 import httpx
 
 from app.core.config import settings
+from app.services.worker_runtime import (
+    ActionState as DevActionState,
+    InteractiveSessionRuntime,
+    SessionState as DevSessionState,
+    UpstreamHealth,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,101 +84,65 @@ class SandboxAgentUnavailableError(RuntimeError):
         }
 
 
-@dataclass
-class UpstreamHealth:
-    healthy: bool
-    reason: Optional[str] = None
-    agents: List[str] = field(default_factory=list)
-    error_code: Optional[str] = None
-    retryable: bool = True
-    availability_state: str = "ready"
-    checked_at: Optional[datetime] = None
+class _SandboxSessionAdapter:
+    name = "engineeringops-sandbox-adapter"
 
+    def __init__(self, service: "SandboxAgentService") -> None:
+        self._service = service
 
-@dataclass
-class DevActionState:
-    id: str
-    session_id: str
-    type: str
-    params: Dict[str, Any]
-    status: str = "pending"
-    output: str = ""
-    error_output: str = ""
-    exit_code: Optional[int] = None
-    result: Any = None
-    error: Optional[str] = None
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    duration_ms: Optional[int] = None
+    async def health(self, force: bool = False) -> UpstreamHealth:
+        return await self._service._check_upstream_health(force=force)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": self.id,
-            "type": self.type,
-            "params": self.params,
-            "status": self.status,
-            "output": self.output or None,
-            "errorOutput": self.error_output or None,
-            "exitCode": self.exit_code,
-            "result": self.result,
-            "error": self.error,
-            "startedAt": _iso(self.started_at),
-            "completedAt": _iso(self.completed_at),
-            "durationMs": self.duration_ms,
-        }
+    async def create_session(
+        self,
+        user_id: str,
+        chat_session_id: str,
+        cwd: str,
+    ) -> DevSessionState:
+        return await self._service._create_remote_session_state(user_id, chat_session_id, cwd)
 
+    async def execute_action(self, session: DevSessionState, action: DevActionState) -> None:
+        await self._service._ensure_upstream_available()
+        await self._service._execute_action_impl(session, action)
 
-@dataclass
-class DevSessionState:
-    id: str
-    user_id: str
-    chat_session_id: str
-    sandbox_session_id: str
-    working_directory: str
-    status: str = "initializing"
-    created_at: datetime = field(default_factory=_now)
-    last_activity_at: datetime = field(default_factory=_now)
-    expires_at: datetime = field(default_factory=lambda: _now() + timedelta(minutes=30))
-    action_history_ids: List[str] = field(default_factory=list)
-    current_action_id: Optional[str] = None
-    error_message: Optional[str] = None
-    subscribers: List[asyncio.Queue] = field(default_factory=list)
-    environment: Dict[str, Any] = field(default_factory=dict)
+    async def stream_events(
+        self,
+        sandbox_session_id: str,
+        prompt: str,
+        timeout_s: int,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        async for event in self._service._iter_stream_events(
+            sandbox_session_id,
+            prompt,
+            timeout_seconds=timeout_s,
+        ):
+            yield event
 
-    def to_summary_dict(self) -> Dict[str, Any]:
-        git_status = self.environment.get("gitStatus") if isinstance(self.environment, dict) else None
-        return {
-            "id": self.id,
-            "chatSessionId": self.chat_session_id,
-            "status": self.status,
-            "workingDirectory": self.working_directory,
-            "gitBranch": git_status.get("branch") if isinstance(git_status, dict) else None,
-            "lastActivityAt": _iso(self.last_activity_at),
-        }
+    async def keepalive(self, session: DevSessionState) -> None:
+        session.expires_at = _now() + timedelta(minutes=30)
+        session.last_activity_at = _now()
 
-    def to_detail_dict(self, current_action: Optional[DevActionState], history: List[DevActionState]) -> Dict[str, Any]:
-        return {
-            "id": self.id,
-            "chatSessionId": self.chat_session_id,
-            "status": self.status,
-            "environment": self.environment or {"workingDirectory": self.working_directory, "runtimes": {}},
-            "currentAction": current_action.to_dict() if current_action else None,
-            "actionHistory": [item.to_dict() for item in history],
-            "errorMessage": self.error_message,
-            "createdAt": _iso(self.created_at),
-            "lastActivityAt": _iso(self.last_activity_at),
-            "expiresAt": _iso(self.expires_at),
-        }
+    async def terminate(self, session: DevSessionState) -> None:
+        with contextlib.suppress(Exception):
+            await self._service._request_json(
+                method="POST",
+                path=f"/v1/sessions/{quote(session.sandbox_session_id)}/terminate",
+                payload={},
+                expected_statuses={200, 202, 204, 404},
+                allow_empty=True,
+            )
 
 
 class SandboxAgentService:
     """Developer worker service backed by sandbox-agent remote sessions."""
 
     def __init__(self) -> None:
-        self._sessions: Dict[str, DevSessionState] = {}
-        self._actions: Dict[str, DevActionState] = {}
-        self._action_tasks: Dict[str, asyncio.Task] = {}
-        self._lock = asyncio.Lock()
+        self._session_adapter = _SandboxSessionAdapter(self)
+        self._session_runtime = InteractiveSessionRuntime(self._session_adapter)
+        self._sessions = self._session_runtime.sessions
+        self._actions = self._session_runtime.actions
+        self._action_tasks = self._session_runtime.action_tasks
+        self._lock = self._session_runtime.lock
         self._health_cache: Optional[UpstreamHealth] = None
         self._health_checked_at: Optional[datetime] = None
 
@@ -196,6 +165,8 @@ class SandboxAgentService:
         text = (message or "").lower()
         if "missing sandbox_agent_base_url" in text or "missing config" in text:
             return "MISSING_CONFIG", False
+        if "mode not supported" in text:
+            return "UPSTREAM_MODE_NOT_SUPPORTED", False
         if "certificate" in text or "tls" in text or "ssl routines" in text or "x509" in text:
             return "UPSTREAM_TLS_CERT", False
         if "install_failed" in text or "install failed" in text:
@@ -330,14 +301,7 @@ class SandboxAgentService:
         status: Optional[str],
         limit: int,
     ) -> List[Dict[str, Any]]:
-        async with self._lock:
-            sessions = [session for session in self._sessions.values() if session.user_id == user_id]
-            if chat_session_id:
-                sessions = [session for session in sessions if session.chat_session_id == chat_session_id]
-            if status:
-                sessions = [session for session in sessions if session.status == status]
-            sessions.sort(key=lambda item: item.last_activity_at, reverse=True)
-            return [session.to_summary_dict() for session in sessions[:limit]]
+        return await self._session_runtime.list_sessions(user_id, chat_session_id, status, limit)
 
     async def create_session(
         self,
@@ -345,6 +309,18 @@ class SandboxAgentService:
         chat_session_id: str,
         working_directory: Optional[str],
     ) -> Dict[str, Any]:
+        return await self._session_runtime.create_session(
+            user_id=user_id,
+            chat_session_id=chat_session_id,
+            cwd=working_directory or "/workspace",
+        )
+
+    async def _create_remote_session_state(
+        self,
+        user_id: str,
+        chat_session_id: str,
+        working_directory: str,
+    ) -> DevSessionState:
         await self._ensure_upstream_available()
         session_id = f"dev-{uuid4().hex[:12]}"
         sandbox_session_id = session_id
@@ -360,15 +336,34 @@ class SandboxAgentService:
                 "nebius-token-factory/MiniMaxAI/MiniMax-M2.1",
             ),
         }
-        await self._request_json(
-            method="POST",
-            path=f"/v1/sessions/{quote(sandbox_session_id)}",
-            payload=payload,
-            expected_statuses={200, 201},
-            allow_empty=True,
-        )
+        try:
+            await self._request_json(
+                method="POST",
+                path=f"/v1/sessions/{quote(sandbox_session_id)}",
+                payload=payload,
+                expected_statuses={200, 201},
+                allow_empty=True,
+            )
+        except ValueError as exc:
+            # Some opencode builds reject explicit bypass permission mode.
+            # Retry once using server default permissions.
+            if "mode not supported" not in str(exc).lower():
+                raise
+            logger.warning(
+                "Sandbox Agent rejected permission mode '%s' for agent '%s'; retrying without permissionMode.",
+                payload.get("permissionMode"),
+                payload.get("agent"),
+            )
+            payload.pop("permissionMode", None)
+            await self._request_json(
+                method="POST",
+                path=f"/v1/sessions/{quote(sandbox_session_id)}",
+                payload=payload,
+                expected_statuses={200, 201},
+                allow_empty=True,
+            )
 
-        session = DevSessionState(
+        return DevSessionState(
             id=session_id,
             user_id=user_id,
             chat_session_id=chat_session_id,
@@ -381,51 +376,25 @@ class SandboxAgentService:
                 "provider": "sandbox-agent",
                 "agent": payload["agent"],
                 "model": payload["model"],
+                "permissionMode": payload.get("permissionMode", "bypass"),
             },
         )
-        async with self._lock:
-            self._sessions[session.id] = session
-        await self._emit(session.id, "session_created", {})
-        await self._emit(session.id, "session_ready", {})
-        return {"session": session.to_detail_dict(None, [])}
 
     async def get_session(self, user_id: str, session_id: str) -> Dict[str, Any]:
-        session = await self._get_session_for_user(user_id, session_id)
-        current_action = self._actions.get(session.current_action_id) if session.current_action_id else None
-        history = [self._actions[action_id] for action_id in session.action_history_ids if action_id in self._actions]
-        return session.to_detail_dict(current_action, history)
+        return await self._session_runtime.get_session(user_id, session_id)
 
     async def keepalive(self, user_id: str, session_id: str) -> Dict[str, Any]:
-        session = await self._get_session_for_user(user_id, session_id)
-        session.expires_at = _now() + timedelta(minutes=30)
-        session.last_activity_at = _now()
-        return {"expiresAt": _iso(session.expires_at)}
+        return await self._session_runtime.keepalive(user_id, session_id)
 
     async def terminate(self, user_id: str, session_id: str) -> None:
-        session = await self._get_session_for_user(user_id, session_id)
-        session.status = "terminated"
-        session.last_activity_at = _now()
-
-        for action_id, task in list(self._action_tasks.items()):
-            action = self._actions.get(action_id)
-            if not action or action.session_id != session.id:
-                continue
-            if not task.done():
-                task.cancel()
-
-        with contextlib.suppress(Exception):
-            await self._request_json(
-                method="POST",
-                path=f"/v1/sessions/{quote(session.sandbox_session_id)}/terminate",
-                payload={},
-                expected_statuses={200, 202, 204, 404},
-                allow_empty=True,
-            )
-
-        await self._emit(session.id, "session_terminated", {})
+        await self._session_runtime.terminate(user_id, session_id)
 
     async def get_environment(self, user_id: str, session_id: str) -> Dict[str, Any]:
-        session = await self._get_session_for_user(user_id, session_id)
+        session = self._sessions.get(session_id)
+        if not session:
+            raise KeyError("Session not found")
+        if session.user_id != user_id:
+            raise PermissionError("Session does not belong to current user")
         return session.environment or {"workingDirectory": session.working_directory, "runtimes": {}}
 
     async def execute_action(
@@ -437,55 +406,33 @@ class SandboxAgentService:
     ) -> Dict[str, Any]:
         if not action_type:
             raise ValueError("Action type is required")
-        session = await self._get_session_for_user(user_id, session_id)
-        if session.status == "terminated":
-            raise ValueError("Session is terminated")
         if action_type not in SUPPORTED_ACTIONS and action_type not in FILE_ACTIONS:
             raise ValueError(f"Unsupported action type: {action_type}")
 
         action = DevActionState(
             id=f"act-{uuid4().hex[:12]}",
-            session_id=session.id,
+            session_id=session_id,
             type=action_type,
             params=params or {},
             status="pending",
         )
-        async with self._lock:
-            self._actions[action.id] = action
-            session.current_action_id = action.id
-            session.action_history_ids.append(action.id)
-            session.status = "executing"
-            session.last_activity_at = _now()
-
-        task = asyncio.create_task(self._run_action(session, action))
-        self._action_tasks[action.id] = task
-        return {"actionId": action.id, "status": "queued"}
+        return await self._session_runtime.execute_action(user_id, session_id, action)
 
     async def get_action(self, user_id: str, action_id: str) -> Dict[str, Any]:
-        action = await self._get_action_for_user(user_id, action_id)
-        return action.to_dict()
+        return await self._session_runtime.get_action(user_id, action_id)
 
     async def cancel_action(self, user_id: str, action_id: str) -> None:
-        action = await self._get_action_for_user(user_id, action_id)
-        task = self._action_tasks.get(action.id)
-        if task and not task.done():
-            task.cancel()
+        await self._session_runtime.cancel_action(user_id, action_id)
 
     async def get_action_output(self, user_id: str, action_id: str, offset: int) -> Dict[str, Any]:
-        action = await self._get_action_for_user(user_id, action_id)
-        full = action.output or ""
-        safe_offset = max(0, min(offset, len(full)))
-        return {
-            "output": full[safe_offset:],
-            "isComplete": action.status in {"completed", "failed", "cancelled"},
-        }
+        return await self._session_runtime.get_action_output(user_id, action_id, offset)
 
     async def list_files(self, user_id: str, session_id: str, path: str) -> List[Dict[str, Any]]:
-        await self._get_session_for_user(user_id, session_id)
+        await self._session_runtime.get_session(user_id, session_id)
         raise ValueError(UNSUPPORTED_MESSAGE)
 
     async def read_file(self, user_id: str, session_id: str, path: str) -> Dict[str, Any]:
-        await self._get_session_for_user(user_id, session_id)
+        await self._session_runtime.get_session(user_id, session_id)
         raise ValueError(UNSUPPORTED_MESSAGE)
 
     async def search_files(
@@ -496,62 +443,14 @@ class SandboxAgentService:
         path: Optional[str],
         include: Optional[str],
     ) -> List[Dict[str, Any]]:
-        await self._get_session_for_user(user_id, session_id)
+        await self._session_runtime.get_session(user_id, session_id)
         raise ValueError(UNSUPPORTED_MESSAGE)
 
     async def subscribe(self, user_id: str, session_id: str) -> asyncio.Queue:
-        session = await self._get_session_for_user(user_id, session_id)
-        queue: asyncio.Queue = asyncio.Queue(maxsize=500)
-        session.subscribers.append(queue)
-        return queue
+        return await self._session_runtime.subscribe(user_id, session_id)
 
     async def unsubscribe(self, user_id: str, session_id: str, queue: asyncio.Queue) -> None:
-        session = await self._get_session_for_user(user_id, session_id)
-        session.subscribers = [sub for sub in session.subscribers if sub is not queue]
-
-    async def _run_action(self, session: DevSessionState, action: DevActionState) -> None:
-        action.status = "executing"
-        action.started_at = _now()
-        await self._emit(session.id, "action_start", {"action": action.to_dict()})
-        try:
-            await self._ensure_upstream_available()
-            await self._execute_action_impl(session, action)
-            if action.status not in {"failed", "cancelled"}:
-                action.status = "completed"
-        except asyncio.CancelledError:
-            action.status = "cancelled"
-            action.error = "Action cancelled"
-        except Exception as exc:
-            action.status = "failed"
-            action.error = str(exc)
-            if isinstance(exc, SandboxAgentUnavailableError):
-                logger.error(
-                    "Developer worker action failed (session=%s action=%s code=%s status=%s retryable=%s): %s",
-                    session.id,
-                    action.id,
-                    exc.error_code,
-                    exc.status_code,
-                    exc.retryable,
-                    str(exc),
-                )
-            else:
-                logger.exception(
-                    "Developer worker action failed unexpectedly (session=%s action=%s)",
-                    session.id,
-                    action.id,
-                )
-            await self._emit(session.id, "action_error", {"error": str(exc), "action": action.to_dict()})
-        finally:
-            action.completed_at = _now()
-            if action.started_at:
-                action.duration_ms = int((action.completed_at - action.started_at).total_seconds() * 1000)
-            session.current_action_id = None
-            session.last_activity_at = _now()
-            session.status = "ready" if action.status in {"completed", "cancelled"} else "error"
-            if action.status == "failed":
-                session.error_message = action.error
-            await self._emit(session.id, "action_complete", {"action": action.to_dict()})
-            self._action_tasks.pop(action.id, None)
+        await self._session_runtime.unsubscribe(user_id, session_id, queue)
 
     async def _execute_action_impl(self, session: DevSessionState, action: DevActionState) -> None:
         if action.type in FILE_ACTIONS:
@@ -559,7 +458,7 @@ class SandboxAgentService:
 
         if action.type == "task_handoff":
             prompt = self._build_task_handoff_prompt(action.params)
-            await self._stream_turn(session, action, prompt)
+            await self._stream_turn(session, action, prompt, timeout_seconds=min(60, int(self._timeout_seconds)))
             action.result = {
                 "mode": "task_handoff",
                 "taskId": action.params.get("task_id"),
@@ -569,51 +468,25 @@ class SandboxAgentService:
 
         command = self._resolve_command(action.type, action.params)
         cwd = self._normalize_workspace_path(action.params.get("cwd") or session.working_directory)
-        timeout = int(action.params.get("timeout") or self._timeout_seconds)
+        timeout = int(action.params.get("timeout") or min(45, int(self._timeout_seconds)))
         prompt = self._build_command_prompt(command=command, cwd=cwd, timeout_seconds=timeout)
-        await self._stream_turn(session, action, prompt)
+        stream_timeout = max(20, min(timeout + 15, int(self._timeout_seconds)))
+        await self._stream_turn(session, action, prompt, timeout_seconds=stream_timeout)
         self._hydrate_action_result(action)
 
-    async def _stream_turn(self, session: DevSessionState, action: DevActionState, prompt: str) -> None:
-        emitted_item_deltas: Dict[str, bool] = {}
-        async for event in self._iter_stream_events(session.sandbox_session_id, prompt):
-            event_type = str(event.get("type") or "").strip()
-            data = event.get("data") or {}
-
-            if event_type == "item.delta":
-                delta = str(data.get("delta") or "")
-                if delta:
-                    item_id = str(data.get("item_id") or "")
-                    if item_id:
-                        emitted_item_deltas[item_id] = True
-                    action.output += delta
-                    await self._emit(
-                        session.id,
-                        "action_output",
-                        {"output": delta, "action": {"id": action.id}},
-                    )
-                continue
-
-            if event_type == "item.completed":
-                item = data.get("item") or {}
-                item_id = str(item.get("item_id") or "")
-                if emitted_item_deltas.get(item_id):
-                    continue
-                completed_text = self._extract_text_from_item(item)
-                if completed_text:
-                    action.output += completed_text
-                    await self._emit(
-                        session.id,
-                        "action_output",
-                        {"output": completed_text, "action": {"id": action.id}},
-                    )
-                continue
-
-            if event_type == "error":
-                message = str(data.get("message") or data.get("error") or "Sandbox Agent execution error")
-                if message:
-                    action.error_output += f"{message}\n"
-                raise RuntimeError(message)
+    async def _stream_turn(
+        self,
+        session: DevSessionState,
+        action: DevActionState,
+        prompt: str,
+        timeout_seconds: Optional[int] = None,
+    ) -> None:
+        await self._session_runtime.stream_turn(
+            session=session,
+            action=action,
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+        )
 
     def _resolve_command(self, action_type: str, params: Dict[str, Any]) -> str:
         if action_type == "run_command":
@@ -951,7 +824,12 @@ class SandboxAgentService:
             return response.json()
         return {}
 
-    async def _iter_stream_events(self, sandbox_session_id: str, prompt: str) -> AsyncIterator[Dict[str, Any]]:
+    async def _iter_stream_events(
+        self,
+        sandbox_session_id: str,
+        prompt: str,
+        timeout_seconds: Optional[int] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
         if not self._base_url:
             raise self._unavailable_error(
                 message="Missing SANDBOX_AGENT_BASE_URL",
@@ -959,7 +837,8 @@ class SandboxAgentService:
             )
 
         url = f"{self._base_url}/v1/sessions/{quote(sandbox_session_id)}/messages/stream"
-        timeout = httpx.Timeout(self._timeout_seconds, connect=min(10.0, self._timeout_seconds))
+        effective_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
+        timeout = httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout))
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream(
@@ -1010,6 +889,11 @@ class SandboxAgentService:
                         decoded = self._decode_stream_event("\n".join(data_lines), event_name)
                         if decoded is not None:
                             yield decoded
+        except httpx.ReadTimeout as exc:
+            raise self._unavailable_error(
+                message="Sandbox Agent stream timed out waiting for events",
+                raw_detail=str(exc),
+            ) from exc
         except httpx.RequestError as exc:
             raise self._unavailable_error(
                 message="Sandbox Agent stream request failed",
