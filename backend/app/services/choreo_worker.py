@@ -28,6 +28,7 @@ from app.models.task import Task, TaskStatus, TaskType
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 from app.services import durable_sessions as ds
+from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueRuntime, RunOutcome
 # Outbox removed - using direct Choreo event sending
 
 logger = logging.getLogger(__name__)
@@ -2276,8 +2277,8 @@ async def _notify_reconciliation_ready(reconciliation_id: str) -> None:
             await notify_profile_members(
                 db=db,
                 business_profile_id=task.business_profile_id,
-                notification_type=NotificationType.TASK_READY,
-                priority=NotificationPriority.NORMAL,
+                notification_type=NotificationType.TASK_NEEDS_REVIEW.value,
+                priority=NotificationPriority.NORMAL.value,
                 title="Reconciliation Ready",
                 message=f"Bank transaction research complete. Ready for review.",
                 data={"task_id": str(task.id)},
@@ -2440,9 +2441,151 @@ async def _reset_stale_leases() -> int:
         return result.rowcount
 
 
+async def _cleanup_tick_once() -> CleanupStats:
+    """Run one cleanup tick for research queue lease hygiene + promotion."""
+    from sqlalchemy import update, and_, or_
+
+    promoted_events: list[tuple[str, str, int]] = []
+    leases_reset = 0
+    events_emitted = 0
+    try:
+        async with get_async_session() as db:
+            now = datetime.utcnow()
+            # Only reset tasks that were actually leased by a worker (have lease_id).
+            # Queued-for-agent tasks are:
+            #   status='leased' AND lease_id IS NULL
+            # and must not be touched by cleanup.
+            result = await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BANK_TRANSACTION.value,
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_not(None),
+                        or_(
+                            Task.lease_expires_at.is_(None),
+                            Task.lease_expires_at < now,
+                            Task.leased_by.is_(None),
+                        ),
+                    )
+                )
+                .values(
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            leases_reset = int(result.rowcount or 0)
+            if leases_reset > 0:
+                logger.info("Lease cleanup: cleared %s broken/expired leases", leases_reset)
+            await db.commit()
+
+            # Guardrail: ensure low-confidence bank_transaction tasks never get
+            # stranded in legacy PENDING. In Choreo mode the worker queue is:
+            #   status='leased' AND lease_id IS NULL
+            promoted = await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BANK_TRANSACTION.value,
+                        Task.status == TaskStatus.PENDING.value,
+                        Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                        Task.attempt_count < Task.max_attempts,
+                        Task.deleted_at.is_(None),
+                    )
+                )
+                .values(
+                    status=TaskStatus.LEASED.value,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+                .returning(Task.id, Task.business_profile_id, Task.attempt_count)
+            )
+            promoted_rows = promoted.all()
+            if promoted_rows:
+                promoted_events = [
+                    (str(tid), str(bpid), int(attempt or 0))
+                    for (tid, bpid, attempt) in promoted_rows
+                ]
+                logger.info(
+                    "Lease cleanup: promoted %s pending bank_transaction task(s) -> queued leased",
+                    len(promoted_events),
+                )
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"Lease cleanup tick failed: {e}")
+        return CleanupStats(leases_reset=leases_reset)
+
+    # Send Choreo events outside the DB session so we don't hold a connection
+    # while doing network I/O.
+    for task_id, business_profile_id, attempt_count in promoted_events:
+        idempotency_key = f"cleanup:{task_id}:{attempt_count}"
+        try:
+            await choreo.send(
+                "bank_transaction.research_needed",
+                {
+                    "task_id": task_id,
+                    "business_profile_id": business_profile_id,
+                    "triggered_at": datetime.utcnow().isoformat(),
+                    "promotion": True,
+                    "attempt_count": attempt_count,
+                },
+                idempotency_key=idempotency_key,
+            )
+            events_emitted += 1
+        except Exception as e:
+            if _is_duplicate_enqueue_error(e):
+                _log_duplicate_enqueue_drop(
+                    source="lease_cleanup",
+                    task_id=task_id,
+                    idempotency_key=idempotency_key,
+                )
+            else:
+                logger.warning(f"Lease cleanup: failed to enqueue promoted task {task_id}: {e}")
+
+    return CleanupStats(
+        leases_reset=leases_reset,
+        tasks_promoted=len(promoted_events),
+        events_emitted=events_emitted,
+    )
+
+
+class _ResearchDurableAdapter:
+    name = "research-durable-adapter"
+
+    async def startup(self) -> None:
+        await choreo._register_functions()
+        logger.info("Functions registered with Choreo server")
+        try:
+            await _backfill_pending_tasks()
+        except Exception as e:
+            logger.warning(f"Startup backfill failed: {e}")
+
+    async def claim(self, requested_task_id: str | None, run_ctx: dict) -> DomainLease | None:
+        # Current integration uses choreo.start_worker() for run claiming.
+        return None
+
+    async def execute(self, lease: DomainLease, ctx: Dict[str, Any], step: Dict[str, Any]) -> Dict[str, Any]:
+        return {}
+
+    async def heartbeat(self, lease: DomainLease) -> bool:
+        global CHOREO_WORKER_HEARTBEAT
+        CHOREO_WORKER_HEARTBEAT = datetime.utcnow()
+        return True
+
+    async def finalize(self, lease: DomainLease, outcome: RunOutcome) -> None:
+        return None
+
+    async def cleanup_tick(self) -> CleanupStats:
+        return await _cleanup_tick_once()
+
+
 async def start_choreo_worker():
     """Start Choreo research worker - simple startup like growth worker."""
-    global CHOREO_WORKER_RUNNING, CHOREO_WORKER_HEARTBEAT
+    global CHOREO_WORKER_RUNNING, CHOREO_WORKER_HEARTBEAT, CHOREO_WORKER_LAST_ERROR
 
     # Ensure bookkeeper functions are registered on the shared Choreo instance
     if getattr(settings, "BOOKKEEPER_ENABLED", False):
@@ -2453,24 +2596,40 @@ async def start_choreo_worker():
 
     logger.info(f"Starting Choreo research worker, connecting to {CHOREO_SERVER_URL}")
 
-    # Register functions FIRST
-    await choreo._register_functions()
-    logger.info("Functions registered with Choreo server")
-
-    # Promote legacy pending rows -> queued leased and kick the queue.
-    # This is intentionally best-effort; failures here should not prevent startup.
-    try:
-        await _backfill_pending_tasks()
-    except Exception as e:
-        logger.warning(f"Startup backfill failed: {e}")
-
     # Mark worker as running and set heartbeat for UI diagnostics
     CHOREO_WORKER_RUNNING = True
     CHOREO_WORKER_HEARTBEAT = datetime.utcnow()
+    CHOREO_WORKER_LAST_ERROR = None
 
-    # Start worker loop (blocks until stopped)
-    logger.info("Starting Choreo worker loop...")
-    await choreo.start_worker()
+    try:
+        if getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
+            runtime = DurableQueueRuntime(
+                _ResearchDurableAdapter(),
+                heartbeat_interval_s=LEASE_HEARTBEAT_SECONDS,
+                cleanup_interval_s=30,
+            )
+            logger.info("Starting Choreo worker loop via DurableQueueRuntime")
+            await runtime.run_with_worker_loop(choreo.start_worker)
+        else:
+            # Register functions FIRST
+            await choreo._register_functions()
+            logger.info("Functions registered with Choreo server")
+
+            # Promote legacy pending rows -> queued leased and kick the queue.
+            # This is intentionally best-effort; failures here should not prevent startup.
+            try:
+                await _backfill_pending_tasks()
+            except Exception as e:
+                logger.warning(f"Startup backfill failed: {e}")
+
+            # Start worker loop (blocks until stopped)
+            logger.info("Starting Choreo worker loop...")
+            await choreo.start_worker()
+    except Exception as e:
+        CHOREO_WORKER_LAST_ERROR = str(e)
+        raise
+    finally:
+        CHOREO_WORKER_RUNNING = False
 
 
 async def start_lease_cleanup_worker() -> None:
@@ -2481,104 +2640,9 @@ async def start_lease_cleanup_worker() -> None:
     inside start_choreo_worker(). It periodically resets expired leases
     so tasks stuck in LEASED state get another chance to be processed.
     """
-    from sqlalchemy import update, and_, or_
-
     logger.info("Starting independent lease cleanup worker")
     while True:
-        promoted_events: list[tuple[str, str, int]] = []
-        try:
-            async with get_async_session() as db:
-                now = datetime.utcnow()
-                # Only reset tasks that were actually leased by a worker (have lease_id).
-                # Queued-for-agent tasks are:
-                #   status='leased' AND lease_id IS NULL
-                # and must not be touched by cleanup.
-                result = await db.execute(
-                    update(Task)
-                    .where(
-                        and_(
-                            Task.task_type == TaskType.BANK_TRANSACTION.value,
-                            Task.status == TaskStatus.LEASED.value,
-                            Task.lease_id.is_not(None),
-                            or_(
-                                Task.lease_expires_at.is_(None),
-                                Task.lease_expires_at < now,
-                                Task.leased_by.is_(None),
-                            ),
-                        )
-                    )
-                    .values(
-                        lease_id=None,
-                        leased_by=None,
-                        leased_at=None,
-                        lease_expires_at=None,
-                    )
-                )
-                if result.rowcount > 0:
-                    logger.info(f"Independent cleanup: cleared {result.rowcount} broken/expired leases")
-                await db.commit()
-
-                # Guardrail: ensure low-confidence bank_transaction tasks never get
-                # stranded in legacy PENDING. In Choreo mode the worker queue is:
-                #   status='leased' AND lease_id IS NULL
-                # This runs periodically so tasks recover even without a restart.
-                promoted = await db.execute(
-                    update(Task)
-                    .where(
-                        and_(
-                            Task.task_type == TaskType.BANK_TRANSACTION.value,
-                            Task.status == TaskStatus.PENDING.value,
-                            Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
-                            Task.attempt_count < Task.max_attempts,
-                            Task.deleted_at.is_(None),
-                        )
-                    )
-                    .values(
-                        status=TaskStatus.LEASED.value,
-                        lease_id=None,
-                        leased_by=None,
-                        leased_at=None,
-                        lease_expires_at=None,
-                    )
-                    .returning(Task.id, Task.business_profile_id, Task.attempt_count)
-                )
-                promoted_rows = promoted.all()
-                if promoted_rows:
-                    promoted_events = [(str(tid), str(bpid), int(attempt or 0)) for (tid, bpid, attempt) in promoted_rows]
-                    logger.info(
-                        "Independent cleanup: promoted %s pending bank_transaction task(s) -> queued leased",
-                        len(promoted_events),
-                    )
-                await db.commit()
-        except Exception as e:
-            logger.warning(f"Independent lease cleanup failed: {e}")
-
-        # Send Choreo events outside the DB session so we don't hold a connection
-        # while doing network I/O.
-        if promoted_events:
-            for task_id, business_profile_id, attempt_count in promoted_events:
-                idempotency_key = f"cleanup:{task_id}:{attempt_count}"
-                try:
-                    await choreo.send(
-                        "bank_transaction.research_needed",
-                        {
-                            "task_id": task_id,
-                            "business_profile_id": business_profile_id,
-                            "triggered_at": datetime.utcnow().isoformat(),
-                            "promotion": True,
-                            "attempt_count": attempt_count,
-                        },
-                        idempotency_key=idempotency_key,
-                    )
-                except Exception as e:
-                    if _is_duplicate_enqueue_error(e):
-                        _log_duplicate_enqueue_drop(
-                            source="lease_cleanup",
-                            task_id=task_id,
-                            idempotency_key=idempotency_key,
-                        )
-                    else:
-                        logger.warning(f"Independent cleanup: failed to enqueue promoted task {task_id}: {e}")
+        await _cleanup_tick_once()
         await asyncio.sleep(30)  # Run every 30 seconds
 
 
