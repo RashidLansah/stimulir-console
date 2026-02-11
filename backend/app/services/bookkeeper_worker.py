@@ -10,7 +10,7 @@ Follows the same patterns as choreo_worker.py:
 Flow:
 1. Task approved with 50%+ confidence → status becomes 'bookkeeping'
 2. Choreo event emitted → triggers bookkeep_reconciliation function
-3. Worker leases task → executes Xero automation via HTTP API → marks as 'booked' or 'failed'
+3. Worker leases task → executes Xero automation via HTTP API → marks as 'approved' or 'failed'
 """
 import asyncio
 import logging
@@ -103,7 +103,12 @@ def _classify_blocked_reason(text: str) -> str:
         return "waf_block"
     if "policy_login_blocked" in lowered:
         return "policy_login_blocked"
-    if "login.xero.com" in lowered or "requires authentication" in lowered or "task blocked" in lowered:
+    if (
+        "login.xero.com" in lowered
+        or "requires authentication" in lowered
+        or "task blocked" in lowered
+        or "stuck at login page" in lowered
+    ):
         return "login_wall"
     if "invalid model output format" in lowered or "actionmodelunion" in lowered:
         return "model_action_schema_error"
@@ -193,7 +198,7 @@ async def bookkeep_reconciliation(ctx, step):
     3. Perform bank reconciliation match
     4. Verify the reconciliation was successful
     5. Capture browser recording
-    6. Mark task as BOOKED (success) or FAILED (max attempts exceeded)
+    6. Mark task as APPROVED (success) or FAILED (max attempts exceeded)
     """
     task_id = ctx.data.get("task_id")
     business_profile_id = ctx.data.get("business_profile_id")
@@ -275,13 +280,13 @@ async def bookkeep_reconciliation(ctx, step):
                 lambda: _complete_task(task_id, reconciliation_result, recording_data)
             )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
-                "outcome": "booked",
+                "outcome": "approved",
                 "task_id": task_id,
             })
-            logger.info(f"Task {task_id} completed successfully — marked as BOOKED")
+            logger.info(f"Task {task_id} completed successfully — marked as APPROVED")
             return {
                 "task_id": task_id,
-                "outcome": "booked",
+                "outcome": "approved",
                 "steps_completed": step.get_completed_steps(),
             }
         else:
@@ -340,6 +345,16 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
         now = datetime.utcnow()
 
         try:
+            # Health/diagnostics: bookkeeping tasks are executed on the shared choreo worker.
+            # Update the shared heartbeat here so the UI doesn't show the worker as "Stopped"
+            # when only bookkeeper tasks are running (research heartbeat updates happen in
+            # choreo_worker._load_task).
+            try:
+                from app.services import choreo_worker as _choreo_worker
+                _choreo_worker.CHOREO_WORKER_HEARTBEAT = now
+            except Exception:
+                pass
+
             # Cleanup expired leases (return to bookkeeping status)
             await db.execute(
                 update(Task)
@@ -835,8 +850,9 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 if task:
                     existing = task.extracted_data or {}
                     if isinstance(existing, dict):
-                        existing.update(task_data["extracted_data"])
-                        task.extracted_data = existing
+                        merged = dict(existing)
+                        merged.update(task_data["extracted_data"])
+                        task.extracted_data = merged
                         await db.commit()
 
         prompt = await get_bookkeeper_prompt_async(step_name, task_data)
@@ -871,7 +887,35 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             logger.info(f"Task {task_id}: browser completed, history has {len(task_result.get('history', []))} steps")
             return task_result
         else:
-            blocked_reason = result.get("blocked_reason") or "unknown"
+            error_message = str(
+                result.get("message")
+                or result.get("error")
+                or (
+                    result.get("result", {}).get("error")
+                    if isinstance(result.get("result"), dict)
+                    else ""
+                )
+                or (
+                    result.get("result", {}).get("notes")
+                    if isinstance(result.get("result"), dict)
+                    else ""
+                )
+                or ""
+            ).strip()
+            blocked_reason = str(result.get("blocked_reason") or "").strip() or "unknown"
+            if blocked_reason == "unknown":
+                lowered = error_message.lower()
+                history_text = " ".join(
+                    str(step.get("description", ""))
+                    for step in (result.get("history") or [])
+                    if isinstance(step, dict)
+                ).lower()
+                if "login.xero.com" in lowered or "login.xero.com" in history_text or "stuck at login page" in lowered:
+                    blocked_reason = "login_wall"
+                elif "waf" in lowered or "akamai" in lowered or "access denied" in lowered or "captcha" in lowered:
+                    blocked_reason = "waf_block"
+                elif isinstance(result.get("result"), dict) and bool(result["result"].get("reauth_required")):
+                    blocked_reason = "login_wall"
 
             # If we pre-marked "xero_login_attempted" but the run failed due to model action
             # schema issues, roll back the attempt marker so a subsequent retry can still
@@ -882,7 +926,9 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                         dbres = await db.execute(select(Task).where(Task.id == UUID(task_id)))
                         task = dbres.scalar_one_or_none()
                         if task and isinstance(task.extracted_data, dict) and task.extracted_data.get("xero_login_attempted"):
-                            task.extracted_data.pop("xero_login_attempted", None)
+                            extracted = dict(task.extracted_data)
+                            extracted.pop("xero_login_attempted", None)
+                            task.extracted_data = extracted
                             await db.commit()
                 except Exception:
                     logger.exception("Task %s: failed to roll back xero_login_attempted after schema error", task_id)
@@ -891,10 +937,10 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "Task %s: browser failed blocked_reason=%s error=%s",
                 task_id,
                 blocked_reason,
-                result.get("message", result.get("error", "Unknown")),
+                error_message or "Unknown",
             )
             return {
-                "error": result.get("message", result.get("error", "Unknown error")),
+                "error": error_message or "Unknown error",
                 "matched": False,
                 "history": result.get("history", []),
                 "blocked_reason": blocked_reason,
@@ -957,10 +1003,7 @@ def _capture_recording(result: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[str, Any]) -> None:
-    """Mark task as BOOKED after successful bookkeeper processing.
-
-    Sets terminal BOOKED status to indicate bookkeeping is complete.
-    """
+    """Mark task as APPROVED and restore reconciliation task type on success."""
     from sqlalchemy import select
     
     async with get_async_session() as db:
@@ -970,27 +1013,39 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
             logger.warning(f"Task {task_id} not found when completing")
             return
         
-        task.status = TaskStatus.BOOKED.value
+        existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        original_task_type = existing_data.get("original_task_type")
+        restored_task_type = (
+            str(original_task_type)
+            if isinstance(original_task_type, str)
+            and original_task_type
+            and original_task_type != TaskType.BOOKKEEPING.value
+            else TaskType.RECONCILIATION.value
+        )
+
+        task.status = TaskStatus.APPROVED.value
+        task.task_type = restored_task_type
         task.lease_id = None
         task.leased_by = None
         task.leased_at = None
         task.lease_expires_at = None
         task.completed_at = datetime.utcnow()
-        
+
         # Store reconciliation details
-        if not task.extracted_data:
-            task.extracted_data = {}
-        
-        existing_data = task.extracted_data
         existing_data["bookkeeper_result"] = result
         existing_data["recording_url"] = recording.get("url")
         existing_data["recording_duration"] = recording.get("duration")
         existing_data["bookkeeper_processed_at"] = datetime.utcnow().isoformat()
         existing_data["bookkeeper_success"] = True
+        existing_data["bookkeeper_terminal_state"] = "approved_reconciliation"
         task.extracted_data = existing_data
         
         await db.commit()
-        logger.info(f"Task {task_id} marked as BOOKED after bookkeeper completion")
+        logger.info(
+            "Task %s marked APPROVED after bookkeeper completion (task_type=%s)",
+            task_id,
+            restored_task_type,
+        )
 
 
 async def _fail_task(task_id: str, error: str) -> None:
@@ -1031,9 +1086,7 @@ async def _fail_task(task_id: str, error: str) -> None:
         task.lease_expires_at = None
         
         # Store error info
-        if not task.extracted_data:
-            task.extracted_data = {}
-        existing_data = task.extracted_data
+        existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         existing_data["bookkeeper_error"] = error[:500]  # Truncate
         existing_data["bookkeeper_error_meta"] = {
             "blocked_reason": blocked_reason,
@@ -1071,7 +1124,7 @@ async def _mark_task_needs_human_takeover(task_id: str, *, blocked_reason: str, 
         task.leased_at = None
         task.lease_expires_at = None
 
-        existing_data = task.extracted_data or {}
+        existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         existing_data["bookkeeper_error"] = error[:500]
         existing_data["bookkeeper_error_meta"] = {
             "blocked_reason": blocked_reason,

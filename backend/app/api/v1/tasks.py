@@ -288,8 +288,9 @@ async def update_task(
         try:
             # Store original state for recovery on permanent failure
             db_task.extracted_data = db_task.extracted_data or {}
-            db_task.extracted_data["original_task_type"] = db_task.task_type
-            db_task.extracted_data["original_status"] = db_task.status
+            if isinstance(db_task.extracted_data, dict):
+                db_task.extracted_data.setdefault("original_task_type", db_task.task_type)
+                db_task.extracted_data.setdefault("original_status", db_task.status)
             # Transition task to bookkeeping
             db_task.task_type = TaskType.BOOKKEEPING.value
             db_task.status = TaskStatus.BOOKKEEPING.value

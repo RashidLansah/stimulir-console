@@ -68,6 +68,39 @@ def test_policy_blocks_login_nav_when_authenticated():
     assert reason == "policy_login_blocked"
 
 
+def test_format_result_uses_structured_output_when_message_missing():
+    agent = BookkeeperBrowserAgent()
+    formatted = agent._format_result(  # noqa: SLF001
+        {
+            "success": False,
+            "output": {
+                "reconciled": False,
+                "reauth_required": True,
+                "notes": "Agent stuck at login page for multiple steps. Session cookies may be expired.",
+            },
+            "history": [],
+        }
+    )
+    assert formatted["error"] == "Agent stuck at login page for multiple steps. Session cookies may be expired."
+    assert formatted["blocked_reason"] == "login_wall"
+
+
+def test_format_result_prefers_explicit_blocked_reason_from_output():
+    agent = BookkeeperBrowserAgent()
+    formatted = agent._format_result(  # noqa: SLF001
+        {
+            "success": False,
+            "output": {
+                "reconciled": False,
+                "blocked_reason": "model_action_schema_error",
+                "notes": "Validation failed for ActionModelUnion",
+            },
+        }
+    )
+    assert formatted["blocked_reason"] == "model_action_schema_error"
+    assert "Validation failed" in formatted["error"]
+
+
 def test_probe_auth_sets_authenticated_when_go_xero_ok():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
         probe_authenticated=True,

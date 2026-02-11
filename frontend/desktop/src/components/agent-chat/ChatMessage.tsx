@@ -29,11 +29,14 @@ import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@
 import { ThinkingBlock } from './ThinkingBlock';
 import { parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 
 interface ChatMessageProps {
   message: ChatMessageType;
   isStreaming?: boolean;
   showAvatar?: boolean;
+  userInitials?: string;
+  assistantAvatar?: 'logo' | 'S';
   onRetry?: () => void;
   onCopy?: () => void;
   showBrowserView?: boolean;
@@ -46,6 +49,8 @@ export function ChatMessage({
   message,
   isStreaming = false,
   showAvatar = true,
+  userInitials,
+  assistantAvatar = 'logo',
   onRetry,
   onCopy,
   showBrowserView,
@@ -59,12 +64,13 @@ export function ChatMessage({
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
   const isError = message.status === 'error';
+  const userAvatarText = (userInitials || 'U').trim().slice(0, 2).toUpperCase() || 'U';
   const inlineArtifacts = isAssistant ? parseArtifactsFromText(message.content || '') : [];
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
   const artifactOnlyNotice =
     isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
-      ? `Generated ${inlineArtifacts.length} artifact${inlineArtifacts.length > 1 ? 's' : ''}. Open it from the card below.`
+      ? `Artifact ready. Open from the card below.`
       : '';
 
   const handleCopy = () => {
@@ -102,15 +108,21 @@ export function ChatMessage({
           <div className="flex-shrink-0 pt-0.5">
             <div
               className={cn(
-                "flex h-7 w-7 items-center justify-center rounded-lg text-xs font-semibold",
+                "flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-semibold overflow-hidden",
                 isUser
                   ? "bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]"
                   : isError
                   ? "bg-red-100 text-red-600"
-                  : "bg-gradient-to-br from-[hsl(var(--chat-accent,27_55%_63%))] to-[hsl(27,45%,55%)] text-white"
+                  : "bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]"
               )}
             >
-              {isUser ? 'Y' : 'S'}
+              {isUser ? (
+                userAvatarText
+              ) : assistantAvatar === 'logo' ? (
+                <StimulirLogo size={18} />
+              ) : (
+                'S'
+              )}
             </div>
           </div>
         )}

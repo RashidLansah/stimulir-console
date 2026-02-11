@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
-import { Expand, Minimize2, X } from 'lucide-react';
+import { Expand, Minimize2, PanelRightClose } from 'lucide-react';
 import type { ArtifactRecord } from '@/lib/types/artifacts';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 
@@ -32,9 +32,18 @@ function getHumanReadableType(type: string): string {
 }
 
 function looksLikeMarkdownInHtml(html: string): boolean {
-  const hasMarkdownPatterns = /\*\*[^*]+\*\*|^#{1,6}\s|^\-\s|\n\n/m.test(html);
-  const hasHtmlTags = /<(p|div|h[1-6]|ul|ol|table|strong|em)\b/i.test(html);
-  return hasMarkdownPatterns && !hasHtmlTags;
+  const hasMarkdownPatterns = /```|^\s*#{1,6}\s|^\s*[-*]\s+|\*\*[^*]+\*\*|^\s*\|.*\|\s*$/m.test(html);
+  if (!hasMarkdownPatterns) return false;
+
+  const hasHtmlTags = /<[a-z][^>]*>/i.test(html);
+  if (!hasHtmlTags) return true;
+
+  // Common failure mode: markdown-ish content wrapped inside a plain HTML container (<p> / <div>)
+  // which would otherwise render raw markdown tokens in the HTML artifact view.
+  if (/white-space:\s*pre-wrap/i.test(html)) return true;
+
+  const richHtmlSignals = /<(table|ul|ol|style|svg|canvas)\b/i.test(html);
+  return !richHtmlSignals;
 }
 
 const markdownComponents: Components = {
@@ -158,9 +167,9 @@ export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps)
             type="button"
             onClick={onClose}
             className="rounded-lg p-2 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
-            title="Close"
+            title="Close artifact"
           >
-            <X className="h-4 w-4" />
+            <PanelRightClose className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -248,8 +257,8 @@ export function ArtifactFullscreen({ artifact, onExit, onClose }: ArtifactFullsc
               onClick={onClose}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-1.5 text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
             >
-              <X className="h-3.5 w-3.5" />
-              Close
+              <PanelRightClose className="h-3.5 w-3.5" />
+              Back to chat
             </button>
           </div>
         </div>

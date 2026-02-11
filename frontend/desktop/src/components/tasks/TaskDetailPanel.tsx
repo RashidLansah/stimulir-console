@@ -193,6 +193,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
           : null;
   const authState = executionDetail?.auth_state || 'unknown';
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
+  const isBookkeeperFinalized =
+    task?.status === 'approved' &&
+    Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
     if (!executionDetail?.browser_context_request_id || !session?.access_token) return;
@@ -279,6 +282,11 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                 <span className={cn("px-2 py-1 rounded-full text-xs font-medium capitalize", getStatusColor(task.status))}>
                   {task.status.replace('_', ' ')}
                 </span>
+                {isBookkeeperFinalized && (
+                  <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
+                    Auto-booked by Bookkeeper Worker (finalized)
+                  </span>
+                )}
                 <span className="flex items-center gap-1">
                   <Clock className="w-4 h-4" />
                   {formatDate(task.createdAt)}
@@ -554,7 +562,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                         {/* Visual Flow Diagram for Bookkeeping - uses execution_timeline (bookkeeper steps) */}
                         {task.type === 'bookkeeping' && executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0 && (
                           <BookkeeperFlowDiagram
-                            phase={task.status === 'booked' ? 'complete' : executionDetail.execution_timeline.length > 7 ? 'reconciliation' : 'login'}
+                            phase={task.status === 'booked' || isBookkeeperFinalized ? 'complete' : executionDetail.execution_timeline.length > 7 ? 'reconciliation' : 'login'}
                             stepResults={executionDetail.execution_timeline.reduce((acc: any, step: any) => ({
                               ...acc,
                               [step.step_number]: { success: step.success, duration_ms: step.duration_ms, error: step.error }
@@ -646,7 +654,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
             )}
 
             {/* Action Buttons - for changing task status */}
-            {onStatusChange && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
+            {onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Actions
@@ -682,7 +690,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
             )}
 
             {/* Pending task actions */}
-            {onStatusChange && task.status === 'pending' && (
+            {onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Quick Actions

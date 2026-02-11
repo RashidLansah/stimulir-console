@@ -118,7 +118,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const [takeoverLoading, setTakeoverLoading] = useState(false);
   const [takeoverStarted, setTakeoverStarted] = useState(false);
   const resolvedTaskType = executionDetail?.task_type || task.type;
-  const isBookkeeperTask = resolvedTaskType === 'bookkeeping';
+  const isBookkeeperTask = resolvedTaskType === 'bookkeeping' || resolvedTaskType === 'reconciliation';
   const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
 
   // Fetch execution details
@@ -224,7 +224,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       case 'start':
         return <Play className="w-3.5 h-3.5 text-green-500" />;
       case 'navigate':
-        return <ExternalLink className="w-3.5 h-3.5 text-blue-500" />;
+        return <ExternalLink className="w-3.5 h-3.5 text-primary" />;
       case 'click':
         return <MousePointer className="w-3.5 h-3.5 text-violet-500" />;
       case 'type':
@@ -705,21 +705,21 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                       </div>
 
                       {/* Executing indicator */}
-                      {isExecuting && (
-                        <div className="flex gap-3 p-3 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 dark:bg-blue-950/20">
-                          <div className="flex-shrink-0 w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center">
-                            <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
-                          </div>
-                          <div className="flex-1">
-                            <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
-                              Bookkeeping in progress...
-                            </p>
-                            <p className="text-xs text-blue-600/70 dark:text-blue-400/70 mt-0.5">
-                              Executing Xero reconciliation steps
-                            </p>
-                          </div>
-                        </div>
-                      )}
+	                      {isExecuting && (
+	                        <div className="flex gap-3 p-3 rounded-lg border border-dashed border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                          <div className="flex-shrink-0 w-7 h-7 rounded-full bg-card border border-primary/15 flex items-center justify-center">
+	                            <Loader2 className="w-3.5 h-3.5 text-primary animate-spin" />
+	                          </div>
+	                          <div className="flex-1">
+	                            <p className="text-sm font-medium text-primary">
+	                              Bookkeeping in progress...
+	                            </p>
+	                            <p className="text-xs text-primary/70 mt-0.5">
+	                              Executing Xero reconciliation steps
+	                            </p>
+	                          </div>
+	                        </div>
+	                      )}
                     </div>
                   </div>
                 ) : (
@@ -767,13 +767,13 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         </div>
                       </div>
                     )}
-                    {waitingForFirstStep && (
-                      <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
-                        <p className="text-xs font-medium text-blue-800">
-                          Research started; first browser step has not been persisted yet.
-                        </p>
-                      </div>
-                    )}
+	                    {waitingForFirstStep && (
+	                      <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-primary/20 bg-[hsl(var(--accent,28_30%_95%))] px-3 py-2">
+	                        <p className="text-xs font-medium text-primary">
+	                          Research started; first browser step has not been persisted yet.
+	                        </p>
+	                      </div>
+	                    )}
                     {customerFlowSteps.length > 0 ? (
                       <div className="space-y-3 max-w-2xl mx-auto">
                         {customerFlowSteps.map((step) => (
@@ -784,7 +784,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                               step.outcome === 'error'
                                 ? "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
                                 : step.outcome === 'start'
-                                  ? "bg-blue-50 border-blue-200 dark:bg-blue-950/30 dark:border-blue-800"
+                                  ? "bg-[hsl(var(--accent,28_30%_95%))] border-primary/20"
                                   : "bg-secondary/30 border-border"
                             )}
                           >
@@ -805,21 +805,21 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                           </div>
                         ))}
 
-                        {isExecuting && (
-                          <div className="flex gap-3 p-3 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 dark:bg-blue-950/20">
-                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center">
-                              <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
-                            </div>
-                            <div className="flex-1">
-                              <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
-                                Research in progress...
-                              </p>
-                              <p className="text-xs text-blue-600/70 dark:text-blue-400/70 mt-0.5">
-                                Milestones update as more evidence is persisted.
-                              </p>
-                            </div>
-                          </div>
-                        )}
+	                        {isExecuting && (
+	                          <div className="flex gap-3 p-3 rounded-lg border border-dashed border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-card border border-primary/15 flex items-center justify-center">
+	                              <Loader2 className="w-3.5 h-3.5 text-primary animate-spin" />
+	                            </div>
+	                            <div className="flex-1">
+	                              <p className="text-sm font-medium text-primary">
+	                                Research in progress...
+	                              </p>
+	                              <p className="text-xs text-primary/70 mt-0.5">
+	                                Milestones update as more evidence is persisted.
+	                              </p>
+	                            </div>
+	                          </div>
+	                        )}
                       </div>
                     ) : executionDetail?.timeline && executionDetail.timeline.length > 0 ? (
                       <div className="space-y-3 max-w-2xl mx-auto">
@@ -833,7 +833,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                                 : event.type === 'error'
                                   ? "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
                                   : event.type === 'start'
-                                    ? "bg-blue-50 border-blue-200 dark:bg-blue-950/30 dark:border-blue-800"
+                                    ? "bg-[hsl(var(--accent,28_30%_95%))] border-primary/20"
                                     : "bg-secondary/30 border-border"
                             )}
                           >
@@ -845,7 +845,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                                 {event.description}
                               </p>
                               {event.url && (
-                                <p className="text-xs text-blue-500 truncate mt-1">
+                                <p className="text-xs text-primary truncate mt-1">
                                   {event.url}
                                 </p>
                               )}
@@ -863,22 +863,22 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                           </div>
                         ))}
 
-                        {/* Executing indicator at bottom */}
-                        {isExecuting && (
-                          <div className="flex gap-3 p-3 rounded-lg border border-dashed border-blue-300 bg-blue-50/50 dark:bg-blue-950/20">
-                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-blue-100 flex items-center justify-center">
-                              <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
-                            </div>
-                            <div className="flex-1">
-                              <p className="text-sm font-medium text-blue-700 dark:text-blue-400">
-                                Research in progress...
-                              </p>
-                              <p className="text-xs text-blue-600/70 dark:text-blue-400/70 mt-0.5">
-                                Gathering context to improve categorization confidence
-                              </p>
-                            </div>
-                          </div>
-                        )}
+	                        {/* Executing indicator at bottom */}
+	                        {isExecuting && (
+	                          <div className="flex gap-3 p-3 rounded-lg border border-dashed border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                            <div className="flex-shrink-0 w-7 h-7 rounded-full bg-card border border-primary/15 flex items-center justify-center">
+	                              <Loader2 className="w-3.5 h-3.5 text-primary animate-spin" />
+	                            </div>
+	                            <div className="flex-1">
+	                              <p className="text-sm font-medium text-primary">
+	                                Research in progress...
+	                              </p>
+	                              <p className="text-xs text-primary/70 mt-0.5">
+	                                Gathering context to improve categorization confidence
+	                              </p>
+	                            </div>
+	                          </div>
+	                        )}
                       </div>
                     ) : (
                       <div className="flex-1 flex items-center justify-center h-full">

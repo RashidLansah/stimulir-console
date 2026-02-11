@@ -328,6 +328,7 @@ async def execute_task(request: ExecuteRequest):
     task_id = request.task_id or str(uuid.uuid4())
     browser = None
     storage_state_path = None
+    page = None
     policy_login_blocked = {"hit": False, "urls": []}
 
     cookie_count = (
@@ -432,8 +433,36 @@ async def execute_task(request: ExecuteRequest):
             task_id=task_id,
         )
     except Exception as e:
-        logger.exception("Task %s failed: %s", task_id, e)
-        return ExecuteResponse(success=False, message=str(e), task_id=task_id)
+        # Agent tool/action parsing can sometimes throw validation errors. When that happens,
+        # try to deterministically classify WAF/login walls so the caller can trigger takeover
+        # instead of burning retries on non-actionable failures.
+        err_text = str(e)
+        logger.exception("Task %s failed: %s", task_id, err_text)
+
+        try:
+            if page is not None and await _detect_waf_from_page(page):
+                return ExecuteResponse(
+                    success=False,
+                    output={"reauth_required": True, "blocked_reason": "waf_block"},
+                    history=[],
+                    task_id=task_id,
+                    message="waf_block",
+                )
+        except Exception:
+            # If classification fails, fall through to generic error.
+            pass
+
+        lowered = err_text.lower()
+        if "actionmodelunion" in lowered or "validation errors" in lowered:
+            return ExecuteResponse(
+                success=False,
+                output={"blocked_reason": "model_action_schema_error"},
+                history=[],
+                task_id=task_id,
+                message="model_action_schema_error",
+            )
+
+        return ExecuteResponse(success=False, message=err_text, task_id=task_id)
     finally:
         if browser is not None:
             try:

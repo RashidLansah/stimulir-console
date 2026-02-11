@@ -32,15 +32,23 @@ describe('ChatMessage', () => {
     });
 
     it('renders avatar with S for assistant', () => {
-      const { container } = render(<ChatMessage message={makeMessage()} />);
-      const avatar = container.querySelector('.rounded-lg');
-      expect(avatar?.textContent).toBe('S');
+      render(<ChatMessage message={makeMessage()} />);
+      const logo = screen.getByAltText('Stimulir');
+      expect(logo).toBeTruthy();
     });
 
-    it('renders avatar with Y for user', () => {
+    it('renders avatar with initials for user (fallback U)', () => {
       const { container } = render(<ChatMessage message={makeMessage({ role: 'user' })} />);
       const avatar = container.querySelector('.rounded-lg');
-      expect(avatar?.textContent).toBe('Y');
+      expect(avatar?.textContent).toBe('U');
+    });
+
+    it('renders avatar with provided userInitials', () => {
+      const { container } = render(
+        <ChatMessage message={makeMessage({ role: 'user' })} userInitials="TN" />
+      );
+      const avatar = container.querySelector('.rounded-lg');
+      expect(avatar?.textContent).toBe('TN');
     });
 
     it('applies warm background for assistant messages', () => {
@@ -191,6 +199,19 @@ describe('ChatMessage', () => {
       const { container } = render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
       const card = container.querySelector('.rounded-2xl');
       expect(card).toBeTruthy();
+    });
+
+    it('renders visible assistant summary when artifact is present', () => {
+      const content = `- Summary line\n<antArtifact identifier="a" title="Art" type="text/markdown">x</antArtifact>`;
+      render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
+      expect(screen.getByText('- Summary line')).toBeTruthy();
+      expect(screen.queryByText('Artifact ready. Open from the card below.')).toBeNull();
+    });
+
+    it('renders neutral artifact-only notice when no visible text exists', () => {
+      const content = `<antArtifact identifier="a" title="Art" type="text/markdown">x</antArtifact>`;
+      render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
+      expect(screen.getByText('Artifact ready. Open from the card below.')).toBeTruthy();
     });
   });
 

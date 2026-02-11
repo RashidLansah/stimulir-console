@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { GripVertical, Send, X } from 'lucide-react';
+import { ChevronsDown, ChevronsUp, GripVertical, Send, X } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
@@ -13,30 +13,10 @@ import { parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord } from '@/lib/types/artifacts';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { useBusiness } from '@/lib/business-context';
-import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack';
-
-function attachmentStatusClasses(status: string): string {
-  switch (status) {
-    case 'approved':
-      return 'border-green-200 bg-green-50 text-green-800';
-    case 'rejected':
-      return 'border-red-200 bg-red-50 text-red-800';
-    case 'needs_context':
-      return 'border-blue-200 bg-blue-50 text-blue-800';
-    default:
-      return 'border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground';
-  }
-}
-
-function formatAttachmentAmount(amount?: number, currency?: string): string | null {
-  if (typeof amount !== 'number' || Number.isNaN(amount)) return null;
-  const code = currency && /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : 'USD';
-  try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code, maximumFractionDigits: 0 }).format(amount);
-  } catch {
-    return `${code} ${amount}`;
-  }
-}
+import { readContextPack, type ContextPack, type ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
+import { useAuth } from '@/lib/auth/auth-context';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -47,54 +27,110 @@ function makeArtifactId(taskId: string, monthKey: string, parsed: ParsedArtifact
   return `${taskId}:${monthKey}:${base}`;
 }
 
+function initialsFromUser(user: { email?: string | null; user_metadata?: Record<string, unknown> } | null): string {
+  const md = (user?.user_metadata || {}) as Record<string, unknown>;
+  const fullName = typeof md.full_name === 'string' ? md.full_name.trim() : '';
+  const raw =
+    fullName ||
+    (typeof user?.email === 'string' ? user.email.split('@')[0] : '') ||
+    '';
+  const parts = raw
+    .replace(/[^a-zA-Z0-9\s]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (parts.length === 0) return 'U';
+  const a = parts[0]?.[0] || '';
+  const b = parts.length > 1 ? parts[1]?.[0] || '' : (parts[0]?.[1] || '');
+  const initials = `${a}${b}`.toUpperCase();
+  return initials || 'U';
+}
+
 /* Shared: attached tasks + input compositor (used in both split and chat-only modes) */
 function ChatInputArea({
-  frozenContext,
+  pinnedTasks,
+  onRemoveTask,
+  onClearTasks,
+  pinnedTrayCollapsed,
+  onTogglePinnedTray,
   input,
   setInput,
   handleSend,
   isLoading,
 }: {
-  frozenContext: ContextPack | null;
+  pinnedTasks: ContextTaskAttachment[];
+  onRemoveTask: (taskId: string) => void;
+  onClearTasks: () => void;
+  pinnedTrayCollapsed: boolean;
+  onTogglePinnedTray: () => void;
   input: string;
   setInput: (v: string) => void;
   handleSend: () => void;
   isLoading: boolean;
 }) {
+  const showPinnedTray = pinnedTasks.length > 0;
+
   return (
     <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
-      {frozenContext && frozenContext.tasks.length > 0 && (
+      {showPinnedTray && (
         <div className="mx-auto mb-4 max-w-3xl">
-          <div className="mb-2.5 flex items-center gap-2">
-            <div className="h-px flex-1 bg-[hsl(var(--chat-border,30_15%_90%))]" />
-            <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
-              {frozenContext.tasks.length} attached {frozenContext.tasks.length === 1 ? 'task' : 'tasks'}
-            </span>
-            <div className="h-px flex-1 bg-[hsl(var(--chat-border,30_15%_90%))]" />
-          </div>
-          <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1 scrollbar-hide">
-            {frozenContext.tasks.map((task) => (
-              <div
-                key={task.id}
-                className={cn(
-                  "min-w-[220px] max-w-[260px] rounded-2xl border p-3 text-xs shadow-[var(--chat-shadow-sm)]",
-                  attachmentStatusClasses(task.status)
-                )}
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-semibold text-foreground/80">
+                Attached context ({pinnedTasks.length})
+              </span>
+              <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60 truncate">
+                Pinned to this conversation
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onTogglePinnedTray}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[hsl(var(--chat-accent,27_55%_63%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                title={pinnedTrayCollapsed ? 'Expand attached context' : 'Collapse attached context'}
+                aria-label={pinnedTrayCollapsed ? 'Expand attached context' : 'Collapse attached context'}
               >
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <span className="rounded-lg bg-background/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">
-                    {task.type.replace('_', ' ')}
-                  </span>
-                  <span className="text-[10px] font-semibold capitalize">{task.status.replace('_', ' ')}</span>
-                </div>
-                <p className="line-clamp-2 text-[13px] font-medium leading-snug text-foreground">{task.summary}</p>
-                {formatAttachmentAmount(task.amount, task.currency) && (
-                  <p className="mt-1.5 text-xs font-semibold text-foreground/70">
-                    {formatAttachmentAmount(task.amount, task.currency)}
-                  </p>
-                )}
-              </div>
-            ))}
+                {pinnedTrayCollapsed ? <ChevronsUp className="h-4 w-4" /> : <ChevronsDown className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={onClearTasks}
+                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 py-1 text-[11px] font-semibold text-foreground/80 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                title="Clear attached context"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <div
+            className={cn(
+              '-mx-1 relative px-1 transition-[max-height] duration-200 ease-out',
+              pinnedTrayCollapsed ? 'max-h-[32px] overflow-hidden cursor-pointer' : 'max-h-[400px]'
+            )}
+            onClick={() => {
+              if (pinnedTrayCollapsed) onTogglePinnedTray();
+            }}
+            role={pinnedTrayCollapsed ? 'button' : undefined}
+            tabIndex={pinnedTrayCollapsed ? 0 : -1}
+            onKeyDown={(e) => {
+              if (!pinnedTrayCollapsed) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onTogglePinnedTray();
+              }
+            }}
+            aria-label={pinnedTrayCollapsed ? 'Expand attached context' : undefined}
+          >
+            <div className={cn('flex gap-2 pb-1 scrollbar-hide', pinnedTrayCollapsed ? 'overflow-hidden' : 'overflow-x-auto')}>
+              {pinnedTasks.map((task) => (
+                <TaskCardMini key={task.id} task={task} onRemove={onRemoveTask} />
+              ))}
+            </div>
+            {pinnedTrayCollapsed && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-b from-transparent to-[hsl(var(--chat-surface,0_0%_100%))]" />
+            )}
           </div>
         </div>
       )}
@@ -113,7 +149,7 @@ function ChatInputArea({
             rows={1}
             placeholder="Message Stimulir..."
             className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
-            style={{ fontFamily: 'var(--font-chat)' }}
+            style={{ fontFamily: 'var(--font-sans)' }}
           />
           <button
             type="button"
@@ -144,20 +180,39 @@ function ChatInputArea({
 export function ContextStudio() {
   const { taskId = 'unknown-task' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
+
+  const seed = searchParams.get('seed') || '';
+  const prompt = searchParams.get('prompt') || '';
+  const ctxRef = searchParams.get('ctxRef') || '';
+  const sessionRef = searchParams.get('session') || '';
+
   const [input, setInput] = useState('');
   const seededOnceRef = useRef(false);
-  const [frozenContext, setFrozenContext] = useState<ContextPack | null>(null);
+  const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
+    // Important: initialize synchronously to avoid a race where we create a session
+    // (and send a seeded prompt) before the ctxRef effect runs. Without this,
+    // the user can see an analysis generated from the seed text, but the pinned tray is empty.
+    if (!ctxRef) return null;
+    if (sessionRef) return null; // prefer session-stored context pack when resuming
+    return readContextPack(ctxRef);
+  });
+  const appliedSessionContextRef = useRef<string | null>(null);
   const [lastParsedMessageIds, setLastParsedMessageIds] = useState<Set<string>>(new Set());
+  const [artifactMenuOpen, setArtifactMenuOpen] = useState(false);
+  const artifactMenuRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const { activeProfile } = useBusiness();
+  const { user } = useAuth();
 
   const { monthScope, setMonthScope } = useScopeStore();
   const {
     mode,
     splitRatio,
     openArtifactId,
+    pinnedTrayCollapsed,
     setSplitRatio,
     setMode,
+    setPinnedTrayCollapsed,
     upsertArtifact,
     openArtifact,
     closeArtifact,
@@ -182,18 +237,44 @@ export function ContextStudio() {
 
   const monthKey = useMemo(() => toMonthKey(monthScope.year, monthScope.month), [monthScope.year, monthScope.month]);
   const scopeKey = useMemo(() => `${taskId}:${monthKey}`, [taskId, monthKey]);
-  const seed = searchParams.get('seed') || '';
-  const prompt = searchParams.get('prompt') || '';
-  const ctxRef = searchParams.get('ctxRef') || '';
-  const sessionRef = searchParams.get('session') || '';
   const fallbackTaskCount = taskId && taskId !== 'unknown-task' ? 1 : 0;
   const artifacts = getArtifactsForScope(scopeKey);
+  const userInitials = useMemo(() => initialsFromUser(user), [user]);
+
+  const autoResumeSessionId = useMemo(() => {
+    if (sessionRef) return '';
+    // If a prompt is explicitly supplied, treat it as "start a new run", not "resume".
+    if (prompt) return '';
+    try {
+      const raw = localStorage.getItem('stimulir_chat_sessions');
+      const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+      const matches = sessions
+        .filter((s) => s?.id && typeof s.id === 'string')
+        .filter((s) => s?.metadata?.domain === 'finance_ops')
+        .filter((s) => s?.metadata?.topicId === taskId)
+        .filter((s) => s?.metadata?.monthKey === monthKey)
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+      return matches[0]?.id || '';
+    } catch {
+      return '';
+    }
+  }, [monthKey, prompt, sessionRef, taskId]);
+
+  useEffect(() => {
+    if (sessionRef) return;
+    if (!autoResumeSessionId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('session', autoResumeSessionId);
+    setSearchParams(next, { replace: true });
+  }, [autoResumeSessionId, searchParams, sessionRef, setSearchParams]);
 
   useEffect(() => {
     if (!ctxRef) return;
+    // If we're resuming an existing session, prefer its stored pinned context over ctxRef.
+    if (sessionRef || autoResumeSessionId) return;
     const pack = readContextPack(ctxRef);
     if (pack) setFrozenContext(pack);
-  }, [ctxRef]);
+  }, [autoResumeSessionId, ctxRef, sessionRef]);
 
   const handleArtifactComplete = useCallback(
     (payload: ParsedArtifactPayload, sourceMessageId?: string) => {
@@ -253,6 +334,25 @@ export function ContextStudio() {
 
   const openArtifactRecord = getOpenArtifactForScope(scopeKey);
 
+  useEffect(() => {
+    if (!artifactMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && artifactMenuRef.current && artifactMenuRef.current.contains(target)) return;
+      setArtifactMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [artifactMenuOpen]);
+
+  useEffect(() => {
+    // Avoid "split mode" with stale openArtifactId when the scope changes.
+    if (mode !== 'split_artifact') return;
+    if (!openArtifactId) return;
+    if (openArtifactRecord) return;
+    closeArtifact();
+  }, [closeArtifact, mode, openArtifactId, openArtifactRecord, scopeKey]);
+
   const frozenAttachments: ChatAttachment[] = useMemo(() => {
     if (!frozenContext || frozenContext.tasks.length === 0) return [];
     return frozenContext.tasks.map((task) => ({
@@ -267,18 +367,80 @@ export function ContextStudio() {
     }));
   }, [frozenContext]);
 
+  const pinnedTasks = frozenContext?.tasks || [];
+
+  const persistContextPackForLocalSession = useCallback(
+    (sessionId: string, pack: ContextPack | null) => {
+      if (!sessionId || !sessionId.startsWith('local-')) return;
+      try {
+        const raw = localStorage.getItem('stimulir_chat_sessions');
+        const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+        const idx = sessions.findIndex((s) => s.id === sessionId);
+        if (idx < 0) return;
+        sessions[idx] = {
+          ...sessions[idx],
+          metadata: {
+            ...(sessions[idx].metadata || {}),
+            contextPack: pack || undefined,
+            taskCount: pack ? pack.tasks.length : 0,
+          },
+          updatedAt: new Date().toISOString(),
+        };
+        localStorage.setItem('stimulir_chat_sessions', JSON.stringify(sessions));
+      } catch {
+        // noop
+      }
+    },
+    []
+  );
+
+  const handleRemovePinnedTask = useCallback(
+    (removeId: string) => {
+      if (!frozenContext) return;
+      const nextTasks = frozenContext.tasks.filter((t) => t.id !== removeId);
+      const next: ContextPack = {
+        ...frozenContext,
+        tasks: nextTasks,
+        taskCount: nextTasks.length,
+      };
+      setFrozenContext(next);
+      if (session?.id) persistContextPackForLocalSession(session.id, next);
+    },
+    [frozenContext, persistContextPackForLocalSession, session?.id]
+  );
+
+  const handleClearPinnedTasks = useCallback(() => {
+    if (!frozenContext) return;
+    const next: ContextPack = { ...frozenContext, tasks: [], taskCount: 0 };
+    setFrozenContext(next);
+    if (session?.id) persistContextPackForLocalSession(session.id, next);
+  }, [frozenContext, persistContextPackForLocalSession, session?.id]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
   useEffect(() => {
     if (!sessionRef) return;
+    if (session?.id && session.id === sessionRef) return;
     loadSession(sessionRef).catch(() => {
       const next = new URLSearchParams(searchParams);
       next.delete('session');
       setSearchParams(next, { replace: true });
     });
-  }, [sessionRef, loadSession, searchParams, setSearchParams]);
+  }, [session?.id, sessionRef, loadSession, searchParams, setSearchParams]);
+
+  useEffect(() => {
+    const storedPack = session?.context?.metadata && (session.context.metadata as any).contextPack;
+    if (!storedPack) return;
+    if (!session?.id) return;
+
+    // When switching/re-opening sessions, restore pinned context from that session.
+    // Avoid repeatedly overwriting user edits (remove/clear) made after load.
+    if (appliedSessionContextRef.current === session.id) return;
+    setFrozenContext(storedPack as ContextPack);
+    appliedSessionContextRef.current = session.id;
+  }, [session?.id, session?.context?.metadata]);
 
   useEffect(() => {
     const nextSeen = new Set(lastParsedMessageIds);
@@ -310,7 +472,7 @@ export function ContextStudio() {
     if (!input.trim()) return;
 
     if (!session) {
-      await createSession('chat', {
+      const created = await createSession('chat', {
         topicId: taskId,
         metadata: {
           domain: frozenContext?.domain || 'finance_ops',
@@ -319,13 +481,20 @@ export function ContextStudio() {
           modeContext: frozenContext?.mode || 'swipe',
           monthKey,
           taskCount: frozenContext?.taskCount ?? fallbackTaskCount,
+          contextPack: frozenContext || undefined,
         },
       });
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('session', created.id);
+      setSearchParams(nextParams, { replace: true });
     }
 
     const text = input;
     setInput('');
-    await sendMessage(text, frozenAttachments);
+    await sendMessage(text, frozenAttachments, {
+      attachmentsMode: 'pinned',
+      systemPreamble: messages.length === 0 ? seed : undefined,
+    });
   };
 
   useEffect(() => {
@@ -340,10 +509,9 @@ export function ContextStudio() {
 
     const run = async () => {
       seededOnceRef.current = true;
-      const combined = seed ? `${seed}\n\nUser request: ${prompt}` : prompt;
 
       if (!session) {
-        await createSession('chat', {
+        const created = await createSession('chat', {
           topicId: taskId,
           metadata: {
             domain: frozenContext?.domain || 'finance_ops',
@@ -352,10 +520,14 @@ export function ContextStudio() {
             modeContext: frozenContext?.mode || 'swipe',
             monthKey,
             taskCount: frozenContext?.taskCount ?? fallbackTaskCount,
+            contextPack: frozenContext || undefined,
           },
         });
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set('session', created.id);
+        setSearchParams(nextParams, { replace: true });
       }
-      await sendMessage(combined, frozenAttachments);
+      await sendMessage(prompt, frozenAttachments, { attachmentsMode: 'pinned', systemPreamble: seed });
       setInput('');
     };
 
@@ -400,6 +572,8 @@ export function ContextStudio() {
           key={msg.id}
           message={msg}
           isStreaming={isStreaming && index === messages.length - 1 && msg.role === 'assistant'}
+          userInitials={userInitials}
+          assistantAvatar="logo"
           onOpenArtifact={handleInlineOpenArtifact}
         />
       ))}
@@ -413,8 +587,8 @@ export function ContextStudio() {
         {/* Header */}
         <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-5 py-3 shadow-[var(--chat-shadow-sm)]">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-[hsl(var(--chat-accent,27_55%_63%))] to-[hsl(27,45%,55%)] text-white text-sm font-bold">
-              S
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]">
+              <StimulirLogo size={22} />
             </div>
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold tracking-tight text-foreground">
@@ -428,16 +602,55 @@ export function ContextStudio() {
           <div className="flex items-center gap-2">
             <MonthYearSelector />
             {artifacts.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const latest = artifacts[0];
-                  if (latest) openArtifact(latest.id);
-                }}
-                className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
-              >
-                Artifacts ({artifacts.length})
-              </button>
+              <div ref={artifactMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setArtifactMenuOpen((v) => !v)}
+                  className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
+                >
+                  Artifacts ({artifacts.length})
+                </button>
+                {artifactMenuOpen && (
+                  <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
+                    <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-2.5">
+                      <p className="text-xs font-semibold text-foreground">Artifacts</p>
+                      <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                        Latest first · {monthKey}
+                      </p>
+                    </div>
+                    <div className="max-h-[360px] overflow-auto">
+                      {artifacts.map((artifact) => (
+                        <button
+                          key={artifact.id}
+                          type="button"
+                          onClick={() => {
+                            openArtifact(artifact.id);
+                            setArtifactMenuOpen(false);
+                          }}
+                          className={cn(
+                            'w-full px-4 py-3 text-left transition-colors hover:bg-[hsl(var(--chat-bg,0_0%_98%))]',
+                            openArtifactId === artifact.id && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/60'
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-[13px] font-semibold text-foreground">
+                                {artifact.title}
+                              </p>
+                              <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                {artifact.type} · v{artifact.version}
+                              </p>
+                            </div>
+                            <p className="flex-shrink-0 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/55">
+                              {new Date(artifact.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
             <button
               type="button"
@@ -457,28 +670,38 @@ export function ContextStudio() {
             <ArtifactFullscreen
               artifact={openArtifactRecord}
               onExit={() => setMode('split_artifact')}
-              onClose={handleExitStudio}
+              onClose={closeArtifact}
             />
           ) : openSplit ? (
-            <Group orientation="horizontal" className="h-full">
+            <Group
+              id="context-studio-split"
+              orientation="horizontal"
+              className="h-full"
+              defaultLayout={{
+                chat: splitRatio * 100,
+                artifact: (1 - splitRatio) * 100,
+              }}
+              onLayoutChanged={(layout) => {
+                const chat = layout.chat;
+                if (typeof chat === 'number' && Number.isFinite(chat)) {
+                  setSplitRatio(chat / 100);
+                }
+              }}
+            >
               <Panel
-                defaultSize={splitRatio * 100}
-                minSize={22}
-                onResize={(size: unknown) => {
-                  const raw =
-                    typeof size === 'number'
-                      ? size
-                      : (size as { asPercentage?: number } | null | undefined)?.asPercentage;
-                  if (typeof raw === 'number' && Number.isFinite(raw)) {
-                    setSplitRatio(raw / 100);
-                  }
-                }}
+                id="chat"
+                minSize="22"
+                maxSize="78"
                 className="min-h-0"
               >
                 <div className="flex h-full min-h-0 flex-col">
                   {chatMessages}
                   <ChatInputArea
-                    frozenContext={frozenContext}
+                    pinnedTasks={pinnedTasks}
+                    onRemoveTask={handleRemovePinnedTask}
+                    onClearTasks={handleClearPinnedTasks}
+                    pinnedTrayCollapsed={pinnedTrayCollapsed}
+                    onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                     input={input}
                     setInput={setInput}
                     handleSend={handleSend}
@@ -492,10 +715,10 @@ export function ContextStudio() {
                   <GripVertical className="h-3 w-3" />
                 </div>
               </Separator>
-              <Panel defaultSize={(1 - splitRatio) * 100} minSize={22} className="min-h-0">
+              <Panel id="artifact" minSize="22" maxSize="78" className="min-h-0">
                 <ArtifactPane
                   artifact={openArtifactRecord}
-                  onClose={handleExitStudio}
+                  onClose={closeArtifact}
                   onExpand={() => setMode('artifact_fullscreen')}
                 />
               </Panel>
@@ -504,7 +727,11 @@ export function ContextStudio() {
             <div className="flex h-full min-h-0 flex-col">
               {chatMessages}
               <ChatInputArea
-                frozenContext={frozenContext}
+                pinnedTasks={pinnedTasks}
+                onRemoveTask={handleRemovePinnedTask}
+                onClearTasks={handleClearPinnedTasks}
+                pinnedTrayCollapsed={pinnedTrayCollapsed}
+                onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                 input={input}
                 setInput={setInput}
                 handleSend={handleSend}

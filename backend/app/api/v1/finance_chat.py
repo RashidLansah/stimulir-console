@@ -65,13 +65,206 @@ class ChatResponse(BaseModel):
     model: Optional[str] = None
 
 
+class SessionSummaryRequest(BaseModel):
+    user_content: str = Field(..., description="First user message content")
+    assistant_content: str = Field(..., description="First assistant response content")
+    context: Optional[Dict[str, Any]] = Field(None, description="Optional finance context")
+
+
+class SessionSummaryResponse(BaseModel):
+    success: bool
+    title: str
+    summary: str
+    model: Optional[str] = None
+    error: Optional[str] = None
+
+
+MAX_SESSION_TITLE_CHARS = 50
+MAX_SESSION_SUMMARY_CHARS = 180
+
+
+def _clean_plain_text(value: str) -> str:
+    text = (value or "").strip()
+    text = re.sub(r"`+", "", text)
+    text = re.sub(r"\*\*|__", "", text)
+    text = re.sub(r"\*|_", "", text)
+    text = re.sub(r"\[(.*?)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _sanitize_session_title(value: str, fallback: str) -> str:
+    cleaned = _clean_plain_text(value).rstrip(".")
+    words = [w for w in cleaned.split(" ") if w]
+    if len(words) > 6:
+        cleaned = " ".join(words[:6])
+    if len(cleaned) > MAX_SESSION_TITLE_CHARS:
+        cleaned = cleaned[:MAX_SESSION_TITLE_CHARS].rstrip(" .")
+    return cleaned or fallback
+
+
+def _sanitize_session_summary(value: str, fallback: str) -> str:
+    cleaned = _clean_plain_text(value)
+    if not cleaned:
+        cleaned = fallback
+
+    # Keep summary to a single sentence.
+    sentence_match = re.search(r"(.+?[.!?])(?:\s|$)", cleaned)
+    if sentence_match:
+        cleaned = sentence_match.group(1).strip()
+
+    if len(cleaned) > MAX_SESSION_SUMMARY_CHARS:
+        cleaned = cleaned[:MAX_SESSION_SUMMARY_CHARS].rstrip(" .")
+    if cleaned and cleaned[-1] not in ".!?":
+        cleaned = f"{cleaned}."
+
+    return cleaned or fallback
+
+
+def _build_fallback_session_summary(
+    user_content: str,
+    assistant_content: str,
+    context: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    cleaned_user = _clean_plain_text(user_content)
+    cleaned_assistant = _clean_plain_text(_strip_artifact_markup_for_stream(assistant_content or ""))
+    ctx = context or {}
+
+    month_key = _clean_plain_text(str(ctx.get("month_key") or ""))
+    operation_type = _clean_plain_text(str(ctx.get("operation_type") or "")).replace("_", " ")
+
+    title_source = cleaned_user or cleaned_assistant or "Finance conversation"
+    if month_key and operation_type:
+        title_source = f"{month_key} {operation_type}".strip()
+    title = _sanitize_session_title(title_source, "New conversation")
+
+    summary_source = cleaned_assistant or cleaned_user or "Conversation captured for follow-up."
+    summary = _sanitize_session_summary(summary_source, "Conversation captured for follow-up.")
+    return {"title": title, "summary": summary}
+
+
+def _parse_session_summary_json(raw: str, fallback: Dict[str, str]) -> Dict[str, str]:
+    if not raw:
+        return fallback
+
+    text = raw.strip()
+    text = re.sub(r"^```json\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"```$", "", text).strip()
+
+    parsed: Dict[str, Any] = {}
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        # Some models wrap JSON with extra text; extract first JSON object if present.
+        maybe = re.search(r"\{[\s\S]*\}", text)
+        if maybe:
+            try:
+                parsed = json.loads(maybe.group(0))
+            except Exception:
+                return fallback
+        else:
+            return fallback
+
+    title = _sanitize_session_title(str(parsed.get("title") or ""), fallback["title"])
+    summary = _sanitize_session_summary(str(parsed.get("summary") or ""), fallback["summary"])
+    return {"title": title, "summary": summary}
+
+
+def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
+    """Flatten chat history into a single prompt.
+
+    Our Nebius client currently accepts a single user prompt + system prompt (not a full message array).
+    This ensures pinned/system context and prior turns are visible to the model.
+    """
+
+    if not messages:
+        return ""
+
+    # Keep the tail to avoid ballooning prompts.
+    tail = messages[-14:]
+
+    def _clean(text: str) -> str:
+        text = text or ""
+        # Avoid feeding artifact markup back into the model.
+        text = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", text, flags=re.IGNORECASE)
+        return text.strip()
+
+    role_labels = {
+        "system": "System",
+        "user": "User",
+        "assistant": "Assistant",
+    }
+
+    parts: List[str] = []
+    for msg in tail:
+        role = (msg.role or "").lower().strip()
+        if role not in role_labels:
+            continue
+        content = _clean(msg.content)
+        if not content:
+            continue
+        parts.append(f"{role_labels[role]}:\n{content}")
+
+    prompt = "\n\n".join(parts).strip()
+    # Hard clamp (defensive).
+    return prompt[-20_000:] if len(prompt) > 20_000 else prompt
+
+
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", (value or "artifact").strip().lower()).strip("-")
     return slug or "artifact"
 
 
+def _strip_code_fences(text: str) -> str:
+    """Remove triple-backtick code fences from a string.
+
+    Models sometimes wrap HTML/Markdown in ```html ... ``` or ```markdown ... ```.
+    We strip those so artifact validators and renderers see the raw content.
+    """
+
+    if not text:
+        return ""
+
+    cleaned = text.strip()
+
+    # If the whole body is fenced, remove the outer fence lines.
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+
+    # Also remove stray fence lines that leak into the body.
+    cleaned = re.sub(r"(?m)^```[a-zA-Z0-9_-]*\s*$", "", cleaned)
+    return cleaned.strip()
+
+
+def _escape_html(text: str) -> str:
+    return (
+        (text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#x27;")
+    )
+
+
+def _strip_markdown_markers(text: str) -> str:
+    cleaned = _strip_code_fences(text or "")
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*]\s+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*\d+\.\s+", "", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = cleaned.replace("|", " ")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _clean_artifact_body(content: str) -> str:
     cleaned = (content or "").strip()
+    cleaned = _strip_code_fences(cleaned)
+    cleaned = re.sub(r"^<!\[CDATA\[\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*\]\]>\s*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^<\/?antArtifactContent>\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*<\/?antArtifactContent>$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\s*/\s*<antArtifact>\s*$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
@@ -96,6 +289,39 @@ def _normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated ar
 
 def _operation_type_from_context(context: Optional[Dict[str, Any]]) -> Optional[str]:
     return (context or {}).get("operation_type")
+
+
+def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
+    body = (content or "").strip()
+    if not body:
+        return False, "empty"
+
+    if artifact_type == "text/html":
+        markdown_patterns = [
+            r"(?m)^#{1,6}\s",  # headings
+            r"\*\*[^*]+\*\*",  # bold
+            r"(?m)^\s*[-*]\s+",  # list markers
+            r"(?m)^\s*\|.*\|\s*$",  # table rows
+            r"```",  # code fences
+        ]
+        for pattern in markdown_patterns:
+            if re.search(pattern, body):
+                return False, f"markdown_token:{pattern}"
+
+        if not re.search(r"<[a-zA-Z][^>]*>", body):
+            return False, "missing_html_tags"
+
+        return True, "ok"
+
+    if artifact_type == "text/markdown":
+        if re.search(r"(?i)<\s*(div|section|table|html|body|style|head|script)\b", body):
+            return False, "html_tag_in_markdown"
+        if "```" in body:
+            return False, "code_fence_in_markdown"
+        return True, "ok"
+
+    # Other artifact types are validated by non-empty body only.
+    return True, "ok"
 
 
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
@@ -138,13 +364,75 @@ def _fallback_artifact(
     body = source_text.strip() or "No additional detail was provided by the model."
 
     if preferred_type == "text/html":
-        html = (
-            "<section style=\"font-family:Manrope,Arial,sans-serif;color:#1f2937;line-height:1.55\">"
-            f"<h1 style=\"margin:0 0 12px;font-size:22px\">{title}</h1>"
-            "<div style=\"padding:14px;border:1px solid #e5e7eb;border-radius:12px;background:#f9fafb\">"
-            "<h2 style=\"margin:0 0 8px;font-size:16px\">Executive Notes</h2>"
-            f"<p style=\"margin:0;white-space:pre-wrap\">{body}</p>"
+        task_ids = ctx.get("task_ids") or []
+        if not isinstance(task_ids, list):
+            task_ids = []
+
+        safe_body = _escape_html(_strip_markdown_markers(body))
+        safe_title = _escape_html(title)
+        safe_month = _escape_html(str(month_key))
+        safe_operation = _escape_html(str(operation))
+        task_count = len(task_ids)
+
+        rows = "".join(
+            "<tr>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;"
+            "font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px\">"
+            f"{_escape_html(str(task_id))}</td>"
+            "</tr>"
+            for task_id in task_ids[:25]
+        )
+        empty_row = (
+            "<tr><td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#64748b\">"
+            "No tasks attached.</td></tr>"
+        )
+        tasks_table = (
+            "<div style=\"margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
+            "<h2 style=\"margin:0 0 10px;font-size:14px\">Attached Tasks</h2>"
+            "<table style=\"width:100%;border-collapse:collapse\">"
+            "<thead><tr>"
+            "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;"
+            "border-bottom:1px solid #e2e8f0\">Task ID</th>"
+            "</tr></thead>"
+            f"<tbody>{rows or empty_row}</tbody>"
+            "</table>"
             "</div>"
+        )
+
+        html = (
+            "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+            "color:#0f172a;line-height:1.5\">"
+            "<div style=\"display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:14px\">"
+            "<div>"
+            f"<h1 style=\"margin:0 0 4px;font-size:22px\">{safe_title}</h1>"
+            f"<div style=\"font-size:12px;color:#64748b\">{safe_month} · {safe_operation}</div>"
+            "</div>"
+            "<div style=\"font-size:11px;color:#64748b;text-align:right\">Fallback artifact</div>"
+            "</div>"
+            "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px\">"
+            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
+            "<div style=\"font-size:11px;color:#64748b\">Attached tasks</div>"
+            f"<div style=\"margin-top:6px;font-size:20px;font-weight:700\">{task_count}</div>"
+            "<div style=\"margin-top:10px;height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
+            f"<div style=\"height:8px;width:{'100%' if task_count else '0%'};background:#c9a07a\"></div>"
+            "</div>"
+            "</div>"
+            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
+            "<div style=\"font-size:11px;color:#64748b\">Artifact type</div>"
+            "<div style=\"margin-top:6px;font-size:16px;font-weight:700\">text/html</div>"
+            "<div style=\"margin-top:10px;font-size:12px;color:#64748b\">Generated deterministically for display reliability.</div>"
+            "</div>"
+            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
+            "<div style=\"font-size:11px;color:#64748b\">Next step</div>"
+            "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">Re-run / refine request</div>"
+            "<div style=\"margin-top:10px;font-size:12px;color:#64748b\">Ask for a dashboard with charts to get a richer artifact.</div>"
+            "</div>"
+            "</div>"
+            "<div style=\"padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
+            "<h2 style=\"margin:0 0 10px;font-size:14px\">Notes</h2>"
+            f"<p style=\"margin:0;white-space:pre-wrap;color:#334155\">{safe_body}</p>"
+            "</div>"
+            f"{tasks_table}"
             "</section>"
         )
         return _normalize_artifact(
@@ -169,6 +457,48 @@ def _fallback_artifact(
     )
 
 
+def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any]]:
+    """Best-effort extractor for streaming outputs that omit </antArtifact>.
+
+    Some models will start an <antArtifact ...> wrapper but never emit the closing tag in streaming mode.
+    In that case we treat the remainder of the response as the artifact body.
+    """
+
+    if not content:
+        return None
+
+    open_pattern = re.compile(r"<antArtifact([^>]*)>", re.IGNORECASE)
+    matches = list(open_pattern.finditer(content))
+    if not matches:
+        return None
+
+    match = matches[-1]
+    attrs = match.group(1) or ""
+    tail = content[match.end() :]
+
+    # If a close tag exists after this opening tag, the normal extractor should handle it.
+    if re.search(r"</antArtifact>", tail, flags=re.IGNORECASE):
+        return None
+
+    def _attr(name: str) -> Optional[str]:
+        found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
+        return found.group(1) if found else None
+
+    body = tail.strip()
+    if not body:
+        return None
+
+    return _normalize_artifact(
+        {
+            "id": _attr("id"),
+            "identifier": _attr("identifier") or _attr("id"),
+            "title": _attr("title") or "Generated artifact",
+            "type": _attr("type") or "text/markdown",
+            "content": body,
+        }
+    )
+
+
 def _extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
     if not content:
         return []
@@ -180,7 +510,7 @@ def _extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
         body = (match.group(2) or "").strip()
 
         def _attr(name: str) -> Optional[str]:
-            found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs)
+            found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
             return found.group(1) if found else None
 
         artifacts.append(
@@ -210,6 +540,12 @@ def _extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
                 )
             )
 
+    # Best-effort fallback for unclosed wrappers (common in streaming).
+    if not artifacts:
+        unclosed = _extract_unclosed_artifact_from_text(content)
+        if unclosed:
+            artifacts.append(unclosed)
+
     return artifacts
 
 
@@ -220,34 +556,144 @@ async def _repair_artifact_with_llm(
     context: Optional[Dict[str, Any]],
     preferred_type: str,
 ) -> Optional[Dict[str, Any]]:
-    repair_prompt = (
-        "Convert the following assistant response into exactly one canonical <antArtifact> block. "
-        f"Use type={preferred_type} unless request intent clearly requires another supported type. "
-        "Do not include commentary outside the artifact block.\n\n"
+    ctx = context or {}
+    month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
+    operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
+    skeleton_title = _escape_html(f"{month_key} {operation} Summary")
+
+    html_skeleton = (
+        "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+        "color:#0f172a;line-height:1.5\">"
+        f"<h1 style=\"margin:0 0 10px;font-size:22px\">{skeleton_title}</h1>"
+        "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0\">"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">Top priority</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">At risk</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">Next action</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "</div>"
+        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Priority stack</h2>"
+        "<table style=\"width:100%;border-collapse:collapse\">"
+        "<thead><tr>"
+        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Rank</th>"
+        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Task</th>"
+        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Status</th>"
+        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Action</th>"
+        "</tr></thead>"
+        "<tbody>"
+        "<tr>"
+        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">1</td>"
+        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
+        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
+        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
+        "</tr>"
+        "</tbody>"
+        "</table>"
+        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Visualization</h2>"
+        "<div style=\"display:grid;gap:10px\">"
+        "<div style=\"display:flex;align-items:center;gap:10px\">"
+        "<div style=\"width:140px;font-size:12px;color:#334155\">Critical</div>"
+        "<div style=\"flex:1;height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
+        "<div style=\"height:10px;width:60%;background:#c9a07a\"></div>"
+        "</div>"
+        "<div style=\"width:42px;text-align:right;font-size:12px;color:#64748b\">(n)</div>"
+        "</div>"
+        "</div>"
+        "</section>"
+    )
+
+    base_prompt = (
+        "Convert the assistant response into exactly one canonical <antArtifact> block.\n"
+        f"Preferred type is {preferred_type}.\n\n"
         f"User request:\n{user_prompt}\n\n"
         f"Assistant response:\n{model_content}\n"
     )
 
-    repair_system = (
-        "You produce strictly formatted artifact XML only. "
-        "Return one block: <antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact>."
-    )
-
-    try:
-        result = await llm.generate(
-            prompt=repair_prompt,
-            system_prompt=repair_system,
-            temperature=0.2,
-            max_tokens=1200,
+    if preferred_type == "text/html":
+        repair_system = (
+            "You output ONLY one XML artifact block and nothing else. "
+            "Return exactly:\n"
+            "<antArtifact identifier=\"...\" type=\"text/html\" title=\"...\">\n"
+            "...HTML...\n"
+            "</antArtifact>\n"
+            "Rules:\n"
+            "- type MUST be text/html\n"
+            "- Artifact content MUST be raw HTML (inline CSS allowed)\n"
+            "- FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers\n"
+            "- No ``` code fences\n"
+            "- No antArtifactContent tags\n"
+            "- No external scripts\n"
+            "- The closing </antArtifact> tag MUST be present (on its own line)\n"
+            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
         )
-        if not result.get("success"):
-            return None
-        repair_content = result.get("content") or ""
-        parsed = _extract_artifacts_from_text(repair_content)
-        if parsed:
-            return parsed[0]
-    except Exception:
-        logger.exception("Artifact repair generation failed")
+    elif preferred_type == "text/markdown":
+        repair_system = (
+            "You output ONLY one XML artifact block and nothing else. "
+            "Return exactly:\n"
+            "<antArtifact identifier=\"...\" type=\"text/markdown\" title=\"...\">\n"
+            "...MARKDOWN...\n"
+            "</antArtifact>\n"
+            "Rules:\n"
+            "- type MUST be text/markdown\n"
+            "- Artifact content MUST be markdown only (no HTML tags like <div>, <section>, <table>, <style>)\n"
+            "- No ``` code fences\n"
+            "- No antArtifactContent tags\n"
+            "- The closing </antArtifact> tag MUST be present (on its own line)\n"
+            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
+        )
+    else:
+        repair_system = (
+            "You output ONLY one XML artifact block and nothing else. "
+            "Return one block: <antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact>."
+        )
+
+    for attempt in range(2):
+        attempt_rule = (
+            "Attempt 1: rewrite into the canonical artifact block.\n"
+            if attempt == 0
+            else "Attempt 2: fix only formatting/type violations (do not change meaning).\n"
+        )
+
+        repair_prompt = f"{attempt_rule}\n{base_prompt}"
+        if preferred_type == "text/html":
+            repair_prompt = (
+                f"{attempt_rule}\n"
+                "Use the following HTML skeleton (keep structure, fill content):\n"
+                f"{html_skeleton}\n\n"
+                f"{base_prompt}"
+            )
+
+        try:
+            result = await llm.generate(
+                prompt=repair_prompt,
+                system_prompt=repair_system,
+                temperature=0.15,
+                max_tokens=1400,
+            )
+            if not result.get("success"):
+                continue
+
+            repair_content = str(result.get("content") or "")
+            parsed = _extract_artifacts_from_text(repair_content)
+            if not parsed:
+                continue
+
+            artifact = parsed[0]
+            if preferred_type in {"text/html", "text/markdown"} and artifact.get("type") != preferred_type:
+                continue
+
+            ok, _reason = _artifact_is_valid(artifact.get("type") or preferred_type, artifact.get("content") or "")
+            if ok:
+                return artifact
+        except Exception:
+            logger.exception("Artifact repair generation failed")
 
     return None
 
@@ -264,10 +710,24 @@ def _strip_artifact_markup_for_stream(content: str) -> str:
     cleaned = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE)
 
     lowered = cleaned.lower()
-    last_open = lowered.rfind("<antartifact")
     last_close = lowered.rfind("</antartifact>")
-    if last_open != -1 and last_open > last_close:
-        cleaned = cleaned[:last_open]
+    # When the model starts streaming an artifact tag token-by-token, we must not emit partial
+    # "<ant..." fragments; the client appends deltas and cannot retract previously streamed text.
+    last_partial = lowered.rfind("<ant")
+    if last_partial != -1 and last_partial > last_close:
+        cleaned = cleaned[:last_partial]
+
+    # Also trim any dangling '<' prefixes that could become '<antArtifact' (or '</antArtifact') in the
+    # next streamed delta. We only trim when the tail is a prefix of the artifact tags to avoid
+    # eating legitimate '<' characters in normal prose.
+    lowered = cleaned.lower()
+    last_close = lowered.rfind("</antartifact>")
+    last_lt = lowered.rfind("<")
+    if last_lt != -1 and last_lt > last_close:
+        tail = lowered[last_lt:]
+        candidates = ("<antartifact", "</antartifact", "<antartifactcontent", "</antartifactcontent")
+        if any(candidate.startswith(tail) for candidate in candidates):
+            cleaned = cleaned[:last_lt]
 
     cleaned = re.sub(r"</?antArtifact[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
@@ -313,22 +773,75 @@ def _build_finance_system_prompt(
         "You are the Stimulir Finance Agent. Help with month-end close, reporting, "
         "forecasting, and board/investor updates."
     )
+    html_skeleton = (
+        "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+        "color:#0f172a;line-height:1.5\">"
+        "<h1 style=\"margin:0 0 10px;font-size:22px\">(Title)</h1>"
+        "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0\">"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">Top priority</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">At risk</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
+        "<div style=\"font-size:11px;color:#64748b\">Next action</div>"
+        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
+        "</div>"
+        "</div>"
+        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Priority stack</h2>"
+        "<table style=\"width:100%;border-collapse:collapse\">...</table>"
+        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Visualization</h2>"
+        "<div style=\"display:grid;gap:10px\">"
+        "<div style=\"display:flex;align-items:center;gap:10px\">"
+        "<div style=\"width:140px;font-size:12px;color:#334155\">Critical</div>"
+        "<div style=\"flex:1;height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
+        "<div style=\"height:10px;width:60%;background:#c9a07a\"></div>"
+        "</div>"
+        "<div style=\"width:42px;text-align:right;font-size:12px;color:#64748b\">(n)</div>"
+        "</div>"
+        "</div>"
+        "</section>"
+    )
+    format_contract = (
+        "FORMAT CONTRACT (must follow exactly):\n"
+        "1) CHAT SUMMARY FIRST: 3-4 bullets max, <=120 words. No headings. No tables.\n"
+        "   - Never start your response with '<'. Always output the chat summary first.\n"
+        "2) ARTIFACT XML: output exactly ONE block and nothing else:\n"
+        "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">\n"
+        "...content...\n"
+        "</antArtifact>\n"
+        "Artifact wrapper rules:\n"
+        "- Required attributes: identifier, type, title (double quotes)\n"
+        "- The closing tag </antArtifact> MUST be present (on its own line)\n"
+        "- No antArtifactContent tags\n"
+        "- No ``` code fences anywhere\n"
+        f"- For this request, type MUST be {preferred_artifact_type}\n"
+        "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
+        "Type-specific rules:\n"
+        "- If type=\"text/html\": content MUST be raw HTML (inline CSS allowed). "
+        "FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers.\n"
+        "- If type=\"text/markdown\": content MUST be markdown only. "
+        "FORBIDDEN: HTML tags like <div>, <section>, <table>, <style>.\n"
+        "\n"
+        "Example (closing tag required):\n"
+        "- (bullet summary...)\n"
+        "<antArtifact identifier=\"example\" type=\"text/html\" title=\"Example\">\n"
+        "<section>...</section>\n"
+        "</antArtifact>\n"
+        "\n"
+        "HTML artifact skeleton (fill values, keep structure):\n"
+        f"{html_skeleton}\n"
+    )
     artifact_rules = (
-        "When creating an artifact, output exactly one canonical block: "
-        "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact>. "
-        "Do not output antArtifactContent tags. Do not include wrapper text in artifact content. "
-        f"Default to {preferred_artifact_type} for this request."
+        "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
+        "If you include an artifact, it must follow the FORMAT CONTRACT.\n"
     )
     response_quality_rules = (
-        "Reply in two parts: (1) concise conversational answer first, then (2) one artifact block. "
-        "The conversational part should be brief and useful (3-8 bullets max). "
-        "For analysis/prioritization asks, include: executive summary, ranked stack, assumptions, "
-        "confidence signals, risks, and next actions."
-    )
-    html_quality_rules = (
-        "If type is text/html: produce a polished, responsive finance dashboard look with clear section headers, "
-        "readable spacing, and at least one chart representation (table+bar/progress visualization is acceptable). "
-        "Prefer semantic HTML with inline CSS only; no external scripts."
+        "For analysis/prioritization asks, the artifact should include: executive summary, ranked stack, "
+        "assumptions, confidence signals, risks, and next actions."
     )
     context_questions_rule = (
         "When confidence is low or data is missing, include a short 'Needs context' section listing concrete questions."
@@ -343,7 +856,7 @@ def _build_finance_system_prompt(
     if require_artifact:
         base = (
             f"{base} This request requires an artifact in your response. "
-            "Include one canonical antArtifact block."
+            "You MUST include one artifact block."
         )
     else:
         base = (
@@ -353,23 +866,133 @@ def _build_finance_system_prompt(
     if context:
         context_str = "\n".join([f"- {k}: {v}" for k, v in context.items()])
         return (
-            f"{base}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
-            f"{html_quality_rules}\n\n{visualization_rule}\n\n{context_questions_rule}\n\nContext:\n{context_str}"
+            f"{base}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
+            f"{visualization_rule}\n\n{context_questions_rule}\n\nContext:\n{context_str}"
         )
 
     return (
-        f"{base}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
-        f"{html_quality_rules}\n\n{visualization_rule}\n\n{context_questions_rule}"
+        f"{base}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
+        f"{visualization_rule}\n\n{context_questions_rule}"
     )
 
 
 def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
+    def _attr(value: Any) -> str:
+        # Keep the XML-ish wrapper parseable even if the model includes quotes/newlines.
+        return str(value or "").replace('"', "'").replace("\n", " ").strip()
+
     return (
-        f"<antArtifact identifier=\"{artifact['identifier']}\" type=\"{artifact['type']}\" "
-        f"title=\"{artifact['title']}\">\n"
+        f"<antArtifact identifier=\"{_attr(artifact.get('identifier'))}\" type=\"{_attr(artifact.get('type'))}\" "
+        f"title=\"{_attr(artifact.get('title'))}\">\n"
         f"{artifact['content']}\n"
         "</antArtifact>"
     )
+
+
+def _build_artifact_only_chat_summary(
+    user_prompt: str,
+    artifact: Dict[str, Any],
+    context: Optional[Dict[str, Any]],
+) -> str:
+    ctx = context or {}
+    title = _clean_plain_text(str(artifact.get("title") or "Generated artifact")) or "Generated artifact"
+    artifact_type = str(artifact.get("type") or "artifact")
+    month_key = _clean_plain_text(str(ctx.get("month_key") or ""))
+    task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+    task_count = len(task_ids or [])
+
+    scope_bits: List[str] = []
+    if month_key:
+        scope_bits.append(month_key)
+    if task_count:
+        scope_bits.append(f"{task_count} attached tasks")
+
+    lines = [f"- Prepared **{title}** ({artifact_type})."]
+    if scope_bits:
+        lines.append(f"- Scope: {' · '.join(scope_bits)}.")
+    if _clean_plain_text(user_prompt):
+        lines.append("- Open the artifact card for the full analysis, rankings, and actions.")
+    return "\n".join(lines[:3])
+
+
+@router.post("/session-summary", response_model=SessionSummaryResponse)
+async def finance_chat_session_summary(
+    request: SessionSummaryRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    # Keep signature consistent with authenticated finance endpoints.
+    _ = db
+    _ = current_user
+
+    fallback = _build_fallback_session_summary(
+        request.user_content,
+        request.assistant_content,
+        request.context,
+    )
+
+    nebius_key = os.getenv("NEBIUS_API_KEY")
+    if not nebius_key:
+        return SessionSummaryResponse(
+            success=True,
+            title=fallback["title"],
+            summary=fallback["summary"],
+            model="fallback",
+            error="NEBIUS_API_KEY missing",
+        )
+
+    llm = get_growth_llm()
+    context_json = json.dumps(request.context or {}, ensure_ascii=False)
+    assistant_text = _strip_artifact_markup_for_stream(request.assistant_content or "")
+
+    system_prompt = (
+        "You generate concise finance chat session metadata. "
+        "Output STRICT JSON ONLY with keys: title, summary.\n"
+        "Rules:\n"
+        "- title: 3-6 words, no trailing period\n"
+        "- summary: one sentence, <=180 chars\n"
+        "- no markdown, no code fences, no extra keys\n"
+    )
+
+    prompt = (
+        "Generate session metadata from this exchange.\n\n"
+        f"User message:\n{request.user_content}\n\n"
+        f"Assistant message:\n{assistant_text}\n\n"
+        f"Context:\n{context_json}\n"
+    )
+
+    try:
+        result = await llm.generate(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=0.1,
+            max_tokens=220,
+        )
+        if not result.get("success"):
+            return SessionSummaryResponse(
+                success=True,
+                title=fallback["title"],
+                summary=fallback["summary"],
+                model="fallback",
+                error=result.get("message") or "Session summary generation failed",
+            )
+
+        parsed = _parse_session_summary_json(str(result.get("content") or ""), fallback)
+        return SessionSummaryResponse(
+            success=True,
+            title=parsed["title"],
+            summary=parsed["summary"],
+            model=result.get("model") or "unknown",
+        )
+    except Exception as exc:
+        logger.exception("Finance session summary generation error: %s", exc)
+        return SessionSummaryResponse(
+            success=True,
+            title=fallback["title"],
+            summary=fallback["summary"],
+            model="fallback",
+            error=str(exc),
+        )
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -383,6 +1006,7 @@ async def finance_chat_completion(
         return ChatResponse(success=False, error="No user message provided")
 
     last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages)
     require_artifact = _artifact_required(request.context, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
     visualization_required = bool((request.context or {}).get("visualization_required"))
@@ -413,30 +1037,57 @@ async def finance_chat_completion(
 
     try:
         result = await llm.generate(
-            prompt=last_user_message,
+            prompt=prompt or last_user_message,
             system_prompt=system_prompt,
             temperature=0.7,
             max_tokens=1400,
         )
         if result.get("success"):
-            content = result.get("content") or ""
-            artifacts = _extract_artifacts_from_text(content)
-            preferred_mismatch = bool(artifacts) and preferred_artifact_type == "text/html" and all(
-                artifact.get("type") != "text/html" for artifact in artifacts
-            )
+            content = str(result.get("content") or "")
+            raw_artifacts = _extract_artifacts_from_text(content)
+            candidate = raw_artifacts[0] if raw_artifacts else None
 
-            if require_artifact and (not artifacts or preferred_mismatch):
-                repaired = await _repair_artifact_with_llm(
-                    llm, last_user_message, content, request.context, preferred_artifact_type
-                )
-                if repaired:
-                    artifacts = [repaired]
+            def _needs_repair(artifact: Optional[Dict[str, Any]]) -> bool:
+                if not artifact:
+                    return True
+                if require_artifact and artifact.get("type") != preferred_artifact_type:
+                    return True
+                ok, _reason = _artifact_is_valid(artifact.get("type") or "", artifact.get("content") or "")
+                return not ok
+
+            artifact: Optional[Dict[str, Any]] = None
+            wants_artifact = require_artifact or candidate is not None
+
+            if wants_artifact:
+                if _needs_repair(candidate):
+                    repaired = await _repair_artifact_with_llm(
+                        llm, last_user_message, content, request.context, preferred_artifact_type
+                    )
+                    if repaired and not _needs_repair(repaired):
+                        artifact = repaired
+                    else:
+                        if candidate:
+                            ok, _reason = _artifact_is_valid(
+                                candidate.get("type") or "", candidate.get("content") or ""
+                            )
+                            if ok and candidate.get("type") == preferred_artifact_type:
+                                artifact = candidate
+
+                        if not artifact:
+                            artifact = _fallback_artifact(
+                                request.context,
+                                _strip_artifact_markup_for_stream(content) or content,
+                                preferred_artifact_type,
+                            )
                 else:
-                    artifacts = [_fallback_artifact(request.context, content, preferred_artifact_type)]
+                    artifact = candidate
 
-            if artifacts and not _extract_artifacts_from_text(content):
-                # Ensure non-streaming path still carries canonical artifact content
-                content = f"{content}\n\n{_serialize_artifact_block(artifacts[0])}"
+            # Ensure a single canonical artifact block at the end (and no duplicated/invalid blocks).
+            if artifact:
+                chat_part = _strip_artifact_markup_for_stream(content).strip()
+                if not chat_part:
+                    chat_part = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
+                content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
 
             trace.set_model(result.get("model") or "unknown", "nebius")
             await trace.log_assistant_message(content)
@@ -466,6 +1117,7 @@ async def finance_chat_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream")
 
     last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages)
     require_artifact = _artifact_required(request.context, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
     visualization_required = bool((request.context or {}).get("visualization_required"))
@@ -504,7 +1156,7 @@ async def finance_chat_stream(
         streamed_visible = ""
         try:
             async for chunk in llm.generate_stream(
-                prompt=last_user_message,
+                prompt=prompt or last_user_message,
                 system_prompt=system_prompt,
                 temperature=0.7,
                 max_tokens=1400,
@@ -528,21 +1180,50 @@ async def finance_chat_stream(
                     yield f"data: {json.dumps({'type': 'error', 'error': chunk.get('error') or 'Streaming error'})}\n\n"
                     return
 
-            artifacts = _extract_artifacts_from_text(accumulated)
-            preferred_mismatch = bool(artifacts) and preferred_artifact_type == "text/html" and all(
-                artifact.get("type") != "text/html" for artifact in artifacts
-            )
+            raw_artifacts = _extract_artifacts_from_text(accumulated)
+            candidate = raw_artifacts[0] if raw_artifacts else None
 
-            if require_artifact and (not artifacts or preferred_mismatch):
-                repaired = await _repair_artifact_with_llm(
-                    llm, last_user_message, accumulated, request.context, preferred_artifact_type
-                )
-                if repaired:
-                    artifacts = [repaired]
+            def _needs_repair(artifact: Optional[Dict[str, Any]]) -> bool:
+                if not artifact:
+                    return True
+                if require_artifact and artifact.get("type") != preferred_artifact_type:
+                    return True
+                ok, _reason = _artifact_is_valid(artifact.get("type") or "", artifact.get("content") or "")
+                return not ok
+
+            artifact: Optional[Dict[str, Any]] = None
+            wants_artifact = require_artifact or candidate is not None
+
+            if wants_artifact:
+                if _needs_repair(candidate):
+                    repaired = await _repair_artifact_with_llm(
+                        llm, last_user_message, accumulated, request.context, preferred_artifact_type
+                    )
+                    if repaired and not _needs_repair(repaired):
+                        artifact = repaired
+                    else:
+                        if candidate:
+                            ok, _reason = _artifact_is_valid(
+                                candidate.get("type") or "", candidate.get("content") or ""
+                            )
+                            if ok and candidate.get("type") == preferred_artifact_type:
+                                artifact = candidate
+
+                        if not artifact:
+                            artifact = _fallback_artifact(
+                                request.context,
+                                _strip_artifact_markup_for_stream(accumulated) or accumulated,
+                                preferred_artifact_type,
+                            )
                 else:
-                    artifacts = [_fallback_artifact(request.context, accumulated, preferred_artifact_type)]
+                    artifact = candidate
 
-            for artifact in artifacts:
+            if artifact:
+                if not streamed_visible.strip():
+                    chat_summary = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
+                    if chat_summary:
+                        streamed_visible = chat_summary
+                        yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
                 yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"

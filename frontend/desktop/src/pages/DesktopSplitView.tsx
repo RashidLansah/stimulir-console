@@ -7,9 +7,9 @@ import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
 import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
-import { NotificationBell } from '@/components/notifications/NotificationBell';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
+import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
@@ -28,8 +28,6 @@ import {
   Layers,
   Building2,
   Filter,
-  MessageCircle,
-  Trash2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Link, useNavigate } from 'react-router-dom';
@@ -37,13 +35,8 @@ import { filterTasksByMonth } from '@/lib/tasks/month-filter';
 import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
-import {
-  deleteLocalChatHistorySession,
-  getHistoryTagClass,
-  getHistoryTags,
-  getLocalChatHistorySessions,
-  type LocalChatHistorySession,
-} from '@/lib/agent-chat/history';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
+
 
 // Mock session data for demo
 const MOCK_SESSION: BrowserSession = {
@@ -112,7 +105,7 @@ const KANBAN_LANES: Array<{
     label: 'Needs Context',
     description: 'Waiting on missing info',
     empty: 'No context requests right now',
-    dot: 'bg-blue-500',
+    dot: 'bg-primary',
     dropHint: 'Drop to flag missing context',
   },
   {
@@ -230,9 +223,6 @@ export function DesktopSplitView() {
   const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
-  const [showChatHistory, setShowChatHistory] = useState(false);
-  const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
-  const [historyOperationFilter, setHistoryOperationFilter] = useState<'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -248,13 +238,23 @@ export function DesktopSplitView() {
   const lastVisibleFetchAtRef = useRef(0);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
-  const chatHistoryRef = useRef<HTMLDivElement | null>(null);
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
   const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
+  const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+
+  useEffect(() => {
+    // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -336,43 +336,6 @@ export function DesktopSplitView() {
     },
     [monthScope.month, monthScope.year, navigate, viewMode]
   );
-
-  useEffect(() => {
-    if (!showChatHistory) return;
-    setHistorySessions(getLocalChatHistorySessions().slice(0, 30));
-  }, [showChatHistory]);
-
-  const filteredHistorySessions = useMemo(() => {
-    if (historyOperationFilter === 'all') return historySessions;
-    return historySessions.filter(
-      (sessionItem) => sessionItem.metadata?.operationType === historyOperationFilter
-    );
-  }, [historySessions, historyOperationFilter]);
-
-  useEffect(() => {
-    if (!showChatHistory) return;
-
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (!target) return;
-      if (chatHistoryRef.current && !chatHistoryRef.current.contains(target)) {
-        setShowChatHistory(false);
-      }
-    };
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setShowChatHistory(false);
-      }
-    };
-
-    document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [showChatHistory]);
 
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
@@ -1079,15 +1042,21 @@ export function DesktopSplitView() {
 
   if (!activeProfile && !loading) {
     return (
-      <div className="h-screen flex flex-col bg-background">
+      <div className="finance-ops-theme h-screen flex flex-col bg-background">
         <header className="bg-card border-b border-border px-3 sm:px-6 py-3 sm:py-4 flex-shrink-0">
           <div className="flex justify-between items-center">
             <div className="flex items-center gap-2 sm:gap-3">
-              <img src="/icon-48.png" alt="Stimulir" className="w-8 h-8 sm:w-10 sm:h-10 flex-shrink-0" />
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+                <StimulirLogo size={22} />
+              </div>
               <h1 className="text-lg sm:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
             </div>
             <div className="flex items-center gap-1.5 sm:gap-2">
-              <NotificationBell onOpenTask={openTaskFromNotification} />
+              <InboxPopover
+                fallbackTaskId={null}
+                currentMonthKey={monthKey}
+                onOpenTask={openTaskFromNotification}
+              />
               <UserProfile />
             </div>
           </div>
@@ -1111,32 +1080,31 @@ export function DesktopSplitView() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-background overflow-hidden">
+    <div className="finance-ops-theme h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
       <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
         <div className="flex justify-between items-center gap-2">
           <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
-            <img
-              src="/icon-48.png"
-              alt="Stimulir"
-              className="w-7 h-7 sm:w-8 sm:h-8 lg:w-10 lg:h-10 flex-shrink-0"
-            />
-            <h1 className="text-base sm:text-lg lg:text-xl font-bold text-foreground whitespace-nowrap hidden sm:block">Stimulir Console</h1>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+              <StimulirLogo size={22} />
+            </div>
+            <BusinessSwitcher variant="header" subtitle={monthKey} />
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
-            <BusinessSwitcher />
             <MonthYearSelector />
 
             <div className="h-6 w-px bg-border hidden xl:block" />
 
             {/* View Mode Toggle */}
-            <div className="flex items-center bg-secondary rounded-lg p-0.5 sm:p-1 flex-shrink-0">
+            <div className="flex items-center rounded-xl border border-border bg-card p-0.5 sm:p-1 flex-shrink-0">
               <button
                 onClick={() => setViewMode('swipe')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
-                  viewMode === 'swipe' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'swipe'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
                 title="Swipe view"
               >
@@ -1146,8 +1114,10 @@ export function DesktopSplitView() {
               <button
                 onClick={() => setViewMode('list')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
-                  viewMode === 'list' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'list'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
                 title="List view"
               >
@@ -1157,8 +1127,10 @@ export function DesktopSplitView() {
               <button
                 onClick={() => setViewMode('kanban')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-md text-xs sm:text-sm font-medium transition-all",
-                  viewMode === 'kanban' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'kanban'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
                 title="Kanban view"
               >
@@ -1180,10 +1152,10 @@ export function DesktopSplitView() {
                 onClick={() => setQuickFilter('pending')}
                 title="Filter: pending"
                 className={cn(
-                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
                   filters.status.includes('pending')
-                    ? "bg-yellow-500 text-white ring-2 ring-yellow-300"
-                    : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
+                    ? "bg-yellow-200/70 text-yellow-900 border-yellow-300"
+                    : "bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100"
                 )}
               >
                 {laneCounts.pending} <span className="hidden 2xl:inline ml-0.5">pending</span>
@@ -1192,10 +1164,10 @@ export function DesktopSplitView() {
                 onClick={() => setQuickFilter('approved')}
                 title="Filter: approved"
                 className={cn(
-                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
                   filters.status.includes('approved')
-                    ? "bg-green-500 text-white ring-2 ring-green-300"
-                    : "bg-green-100 text-green-800 hover:bg-green-200"
+                    ? "bg-green-200/70 text-green-900 border-green-300"
+                    : "bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100"
                 )}
               >
                 {laneCounts.approved} <span className="hidden 2xl:inline ml-0.5">approved</span>
@@ -1204,10 +1176,10 @@ export function DesktopSplitView() {
                 onClick={() => setQuickFilter('rejected')}
                 title="Filter: rejected"
                 className={cn(
-                  "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
                   filters.status.includes('rejected')
-                    ? "bg-red-500 text-white ring-2 ring-red-300"
-                    : "bg-red-100 text-red-800 hover:bg-red-200"
+                    ? "bg-red-200/70 text-red-900 border-red-300"
+                    : "bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100"
                 )}
               >
                 {laneCounts.rejected} <span className="hidden 2xl:inline ml-0.5">rejected</span>
@@ -1217,10 +1189,10 @@ export function DesktopSplitView() {
                   onClick={() => setQuickFilter('needs_context')}
                   title="Filter: needs context"
                   className={cn(
-                    "px-2 py-1 rounded-full font-medium transition-all whitespace-nowrap",
+                    "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
                     filters.status.includes('needs_context')
-                      ? "bg-blue-500 text-white ring-2 ring-blue-300"
-                      : "bg-blue-100 text-blue-800 hover:bg-blue-200"
+                      ? "bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30"
+                      : "bg-[hsl(var(--accent,28_30%_95%)/0.70)] text-primary border-primary/20 hover:bg-[hsl(var(--accent,28_30%_95%))]"
                   )}
                 >
                   {laneCounts.needs_context} <span className="hidden 2xl:inline ml-0.5">context</span>
@@ -1238,7 +1210,7 @@ export function DesktopSplitView() {
             <button
               onClick={() => fetchTasks(true)}
               disabled={isRefreshing}
-              className="p-1.5 sm:p-2 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50 flex-shrink-0"
+              className="p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50 flex-shrink-0"
               title="Refresh tasks"
             >
               <RefreshCw className={cn("w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
@@ -1247,8 +1219,8 @@ export function DesktopSplitView() {
             <button
               onClick={() => setIsPanelOpen(!isPanelOpen)}
               className={cn(
-                "p-1.5 sm:p-2 rounded-lg transition-colors hidden lg:block flex-shrink-0",
-                isPanelOpen ? "bg-primary text-primary-foreground" : "hover:bg-secondary"
+                "p-1.5 sm:p-2 rounded-xl border border-border bg-card transition-colors hidden lg:block flex-shrink-0",
+                isPanelOpen ? "bg-accent text-foreground ring-1 ring-primary/25" : "hover:bg-secondary/60"
               )}
               title="Toggle detail panel"
             >
@@ -1261,95 +1233,11 @@ export function DesktopSplitView() {
 
             <div className="h-6 w-px bg-border hidden xl:block" />
 
-            <div ref={chatHistoryRef} className="relative">
-              <button
-                onClick={() => setShowChatHistory((prev) => !prev)}
-                className="relative p-1.5 sm:p-2 hover:bg-secondary rounded-lg transition-colors"
-                title="Chat history"
-              >
-                <MessageCircle className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
-                {historySessions.length > 0 && (
-                  <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
-                    {Math.min(filteredHistorySessions.length, 9)}
-                  </span>
-                )}
-              </button>
-
-              {showChatHistory && (
-                <div className="absolute right-0 z-50 mt-2 w-80 rounded-xl border border-border bg-card p-2 shadow-xl">
-                  <div className="flex items-center justify-between px-2 py-1">
-                    <div className="text-xs font-medium text-muted-foreground">Finance Chat History</div>
-                    <select
-                      value={historyOperationFilter}
-                      onChange={(e) => setHistoryOperationFilter(e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates')}
-                      className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-foreground"
-                      aria-label="Filter history by business operation"
-                    >
-                      <option value="all">All ops</option>
-                      <option value="month_end_close">Month-end close</option>
-                      <option value="reporting">Reporting</option>
-                      <option value="forecasting">Forecasting</option>
-                      <option value="board_updates">Board updates</option>
-                    </select>
-                  </div>
-                  <div className="max-h-80 overflow-y-auto">
-                    {filteredHistorySessions.length === 0 ? (
-                      <div className="px-2 py-4 text-center text-xs text-muted-foreground">No chat history yet</div>
-                    ) : (
-                      filteredHistorySessions.map((sessionItem) => {
-                        const tags = getHistoryTags(sessionItem);
-                        const sessionSummary = sessionItem.metadata?.summary?.trim();
-                        return (
-                          <div key={sessionItem.id} className="group relative rounded-lg hover:bg-secondary">
-                            <button
-                              onClick={() => {
-                                const taskIdFromHistory =
-                                  sessionItem.metadata?.topicId || selectedTask?.id || tasks[0]?.id;
-                                if (!taskIdFromHistory) {
-                                  addToast('This conversation has no linked task in the current scope.', 'error');
-                                  return;
-                                }
-                                const monthKey = sessionItem.metadata?.monthKey || `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
-                                navigate(`/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
-                                setShowChatHistory(false);
-                              }}
-                              className="w-full rounded-lg px-2 py-2 pr-8 text-left"
-                            >
-                              <p className="truncate text-sm font-medium text-foreground">{sessionItem.title || 'Conversation'}</p>
-                              {sessionSummary ? <p className="truncate text-[11px] text-muted-foreground">{sessionSummary}</p> : null}
-                              <p className="text-[10px] text-muted-foreground/80">{new Date(sessionItem.updatedAt).toLocaleString()}</p>
-                              <div className="mt-1 flex flex-wrap gap-1">
-                                {tags.map((tag) => (
-                                  <span key={tag} className={cn('rounded-full border px-2 py-0.5 text-[10px]', getHistoryTagClass(tag))}>
-                                    {tag}
-                                  </span>
-                                ))}
-                              </div>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                deleteLocalChatHistorySession(sessionItem.id);
-                                setHistorySessions((prev) => prev.filter((session) => session.id !== sessionItem.id));
-                              }}
-                              className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
-                              aria-label={`Delete ${sessionItem.title || 'conversation'}`}
-                              title="Delete conversation"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <NotificationBell onOpenTask={openTaskFromNotification} />
+            <InboxPopover
+              fallbackTaskId={selectedTask?.id || tasks[0]?.id || null}
+              currentMonthKey={monthKey}
+              onOpenTask={openTaskFromNotification}
+            />
 
             <UserProfile />
           </div>
@@ -1765,8 +1653,8 @@ function ActionButton({
   const colors = {
     red: 'bg-red-100 text-red-600 hover:bg-red-200 border-red-200',
     green: 'bg-green-100 text-green-600 hover:bg-green-200 border-green-200',
-    blue: 'bg-blue-100 text-blue-600 hover:bg-blue-200 border-blue-200',
-    gray: 'bg-gray-100 text-gray-600 hover:bg-gray-200 border-gray-200',
+    blue: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary hover:bg-[hsl(var(--accent,28_30%_95%)/0.80)] border-primary/25',
+    gray: 'bg-secondary/60 text-muted-foreground hover:bg-secondary border-border',
   };
 
   return (

@@ -3,6 +3,7 @@ import { BusinessProfileCard, BusinessProfile } from '@/components/profile/Busin
 import { BusinessProfileEditor } from '@/components/profile/BusinessProfileEditor';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
@@ -56,6 +57,16 @@ export function BusinessProfiles() {
   const [searchQuery, setSearchQuery] = useState('');
   
   const { addToast } = useToast();
+
+  useEffect(() => {
+    // Ensure portals (dialogs/popovers) inherit the same theme tokens.
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
 
   useEffect(() => {
     fetchProfiles();
@@ -160,7 +171,7 @@ export function BusinessProfiles() {
   }
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="finance-ops-theme min-h-screen bg-background">
       {/* Header */}
       <header className="bg-card border-b border-border px-6 py-4 sticky top-0 z-10">
         <div className="max-w-7xl mx-auto flex items-center justify-between">
@@ -172,8 +183,8 @@ export function BusinessProfiles() {
               <ArrowLeft className="w-5 h-5 text-muted-foreground" />
             </Link>
             <div className="flex items-center gap-3">
-              <div className="p-2 bg-primary/10 rounded-lg">
-                <Building2 className="w-6 h-6 text-primary" />
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+                <StimulirLogo size={22} />
               </div>
               <div>
                 <h1 className="text-xl font-bold text-foreground">Business Profiles</h1>
@@ -187,7 +198,7 @@ export function BusinessProfiles() {
             <div className="h-6 w-px bg-border mx-2" />
             <button
               onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
-              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
             >
               <Plus className="w-4 h-4" />
               New Profile

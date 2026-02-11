@@ -4,7 +4,7 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { agentChatApi, createChatStream, simpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
@@ -19,6 +19,8 @@ import type {
   ActionProposal,
 } from '../types/agent-chat';
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
+import { stripArtifactMarkupFromText } from '../artifacts/parser';
+import type { ContextPack } from '../agent-chat/context-pack';
 
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
@@ -40,6 +42,7 @@ interface StoredSession {
     taskCount?: number;
     summary?: string;
     topicId?: string;
+    contextPack?: ContextPack;
   };
 }
 
@@ -102,6 +105,45 @@ function inferArtifactPreferences(userText: string): {
     artifactType,
     visualizationRequired,
     outputStyle: visualizationRequired ? 'dashboard' : 'document',
+  };
+}
+
+function hashAttachments(attachments: ChatAttachment[]): string {
+  return [...attachments]
+    .map((a) => `${a.type}:${a.id}`)
+    .sort()
+    .join('|');
+}
+
+function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleChatMessage | null {
+  const tasks = attachments.filter((a) => a.type === 'task');
+  const payload = tasks.map((att) => {
+    let parsed: any = null;
+    if (att.content) {
+      try {
+        parsed = JSON.parse(att.content);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    return {
+      id: att.id,
+      type: parsed?.type ?? undefined,
+      status: parsed?.status ?? undefined,
+      summary: parsed?.summary ?? att.name,
+      amount: parsed?.amount ?? undefined,
+      currency: parsed?.currency ?? undefined,
+      confidence: parsed?.confidence ?? undefined,
+    };
+  });
+
+  return {
+    role: 'system',
+    content:
+      'Pinned context: attached tasks\n' +
+      'Instruction: Use task IDs when referencing items; ask for missing info explicitly.\n\n' +
+      JSON.stringify(payload, null, 2),
   };
 }
 
@@ -173,31 +215,32 @@ async function saveConversationWithGeneratedTitle(
   }
 
   try {
-    const summaryResponse = await simpleChatApi.chat({
-      messages: [
-        {
-          role: 'system',
-          content:
-            'Return strict JSON only with keys "title" and "summary". Title must be 3-6 words. Summary must be one concise sentence under 180 chars.',
-        },
-        {
-          role: 'user',
-          content: `User asked: "${userContent}"\n\nAssistant replied about: ${assistantContent.slice(0, 500)}`,
-        },
-      ],
-      mode: 'chat',
+    const sessions = getStoredSessions();
+    const sessionMeta = sessions.find((s) => s.id === sessionId)?.metadata;
+    const cleanedAssistant = stripArtifactMarkupFromText(assistantContent || '').replace(/\s+/g, ' ').trim();
+    const assistantForSummary = cleanedAssistant.slice(0, 800);
+
+    const summaryResponse = await financeChatApi.sessionSummary({
+      user_content: (userContent || '').slice(0, 1200),
+      assistant_content: assistantForSummary,
+      context: {
+        month_key: sessionMeta?.monthKey,
+        operation_type: sessionMeta?.operationType,
+      },
     });
+
     const generated = parseSessionSummaryResponse(
-      summaryResponse.success ? summaryResponse.content : undefined,
+      summaryResponse?.success ? JSON.stringify({ title: summaryResponse.title, summary: summaryResponse.summary }) : undefined,
       userContent,
-      assistantContent
+      cleanedAssistant
     );
     saveConversationToStorage(sessionId, allMessages, {
       title: sanitizeSessionTitle(generated.title).slice(0, 50),
       summary: generated.summary,
     });
   } catch {
-    const fallback = parseSessionSummaryResponse(undefined, userContent, assistantContent);
+    const cleanedAssistant = stripArtifactMarkupFromText(assistantContent || '').replace(/\s+/g, ' ').trim();
+    const fallback = parseSessionSummaryResponse(undefined, userContent, cleanedAssistant);
     saveConversationToStorage(sessionId, allMessages, {
       title: sanitizeSessionTitle(fallback.title || generateSessionTitleFallback(allMessages)).slice(0, 50),
       summary: fallback.summary,
@@ -251,9 +294,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
   const sessionRef = useRef<ChatSession | null>(null);
-  const lastMessageRef = useRef<{ content: string; attachments?: ChatAttachment[] } | null>(null);
+  const lastMessageRef = useRef<{
+    content: string;
+    attachments?: ChatAttachment[];
+    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string };
+  } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const pinnedAttachmentsHashRef = useRef<string | null>(null);
+  const systemPreambleHashRef = useRef<string | null>(null);
 
   // Handle stream events
   const handleStreamEvent = useCallback((event: StreamEvent) => {
@@ -408,6 +457,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           monthKey: context?.metadata?.monthKey,
           taskCount: context?.metadata?.taskCount,
           topicId: context?.topicId,
+          contextPack: context?.metadata?.contextPack as ContextPack | undefined,
         },
       });
       saveStoredSessions(sessions);
@@ -416,6 +466,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setSession(localSession);
       setMessages([]);
       conversationRef.current = [];
+      pinnedAttachmentsHashRef.current = null;
+      systemPreambleHashRef.current = null;
       setIsConnected(true);
       setIsLoading(false);
       onSessionChange?.(localSession);
@@ -427,6 +479,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       sessionRef.current = response.session;
       setSession(response.session);
       setMessages(response.session.messages || []);
+      pinnedAttachmentsHashRef.current = null;
+      systemPreambleHashRef.current = null;
       
       if (autoConnect) {
         connectStream(response.session.id);
@@ -475,6 +529,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           role: m.role as 'user' | 'assistant' | 'system',
           content: m.content,
         }));
+        pinnedAttachmentsHashRef.current = null;
+        systemPreambleHashRef.current = null;
         setIsConnected(true);
         onSessionChange?.(localSession);
         setIsLoading(false);
@@ -487,6 +543,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       sessionRef.current = loadedSession;
       setSession(loadedSession);
       setMessages(loadedSession.messages || []);
+      pinnedAttachmentsHashRef.current = null;
+      systemPreambleHashRef.current = null;
       
       if (autoConnect) {
         connectStream(sessionId);
@@ -506,13 +564,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Send a message
   const sendMessage = useCallback(async (
     content: string,
-    attachments?: ChatAttachment[]
+    attachments?: ChatAttachment[],
+    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string }
   ): Promise<void> => {
     if (!content.trim() && (!attachments || attachments.length === 0)) return;
 
     setError(null);
     setIsLoading(true);
-    lastMessageRef.current = { content, attachments };
+    lastMessageRef.current = { content, attachments, opts };
+    const attachmentsMode = opts?.attachmentsMode || 'per_message';
+    const systemPreamble = (opts?.systemPreamble || '').trim();
 
     // Create a session if we don't have one (first message)
     let currentSession = sessionRef.current || session;
@@ -522,7 +583,31 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
     // Build content with attachment context for the LLM
     let contentForLLM = content;
-    if (attachments && attachments.length > 0) {
+    if (systemPreamble) {
+      // Only inject once per session per distinct preamble to avoid ballooning context.
+      if (systemPreambleHashRef.current !== systemPreamble) {
+        conversationRef.current.push({
+          role: 'system',
+          content: `Context seed (not user-visible):\n${systemPreamble}`,
+        });
+        systemPreambleHashRef.current = systemPreamble;
+      }
+    }
+    if (attachmentsMode === 'pinned') {
+      const normalized = attachments || [];
+      const nextHash = hashAttachments(normalized); // empty string if no attachments
+      if (pinnedAttachmentsHashRef.current !== nextHash) {
+        // Avoid adding noise for the first message when nothing is attached.
+        const hadPinnedBefore = !!pinnedAttachmentsHashRef.current;
+        if (normalized.length > 0 || hadPinnedBefore) {
+          const systemMsg = buildPinnedContextSystemMessage(normalized);
+          if (systemMsg) conversationRef.current.push(systemMsg);
+        }
+        pinnedAttachmentsHashRef.current = nextHash;
+      }
+    }
+
+    if (attachmentsMode === 'per_message' && attachments && attachments.length > 0) {
       const attachmentContextParts = attachments.map(att => {
         const typeLabel = att.type.charAt(0).toUpperCase() + att.type.slice(1);
         let contextStr = `[Attached ${typeLabel}: ${att.name}]`;
@@ -546,7 +631,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       role: 'user',
       content,
       status: 'complete',
-      attachments,
+      attachments: attachmentsMode === 'per_message' ? attachments : undefined,
       createdAt: new Date().toISOString(),
     };
     setMessages(prev => [...prev, userMessage]);
@@ -1260,12 +1345,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     }
     setMessages([]);
     conversationRef.current = [];
+    pinnedAttachmentsHashRef.current = null;
+    systemPreambleHashRef.current = null;
   }, [session, useSimpleMode]);
 
   // Retry last message
   const retryLastMessage = useCallback(async (): Promise<void> => {
     if (lastMessageRef.current) {
-      const { content, attachments } = lastMessageRef.current;
+      const { content, attachments, opts } = lastMessageRef.current;
       // Remove the last error message if present
       setMessages(prev => {
         const lastMsg = prev[prev.length - 1];
@@ -1274,7 +1361,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         }
         return prev;
       });
-      await sendMessage(content, attachments);
+      await sendMessage(content, attachments, opts);
     }
   }, [sendMessage]);
 
@@ -1347,6 +1434,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         setSession(null);
         setMessages([]);
         conversationRef.current = [];
+        pinnedAttachmentsHashRef.current = null;
+        systemPreambleHashRef.current = null;
       }
       return;
     }

@@ -235,17 +235,53 @@ class BookkeeperBrowserAgent:
         elif not isinstance(raw_result, dict):
             raw_result = {"output": str(raw_result)}
 
-        error_text = str(response.get("message") or response.get("reason") or "")
+        error_text = self._extract_error_text(response=response, result_payload=raw_result)
+        explicit_blocked_reason = ""
+        if isinstance(raw_result, dict):
+            explicit_blocked_reason = str(raw_result.get("blocked_reason") or "").strip().lower()
+        blocked_reason = None
+        if not success:
+            blocked_reason = explicit_blocked_reason or self._classify_blocked_reason(error_text, raw_result)
+            if blocked_reason == "unknown" and bool(raw_result.get("reauth_required")):
+                blocked_reason = "login_wall"
         result = {
             "success": success,
             "result": raw_result,
             "output": raw_output,
             "history": self._extract_history(response),
             "error": None if success else (error_text or "Unknown error"),
-            "blocked_reason": None if success else self._classify_blocked_reason(error_text, raw_result),
+            "message": None if success else (error_text or "Unknown error"),
+            "blocked_reason": blocked_reason,
         }
 
         return result
+
+    def _extract_error_text(self, *, response: Dict[str, Any], result_payload: Dict[str, Any]) -> str:
+        """Extract deterministic failure text from shared browser-service shapes."""
+        candidates: list[Any] = [
+            response.get("message"),
+            response.get("reason"),
+            response.get("error"),
+        ]
+        if isinstance(result_payload, dict):
+            candidates.extend(
+                [
+                    result_payload.get("error"),
+                    result_payload.get("message"),
+                    result_payload.get("notes"),
+                    result_payload.get("reason"),
+                ]
+            )
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            text = str(candidate).strip()
+            if text:
+                return text
+
+        if isinstance(result_payload, dict) and bool(result_payload.get("reauth_required")):
+            return "Authentication required"
+        return ""
 
     def _classify_blocked_reason(self, error_text: str, result_payload: Dict[str, Any]) -> str:
         """Classify common blocking modes to improve retry/telemetry behavior."""
@@ -268,7 +304,13 @@ class BookkeeperBrowserAgent:
             return "policy_login_blocked"
         if "demo@xero.com" in merged or "demo_password" in merged or "placeholder credentials" in merged:
             return "placeholder_credentials_used"
-        if "login.xero.com" in merged or "requires authentication" in merged or "task blocked" in merged:
+        if (
+            "login.xero.com" in merged
+            or "requires authentication" in merged
+            or "task blocked" in merged
+            or "stuck at login page" in merged
+            or "sign in to xero" in merged
+        ):
             return "login_wall"
         if "invalid model output format" in merged or "validation errors for actionmodelunion" in merged:
             return "model_action_schema_error"

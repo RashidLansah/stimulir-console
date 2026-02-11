@@ -11,6 +11,8 @@ export interface ContextTaskAttachment {
   type: Task['type'];
   amount?: number;
   currency?: string;
+  confidence?: number | null;
+  tags?: string[];
 }
 
 export interface ContextPack {
@@ -39,6 +41,8 @@ export function buildContextPack(params: {
     type: task.type,
     amount: task.amount,
     currency: task.currency,
+    confidence: task.confidence,
+    tags: task.tags,
   }));
 
   const threadType: ThreadTypeTag = params.mode === 'swipe' && params.taskId

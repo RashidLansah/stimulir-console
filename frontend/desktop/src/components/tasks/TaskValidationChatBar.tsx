@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Send, Sparkles } from 'lucide-react';
+import { Send } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
+import { cn } from '@/lib/utils';
 
 interface TaskValidationChatBarProps {
   viewMode: ViewMode;
@@ -90,15 +91,14 @@ export function TaskValidationChatBar({
   };
 
   return (
-    <div className="border-t border-border bg-card/90 px-4 py-3">
+    <div className="border-t border-border bg-card px-4 py-4">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-2">
         <div className="flex items-center justify-between gap-3">
-          <div className="text-xs text-muted-foreground">{contextHint}</div>
-          <div className="text-[11px] text-muted-foreground">Esc to exit chat</div>
+          <div className="text-[11px] text-muted-foreground/80">{contextHint}</div>
+          <div className="text-[11px] text-muted-foreground/80">Esc to exit chat</div>
         </div>
-        <div className="flex items-end gap-2 rounded-xl border border-border bg-background px-2 py-2 shadow-sm">
+        <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <Sparkles className="h-4 w-4 text-primary" />
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -110,14 +110,20 @@ export function TaskValidationChatBar({
               }}
               rows={1}
               placeholder="Ask about active task, or type approve/reject/skip/context..."
-              className="max-h-28 min-h-[30px] w-full resize-none bg-transparent text-sm text-foreground outline-none"
+              className="max-h-40 min-h-[40px] w-full flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/50"
+              style={{ fontFamily: 'var(--font-sans)' }}
             />
           </div>
           <button
             type="button"
             onClick={submit}
             disabled={!input.trim() || isSubmitting}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            className={cn(
+              'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
+              input.trim() && !isSubmitting
+                ? 'bg-[hsl(var(--primary,28_41%_63%))] text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0'
+                : 'bg-[hsl(var(--accent,28_30%_95%))] text-[hsl(var(--primary,28_41%_63%)/0.40)] cursor-not-allowed'
+            )}
             aria-label="Send validation command"
           >
             <Send className="h-4 w-4" />

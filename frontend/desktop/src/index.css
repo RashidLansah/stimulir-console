@@ -101,24 +101,48 @@
 
 /* Context Studio scoped design tokens */
 .context-studio {
-  --chat-bg: 30 25% 98%;
-  --chat-bg-assistant: 30 20% 96%;
+  /* Claude-like neutral: subtle grays, brand tan as accent */
+  --chat-bg: 0 0% 98%;
+  --chat-bg-assistant: 0 0% 96%;
   --chat-bg-user: 0 0% 100%;
-  --chat-border: 30 15% 90%;
+  --chat-border: 0 0% 90%;
   --chat-surface: 0 0% 100%;
-  --chat-accent: 27 55% 63%;
-  --chat-accent-soft: 27 40% 94%;
-  --chat-muted: 30 10% 55%;
+  /* Approx. Stimulir brand (#c9a07a) mapped to HSL */
+  --chat-accent: 28 41% 63%;
+  --chat-accent-soft: 28 30% 95%;
+  --chat-muted: 0 0% 46%;
   --chat-shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.03), 0 1px 3px 0 rgb(0 0 0 / 0.05);
   --chat-shadow-md: 0 2px 4px -1px rgb(0 0 0 / 0.04), 0 4px 6px -1px rgb(0 0 0 / 0.06);
   --chat-shadow-lg: 0 4px 6px -2px rgb(0 0 0 / 0.03), 0 10px 15px -3px rgb(0 0 0 / 0.06), 0 20px 25px -5px rgb(0 0 0 / 0.04);
 }
 
+/* Finance Ops (DesktopSplitView) scoped theme */
+.finance-ops-theme {
+  /* Slightly warm neutral to match Context Studio shell */
+  --background: 30 25% 98%;
+  --foreground: 222.2 84% 4.9%;
+  --card: 0 0% 100%;
+  --card-foreground: 222.2 84% 4.9%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 222.2 84% 4.9%;
+  --border: 30 10% 90%;
+  --input: 30 10% 90%;
+  --secondary: 30 18% 96%;
+  --secondary-foreground: 222.2 47.4% 11.2%;
+  --muted: 30 18% 96%;
+  --muted-foreground: 0 0% 46%;
+  --primary: 28 41% 63%;
+  --primary-foreground: 0 0% 100%;
+  --accent: 28 30% 95%;
+  --accent-foreground: 222.2 47.4% 11.2%;
+  --ring: 28 41% 63%;
+}
+
 .context-studio .chat-prose {
-  font-family: var(--font-chat);
+  font-family: var(--font-sans);
   font-size: 16px;
   line-height: 1.75;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.005em;
 }
 
 .context-studio .chat-prose strong {

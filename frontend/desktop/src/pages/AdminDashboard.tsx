@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
@@ -848,6 +849,16 @@ export function AdminDashboard() {
   });
   const totalContextPending = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_pending, 0);
   const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
+
+  useEffect(() => {
+    // Use the same warm/tan theme tokens as Finance Ops so the Overlord header matches the app.
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
   // Only show loading screen on FIRST EVER visit (no cached verification)
   // If user was previously verified as superadmin, skip loading entirely
   if ((loading && !stats && !hasCachedVerification) || shouldShowLoading) {
@@ -864,21 +875,28 @@ export function AdminDashboard() {
   }
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="finance-ops-theme min-h-screen bg-background text-foreground">
       {/* Header */}
-      <header className="bg-card border-b border-border px-8 py-4 sticky top-0 z-10">
+      <header className="sticky top-0 z-10 border-b border-border bg-card/80 px-8 py-4 backdrop-blur-xl">
         <div className="max-w-7xl mx-auto">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
-              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
-              <h1 className="text-xl font-bold text-foreground">Stimulir Overlord</h1>
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent shadow-sm ring-1 ring-primary/20">
+                <StimulirLogo size={22} />
+              </div>
+              <h1 className="flex items-center gap-2 text-xl font-bold text-foreground">
+                <span>Stimulir</span>
+                <span className="rounded-lg bg-accent px-2.5 py-1 text-[13px] font-semibold text-primary ring-1 ring-primary/15">
+                  Overlord
+                </span>
+              </h1>
             </div>
             
             <div className="flex items-center gap-4">
               <div className="h-8 w-px bg-border" />
               <Link 
                 to="/"
-                className="text-sm font-medium hover:text-primary transition-colors"
+                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
               >
                 Back to App
               </Link>
@@ -886,14 +904,14 @@ export function AdminDashboard() {
           </div>
 
           {/* Tabs */}
-          <div className="flex gap-1 border-b border-border -mb-px">
+          <div className="-mb-px flex gap-1 border-b border-border">
             <button
               onClick={() => navigate('/admin/businesses')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'businesses'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Building2 className="w-4 h-4 inline-block mr-2" />
@@ -902,10 +920,10 @@ export function AdminDashboard() {
             <button
               onClick={() => navigate('/admin/growth')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'growth'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Rocket className="w-4 h-4 inline-block mr-2" />
@@ -914,10 +932,10 @@ export function AdminDashboard() {
             <button
               onClick={() => navigate('/admin/integrations')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'integrations'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Link2 className="w-4 h-4 inline-block mr-2" />
@@ -931,10 +949,10 @@ export function AdminDashboard() {
             <button
               onClick={() => navigate('/admin/workers')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'workers'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Cpu className="w-4 h-4 inline-block mr-2" />

@@ -163,6 +163,34 @@ export const simpleChatApi = {
 };
 
 // =============================================================================
+// FINANCE CHAT UTILITIES (non-chat endpoints)
+// =============================================================================
+
+export interface FinanceSessionSummaryRequest {
+  user_content: string;
+  assistant_content: string;
+  context?: {
+    month_key?: string;
+    operation_type?: string;
+  };
+}
+
+export interface FinanceSessionSummaryResponse {
+  success: boolean;
+  title: string;
+  summary: string;
+  model?: string;
+  error?: string;
+}
+
+export const financeChatApi = {
+  sessionSummary: async (request: FinanceSessionSummaryRequest): Promise<FinanceSessionSummaryResponse> => {
+    const res = await apiClient.post(`${FINANCE_CHAT_BASE}/session-summary`, request);
+    return res.data;
+  },
+};
+
+// =============================================================================
 // SESSIONS API
 // =============================================================================
 

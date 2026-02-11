@@ -11,7 +11,15 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useNavigate } from 'react-router-dom';
 
-export function BusinessSwitcher() {
+type BusinessSwitcherVariant = 'default' | 'header';
+
+export function BusinessSwitcher({
+  variant = 'default',
+  subtitle,
+}: {
+  variant?: BusinessSwitcherVariant;
+  subtitle?: string;
+}) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -29,28 +37,61 @@ export function BusinessSwitcher() {
 
   if (loading && !activeProfile) {
     return (
-      <div className="w-48 h-10 bg-secondary/50 animate-pulse rounded-lg" />
+      <div
+        className={cn(
+          'animate-pulse bg-secondary/50',
+          variant === 'header' ? 'h-11 w-56 rounded-xl' : 'h-10 w-48 rounded-lg'
+        )}
+      />
     );
   }
+
+  const isHeader = variant === 'header';
+  const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
 
   return (
     <div className="relative" ref={dropdownRef}>
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center gap-2 sm:gap-3 px-2 sm:px-3 py-1.5 sm:py-2 hover:bg-secondary rounded-lg transition-colors border border-transparent hover:border-border"
+        className={cn(
+          'group flex items-center transition-colors',
+          isHeader
+            ? 'gap-3 rounded-xl border border-border bg-card px-3 py-2 hover:bg-secondary/60'
+            : 'gap-2 rounded-lg border border-transparent px-2 py-1.5 hover:border-border hover:bg-secondary sm:gap-3 sm:px-3 sm:py-2'
+        )}
       >
-        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded bg-primary/10 flex items-center justify-center text-primary flex-shrink-0">
-          <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />
-        </div>
-        <div className="text-left hidden sm:block min-w-0">
-          <p className="text-sm font-semibold text-foreground leading-none truncate max-w-[100px] lg:max-w-[120px]">
+        {!isHeader ? (
+          <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded bg-primary/10 text-primary sm:h-8 sm:w-8">
+            <Building2 className="h-4 w-4 sm:h-5 sm:w-5" />
+          </div>
+        ) : null}
+
+        <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
+          <p
+            className={cn(
+              'truncate font-semibold text-foreground',
+              isHeader ? 'text-sm leading-tight' : 'max-w-[100px] text-sm leading-none lg:max-w-[120px]'
+            )}
+          >
             {activeProfile?.name || 'Select Business'}
           </p>
-          <p className="text-[10px] text-muted-foreground mt-1 uppercase tracking-wider font-bold">
-            {activeProfile?.industry || 'Accounting'}
+          <p
+            className={cn(
+              'mt-1 truncate text-muted-foreground',
+              isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
+            )}
+          >
+            {resolvedSubtitle}
           </p>
         </div>
-        <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform flex-shrink-0", isOpen && "rotate-180")} />
+
+        <ChevronDown
+          className={cn(
+            'h-4 w-4 flex-shrink-0 transition-transform',
+            isHeader ? 'text-muted-foreground/80 group-hover:text-foreground' : 'text-muted-foreground',
+            isOpen && 'rotate-180'
+          )}
+        />
       </button>
 
       <AnimatePresence>
@@ -129,4 +170,3 @@ export function BusinessSwitcher() {
     </div>
   );
 }
-

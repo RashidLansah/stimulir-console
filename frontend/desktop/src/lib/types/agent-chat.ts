@@ -309,7 +309,11 @@ export interface UseAgentChatReturn {
   setSelectedModel: (model: string) => void;
 
   // Actions
-  sendMessage: (content: string, attachments?: ChatAttachment[]) => Promise<void>;
+  sendMessage: (
+    content: string,
+    attachments?: ChatAttachment[],
+    opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string }
+  ) => Promise<void>;
   createSession: (mode: AgentMode, context?: SendMessageRequest['context']) => Promise<ChatSession>;
   switchMode: (mode: AgentMode) => Promise<void>;
   clearMessages: () => void;

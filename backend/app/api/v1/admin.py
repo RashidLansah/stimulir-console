@@ -2590,6 +2590,12 @@ async def admin_list_traces(
             task_map[str(task.id)] = task
 
     for t in agent_traces:
+        task_summary: Optional[str] = None
+        if t.task_id:
+            task_obj = task_map.get(str(t.task_id))
+            if task_obj is not None:
+                task_summary = (task_obj.summary or "").strip() or None
+
         combined_traces.append(ChatTraceOut(
             id=str(t.id),
             task_id=str(t.task_id) if t.task_id else None,
@@ -2605,9 +2611,10 @@ async def admin_list_traces(
             business_profile_id=str(t.business_profile_id) if t.business_profile_id else None,
             model_name=t.model_name,
             model_provider=t.model_provider,
-            title=t.title,
+            # Some durable/worker traces never call set_title(); fall back to task summary to avoid "Untitled".
+            title=t.title or task_summary or t.prompt_key or t.context_type,
             context_type=t.context_type,
-            prompt_key=t.prompt_key,
+            prompt_key=t.prompt_key or task_summary,
             prompt_version=t.prompt_version,
             status=t.status,
             error_message=t.error_message,

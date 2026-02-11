@@ -329,7 +329,18 @@ class ChatTraceLogger:
 
     async def log_user_message(self, content: str) -> AgentMessage:
         """Log a user message."""
-        return await self.log_message(MessageRole.USER, content=content)
+        msg = await self.log_message(MessageRole.USER, content=content)
+
+        # If the trace doesn't have a title yet, derive a compact one from the first user message.
+        # This prevents Overlord traces from showing "Untitled" for durable sessions.
+        if self.chat and not (self.chat.title or "").strip():
+            candidate = re.sub(r"\s+", " ", (content or "").strip())
+            if candidate:
+                if len(candidate) > 72:
+                    candidate = candidate[:69].rstrip() + "..."
+                self.chat.title = candidate
+
+        return msg
 
     async def log_assistant_message(
         self,

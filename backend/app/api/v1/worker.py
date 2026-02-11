@@ -814,6 +814,7 @@ class WorkerStatusResponse(BaseModel):
     tasks_researched: int  # Total tasks that have been researched (attempt_count > 0)
     tasks_failed: int  # Failed tasks
     tasks_runnable: int  # Pending bank_transaction tasks the worker can lease
+    orchestrator: Literal["choreo", "legacy"]
     worker_running: bool
     worker_last_tick: Optional[str] = None
     worker_last_error: Optional[str] = None
@@ -873,6 +874,7 @@ async def get_worker_status(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None)
             )
@@ -914,6 +916,7 @@ async def get_worker_status(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
@@ -933,15 +936,19 @@ async def get_worker_status(
             browser_service_ok = False
 
     live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
-    novnc_url = settings.NOVNC_URL or None
+    # Only surface a noVNC URL when there's an active executing task.
+    # This prevents stale/idle worker popovers from trying to load a dead iframe.
+    novnc_url = None
 
     if settings.CHOREO_ENABLED:
         from app.services import choreo_worker
+        orchestrator: Literal["choreo", "legacy"] = "choreo"
         worker_running = choreo_worker.CHOREO_WORKER_RUNNING
         worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
         worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
     else:
         from app.services import worker_executor
+        orchestrator = "legacy"
         worker_running = worker_executor.WORKER_RUNNING
         worker_last_tick = worker_executor.WORKER_HEARTBEAT.isoformat() if worker_executor.WORKER_HEARTBEAT else None
         worker_last_error = worker_executor.WORKER_LAST_ERROR
@@ -952,6 +959,7 @@ async def get_worker_status(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None)
             )
@@ -970,6 +978,7 @@ async def get_worker_status(
             "leased_by": leased_task.leased_by,
             "attempt_count": leased_task.attempt_count,
         }
+        novnc_url = settings.NOVNC_URL or None
 
     # Get queued tasks (next 5 in queue for research)
     queued_tasks_result = await db.execute(
@@ -1078,6 +1087,7 @@ async def get_worker_status(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
@@ -1092,6 +1102,7 @@ async def get_worker_status(
         tasks_researched=tasks_researched,
         tasks_failed=tasks_failed,
         tasks_runnable=tasks_runnable,
+        orchestrator=orchestrator,
         worker_running=worker_running,
         worker_last_tick=worker_last_tick,
         worker_last_error=worker_last_error,
@@ -1704,7 +1715,9 @@ async def get_execution_detail(
     ):
         task_type = task.task_type or ""
         leased_by = (task.leased_by or "").lower()
-        timeline_first_types = {"bank_transaction", "bookkeeping"}
+        # These are "timeline-first" in the app. They should not auto-route to VNC.
+        # Bookkeeper worker runs headless, so VNC is misleading even if globally enabled.
+        timeline_first_types = {"bank_transaction", "bookkeeping", "reconciliation"}
 
         if task_type not in timeline_first_types:
             if "agent" in leased_by:
@@ -1971,6 +1984,7 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None)
             )
@@ -1997,6 +2011,7 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.FAILED.value,
                 Task.deleted_at.is_(None)
             )
@@ -2010,6 +2025,7 @@ async def get_status_data(db: AsyncSession, business_profile_id: UUID) -> dict:
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
                 Task.status == TaskStatus.LEASED.value,
                 Task.deleted_at.is_(None)
             )
@@ -2110,6 +2126,7 @@ async def stream_worker_status(
 
 class BookkeeperStatusResponse(BaseModel):
     """Response model for bookkeeper worker status."""
+    orchestrator: Literal["choreo", "legacy"]
     tasks_pending: int
     tasks_executing: int
     tasks_booked: int
@@ -2137,8 +2154,25 @@ async def get_bookkeeper_status(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
     
-    # Import worker state
-    from app.services import bookkeeper_worker
+    orchestrator: Literal["choreo", "legacy"] = "legacy"
+    worker_running = False
+    worker_last_heartbeat: Optional[str] = None
+    worker_last_error: Optional[str] = None
+
+    # Worker health: in CHOREO mode bookkeeping runs inside the shared choreo worker.
+    if settings.CHOREO_ENABLED:
+        orchestrator = "choreo"
+        from app.services import choreo_worker
+        # Only report "running" for bookkeeper if the feature is enabled.
+        worker_running = bool(getattr(settings, "BOOKKEEPER_ENABLED", False)) and bool(choreo_worker.CHOREO_WORKER_RUNNING)
+        worker_last_heartbeat = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
+        worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+    else:
+        orchestrator = "legacy"
+        from app.services import bookkeeper_worker
+        worker_running = bool(bookkeeper_worker.BOOKKEEPER_WORKER_RUNNING)
+        worker_last_heartbeat = bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT.isoformat() if bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT else None
+        worker_last_error = bookkeeper_worker.BOOKKEEPER_WORKER_LAST_ERROR
     
     # Count tasks by status
     pending_result = await db.execute(
@@ -2169,10 +2203,21 @@ async def get_bookkeeper_status(
         select(func.count(Task.id)).where(
             and_(
                 Task.business_profile_id == business_profile_id,
-                Task.task_type == TaskType.BOOKKEEPING.value,
-                Task.status.in_([TaskStatus.BOOKED.value, TaskStatus.APPROVED.value]),
                 Task.deleted_at.is_(None),
-            )
+                or_(
+                    # Legacy terminal state.
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        Task.status == TaskStatus.BOOKED.value,
+                    ),
+                    # New terminal state: restored reconciliation task + approved.
+                    and_(
+                        Task.status == TaskStatus.APPROVED.value,
+                        Task.task_type == TaskType.RECONCILIATION.value,
+                        Task.extracted_data.op("->>")("bookkeeper_success") == "true",
+                    ),
+                ),
+            ),
         )
     )
     tasks_booked = booked_result.scalar() or 0
@@ -2222,15 +2267,24 @@ async def get_bookkeeper_status(
         for t in queued_result.scalars()
     ]
     
-    # Get recent bookings (includes APPROVED tasks that were processed)
+    # Get recent bookings from both legacy and new terminal states.
     recent_result = await db.execute(
         select(Task).where(
             and_(
                 Task.business_profile_id == business_profile_id,
-                Task.task_type == TaskType.BOOKKEEPING.value,
-                Task.status.in_([TaskStatus.BOOKED.value, TaskStatus.APPROVED.value]),
                 Task.deleted_at.is_(None),
-            )
+                or_(
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        Task.status == TaskStatus.BOOKED.value,
+                    ),
+                    and_(
+                        Task.status == TaskStatus.APPROVED.value,
+                        Task.task_type == TaskType.RECONCILIATION.value,
+                        Task.extracted_data.op("->>")("bookkeeper_success") == "true",
+                    ),
+                ),
+            ),
         ).order_by(Task.completed_at.desc().nulls_last()).limit(10)
     )
     recent = [
@@ -2242,6 +2296,7 @@ async def get_bookkeeper_status(
     ]
     
     return BookkeeperStatusResponse(
+        orchestrator=orchestrator,
         tasks_pending=tasks_pending,
         tasks_executing=tasks_executing,
         tasks_booked=tasks_booked,
@@ -2253,9 +2308,9 @@ async def get_bookkeeper_status(
         } if current_task else None,
         queued_tasks=queued,
         recent_bookings=recent,
-        worker_running=bookkeeper_worker.BOOKKEEPER_WORKER_RUNNING,
-        worker_last_heartbeat=bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT.isoformat() if bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT else None,
-        worker_last_error=bookkeeper_worker.BOOKKEEPER_WORKER_LAST_ERROR,
+        worker_running=worker_running,
+        worker_last_heartbeat=worker_last_heartbeat,
+        worker_last_error=worker_last_error,
     )
 
 

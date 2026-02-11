@@ -17,6 +17,13 @@ describe('artifact parser', () => {
     expect(parseArtifactsFromText('plain response')).toEqual([]);
   });
 
+  it('extracts antArtifact blocks case-insensitively', () => {
+    const text = `hello\n<antartifact identifier="jan-report" title="Jan Report" type="text/markdown"># Report</antartifact>\nbye`;
+    const parsed = parseArtifactsFromText(text);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].identifier).toBe('jan-report');
+  });
+
   it('normalizes unknown types to markdown', () => {
     expect(toArtifactType('application/unknown')).toBe('text/markdown');
     expect(toArtifactType('application/vnd.ant.react')).toBe('application/vnd.ant.react');
@@ -30,5 +37,12 @@ describe('artifact parser', () => {
   it('strips incomplete artifact markup while streaming', () => {
     const text = 'Working...\n<antArtifact identifier="a1" type="text/markdown"';
     expect(stripArtifactMarkupFromText(text)).toBe('Working...');
+  });
+
+  it('strips partial < prefixes while streaming', () => {
+    const prefixes = ['<', '<a', '<an', '<ant', '<antA', '</', '</a', '</an', '</ant', '</antA'];
+    for (const prefix of prefixes) {
+      expect(stripArtifactMarkupFromText(`Working...\n${prefix}`)).toBe('Working...');
+    }
   });
 });

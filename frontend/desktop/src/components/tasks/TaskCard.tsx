@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { cn } from "@/lib/utils"
-import { FileText, Receipt, RefreshCw, Clock, TrendingUp, TrendingDown, Minus, Banknote, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal } from 'lucide-react';
+import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal } from 'lucide-react';
 import { LiveSessionModal } from './LiveSessionModal';
 import { ExecutorBadge } from './ExecutorBadge';
+import { formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, type TaskType } from './task-card-utils';
 
 // Tag badge color mapping
 const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = {
@@ -20,7 +21,7 @@ const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = 
 
 export interface Task {
   id: string;
-  type: 'invoice' | 'expense' | 'reconciliation' | 'bank_transaction' | 'bookkeeping';
+  type: TaskType;
   summary: string;
   amount?: number;
   currency?: string;
@@ -62,39 +63,6 @@ interface TaskCardProps {
   onDelete?: (taskId: string) => void;
   showDeleteButton?: boolean;
 }
-
-const getConfidenceColor = (score: number | null) => {
-  if (score === null) return { bg: "bg-gray-100", text: "text-gray-500", border: "border-gray-300" };
-  if (score >= 90) return { bg: "bg-green-100", text: "text-green-700", border: "border-green-300" };
-  if (score >= 70) return { bg: "bg-yellow-100", text: "text-yellow-700", border: "border-yellow-300" };
-  if (score >= 50) return { bg: "bg-orange-100", text: "text-orange-700", border: "border-orange-300" };
-  return { bg: "bg-red-100", text: "text-red-700", border: "border-red-300" };
-};
-
-const getTypeIcon = (type: Task['type']) => {
-  switch (type) {
-    case 'invoice': return <FileText className="w-5 h-5" />;
-    case 'expense': return <Receipt className="w-5 h-5" />;
-    case 'reconciliation': return <RefreshCw className="w-5 h-5" />;
-    case 'bank_transaction': return <Banknote className="w-5 h-5" />;
-    default: return <FileText className="w-5 h-5" />;
-  }
-};
-
-const getTypeColor = (type: Task['type']) => {
-  switch (type) {
-    case 'invoice': return 'bg-blue-100 text-blue-700';
-    case 'expense': return 'bg-purple-100 text-purple-700';
-    case 'reconciliation': return 'bg-orange-100 text-orange-700';
-    case 'bank_transaction': return 'bg-emerald-100 text-emerald-700';
-    default: return 'bg-gray-100 text-gray-700';
-  }
-};
-
-const formatCurrency = (amount: number, currency: string = 'GBP') => {
-  const symbols: Record<string, string> = { GBP: '£', USD: '$', EUR: '€' };
-  return `${symbols[currency] || currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-};
 
 const formatTimeAgo = (dateString: string) => {
   const date = new Date(dateString);
@@ -143,7 +111,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           "relative flex h-full w-full max-w-md flex-col overflow-hidden rounded-xl border-2 bg-card shadow-lg",
           confidenceColors.border,
           isSourceDisconnected && "opacity-75",
-          isExecuting && "ring-2 ring-blue-400 ring-offset-2",
+          isExecuting && "ring-2 ring-primary/35 ring-offset-2",
           className
         )}
         style={style}
@@ -163,7 +131,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           {/* Row 1: Type badge + Time (consistent across all cards) */}
           <div className="flex items-center justify-between gap-2">
             <div className={cn("flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-sm font-medium", typeColor)}>
-              {getTypeIcon(task.type)}
+              {getTypeIcon(task.type, "w-5 h-5")}
               <span className="capitalize">{task.type.replace('_', ' ')}</span>
             </div>
             <div className="flex items-center gap-1 text-muted-foreground text-xs">
@@ -176,8 +144,8 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
           {isExecuting && !isSourceDisconnected && (
             <div className="flex items-center justify-between gap-2 mt-2">
               <div className="flex items-center gap-1.5">
-                <div className="flex items-center gap-1 px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-medium animate-pulse">
-                  <div className="w-1.5 h-1.5 bg-blue-500 rounded-full" />
+                <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium animate-pulse bg-accent text-foreground border border-primary/20">
+                  <div className="w-1.5 h-1.5 bg-primary rounded-full" />
                   <span>Executing</span>
                 </div>
                 {/* Worker component badge */}
@@ -191,7 +159,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
               {isBrowserMode && (
                 <button
                   onClick={handleWatchLive}
-                  className="flex items-center gap-1 px-2 py-1 bg-green-100 hover:bg-green-200 text-green-700 rounded-lg text-xs font-medium transition-colors"
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors bg-accent text-foreground border border-primary/20 hover:bg-accent/80"
                   title="Watch live execution"
                 >
                   {/* Show Timeline button for tasks with timeline support (bookkeeping, bank_transaction) */}

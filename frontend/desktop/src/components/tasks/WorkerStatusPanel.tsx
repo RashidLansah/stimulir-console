@@ -36,6 +36,7 @@ interface WorkerStatus {
   tasks_researched: number;
   tasks_failed: number;
   tasks_runnable?: number;
+  orchestrator?: 'choreo' | 'legacy';
   worker_running?: boolean;
   worker_last_tick?: string | null;
   worker_last_error?: string | null;
@@ -72,6 +73,7 @@ interface WorkerStatusPopoverProps {
 }
 
 interface BookkeeperStatus {
+  orchestrator?: 'choreo' | 'legacy';
   worker_running?: boolean;
   worker_last_heartbeat?: string | null;
   worker_last_error?: string | null;
@@ -324,12 +326,31 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     }
   }, [isOpen]);
 
-  // Auto-show noVNC when browser task starts executing
+  // If execution ends, always hide any previously-open live view so we don't keep a stale iframe around.
   useEffect(() => {
+    if (!status?.currently_executing && showLiveView) {
+      setShowLiveView(false);
+    }
+  }, [status?.currently_executing, showLiveView]);
+
+  // Auto-show noVNC when a non-timeline browser task starts executing.
+  // Timeline-first tasks (research/bookkeeper flows) should use timeline/milestones instead.
+  useEffect(() => {
+    const currentTaskType = status?.currently_executing?.task_type;
+    const timelineFirst =
+      currentTaskType === 'bank_transaction' ||
+      currentTaskType === 'bookkeeping' ||
+      currentTaskType === 'reconciliation';
+
+    if (timelineFirst) {
+      if (showLiveView) setShowLiveView(false);
+      return;
+    }
+
     if (status?.currently_executing?.execution_mode === 'browser' && status?.novnc_url) {
       setShowLiveView(true);
     }
-  }, [status?.currently_executing?.execution_mode, status?.novnc_url]);
+  }, [status?.currently_executing?.execution_mode, status?.novnc_url, status?.currently_executing?.task_type, showLiveView]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -375,81 +396,95 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const workerRunning = status?.worker_running ?? false;
   const workerTone = workerRunning ? 'text-green-600' : 'text-red-600';
   const workerLastTick = status?.worker_last_tick ? formatTimeAgo(status.worker_last_tick) : 'unknown';
-  const hasLiveView = Boolean(status?.live_view_enabled && status?.novnc_url);
+  const orchestratorLabel =
+    status?.orchestrator === 'choreo'
+      ? 'Choreo Worker'
+      : status?.orchestrator === 'legacy'
+        ? 'Legacy Worker'
+        : 'Worker';
+  const hasLiveView = Boolean(
+    status?.live_view_enabled &&
+    status?.novnc_url &&
+    status?.currently_executing &&
+    status?.currently_executing?.execution_mode === 'browser'
+  );
   
-  // Check if current task supports timeline view (bank_transaction, bookkeeping)
+  // Check if current task supports timeline view (timeline-first task types)
   const currentTaskType = status?.currently_executing?.task_type;
-  const supportsTimeline = currentTaskType === 'bank_transaction' || currentTaskType === 'bookkeeping';
+  const supportsTimeline =
+    currentTaskType === 'bank_transaction' ||
+    currentTaskType === 'bookkeeping' ||
+    currentTaskType === 'reconciliation';
 
-  return (
-    <>
-      {/* Backdrop */}
-      <div
-        className="fixed inset-0 bg-black/20 z-40"
-        onClick={onClose}
-      />
+	  return (
+	    <>
+	      {/* Backdrop */}
+	      <div
+	        className="fixed inset-0 bg-black/10 z-40"
+	        onClick={onClose}
+	      />
 
-      {/* Popover */}
-      <div className="fixed top-16 right-4 w-[420px] bg-card rounded-xl border border-border shadow-2xl z-50 overflow-hidden">
-        {/* Header with Tabs */}
-        <div className="px-4 py-3 border-b border-border bg-secondary/30">
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-2">
-              <div className={cn(
-                "w-2 h-2 rounded-full",
-                activeTab === 'research'
-                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
-                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
-              )} />
-              <span className="text-sm font-semibold text-foreground">
-                {activeTab === 'research' ? 'Research Worker' : 'Bookkeeper Worker'}
-              </span>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => {
-                  if (activeTab === 'research') fetchStatus(true);
-                  else fetchBookkeeperStatus(true);
-                }}
-                disabled={refreshing}
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-                title="Refresh status"
-              >
-                <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
-              </button>
-              <button
-                onClick={onClose}
-                className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
-              >
-                <X className="w-4 h-4 text-muted-foreground" />
-              </button>
-            </div>
-          </div>
-          <div className="flex gap-1 bg-secondary/50 rounded-lg p-1">
-            <button
-              onClick={() => setActiveTab('research')}
-              className={cn(
-                "flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors",
-                activeTab === 'research'
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              Research
-            </button>
-            <button
-              onClick={() => setActiveTab('bookkeeper')}
-              className={cn(
-                "flex-1 px-3 py-1.5 text-xs font-medium rounded-md transition-colors",
-                activeTab === 'bookkeeper'
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              Bookkeeper
-            </button>
-          </div>
-        </div>
+	      {/* Popover */}
+	      <div className="fixed top-16 right-4 w-[420px] bg-card rounded-xl border border-border shadow-2xl z-50 overflow-hidden">
+	        {/* Header with Tabs */}
+	        <div className="px-4 py-3 border-b border-border bg-card">
+	          <div className="flex items-center justify-between mb-2">
+	            <div className="flex items-center gap-2">
+	              <div className={cn(
+	                "w-2 h-2 rounded-full",
+	                activeTab === 'research'
+	                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
+	                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
+	              )} />
+	              <span className="text-sm font-semibold text-foreground">
+	                {activeTab === 'research' ? 'Research Worker' : 'Bookkeeper Worker'}
+	              </span>
+	            </div>
+	            <div className="flex items-center gap-1">
+	              <button
+	                onClick={() => {
+	                  if (activeTab === 'research') fetchStatus(true);
+	                  else fetchBookkeeperStatus(true);
+	                }}
+	                disabled={refreshing}
+	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+	                title="Refresh status"
+	              >
+	                <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
+	              </button>
+	              <button
+	                onClick={onClose}
+	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+	              >
+	                <X className="w-4 h-4 text-muted-foreground" />
+	              </button>
+	            </div>
+	          </div>
+	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
+	            <button
+	              onClick={() => setActiveTab('research')}
+	              className={cn(
+	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+	                activeTab === 'research'
+	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+	              )}
+	            >
+	              Research
+	            </button>
+	            <button
+	              onClick={() => setActiveTab('bookkeeper')}
+	              className={cn(
+	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+	                activeTab === 'bookkeeper'
+	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+	              )}
+	            >
+	              Bookkeeper
+	            </button>
+	          </div>
+	        </div>
 
         {/* Research Tab Content */}
         {activeTab === 'research' && (
@@ -466,38 +501,38 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
             ) : status ? (
               <div className="max-h-[70vh] overflow-y-auto">
                 {/* Stats Grid */}
-            <div className="p-4 grid grid-cols-4 gap-2">
-              <div className="text-center p-2 bg-yellow-50 dark:bg-yellow-950/30 rounded-lg border border-yellow-200 dark:border-yellow-800">
-                <div className="text-xl font-bold text-yellow-600">{status.tasks_queued}</div>
-                <div className="text-[10px] text-yellow-600/80 uppercase font-medium">Queued</div>
-              </div>
-              <div className="text-center p-2 bg-blue-50 dark:bg-blue-950/30 rounded-lg border border-blue-200 dark:border-blue-800">
-                <div className="text-xl font-bold text-blue-600">{status.tasks_executing}</div>
-                <div className="text-[10px] text-blue-600/80 uppercase font-medium">Executing</div>
-              </div>
-              <button
-                onClick={() => status.tasks_researched > 0 && setViewMode('researched')}
-                disabled={status.tasks_researched === 0}
-                className={cn(
-                  "text-center p-2 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800 transition-all",
-                  status.tasks_researched > 0 && "hover:bg-green-100 dark:hover:bg-green-900/40 hover:border-green-300 cursor-pointer"
-                )}
-              >
-                <div className="text-xl font-bold text-green-600">{status.tasks_researched}</div>
-                <div className="text-[10px] text-green-600/80 uppercase font-medium">Researched</div>
-              </button>
-              <button
-                onClick={() => status.tasks_failed > 0 && setViewMode('failed')}
-                disabled={status.tasks_failed === 0}
-                className={cn(
-                  "text-center p-2 bg-red-50 dark:bg-red-950/30 rounded-lg border border-red-200 dark:border-red-800 transition-all",
-                  status.tasks_failed > 0 && "hover:bg-red-100 dark:hover:bg-red-900/40 hover:border-red-300 cursor-pointer"
-                )}
-              >
-                <div className="text-xl font-bold text-red-600">{status.tasks_failed}</div>
-                <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
-              </button>
-            </div>
+	            <div className="p-4 grid grid-cols-4 gap-2">
+	              <div className="text-center p-2 rounded-lg border border-yellow-200 bg-yellow-100/40">
+	                <div className="text-xl font-bold text-yellow-700">{status.tasks_queued}</div>
+	                <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Queued</div>
+	              </div>
+	              <div className="text-center p-2 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                <div className="text-xl font-bold text-primary">{status.tasks_executing}</div>
+	                <div className="text-[10px] text-primary/70 uppercase font-medium">Executing</div>
+	              </div>
+	              <button
+	                onClick={() => status.tasks_researched > 0 && setViewMode('researched')}
+	                disabled={status.tasks_researched === 0}
+	                className={cn(
+	                  "text-center p-2 rounded-lg border border-emerald-200 bg-emerald-100/35 transition-colors",
+	                  status.tasks_researched > 0 && "hover:bg-emerald-100/55 hover:border-emerald-300 cursor-pointer"
+	                )}
+	              >
+	                <div className="text-xl font-bold text-emerald-700">{status.tasks_researched}</div>
+	                <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Researched</div>
+	              </button>
+	              <button
+	                onClick={() => status.tasks_failed > 0 && setViewMode('failed')}
+	                disabled={status.tasks_failed === 0}
+	                className={cn(
+	                  "text-center p-2 rounded-lg border border-red-200 bg-red-100/35 transition-colors",
+	                  status.tasks_failed > 0 && "hover:bg-red-100/55 hover:border-red-300 cursor-pointer"
+	                )}
+	              >
+	                <div className="text-xl font-bold text-red-700">{status.tasks_failed}</div>
+	                <div className="text-[10px] text-red-800/70 uppercase font-medium">Failed</div>
+	              </button>
+	            </div>
 
             {/* Diagnostics */}
             <div className="px-4 pb-3">
@@ -507,7 +542,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   <div className="flex items-center gap-2 min-w-0">
                     <RefreshCw className={cn("w-3.5 h-3.5", workerTone)} />
                     <div className="min-w-0">
-                      <div className="text-[10px] text-muted-foreground uppercase">Worker Loop</div>
+	                      <div className="text-[10px] text-muted-foreground uppercase">{orchestratorLabel}</div>
                       <div className="text-xs font-medium text-foreground truncate">
                         Last tick {workerLastTick}
                       </div>
@@ -553,7 +588,9 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           ? "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
                           : "text-muted-foreground/40 cursor-not-allowed"
                       )}
-                      title={hasLiveView 
+                      title={!isExecuting
+                        ? 'No active lease'
+                        : hasLiveView 
                         ? (showLiveView 
                           ? (supportsTimeline ? 'Hide timeline' : 'Hide live view')
                           : (supportsTimeline ? 'Show timeline' : 'Show live view'))
@@ -578,7 +615,8 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   </div>
                 </div>
 
-                {showLiveView && hasLiveView && status?.novnc_url && (
+                {/* Never show a stale noVNC iframe when there's no active lease. */}
+                {isExecuting && showLiveView && hasLiveView && status?.novnc_url && !supportsTimeline && (
                   <div className="rounded-xl border border-border overflow-hidden bg-black">
                     <iframe
                       title="Live browser view"
@@ -611,12 +649,12 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 {selectedTask ? (
                   /* Task Detail View */
                   <div className="space-y-3">
-                    <button
-                      onClick={() => setSelectedTask(null)}
-                      className="text-xs text-blue-500 hover:underline flex items-center gap-1"
-                    >
-                      <ArrowLeft className="w-3 h-3" /> Back to list
-                    </button>
+	                  <button
+	                    onClick={() => setSelectedTask(null)}
+	                    className="text-xs text-primary hover:underline flex items-center gap-1"
+	                  >
+	                    <ArrowLeft className="w-3 h-3" /> Back to list
+	                  </button>
                     <div className="bg-secondary/30 rounded-lg p-3 space-y-3">
                       <div>
                         <p className="text-sm font-medium text-foreground">{selectedTask.summary}</p>
@@ -651,13 +689,13 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                         </span>
                       </div>
 
-                      {/* Context Gathered */}
-                      {selectedTask.context_gathered && (
-                        <div className="p-2 bg-blue-50 dark:bg-blue-950/30 rounded">
-                          <div className="text-xs font-medium text-blue-700 dark:text-blue-400 mb-1 flex items-center gap-1">
-                            <FileText className="w-3 h-3" /> Context Gathered
-                          </div>
-                          <div className="grid grid-cols-2 gap-1 text-xs text-muted-foreground">
+	                    {/* Context Gathered */}
+	                      {selectedTask.context_gathered && (
+	                        <div className="p-2 rounded border border-primary/15 bg-[hsl(var(--accent,28_30%_95%))]">
+	                          <div className="text-xs font-medium text-primary mb-1 flex items-center gap-1">
+	                            <FileText className="w-3 h-3" /> Context Gathered
+	                          </div>
+	                          <div className="grid grid-cols-2 gap-1 text-xs text-muted-foreground">
                             {selectedTask.context_gathered.cookies_count !== undefined && (
                               <div>Cookies: {selectedTask.context_gathered.cookies_count}</div>
                             )}
@@ -909,9 +947,9 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
           </>
         )}
 
-        {/* Bookkeeper Tab Content */}
-        {activeTab === 'bookkeeper' && (
-          <>
+            {/* Bookkeeper Tab Content */}
+	        {activeTab === 'bookkeeper' && (
+	          <>
             {bookkeeperLoading && !bookkeeperStatus ? (
               <div className="p-8 text-center text-muted-foreground">
                 <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
@@ -922,26 +960,26 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 <span className="text-sm">{bookkeeperError}</span>
               </div>
             ) : bookkeeperStatus ? (
-              <div className="max-h-[70vh] overflow-y-auto">
-                {/* Stats Grid */}
-                <div className="p-4 grid grid-cols-4 gap-2">
-                  <div className="text-center p-2 bg-yellow-50 dark:bg-yellow-950/30 rounded-lg border border-yellow-200 dark:border-yellow-800">
-                    <div className="text-xl font-bold text-yellow-600">{bookkeeperStatus.tasks_pending}</div>
-                    <div className="text-[10px] text-yellow-600/80 uppercase font-medium">Pending</div>
-                  </div>
-                  <div className="text-center p-2 bg-blue-50 dark:bg-blue-950/30 rounded-lg border border-blue-200 dark:border-blue-800">
-                    <div className="text-xl font-bold text-blue-600">{bookkeeperStatus.tasks_executing}</div>
-                    <div className="text-[10px] text-blue-600/80 uppercase font-medium">Executing</div>
-                  </div>
-                  <div className="text-center p-2 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
-                    <div className="text-xl font-bold text-green-600">{bookkeeperStatus.tasks_booked}</div>
-                    <div className="text-[10px] text-green-600/80 uppercase font-medium">Booked</div>
-                  </div>
-                  <div className="text-center p-2 bg-red-50 dark:bg-red-950/30 rounded-lg border border-red-200 dark:border-red-800">
-                    <div className="text-xl font-bold text-red-600">{bookkeeperStatus.tasks_failed}</div>
-                    <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
-                  </div>
-                </div>
+	              <div className="max-h-[70vh] overflow-y-auto">
+	                {/* Stats Grid */}
+	                <div className="p-4 grid grid-cols-4 gap-2">
+	                  <div className="text-center p-2 rounded-lg border border-yellow-200 bg-yellow-100/40">
+	                    <div className="text-xl font-bold text-yellow-700">{bookkeeperStatus.tasks_pending}</div>
+	                    <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Pending</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                    <div className="text-xl font-bold text-primary">{bookkeeperStatus.tasks_executing}</div>
+	                    <div className="text-[10px] text-primary/70 uppercase font-medium">Executing</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-emerald-200 bg-emerald-100/35">
+	                    <div className="text-xl font-bold text-emerald-700">{bookkeeperStatus.tasks_booked}</div>
+	                    <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Booked</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-red-200 bg-red-100/35">
+	                    <div className="text-xl font-bold text-red-700">{bookkeeperStatus.tasks_failed}</div>
+	                    <div className="text-[10px] text-red-800/70 uppercase font-medium">Failed</div>
+	                  </div>
+	                </div>
 
                 {/* Diagnostics */}
                 <div className="px-4 pb-3">
@@ -951,7 +989,13 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       <div className="flex items-center gap-2 min-w-0">
                         <RefreshCw className={cn("w-3.5 h-3.5", bookkeeperStatus.worker_running ? 'text-green-600' : 'text-red-600')} />
                         <div className="min-w-0">
-                          <div className="text-[10px] text-muted-foreground uppercase">Worker Loop</div>
+                          <div className="text-[10px] text-muted-foreground uppercase">
+                            {bookkeeperStatus.orchestrator === 'choreo'
+                              ? 'Choreo Worker'
+                              : bookkeeperStatus.orchestrator === 'legacy'
+                                ? 'Legacy Worker'
+                                : 'Worker'}
+                          </div>
                           <div className="text-xs font-medium text-foreground truncate">
                             Last heartbeat {bookkeeperStatus.worker_last_heartbeat ? formatTimeAgo(bookkeeperStatus.worker_last_heartbeat) : 'unknown'}
                           </div>
@@ -977,22 +1021,22 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       </div>
                     )}
 
-                    {bookkeeperStatus.currently_executing && (
-                      <div className="flex items-center justify-between gap-3 p-2 bg-blue-50 dark:bg-blue-950/20 rounded-lg">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Play className="w-3.5 h-3.5 text-blue-600" />
-                          <div className="min-w-0">
-                            <div className="text-[10px] text-blue-500 uppercase">Currently Executing</div>
-                            <div className="text-xs font-medium text-foreground truncate">
-                              Task {bookkeeperStatus.currently_executing.id.slice(0, 8)}...
-                            </div>
-                          </div>
-                        </div>
-                        <span className="text-xs text-blue-600">
-                          Attempt #{bookkeeperStatus.currently_executing.attempt_count}
-                        </span>
-                      </div>
-                    )}
+	                    {bookkeeperStatus.currently_executing && (
+	                      <div className="flex items-center justify-between gap-3 p-2 rounded-lg border border-primary/15 bg-[hsl(var(--accent,28_30%_95%))]">
+	                        <div className="flex items-center gap-2 min-w-0">
+	                          <Play className="w-3.5 h-3.5 text-primary" />
+	                          <div className="min-w-0">
+	                            <div className="text-[10px] text-primary/70 uppercase">Currently Executing</div>
+	                            <div className="text-xs font-medium text-foreground truncate">
+	                              Task {bookkeeperStatus.currently_executing.id.slice(0, 8)}...
+	                            </div>
+	                          </div>
+	                        </div>
+	                        <span className="text-xs text-primary">
+	                          Attempt #{bookkeeperStatus.currently_executing.attempt_count}
+	                        </span>
+	                      </div>
+	                    )}
                   </div>
                 </div>
 
@@ -1170,17 +1214,14 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     <button
       onClick={onClick}
       className={cn(
-        "flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
-        isActive
-          ? "bg-green-500 text-white"
-          : hasActivity
-            ? "bg-green-100 text-green-700 hover:bg-green-200"
-            : "bg-secondary text-muted-foreground hover:bg-secondary/80"
+        "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-card text-sm font-medium transition-colors hover:bg-secondary/60",
+        isActive && "bg-accent ring-1 ring-primary/25",
+        (isActive || hasActivity) ? "text-foreground" : "text-muted-foreground"
       )}
     >
       <div className={cn(
         "w-2 h-2 rounded-full",
-        hasActivity ? "bg-green-500 animate-pulse" : "bg-gray-400"
+        hasActivity ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/60"
       )} />
       Live
     </button>
@@ -1274,8 +1315,13 @@ export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProp
 
   if (!isOpen) return null;
 
-  const hasLiveView = status?.novnc_url && status?.live_view_enabled;
   const currentTask = status?.currently_executing;
+  const hasLiveView = Boolean(
+    status?.novnc_url &&
+    status?.live_view_enabled &&
+    currentTask &&
+    currentTask.execution_mode === 'browser'
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm bg-black/60">
