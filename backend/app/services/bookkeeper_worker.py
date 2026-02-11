@@ -26,6 +26,7 @@ from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
+from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueRuntime, RunOutcome
 # Outbox removed - using direct Choreo event sending
 
 logger = logging.getLogger(__name__)
@@ -1271,6 +1272,83 @@ async def emit_bookkeeping_event(task_id: str, business_profile_id: Optional[str
         raise
 
 
+async def _bookkeeper_cleanup_tick_once() -> CleanupStats:
+    """Run one bookkeeping lease cleanup tick."""
+    from sqlalchemy import update, and_, or_
+
+    try:
+        async with get_async_session() as db:
+            now = datetime.utcnow()
+            result = await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BOOKKEEPING.value,
+                        Task.status == TaskStatus.LEASED.value,
+                        or_(
+                            Task.lease_expires_at.is_(None),
+                            Task.lease_expires_at < now,
+                            Task.leased_by.is_(None),
+                        ),
+                    )
+                )
+                .values(
+                    status=TaskStatus.BOOKKEEPING.value,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            if result.rowcount > 0:
+                logger.info("Bookkeeper cleanup: reset %s expired leases", result.rowcount)
+            await db.commit()
+            return CleanupStats(leases_reset=int(result.rowcount or 0))
+    except Exception as e:
+        logger.warning(f"Bookkeeper lease cleanup failed: {e}")
+        return CleanupStats()
+
+
+class _BookkeeperDurableAdapter:
+    name = "bookkeeper-durable-adapter"
+
+    async def startup(self) -> None:
+        try:
+            reset_count = await _reset_stale_leases()
+            if reset_count:
+                logger.info("Reset %s stale bookkeeper leases on startup", reset_count)
+        except Exception as e:
+            logger.warning(f"Failed to reset stale bookkeeper leases: {e}")
+
+        await choreo._register_functions()
+        logger.info("Bookkeeper Choreo functions registered")
+        await _backfill_pending_tasks()
+
+    async def claim(self, requested_task_id: str | None, run_ctx: dict) -> DomainLease | None:
+        # Current integration uses choreo.start_worker() for run claiming.
+        return None
+
+    async def execute(self, lease: DomainLease, ctx: Dict[str, Any], step: Dict[str, Any]) -> Dict[str, Any]:
+        return {}
+
+    async def heartbeat(self, lease: DomainLease) -> bool:
+        global BOOKKEEPER_WORKER_HEARTBEAT
+        now = datetime.utcnow()
+        BOOKKEEPER_WORKER_HEARTBEAT = now
+        try:
+            from app.services import choreo_worker as _choreo_worker
+            _choreo_worker.CHOREO_WORKER_HEARTBEAT = now
+        except Exception:
+            pass
+        return True
+
+    async def finalize(self, lease: DomainLease, outcome: RunOutcome) -> None:
+        return None
+
+    async def cleanup_tick(self) -> CleanupStats:
+        return await _bookkeeper_cleanup_tick_once()
+
+
 async def start_bookkeeper_worker():
     """Start the bookkeeper worker.
     
@@ -1282,84 +1360,62 @@ async def start_bookkeeper_worker():
     BOOKKEEPER_WORKER_RUNNING = True
     BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
 
-    # Reset stale leases from previous crashes
+    BOOKKEEPER_WORKER_LAST_ERROR = None
+
     try:
-        reset_count = await _reset_stale_leases()
-        if reset_count:
-            logger.info(f"Reset {reset_count} stale bookkeeper leases on startup")
-    except Exception as e:
-        logger.warning(f"Failed to reset stale bookkeeper leases: {e}")
-    
-    async def _heartbeat_loop():
-        global BOOKKEEPER_WORKER_HEARTBEAT
-        while True:
-            BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
-            await asyncio.sleep(30)
-
-    async def _cleanup_loop():
-        """Periodically clean up expired bookkeeping leases."""
-        from sqlalchemy import update, and_, or_
-
-        while True:
+        if getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
+            runtime = DurableQueueRuntime(
+                _BookkeeperDurableAdapter(),
+                heartbeat_interval_s=LEASE_HEARTBEAT_SECONDS,
+                cleanup_interval_s=60,
+            )
+            logger.info("Starting bookkeeper worker loop via DurableQueueRuntime")
+            await runtime.run_with_worker_loop(choreo.start_worker)
+        else:
+            # Reset stale leases from previous crashes
             try:
-                async with get_async_session() as db:
-                    now = datetime.utcnow()
-                    result = await db.execute(
-                        update(Task)
-                        .where(
-                            and_(
-                                Task.task_type == TaskType.BOOKKEEPING.value,
-                                Task.status == TaskStatus.LEASED.value,
-                                or_(
-                                    Task.lease_expires_at.is_(None),
-                                    Task.lease_expires_at < now,
-                                    Task.leased_by.is_(None),
-                                ),
-                            )
-                        )
-                        .values(
-                            status=TaskStatus.BOOKKEEPING.value,
-                            lease_id=None,
-                            leased_by=None,
-                            leased_at=None,
-                            lease_expires_at=None,
-                        )
-                    )
-                    if result.rowcount > 0:
-                        logger.info(f"Bookkeeper cleanup: reset {result.rowcount} expired leases")
-                    await db.commit()
+                reset_count = await _reset_stale_leases()
+                if reset_count:
+                    logger.info(f"Reset {reset_count} stale bookkeeper leases on startup")
             except Exception as e:
-                logger.warning(f"Bookkeeper lease cleanup failed: {e}")
-            await asyncio.sleep(60)
+                logger.warning(f"Failed to reset stale bookkeeper leases: {e}")
 
-    try: 
-        # Register Choreo functions
-        await choreo._register_functions()
-        logger.info("Bookkeeper Choreo functions registered")
+            async def _heartbeat_loop():
+                global BOOKKEEPER_WORKER_HEARTBEAT
+                while True:
+                    BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
+                    await asyncio.sleep(30)
 
-        # Backfill any pending bookkeeping tasks
-        await _backfill_pending_tasks()
+            async def _cleanup_loop():
+                while True:
+                    await _bookkeeper_cleanup_tick_once()
+                    await asyncio.sleep(60)
 
-        # Start heartbeat and cleanup loops
-        heartbeat_task = asyncio.create_task(_heartbeat_loop())
-        cleanup_task = asyncio.create_task(_cleanup_loop())
+            # Register Choreo functions
+            await choreo._register_functions()
+            logger.info("Bookkeeper Choreo functions registered")
 
-        # Start worker loop (blocks until stopped)
-        await choreo.start_worker()
+            # Backfill any pending bookkeeping tasks
+            await _backfill_pending_tasks()
 
-        heartbeat_task.cancel()
-        cleanup_task.cancel()
-        try:
-            await heartbeat_task
-        except asyncio.CancelledError:
-            pass
-        try:
-            await cleanup_task
-        except asyncio.CancelledError:
-            pass
+            # Start heartbeat and cleanup loops
+            heartbeat_task = asyncio.create_task(_heartbeat_loop())
+            cleanup_task = asyncio.create_task(_cleanup_loop())
 
+            # Start worker loop (blocks until stopped)
+            await choreo.start_worker()
+
+            heartbeat_task.cancel()
+            cleanup_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
     except Exception as e:
-        BOOKKEEPER_WORKER_RUNNING = False
         BOOKKEEPER_WORKER_LAST_ERROR = str(e)
         logger.error(f"Bookkeeper worker crashed: {e}", exc_info=True)
         raise
