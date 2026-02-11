@@ -9,19 +9,50 @@ import type {
   DevSession,
   DevAction,
   DevActionType,
-  DevEnvironment,
   DevStreamEvent,
   FileInfo,
   FileSearchResult,
+  DevCapabilities,
+  DevWorkerErrorDetail,
+  TaskHandoffPayload,
   UseDevSessionOptions,
   UseDevSessionReturn,
   CreateDevSessionRequest,
   EditFileAction,
 } from '../types/developer-worker';
 
+function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail {
+  const detail = error?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return { message: detail.trim() };
+  }
+  if (detail && typeof detail === 'object') {
+    const message = String(
+      detail.message ||
+      detail.error ||
+      detail.errorMessage ||
+      fallback
+    ).trim();
+    return {
+      message,
+      errorCode: typeof detail.errorCode === 'string' ? detail.errorCode : undefined,
+      retryable: typeof detail.retryable === 'boolean' ? detail.retryable : undefined,
+      availabilityState:
+        detail.availabilityState === 'ready' || detail.availabilityState === 'degraded' || detail.availabilityState === 'offline'
+          ? detail.availabilityState
+          : undefined,
+      upstreamStatus: typeof detail.upstreamStatus === 'number' ? detail.upstreamStatus : undefined,
+      upstreamDetail: typeof detail.upstreamDetail === 'string' ? detail.upstreamDetail : undefined,
+    };
+  }
+  const message = String(error?.message || fallback).trim();
+  return { message: message || fallback };
+}
+
 export function useDevSession(options: UseDevSessionOptions): UseDevSessionReturn {
   const {
     chatSessionId,
+    authToken,
     autoConnect = true,
     onOutput,
     onActionComplete,
@@ -36,6 +67,8 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   const [isExecuting, setIsExecuting] = useState(false);
   const [currentOutput, setCurrentOutput] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<DevWorkerErrorDetail | null>(null);
+  const [capabilities, setCapabilities] = useState<DevCapabilities | null>(null);
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createDevStream> | null>(null);
@@ -103,6 +136,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       case 'error':
         const errorMsg = event.data.error || 'Unknown error';
         setError(errorMsg);
+        setErrorDetail({ message: errorMsg });
         setIsExecuting(false);
         onError?.(errorMsg);
         break;
@@ -122,6 +156,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
 
     streamRef.current = createDevStream({
       sessionId,
+      authToken,
       onEvent: handleStreamEvent,
       onOutput: (output) => {
         outputBufferRef.current += output;
@@ -131,12 +166,13 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       onDisconnect: () => setIsConnected(false),
       onError: (err) => {
         setError(err);
+        setErrorDetail({ message: err });
         onError?.(err);
       },
     });
 
     streamRef.current.connect();
-  }, [handleStreamEvent, onError]);
+  }, [authToken, handleStreamEvent, onError]);
 
   // Start keep-alive interval
   const startKeepAlive = useCallback((sessionId: string) => {
@@ -154,10 +190,42 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
   const createSession = useCallback(async (
     opts?: Partial<CreateDevSessionRequest>
   ): Promise<DevSession> => {
+    if (capabilities && !capabilities.enabled) {
+      const detail: DevWorkerErrorDetail = {
+        message:
+          capabilities.errorMessage ||
+          capabilities.reason ||
+          'Developer worker is currently unavailable',
+        errorCode: capabilities.errorCode,
+        retryable: capabilities.retryable,
+        availabilityState: capabilities.availabilityState,
+      };
+      setError(detail.message);
+      setErrorDetail(detail);
+      onError?.(detail.message);
+      throw new Error(detail.message);
+    }
+
     setIsLoading(true);
     setError(null);
+    setErrorDetail(null);
     
     try {
+      const existingSessions = await developerWorkerApi.sessions.list({
+        chatSessionId,
+        limit: 20,
+      });
+      const attachable = existingSessions.find((item) => item.status !== 'terminated');
+      if (attachable) {
+        const existing = await developerWorkerApi.sessions.get(attachable.id);
+        setSession(existing);
+        if (autoConnect) {
+          connectStream(existing.id);
+          startKeepAlive(existing.id);
+        }
+        return existing;
+      }
+
       const response = await developerWorkerApi.sessions.create({
         chatSessionId,
         ...opts,
@@ -172,14 +240,33 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       
       return response.session;
     } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to create developer session';
-      setError(errorMsg);
-      onError?.(errorMsg);
+      const parsed = parseDevWorkerError(err, 'Failed to create developer session');
+      setError(parsed.message);
+      setErrorDetail(parsed);
+      onError?.(parsed.message);
       throw err;
     } finally {
       setIsLoading(false);
     }
-  }, [chatSessionId, autoConnect, connectStream, startKeepAlive, onError]);
+  }, [chatSessionId, autoConnect, connectStream, startKeepAlive, onError, capabilities?.enabled, capabilities?.errorMessage, capabilities?.reason, capabilities?.errorCode, capabilities?.retryable, capabilities?.availabilityState]);
+
+  const refreshCapabilities = useCallback(async (): Promise<DevCapabilities | null> => {
+    try {
+      const next = await developerWorkerApi.getCapabilities();
+      setCapabilities(next);
+      return next;
+    } catch (err) {
+      const parsed = parseDevWorkerError(err, 'Failed to load developer worker capabilities');
+      setCapabilities(null);
+      setError(parsed.message);
+      setErrorDetail(parsed);
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCapabilities();
+  }, [refreshCapabilities]);
 
   // Execute a generic action
   const executeAction = useCallback(async (
@@ -191,6 +278,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     }
 
     setError(null);
+    setErrorDetail(null);
     setCurrentOutput('');
     outputBufferRef.current = '';
     
@@ -207,9 +295,10 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
         status: 'executing',
       };
     } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to execute action';
-      setError(errorMsg);
-      onError?.(errorMsg);
+      const parsed = parseDevWorkerError(err, 'Failed to execute action');
+      setError(parsed.message);
+      setErrorDetail(parsed);
+      onError?.(parsed.message);
       throw err;
     }
   }, [session, onError]);
@@ -220,6 +309,10 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     options?: { cwd?: string; timeout?: number }
   ): Promise<DevAction> => {
     return executeAction('run_command', { command, ...options });
+  }, [executeAction]);
+
+  const sendTaskHandoff = useCallback(async (payload: TaskHandoffPayload): Promise<DevAction> => {
+    return executeAction('task_handoff', payload);
   }, [executeAction]);
 
   // File operations
@@ -249,19 +342,25 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     path: string,
     options?: { recursive?: boolean }
   ): Promise<FileInfo[]> => {
+    if (capabilities && !capabilities.files) {
+      return [];
+    }
     if (!session) throw new Error('No active developer session');
     
     return developerWorkerApi.files.list(session.id, path);
-  }, [session]);
+  }, [capabilities, session]);
 
   const searchFiles = useCallback(async (
     pattern: string,
     options?: { path?: string }
   ): Promise<FileSearchResult[]> => {
+    if (capabilities && !capabilities.search) {
+      return [];
+    }
     if (!session) throw new Error('No active developer session');
     
     return developerWorkerApi.files.search(session.id, pattern, options);
-  }, [session]);
+  }, [capabilities, session]);
 
   // Cancel current action
   const cancelAction = useCallback(async (actionId: string): Promise<void> => {
@@ -304,10 +403,14 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     isExecuting,
     currentOutput,
     error,
+    errorDetail,
+    capabilities,
     
     // Actions
     createSession,
+    refreshCapabilities,
     runCommand,
+    sendTaskHandoff,
     writeFile,
     readFile,
     editFile,

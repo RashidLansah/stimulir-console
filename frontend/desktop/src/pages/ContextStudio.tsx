@@ -177,7 +177,11 @@ function ChatInputArea({
   );
 }
 
-export function ContextStudio() {
+interface ContextStudioProps {
+  opsDomain?: 'finance' | 'engineering';
+}
+
+export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const { taskId = 'unknown-task' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -203,8 +207,9 @@ export function ContextStudio() {
   const endRef = useRef<HTMLDivElement | null>(null);
   const { activeProfile } = useBusiness();
   const { user } = useAuth();
-
   const { monthScope, setMonthScope } = useScopeStore();
+  const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : 'finance_ops';
+  const opsBasePath = opsDomain === 'engineering' ? '/ops/engineering' : '/ops/finance';
   const {
     mode,
     splitRatio,
@@ -250,7 +255,7 @@ export function ContextStudio() {
       const sessions = raw ? (JSON.parse(raw) as any[]) : [];
       const matches = sessions
         .filter((s) => s?.id && typeof s.id === 'string')
-        .filter((s) => s?.metadata?.domain === 'finance_ops')
+        .filter((s) => s?.metadata?.domain === domainTag)
         .filter((s) => s?.metadata?.topicId === taskId)
         .filter((s) => s?.metadata?.monthKey === monthKey)
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
@@ -258,7 +263,7 @@ export function ContextStudio() {
     } catch {
       return '';
     }
-  }, [monthKey, prompt, sessionRef, taskId]);
+  }, [domainTag, monthKey, prompt, sessionRef, taskId]);
 
   useEffect(() => {
     if (sessionRef) return;
@@ -475,10 +480,10 @@ export function ContextStudio() {
       const created = await createSession('chat', {
         topicId: taskId,
         metadata: {
-          domain: frozenContext?.domain || 'finance_ops',
+          domain: frozenContext?.domain || domainTag,
           threadType: frozenContext?.threadType || 'task_thread',
-          operationType: frozenContext?.operationType || 'month_end_close',
-          modeContext: frozenContext?.mode || 'swipe',
+          operationType: frozenContext?.operationType || (opsDomain === 'engineering' ? 'engineering_delivery' : 'month_end_close'),
+          modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
           monthKey,
           taskCount: frozenContext?.taskCount ?? fallbackTaskCount,
           contextPack: frozenContext || undefined,
@@ -514,10 +519,10 @@ export function ContextStudio() {
         const created = await createSession('chat', {
           topicId: taskId,
           metadata: {
-            domain: frozenContext?.domain || 'finance_ops',
+          domain: frozenContext?.domain || domainTag,
             threadType: frozenContext?.threadType || 'task_thread',
-            operationType: frozenContext?.operationType || 'month_end_close',
-            modeContext: frozenContext?.mode || 'swipe',
+            operationType: frozenContext?.operationType || (opsDomain === 'engineering' ? 'engineering_delivery' : 'month_end_close'),
+            modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
             monthKey,
             taskCount: frozenContext?.taskCount ?? fallbackTaskCount,
             contextPack: frozenContext || undefined,
@@ -534,7 +539,7 @@ export function ContextStudio() {
     run().catch(() => {
       seededOnceRef.current = false;
     });
-  }, [prompt, seed, messages.length, isLoading, isStreaming, session, createSession, sendMessage, taskId, frozenContext, monthKey, frozenAttachments, fallbackTaskCount]);
+  }, [prompt, seed, messages.length, isLoading, isStreaming, session, createSession, sendMessage, taskId, frozenContext, monthKey, frozenAttachments, fallbackTaskCount, domainTag, opsDomain]);
 
   const handleInlineOpenArtifact = (payload: ParsedArtifactPayload) => {
     handleArtifactComplete(payload);
@@ -546,8 +551,8 @@ export function ContextStudio() {
     setMode('chat_only');
     closeArtifact();
     const origin = window.location.origin && window.location.origin !== 'null' ? window.location.origin : '';
-    window.location.assign(`${origin}/`);
-  }, [closeArtifact, setMode]);
+    window.location.assign(`${origin}${opsBasePath}`);
+  }, [closeArtifact, opsBasePath, setMode]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

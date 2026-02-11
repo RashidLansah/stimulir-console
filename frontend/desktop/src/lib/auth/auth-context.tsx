@@ -176,11 +176,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
-    // Handle OAuth callback (check for hash fragments)
+    // Handle OAuth callback (query-code and hash token flows)
     const handleOAuthCallback = async () => {
+      const searchParams = new URLSearchParams(window.location.search);
       const hashParams = new URLSearchParams(window.location.hash.substring(1));
-      if (hashParams.get('access_token') || hashParams.get('error')) {
-        // OAuth callback detected, let Supabase handle it
+
+      const authCode = searchParams.get('code');
+      if (authCode) {
+        const { data, error } = await supabase.auth.exchangeCodeForSession(authCode);
+        if (error) {
+          console.error('OAuth code exchange failed:', error);
+          return;
+        }
+        if (data.session) {
+          window.history.replaceState(null, '', window.location.pathname);
+        }
+        return;
+      }
+
+      if (hashParams.get('access_token') || hashParams.get('refresh_token') || hashParams.get('error')) {
+        // OAuth callback detected, let Supabase hydrate session
         const { data: { session } } = await supabase.auth.getSession();
         if (session) {
           // Clear hash from URL
@@ -197,6 +212,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(session?.user ?? null)
       setLoading(false)
       if (session?.user) {
+        setIsSynced(false);
         syncUserWithBackend();
       }
     })
@@ -222,6 +238,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
+        setIsSynced(false);
         syncUserWithBackend();
         
         // Broadcast session to Stimulir Browser Extension
@@ -243,7 +260,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (e.key === 'stimulir_auth_sync') {
             supabase.auth.getSession().then(({ data: { session } }) => {
                 setSession(session)
-                setUser(session?.user ?? null)
+                setUser(prevUser => {
+                  if (!session?.user) return null;
+                  const isSuperadmin = (prevUser as any)?.is_superadmin;
+                  if (isSuperadmin !== undefined) {
+                    return { ...session.user, is_superadmin: isSuperadmin } as any;
+                  }
+                  return session.user;
+                })
             })
         }
     }
@@ -256,11 +280,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const signInWithPassword = async (email: string, password: string) => {
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
         email,
         password
     })
     if (error) throw error;
+    if (!data.session) {
+      throw new Error('Sign-in did not return an active session. Verify your email or complete any pending auth step, then try again.');
+    }
+
+    // Hydrate auth state immediately to avoid navigation races in route guards.
+    setSession(data.session);
+    setUser(prevUser => {
+      const isSuperadmin = (prevUser as any)?.is_superadmin;
+      if (isSuperadmin !== undefined) {
+        return { ...data.session.user, is_superadmin: isSuperadmin } as any;
+      }
+      return data.session.user;
+    });
+    setLoading(false);
+    setIsSynced(false);
+    void syncUserWithBackend();
+    broadcastSessionToExtension(data.session);
   }
 
   const signUpWithPassword = async (email: string, password: string) => {
@@ -268,7 +309,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         email,
         password,
         options: {
-            emailRedirectTo: `${window.location.origin}/`,
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -278,7 +319,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { error } = await supabase.auth.signInWithOAuth({ 
         provider: 'google',
         options: {
-            redirectTo: `${window.location.origin}/`,
+            redirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -288,7 +329,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { error } = await supabase.auth.signInWithOtp({
         email,
         options: {
-            emailRedirectTo: `${window.location.origin}/`,
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -301,6 +342,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await supabase.auth.signOut()
     setSession(null)
     setUser(null)
+    setIsSynced(false)
   }
 
   const getToken = async () => {

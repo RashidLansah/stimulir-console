@@ -8,6 +8,35 @@ from app.core.database import get_db
 from app.models.user import User, ProfileMember, UserRole
 from app.api.deps import get_current_user
 
+
+async def get_db_user(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Resolve the authenticated app user from the local DB record."""
+    user_id = uuid.UUID(current_user["id"])
+    result = await db.execute(select(User).where(User.id == user_id))
+    db_user = result.scalar_one_or_none()
+    if not db_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user not found in local database",
+        )
+    return db_user
+
+
+async def superadmin_only(
+    db_user: User = Depends(get_db_user),
+) -> User:
+    """Explicit platform-admin gate. Does not imply tenant membership."""
+    if not db_user.is_superadmin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Requires Superadmin privileges",
+        )
+    return db_user
+
+
 async def get_user_role_in_profile(
     profile_id: uuid.UUID,
     current_user: dict = Depends(get_current_user),
@@ -15,12 +44,6 @@ async def get_user_role_in_profile(
 ) -> Optional[str]:
     """Get the user's role in a specific business profile"""
     user_id = uuid.UUID(current_user["id"])
-    
-    # Check if user is superadmin (they have all permissions)
-    result = await db.execute(select(User).where(User.id == user_id))
-    db_user = result.scalar_one_or_none()
-    if db_user and db_user.is_superadmin:
-        return "superadmin"
 
     # Check for membership in the specific profile
     result = await db.execute(
@@ -36,23 +59,23 @@ async def get_user_role_in_profile(
     
     return None
 
-def requires_role(allowed_roles: List[str]):
+def requires_role(allowed_roles: List[str], allow_superadmin: bool = False):
     """
     Dependency factory to restrict access based on roles.
-    Includes support for global 'superadmin' role.
+    Tenant resources should default to membership-only authorization.
     """
     async def role_checker(
         profile_id: uuid.UUID,
-        role: str = Depends(get_user_role_in_profile)
+        role: Optional[str] = Depends(get_user_role_in_profile),
+        db_user: User = Depends(get_db_user),
     ):
         if not role:
+            if allow_superadmin and db_user.is_superadmin:
+                return True
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not a member of this business profile"
             )
-        
-        if role == "superadmin":
-            return True
             
         if role not in allowed_roles:
             raise HTTPException(
@@ -68,4 +91,3 @@ def requires_role(allowed_roles: List[str]):
 verify_permission = requires_role([UserRole.OWNER.value, UserRole.ACCOUNTANT.value, UserRole.STAFF.value])
 admin_permission = requires_role([UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
 owner_permission = requires_role([UserRole.OWNER.value])
-

@@ -3,6 +3,7 @@ import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, 
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -70,6 +71,20 @@ interface WorkerStatus {
 interface WorkerStatusPopoverProps {
   isOpen: boolean;
   onClose: () => void;
+  opsDomain?: 'finance' | 'engineering';
+  engineeringSnapshot?: {
+    backlog: number;
+    executing: number;
+    blocked: number;
+    completed: number;
+    failed: number;
+    currentTask?: {
+      id: string;
+      summary: string;
+      status: string;
+      taskType?: string;
+    } | null;
+  };
 }
 
 interface BookkeeperStatus {
@@ -99,9 +114,16 @@ interface BookkeeperStatus {
 
 type WorkerTab = 'research' | 'bookkeeper';
 
-export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProps) {
-  const { session } = useAuth();
+export function WorkerStatusPopover({
+  isOpen,
+  onClose,
+  opsDomain = 'finance',
+  engineeringSnapshot,
+}: WorkerStatusPopoverProps) {
+  const { session, user } = useAuth();
   const { activeProfile } = useBusiness();
+  const isEngineeringOps = opsDomain === 'engineering';
+  const developerChatSessionId = `engineering-ops:${(user as any)?.id || 'anonymous'}:${activeProfile?.id || 'global'}`;
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -114,6 +136,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
+  const [handoffNonce, setHandoffNonce] = useState(0);
 
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
@@ -228,6 +251,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
 
   // Use SSE for real-time streaming when popover is open
   useEffect(() => {
+    if (isEngineeringOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
     }
@@ -303,10 +327,11 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
         clearInterval(diagnosticsInterval);
       }
     };
-  }, [isOpen, session?.access_token, activeProfile?.id]);
+  }, [activeProfile?.id, isEngineeringOps, isOpen, session?.access_token]);
 
   // Fetch bookkeeper status when tab changes or popover opens
   useEffect(() => {
+    if (isEngineeringOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
     }
@@ -317,25 +342,28 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
       const interval = setInterval(fetchBookkeeperStatus, 5000);
       return () => clearInterval(interval);
     }
-  }, [isOpen, activeTab, session?.access_token, activeProfile?.id]);
+  }, [activeProfile?.id, activeTab, isEngineeringOps, isOpen, session?.access_token]);
 
 
   useEffect(() => {
+    if (isEngineeringOps) return;
     if (!isOpen) {
       setShowLiveView(false);
     }
-  }, [isOpen]);
+  }, [isEngineeringOps, isOpen]);
 
   // If execution ends, always hide any previously-open live view so we don't keep a stale iframe around.
   useEffect(() => {
+    if (isEngineeringOps) return;
     if (!status?.currently_executing && showLiveView) {
       setShowLiveView(false);
     }
-  }, [status?.currently_executing, showLiveView]);
+  }, [isEngineeringOps, showLiveView, status?.currently_executing]);
 
   // Auto-show noVNC when a non-timeline browser task starts executing.
   // Timeline-first tasks (research/bookkeeper flows) should use timeline/milestones instead.
   useEffect(() => {
+    if (isEngineeringOps) return;
     const currentTaskType = status?.currently_executing?.task_type;
     const timelineFirst =
       currentTaskType === 'bank_transaction' ||
@@ -350,7 +378,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     if (status?.currently_executing?.execution_mode === 'browser' && status?.novnc_url) {
       setShowLiveView(true);
     }
-  }, [status?.currently_executing?.execution_mode, status?.novnc_url, status?.currently_executing?.task_type, showLiveView]);
+  }, [isEngineeringOps, showLiveView, status?.currently_executing?.execution_mode, status?.currently_executing?.task_type, status?.novnc_url]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -378,6 +406,104 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   };
 
   if (!isOpen) return null;
+
+  if (isEngineeringOps) {
+    const runStateLabel =
+      engineeringSnapshot?.executing && engineeringSnapshot.executing > 0
+        ? 'Running'
+        : 'Ready';
+    const handoffTask = engineeringSnapshot?.currentTask
+      ? {
+          task_id: engineeringSnapshot.currentTask.id,
+          task_type: engineeringSnapshot.currentTask.taskType || 'engineering_task',
+          summary: engineeringSnapshot.currentTask.summary,
+          status: engineeringSnapshot.currentTask.status,
+          lane: 'executing',
+          business_profile_id: activeProfile?.id,
+        }
+      : null;
+    return (
+      <>
+        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        <div className="fixed left-1/2 top-16 z-50 h-[min(82vh,760px)] w-[min(96vw,1100px)] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <span className="text-sm font-semibold text-foreground">Developer Agent</span>
+            </div>
+            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              Worker {runStateLabel}
+            </div>
+            <button
+              onClick={onClose}
+              className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+              title="Close"
+            >
+              <X className="w-4 h-4 text-muted-foreground" />
+            </button>
+          </div>
+          <div className="h-[calc(100%-49px)] p-3 space-y-3">
+            <div className="grid grid-cols-5 gap-2">
+              <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
+                <div className="text-[10px] uppercase text-yellow-800/80">Backlog</div>
+              </div>
+              <div className="rounded-lg border border-indigo-200 bg-indigo-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-indigo-700">{engineeringSnapshot?.executing ?? 0}</div>
+                <div className="text-[10px] uppercase text-indigo-800/80">Executing</div>
+              </div>
+              <div className="rounded-lg border border-amber-200 bg-amber-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-amber-700">{engineeringSnapshot?.blocked ?? 0}</div>
+                <div className="text-[10px] uppercase text-amber-800/80">Blocked</div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-100/35 p-2 text-center">
+                <div className="text-lg font-semibold text-emerald-700">{engineeringSnapshot?.completed ?? 0}</div>
+                <div className="text-[10px] uppercase text-emerald-800/80">Completed</div>
+              </div>
+              <div className="rounded-lg border border-red-200 bg-red-100/35 p-2 text-center">
+                <div className="text-lg font-semibold text-red-700">{engineeringSnapshot?.failed ?? 0}</div>
+                <div className="text-[10px] uppercase text-red-800/80">Failed</div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between rounded-lg border border-border bg-secondary/20 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-foreground">
+                  {handoffTask
+                    ? `Active task: ${handoffTask.summary}`
+                    : 'No task is currently in executing lane'}
+                </p>
+                {handoffTask ? (
+                  <p className="text-[11px] text-muted-foreground">Task ID: {handoffTask.task_id}</p>
+                ) : null}
+              </div>
+              <button
+                onClick={() => setHandoffNonce((value) => value + 1)}
+                disabled={!handoffTask}
+                className={cn(
+                  "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                  handoffTask
+                    ? "border-border bg-card text-foreground hover:bg-secondary/60"
+                    : "border-border/60 bg-secondary/40 text-muted-foreground cursor-not-allowed",
+                )}
+              >
+                Send to Worker
+              </button>
+            </div>
+
+            <div className="h-[calc(100%-124px)]">
+              <DeveloperWorker
+                chatSessionId={developerChatSessionId}
+                embedded
+                handoffTask={handoffTask}
+                handoffNonce={handoffNonce}
+              />
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   const isExecuting = !!status?.currently_executing;
   const hasQueued = (status?.tasks_queued ?? 0) > 0;

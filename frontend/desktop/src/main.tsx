@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { createBrowserRouter, RouterProvider, Navigate } from 'react-router-dom'
+import { createBrowserRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
 import App from './App'
 import { TaskFeed } from './pages/TaskFeed'
 import { DesktopSplitView } from './pages/DesktopSplitView'
@@ -15,7 +15,14 @@ import { AuthProvider } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
 import { RequireAuth } from './components/auth/RequireAuth'
+import { RequireOverlord } from './components/auth/RequireOverlord'
 import './index.css'
+
+function LegacyContextRedirect() {
+  const { taskId = '' } = useParams();
+  const location = useLocation();
+  return <Navigate to={`/ops/finance/context/${taskId}${location.search || ''}`} replace />;
+}
 
 const router = createBrowserRouter([
   {
@@ -37,7 +44,35 @@ const router = createBrowserRouter([
     children: [
       {
         index: true,
-        element: <RequireAuth><DesktopSplitView /></RequireAuth>,
+        element: <Navigate to="/ops/finance" replace />,
+      },
+      {
+        path: "ops/finance",
+        element: <RequireAuth><DesktopSplitView opsDomain="finance" /></RequireAuth>,
+      },
+      {
+        path: "ops/finance/context/:taskId",
+        element: <RequireAuth><ContextStudio opsDomain="finance" /></RequireAuth>,
+      },
+      {
+        path: "ops/engineering",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <DesktopSplitView opsDomain="engineering" />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering/context/:taskId",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <ContextStudio opsDomain="engineering" />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
       },
       {
         path: "feed",
@@ -57,7 +92,7 @@ const router = createBrowserRouter([
       },
       {
         path: "context/:taskId",
-        element: <RequireAuth><ContextStudio /></RequireAuth>,
+        element: <LegacyContextRedirect />,
       },
       {
         // Redirect old /integrations route to /profiles (integrations are now in profile editor)

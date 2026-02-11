@@ -11,6 +11,7 @@ from app.core.database import Base
 
 class BusinessOperationDomain(str, Enum):
     FINANCE_ACCOUNTING = "finance_accounting"
+    ENGINEERING_OPS = "engineering_ops"
 
 
 class BusinessOperationType(str, Enum):

@@ -75,15 +75,25 @@ const MOCK_SESSION: BrowserSession = {
 
 type ViewMode = 'swipe' | 'list' | 'kanban';
 type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
+type OpsDomain = 'finance' | 'engineering';
+type ContextDomain = 'finance_ops' | 'engineering_ops';
 
-const KANBAN_LANES: Array<{
+interface KanbanLaneConfig {
   id: KanbanStatus;
   label: string;
   description: string;
   empty: string;
   dot: string;
   dropHint: string;
-}> = [
+}
+
+interface QuickFilterConfig {
+  id: KanbanStatus;
+  label: string;
+  hideWhenZero?: boolean;
+}
+
+const FINANCE_KANBAN_LANES: KanbanLaneConfig[] = [
   {
     id: 'leased',
     label: 'Leased',
@@ -134,6 +144,72 @@ const KANBAN_LANES: Array<{
   },
 ];
 
+const ENGINEERING_KANBAN_LANES: KanbanLaneConfig[] = [
+  {
+    id: 'pending',
+    label: 'Backlog',
+    description: 'Queued tasks awaiting execution',
+    empty: 'No tasks queued in backlog',
+    dot: 'bg-yellow-500',
+    dropHint: 'Drop to queue task',
+  },
+  {
+    id: 'leased',
+    label: 'Executing',
+    description: 'Developer agent is actively running',
+    empty: 'No tasks currently executing',
+    dot: 'bg-indigo-500',
+    dropHint: 'Drop to assign to developer agent',
+  },
+  {
+    id: 'needs_context',
+    label: 'Blocked',
+    description: 'Waiting on missing technical context',
+    empty: 'No blocked tasks',
+    dot: 'bg-primary',
+    dropHint: 'Drop to mark blocked',
+  },
+  {
+    id: 'approved',
+    label: 'Completed',
+    description: 'Work finished and validated',
+    empty: 'No completed tasks yet',
+    dot: 'bg-green-500',
+    dropHint: 'Drop to mark complete',
+  },
+  {
+    id: 'failed',
+    label: 'Failed',
+    description: 'Execution failed or errored',
+    empty: 'No failed tasks',
+    dot: 'bg-rose-500',
+    dropHint: 'Execution-only status',
+  },
+  {
+    id: 'rejected',
+    label: 'Cancelled',
+    description: 'Stopped or rejected by reviewer',
+    empty: 'No cancelled tasks',
+    dot: 'bg-red-500',
+    dropHint: 'Drop to cancel task',
+  },
+];
+
+const FINANCE_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'pending', label: 'pending' },
+  { id: 'approved', label: 'approved' },
+  { id: 'rejected', label: 'rejected' },
+  { id: 'needs_context', label: 'context', hideWhenZero: true },
+];
+
+const ENGINEERING_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'pending', label: 'backlog' },
+  { id: 'leased', label: 'executing' },
+  { id: 'needs_context', label: 'blocked' },
+  { id: 'approved', label: 'completed' },
+  { id: 'failed', label: 'failed' },
+];
+
 const mapTask = (task: any): Task => {
   const tags = Array.isArray(task.tags) ? [...task.tags] : [];
   return ({
@@ -155,6 +231,34 @@ const mapTask = (task: any): Task => {
   leaseExpiresAt: task.lease_expires_at,
   });
 };
+
+function isEngineeringTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'engineering_ops' || rawDomain === 'engineering') return true;
+  if (tagSet.has('engineering_ops') || tagSet.has('engineering')) return true;
+  if (taskType === 'developer_task' || taskType.startsWith('engineering_')) return true;
+  return false;
+}
+
+function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
+  if (opsDomain === 'engineering') {
+    return isEngineeringTask(task);
+  }
+  return !isEngineeringTask(task);
+}
 
 // Check if a leased task's lease has expired
 function isLeaseExpired(task: Task): boolean {
@@ -212,7 +316,11 @@ const KanbanIcon = ({ className }: { className?: string }) => (
   </span>
 );
 
-export function DesktopSplitView() {
+interface DesktopSplitViewProps {
+  opsDomain?: OpsDomain;
+}
+
+export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProps) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
@@ -223,7 +331,7 @@ export function DesktopSplitView() {
   const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>('swipe');
+  const [viewMode, setViewMode] = useState<ViewMode>(opsDomain === 'engineering' ? 'kanban' : 'swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
@@ -245,6 +353,10 @@ export function DesktopSplitView() {
   const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+  const contextDomain: ContextDomain = opsDomain === 'engineering' ? 'engineering_ops' : 'finance_ops';
+  const contextPathBase = opsDomain === 'engineering' ? '/ops/engineering/context' : '/ops/finance/context';
+  const kanbanLanes = opsDomain === 'engineering' ? ENGINEERING_KANBAN_LANES : FINANCE_KANBAN_LANES;
+  const quickFilters = opsDomain === 'engineering' ? ENGINEERING_QUICK_FILTERS : FINANCE_QUICK_FILTERS;
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -255,6 +367,10 @@ export function DesktopSplitView() {
       document.body.classList.remove('finance-ops-theme');
     };
   }, []);
+
+  useEffect(() => {
+    setViewMode(opsDomain === 'engineering' ? 'kanban' : 'swipe');
+  }, [opsDomain]);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -271,6 +387,28 @@ export function DesktopSplitView() {
     }
     return counts;
   }, [allTasks]);
+
+  const engineeringSnapshot = useMemo(() => {
+    if (opsDomain !== 'engineering') {
+      return undefined;
+    }
+    const activeTask = allTasks.find((task) => getKanbanStatus(task) === 'leased') || null;
+    return {
+      backlog: laneCounts.pending,
+      executing: laneCounts.leased,
+      blocked: laneCounts.needs_context,
+      completed: laneCounts.approved,
+      failed: laneCounts.failed,
+      currentTask: activeTask
+        ? {
+            id: activeTask.id,
+            summary: activeTask.summary,
+            status: activeTask.status,
+            taskType: activeTask.type,
+          }
+        : null,
+    };
+  }, [allTasks, laneCounts, opsDomain]);
 
   const toggleTaskSelection = useCallback((taskId: string) => {
     setSelectedTaskIds((prev) => {
@@ -329,12 +467,13 @@ export function DesktopSplitView() {
         taskId,
         tasks: contextTasks,
         seed,
+        domain: contextDomain,
       });
       const ctxRef = saveContextPack(contextPack);
       params.set('ctxRef', ctxRef);
-      navigate(`/context/${taskId}?${params.toString()}`);
+      navigate(`${contextPathBase}/${taskId}?${params.toString()}`);
     },
-    [monthScope.month, monthScope.year, navigate, viewMode]
+    [monthScope.month, monthScope.year, navigate, viewMode, contextDomain, contextPathBase]
   );
 
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
@@ -344,12 +483,14 @@ export function DesktopSplitView() {
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
-      const mappedTasks = filterTasksByMonth(
-        response.data
+      const sortedTasks = response.data
         .map(mapTask)
-        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0)),
-        monthScope
-      ); // Sort high to low confidence
+        .filter((task: Task) => matchesOpsDomain(task, opsDomain))
+        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
+      const mappedTasks =
+        opsDomain === 'finance'
+          ? filterTasksByMonth(sortedTasks, monthScope)
+          : sortedTasks;
       setAllTasks(mappedTasks);
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
@@ -358,7 +499,7 @@ export function DesktopSplitView() {
       setLoading(false);
       setIsRefreshing(false);
     }
-  }, [activeProfile, addToast, monthScope]);
+  }, [activeProfile, addToast, monthScope, opsDomain]);
 
 
 
@@ -434,6 +575,33 @@ export function DesktopSplitView() {
       // Set as only filter
       setFilters(prev => ({ ...prev, status: [status] }));
     }
+  };
+
+  const quickFilterStyles: Record<KanbanStatus, { active: string; idle: string }> = {
+    pending: {
+      active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
+      idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
+    },
+    approved: {
+      active: 'bg-green-200/70 text-green-900 border-green-300',
+      idle: 'bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100',
+    },
+    rejected: {
+      active: 'bg-red-200/70 text-red-900 border-red-300',
+      idle: 'bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100',
+    },
+    needs_context: {
+      active: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30',
+      idle: 'bg-[hsl(var(--accent,28_30%_95%)/0.70)] text-primary border-primary/20 hover:bg-[hsl(var(--accent,28_30%_95%))]',
+    },
+    leased: {
+      active: 'bg-indigo-200/70 text-indigo-900 border-indigo-300',
+      idle: 'bg-indigo-100/60 text-indigo-900 border-indigo-200 hover:bg-indigo-100',
+    },
+    failed: {
+      active: 'bg-rose-200/70 text-rose-900 border-rose-300',
+      idle: 'bg-rose-100/60 text-rose-900 border-rose-200 hover:bg-rose-100',
+    },
   };
 
   // Keyboard shortcuts
@@ -745,11 +913,11 @@ export function DesktopSplitView() {
 
     // Show toast
     const statusLabels: Record<string, string> = {
-      approved: 'Approved',
-      rejected: 'Rejected',
+      approved: opsDomain === 'engineering' ? 'Completed' : 'Approved',
+      rejected: opsDomain === 'engineering' ? 'Failed' : 'Rejected',
       pending: 'Re-queued',
-      needs_context: 'Marked for context',
-      leased: 'Assigned to agent',
+      needs_context: opsDomain === 'engineering' ? 'Marked blocked' : 'Marked for context',
+      leased: opsDomain === 'engineering' ? 'Assigned to developer agent' : 'Assigned to agent',
       failed: 'Marked failed'
     };
     addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
@@ -783,7 +951,7 @@ export function DesktopSplitView() {
         setSelectedTask(prev => prev ? { ...prev, status: oldStatus as Task['status'] } : null);
       }
     }
-  }, [allTasks, selectedTask, addToast]);
+  }, [allTasks, selectedTask, addToast, opsDomain]);
 
   const canDropInLane = useCallback((task: Task, targetLane: KanbanStatus) => {
     const currentLane = getKanbanStatus(task);
@@ -1037,8 +1205,10 @@ export function DesktopSplitView() {
   };
   
   // Auto-switch to list view if filtering non-pending tasks
-  const isFilteringNonPending = filters.status.length > 0 && !filters.status.includes('pending');
-  const shouldShowSwipe = viewMode === 'swipe' && !isFilteringNonPending;
+  const swipeFilterCompatible =
+    filters.status.length === 0 ||
+    (filters.status.length === 1 && filters.status[0] === 'pending');
+  const shouldShowSwipe = viewMode === 'swipe' && swipeFilterCompatible;
 
   if (!activeProfile && !loading) {
     return (
@@ -1106,10 +1276,10 @@ export function DesktopSplitView() {
                     ? "bg-accent text-foreground ring-1 ring-primary/25"
                     : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title="Swipe view"
+                title={opsDomain === 'engineering' ? 'Queue view' : 'Swipe view'}
               >
                 <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">Swipe</span>
+                <span className="hidden xl:inline">{opsDomain === 'engineering' ? 'Queue' : 'Swipe'}</span>
               </button>
               <button
                 onClick={() => setViewMode('list')}
@@ -1132,10 +1302,10 @@ export function DesktopSplitView() {
                     ? "bg-accent text-foreground ring-1 ring-primary/25"
                     : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title="Kanban view"
+                title={opsDomain === 'engineering' ? 'Board view' : 'Kanban view'}
               >
                 <KanbanIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">Kanban</span>
+                <span className="hidden xl:inline">{opsDomain === 'engineering' ? 'Board' : 'Kanban'}</span>
               </button>
             </div>
 
@@ -1148,56 +1318,23 @@ export function DesktopSplitView() {
             <div className="h-6 w-px bg-border hidden xl:block" />
 
             <div className="hidden xl:flex items-center gap-1 text-xs min-w-0 shrink">
-              <button
-                onClick={() => setQuickFilter('pending')}
-                title="Filter: pending"
-                className={cn(
-                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
-                  filters.status.includes('pending')
-                    ? "bg-yellow-200/70 text-yellow-900 border-yellow-300"
-                    : "bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100"
-                )}
-              >
-                {laneCounts.pending} <span className="hidden 2xl:inline ml-0.5">pending</span>
-              </button>
-              <button
-                onClick={() => setQuickFilter('approved')}
-                title="Filter: approved"
-                className={cn(
-                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
-                  filters.status.includes('approved')
-                    ? "bg-green-200/70 text-green-900 border-green-300"
-                    : "bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100"
-                )}
-              >
-                {laneCounts.approved} <span className="hidden 2xl:inline ml-0.5">approved</span>
-              </button>
-              <button
-                onClick={() => setQuickFilter('rejected')}
-                title="Filter: rejected"
-                className={cn(
-                  "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
-                  filters.status.includes('rejected')
-                    ? "bg-red-200/70 text-red-900 border-red-300"
-                    : "bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100"
-                )}
-              >
-                {laneCounts.rejected} <span className="hidden 2xl:inline ml-0.5">rejected</span>
-              </button>
-              {laneCounts.needs_context > 0 && (
-                <button
-                  onClick={() => setQuickFilter('needs_context')}
-                  title="Filter: needs context"
-                  className={cn(
-                    "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
-                    filters.status.includes('needs_context')
-                      ? "bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30"
-                      : "bg-[hsl(var(--accent,28_30%_95%)/0.70)] text-primary border-primary/20 hover:bg-[hsl(var(--accent,28_30%_95%))]"
-                  )}
-                >
-                  {laneCounts.needs_context} <span className="hidden 2xl:inline ml-0.5">context</span>
-                </button>
-              )}
+              {quickFilters
+                .filter((item) => !item.hideWhenZero || laneCounts[item.id] > 0)
+                .map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => setQuickFilter(item.id)}
+                    title={`Filter: ${item.label}`}
+                    className={cn(
+                      "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
+                      filters.status.includes(item.id)
+                        ? quickFilterStyles[item.id].active
+                        : quickFilterStyles[item.id].idle
+                    )}
+                  >
+                    {laneCounts[item.id]} <span className="hidden 2xl:inline ml-0.5">{item.label}</span>
+                  </button>
+                ))}
             </div>
 
             <TaskFilters
@@ -1260,7 +1397,9 @@ export function DesktopSplitView() {
                     <Check className="w-12 h-12 text-green-600" />
                   </div>
                   <p className="text-2xl font-semibold text-foreground">All caught up!</p>
-                  <p className="text-sm mt-2">No pending tasks to verify.</p>
+                  <p className="text-sm mt-2">
+                    {opsDomain === 'engineering' ? 'No queued tasks to execute.' : 'No pending tasks to verify.'}
+                  </p>
                   <button
                     onClick={() => fetchTasks(true)}
                     disabled={isRefreshing}
@@ -1304,7 +1443,7 @@ export function DesktopSplitView() {
                 )}
               >
                 <div className="inline-flex h-full w-max gap-4 px-4 py-6">
-                  {KANBAN_LANES.map((lane) => {
+                  {kanbanLanes.map((lane) => {
                     const laneTasks = kanbanGroups[lane.id];
                     const isDragTarget = dragOverLane === lane.id;
                     const draggedTask = draggedTaskId
@@ -1488,7 +1627,7 @@ export function DesktopSplitView() {
               <div className="flex justify-center gap-4 max-w-md mx-auto">
                 <ActionButton 
                   icon={<X className="w-6 h-6" />} 
-                  label="Reject" 
+                  label={opsDomain === 'engineering' ? 'Fail' : 'Reject'} 
                   color="red"
                   onClick={handleRejectFromBar}
                   shortcut="← or X"
@@ -1512,7 +1651,7 @@ export function DesktopSplitView() {
                 />
                 <ActionButton 
                   icon={<Check className="w-6 h-6" />} 
-                  label="Approve" 
+                  label={opsDomain === 'engineering' ? 'Complete' : 'Approve'} 
                   color="green"
                   onClick={handleApproveFromBar}
                   shortcut="→ or Space"
@@ -1609,8 +1748,10 @@ export function DesktopSplitView() {
 
       {/* Bottom Stats Bar */}
       <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">{laneCounts.approved}</span> approved today · 
-        <span className="text-red-600 font-medium ml-1">{laneCounts.rejected}</span> rejected · 
+        <span className="text-green-600 font-medium">{laneCounts.approved}</span>{' '}
+        {opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
+        <span className="text-red-600 font-medium ml-1">{opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}</span>{' '}
+        {opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
         <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
       </div>
 
@@ -1628,6 +1769,8 @@ export function DesktopSplitView() {
       <WorkerStatusPopover
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
+        opsDomain={opsDomain}
+        engineeringSnapshot={engineeringSnapshot}
       />
 
 

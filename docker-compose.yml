@@ -51,6 +51,28 @@ services:
     networks:
       - stimulir-network
 
+  # Sandbox Agent Service (EngineeringOps Developer Worker)
+  sandbox-agent:
+    build:
+      context: ./docker/sandbox-agent
+      dockerfile: Dockerfile
+    environment:
+      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    command:
+      - sh
+      - -lc
+      - sandbox-agent server --token "${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}" --host 0.0.0.0 --port 2468
+    volumes:
+      - ./:/workspace
+      - sandbox-agent-data:/home/node/.local/share/sandbox-agent
+    ports:
+      - "2468:2468"
+    networks:
+      - stimulir-network
+
   # Lightpanda Browser Service (DISABLED - using bookkeeper-browser-service instead)
   # Keeping for reference - can be re-enabled if needed
   # lightpanda:
@@ -89,6 +111,12 @@ services:
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
+      - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
+      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
+      - SANDBOX_AGENT_DEFAULT_AGENT=opencode
+      - SANDBOX_AGENT_DEFAULT_MODEL=nebius-token-factory/MiniMaxAI/MiniMax-M2.1
+      - SANDBOX_AGENT_DEFAULT_PERMISSION_MODE=bypass
+      - SANDBOX_AGENT_DEFAULT_AGENT_MODE=build
       # Lightpanda (DISABLED - using bookkeeper-browser-service instead)
       # - LIGHTPANDA_URL=ws://lightpanda:9222
       # - USE_LIGHTPANDA=true
@@ -100,6 +128,7 @@ services:
     depends_on:
       - choreo
       - agent-ping
+      - sandbox-agent
       - research-browser-service
       - bookkeeper-browser-service
     networks:
@@ -300,3 +329,4 @@ networks:
 volumes:
   choreo-data:
   agent-ping-data:
+  sandbox-agent-data:

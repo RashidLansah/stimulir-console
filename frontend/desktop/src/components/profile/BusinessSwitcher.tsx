@@ -5,11 +5,14 @@ import {
   ChevronDown, 
   Plus, 
   Check,
-  LayoutDashboard
+  LayoutDashboard,
+  BriefcaseBusiness,
+  Wrench
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { useAuth } from '@/lib/auth/auth-context';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -21,9 +24,11 @@ export function BusinessSwitcher({
   subtitle?: string;
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
+  const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -48,6 +53,22 @@ export function BusinessSwitcher({
 
   const isHeader = variant === 'header';
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
+  const isOverlord = Boolean((user as any)?.is_superadmin);
+  const activeOp = location.pathname.startsWith('/ops/engineering') ? 'engineering' : 'finance';
+
+  const openFinanceOps = () => {
+    const month = new URLSearchParams(location.search).get('month');
+    const target = month ? `/ops/finance?month=${month}` : '/ops/finance';
+    setIsOpen(false);
+    navigate(target);
+  };
+
+  const openEngineeringOps = () => {
+    const month = new URLSearchParams(location.search).get('month');
+    const target = month ? `/ops/engineering?month=${month}` : '/ops/engineering';
+    setIsOpen(false);
+    navigate(target);
+  };
 
   return (
     <div className="relative" ref={dropdownRef}>
@@ -140,6 +161,42 @@ export function BusinessSwitcher({
                   No businesses found.
                 </p>
               )}
+            </div>
+
+            <div className="p-2 border-t border-border bg-secondary/20">
+              <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                Operations
+              </p>
+              <div className="space-y-1">
+                <button
+                  onClick={openFinanceOps}
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
+                    activeOp === 'finance'
+                      ? 'bg-primary/10 text-foreground'
+                      : 'text-foreground hover:bg-secondary'
+                  )}
+                >
+                  <BriefcaseBusiness className="h-4 w-4 text-primary" />
+                  <span className="flex-1 text-left">FinanceOps</span>
+                  {activeOp === 'finance' ? <Check className="h-4 w-4" /> : null}
+                </button>
+                {isOverlord ? (
+                  <button
+                    onClick={openEngineeringOps}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
+                      activeOp === 'engineering'
+                        ? 'bg-primary/10 text-foreground'
+                        : 'text-foreground hover:bg-secondary'
+                    )}
+                  >
+                    <Wrench className="h-4 w-4 text-primary" />
+                    <span className="flex-1 text-left">EngineeringOps</span>
+                    {activeOp === 'engineering' ? <Check className="h-4 w-4" /> : null}
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             <div className="p-1 border-t border-border mt-1">

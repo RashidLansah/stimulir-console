@@ -19,6 +19,7 @@ import type {
   ExecuteDevActionRequest,
   ExecuteDevActionResponse,
   EditFileAction,
+  DevCapabilities,
 } from '../types/developer-worker';
 
 const DEV_WORKER_BASE = '/api/v1/developer-worker';
@@ -304,6 +305,7 @@ export const devFilesApi = {
 
 export interface DevStreamOptions {
   sessionId: string;
+  authToken?: string;
   onEvent: (event: DevStreamEvent) => void;
   onOutput?: (output: string) => void;
   onConnect?: () => void;
@@ -323,6 +325,7 @@ export function createDevStream(options: DevStreamOptions): {
 } {
   const {
     sessionId,
+    authToken,
     onEvent,
     onOutput,
     onConnect,
@@ -339,7 +342,11 @@ export function createDevStream(options: DevStreamOptions): {
   const getWebSocketUrl = (): string => {
     const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
     const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
-    return `${wsUrl}${DEV_WORKER_BASE}/sessions/${sessionId}/stream`;
+    const url = new URL(`${wsUrl}${DEV_WORKER_BASE}/sessions/${sessionId}/stream`);
+    if (authToken) {
+      url.searchParams.set('token', authToken);
+    }
+    return url.toString();
   };
 
   const connect = () => {
@@ -421,6 +428,10 @@ export const developerWorkerApi = {
   sessions: devSessionsApi,
   actions: devActionsApi,
   files: devFilesApi,
+  getCapabilities: async (): Promise<DevCapabilities> => {
+    const res = await apiClient.get(`${DEV_WORKER_BASE}/capabilities`);
+    return res.data;
+  },
   createStream: createDevStream,
 };
 

@@ -17,6 +17,7 @@ export type DevSessionStatus =
 
 export type DevActionType =
   | 'run_command'
+  | 'task_handoff'
   | 'write_file'
   | 'read_file'
   | 'edit_file'
@@ -129,6 +130,15 @@ export interface RunCommandAction {
     timeout?: number;
     env?: Record<string, string>;
   };
+}
+
+export interface TaskHandoffPayload {
+  task_id: string;
+  task_type?: string;
+  summary: string;
+  status: string;
+  lane: string;
+  business_profile_id?: string;
 }
 
 export interface WriteFileAction {
@@ -285,6 +295,7 @@ export interface ExecuteDevActionResponse {
 
 export interface UseDevSessionOptions {
   chatSessionId: string;
+  authToken?: string;
   autoConnect?: boolean;
   onOutput?: (output: string, actionId: string) => void;
   onActionComplete?: (action: DevAction) => void;
@@ -300,10 +311,14 @@ export interface UseDevSessionReturn {
   isExecuting: boolean;
   currentOutput: string;
   error: string | null;
+  errorDetail: DevWorkerErrorDetail | null;
+  capabilities: DevCapabilities | null;
   
   // Actions
   createSession: (options?: Partial<CreateDevSessionRequest>) => Promise<DevSession>;
+  refreshCapabilities: () => Promise<DevCapabilities | null>;
   runCommand: (command: string, options?: { cwd?: string; timeout?: number }) => Promise<DevAction>;
+  sendTaskHandoff: (payload: TaskHandoffPayload) => Promise<DevAction>;
   writeFile: (path: string, content: string) => Promise<void>;
   readFile: (path: string) => Promise<string>;
   editFile: (path: string, edits: EditFileAction['params']['edits']) => Promise<void>;
@@ -312,6 +327,40 @@ export interface UseDevSessionReturn {
   searchFiles: (pattern: string, options?: { path?: string }) => Promise<FileSearchResult[]>;
   cancelAction: (actionId: string) => Promise<void>;
   terminateSession: () => Promise<void>;
+}
+
+export type DevWorkerAvailabilityState = 'ready' | 'degraded' | 'offline';
+
+export interface DevWorkerErrorDetail {
+  message: string;
+  errorCode?: string;
+  retryable?: boolean;
+  availabilityState?: DevWorkerAvailabilityState;
+  upstreamStatus?: number;
+  upstreamDetail?: string;
+}
+
+export interface DevCapabilities {
+  enabled: boolean;
+  streaming: boolean;
+  files: boolean;
+  search: boolean;
+  supportedActions: string[];
+  upstreamHealthy?: boolean;
+  reason?: string | null;
+  requiredConfig?: string[];
+  defaults?: {
+    agent?: string;
+    agentMode?: string;
+    permissionMode?: string;
+    model?: string;
+  };
+  agents?: string[];
+  availabilityState?: DevWorkerAvailabilityState;
+  errorCode?: string;
+  errorMessage?: string;
+  retryable?: boolean;
+  lastCheckedAt?: string;
 }
 
 // =============================================================================

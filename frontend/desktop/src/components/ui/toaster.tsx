@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useCallback, ReactNode, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Check, X, AlertCircle, Info, MessageSquare, SkipForward, Undo2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -13,9 +13,20 @@ interface Toast {
   onUndo?: () => void;
 }
 
+interface ToastOptions {
+  dedupeKey?: string;
+  dedupeMs?: number;
+}
+
 interface ToastContextValue {
   toasts: Toast[];
-  addToast: (message: string, type?: ToastType, duration?: number, onUndo?: () => void) => void;
+  addToast: (
+    message: string,
+    type?: ToastType,
+    duration?: number,
+    onUndo?: () => void,
+    options?: ToastOptions,
+  ) => void;
   removeToast: (id: string) => void;
 }
 
@@ -31,8 +42,25 @@ export function useToast() {
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const dedupeRef = useRef<Map<string, number>>(new Map());
 
-  const addToast = useCallback((message: string, type: ToastType = 'info', duration = 3000, onUndo?: () => void) => {
+  const addToast = useCallback((
+    message: string,
+    type: ToastType = 'info',
+    duration = 3000,
+    onUndo?: () => void,
+    options?: ToastOptions,
+  ) => {
+    const dedupeKey = options?.dedupeKey;
+    if (dedupeKey) {
+      const now = Date.now();
+      const dedupeMs = options?.dedupeMs ?? 60000;
+      const previous = dedupeRef.current.get(dedupeKey) ?? 0;
+      if (now - previous < dedupeMs) {
+        return;
+      }
+      dedupeRef.current.set(dedupeKey, now);
+    }
     const id = Math.random().toString(36).slice(2);
     setToasts(prev => [...prev, { id, message, type, duration, onUndo }]);
     

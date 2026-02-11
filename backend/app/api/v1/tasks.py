@@ -6,7 +6,7 @@ from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from app.models.task import Task, TaskStatus, TaskType, BusinessProfile
-from app.models.user import ProfileMember, User
+from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
 from datetime import datetime
@@ -104,7 +104,6 @@ class TaskOut(TaskBase):
     class Config:
         from_attributes = True
 
-# GET tasks is public for now (for testing UI without auth)
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
     skip: int = 0, 
@@ -115,7 +114,7 @@ async def read_tasks(
 ):
     """
     Read tasks. If business_profile_id is provided, checks membership.
-    Otherwise, returns tasks from all profiles the user belongs to.
+    Otherwise, returns tasks from profiles the user belongs to.
     """
     user_id = UUID(current_user["id"])
     
@@ -126,28 +125,17 @@ async def read_tasks(
 
     if business_profile_id:
         if business_profile_id not in user_profile_ids:
-            # Check if user is superadmin
-            user_result = await db.execute(select(User).where(User.id == user_id))
-            db_user = user_result.scalar_one_or_none()
-            if not db_user or not db_user.is_superadmin:
-                raise HTTPException(status_code=403, detail="Not a member of this business profile")
-        
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
         query = select(Task).where(
             Task.business_profile_id == business_profile_id,
             Task.deleted_at.is_(None)  # Exclude soft-deleted tasks
         )
     else:
-        # Check if user is superadmin
-        user_result = await db.execute(select(User).where(User.id == user_id))
-        db_user = user_result.scalar_one_or_none()
-
-        if db_user and db_user.is_superadmin:
-            query = select(Task).where(Task.deleted_at.is_(None))
-        else:
-            query = select(Task).where(
-                Task.business_profile_id.in_(user_profile_ids),
-                Task.deleted_at.is_(None)
-            )
+        query = select(Task).where(
+            Task.business_profile_id.in_(user_profile_ids),
+            Task.deleted_at.is_(None)
+        )
 
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))
     tasks = result.scalars().all()
@@ -180,6 +168,10 @@ async def read_task(
     task = result.scalars().first()
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
     return task
 
 @router.put("/{task_id}", response_model=TaskOut)
@@ -355,12 +347,7 @@ async def delete_task(
     if db_task.business_profile_id:
         role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
         if not role or role not in ["owner", "accountant"]:
-            # Check if user is superadmin
-            user_id = UUID(current_user["id"])
-            user_result = await db.execute(select(User).where(User.id == user_id))
-            db_user = user_result.scalar_one_or_none()
-            if not db_user or not db_user.is_superadmin:
-                raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
+            raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
 
     # Collect all tasks to delete (for cascade)
     tasks_to_delete = [db_task]

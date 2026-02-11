@@ -1,5 +1,5 @@
 export interface ChatHistoryMeta {
-  domain?: 'finance_ops' | string;
+  domain?: 'finance_ops' | 'engineering_ops' | string;
   threadType?: 'task_thread' | 'month_workspace';
   modeContext?: 'swipe' | 'list' | 'kanban';
   monthKey?: string;
@@ -22,17 +22,22 @@ export interface LocalChatHistorySession {
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
+const ENGINEERING_DOMAIN = 'engineering_ops';
 
-export function getLocalChatHistorySessions(): LocalChatHistorySession[] {
+export function getAllowedChatDomains(isOverlord: boolean): string[] {
+  return isOverlord ? [FINANCE_DOMAIN, ENGINEERING_DOMAIN] : [FINANCE_DOMAIN];
+}
+
+export function getLocalChatHistorySessions(options?: { allowedDomains?: string[] }): LocalChatHistorySession[] {
   try {
     const raw = localStorage.getItem(CHAT_SESSIONS_KEY);
     const parsed = raw ? (JSON.parse(raw) as LocalChatHistorySession[]) : [];
+    const allowed = new Set(options?.allowedDomains?.length ? options.allowedDomains : [FINANCE_DOMAIN]);
 
-    // Finance console must only show finance-operated sessions,
-    // never growth-engine or unrelated chat histories.
-    const financeOnly = parsed.filter((session) => session.metadata?.domain === FINANCE_DOMAIN);
+    // History is restricted to explicitly allowed domains only.
+    const scoped = parsed.filter((session) => allowed.has(session.metadata?.domain || ''));
 
-    return [...financeOnly].sort(
+    return [...scoped].sort(
       (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
     );
   } catch {

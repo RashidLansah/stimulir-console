@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Loader2, Mail } from 'lucide-react';
@@ -14,11 +14,30 @@ export function Login() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   
-  const { signInWithPassword, signUpWithPassword, signInWithGoogle, signInWithMagicLink } = useAuth();
+  const {
+    signInWithPassword,
+    signUpWithPassword,
+    signInWithGoogle,
+    signInWithMagicLink,
+    user,
+    loading,
+  } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  const from = (location.state as any)?.from?.pathname || '/';
+  const from = useMemo(() => {
+    const candidate = (location.state as any)?.from?.pathname || '/ops/finance';
+    if (!candidate || candidate === '/login') {
+      return '/ops/finance';
+    }
+    return candidate;
+  }, [location.state]);
+
+  useEffect(() => {
+    if (!loading && user) {
+      navigate(from, { replace: true });
+    }
+  }, [from, loading, navigate, user]);
 
   const handlePasswordAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -28,12 +47,11 @@ export function Login() {
 
     try {
       if (isSignUp) {
-        await signUpWithPassword(email, password);
+        await signUpWithPassword(email.trim(), password);
         setSuccess('Account created! Please check your email to verify your account.');
         // Don't navigate immediately - user needs to verify email
       } else {
-        await signInWithPassword(email, password);
-        navigate(from, { replace: true });
+        await signInWithPassword(email.trim(), password);
       }
     } catch (err: any) {
       console.error('Auth failed:', err);
@@ -49,7 +67,7 @@ export function Login() {
     setError(null);
 
     try {
-      await signInWithMagicLink(email);
+      await signInWithMagicLink(email.trim());
       setMagicLinkSent(true);
     } catch (err: any) {
       console.error('Magic link failed:', err);

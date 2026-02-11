@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   deleteLocalChatHistorySession,
+  getAllowedChatDomains,
   getHistoryTagClass,
   getHistoryTags,
   getLocalChatHistorySessions,
@@ -83,6 +84,41 @@ describe('chat history helpers', () => {
     const sessions = getLocalChatHistorySessions();
     expect(sessions).toHaveLength(1);
     expect(sessions[0].id).toBe('finance');
+  });
+
+  it('allows engineering ops sessions only when explicitly permitted', () => {
+    localStorage.setItem(
+      'stimulir_chat_sessions',
+      JSON.stringify([
+        {
+          id: 'finance',
+          mode: 'chat',
+          title: 'Finance',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-03',
+          messageCount: 1,
+          metadata: { domain: 'finance_ops' },
+        },
+        {
+          id: 'engineering',
+          mode: 'chat',
+          title: 'Engineering',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-04',
+          messageCount: 1,
+          metadata: { domain: 'engineering_ops' },
+        },
+      ])
+    );
+
+    const overlordSessions = getLocalChatHistorySessions({
+      allowedDomains: getAllowedChatDomains(true),
+    });
+    expect(overlordSessions).toHaveLength(2);
+
+    const defaultSessions = getLocalChatHistorySessions();
+    expect(defaultSessions).toHaveLength(1);
+    expect(defaultSessions[0].id).toBe('finance');
   });
 
   it('retains finance session summaries in metadata', () => {

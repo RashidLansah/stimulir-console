@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings, worker, browser_context, notifications, growth, agent_ping, finance_chat
+from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings, worker, browser_context, notifications, growth, agent_ping, finance_chat, developer_worker
 
 api_router = APIRouter()
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
@@ -17,3 +17,4 @@ api_router.include_router(notifications.router, prefix="/notifications", tags=["
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
 api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
 api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
+api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])

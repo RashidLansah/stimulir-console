@@ -36,6 +36,7 @@ GROWTH_BROWSER_SERVICE_PORT=8889
 
 # Choreo orchestration
 CHOREO_PORT=8080
+SANDBOX_AGENT_PORT=2468
 
 # Utilities
 is_port_listening() {
@@ -90,6 +91,19 @@ check_env() {
         log_info "Choreo orchestration enabled (CHOREO_ENABLED=true)"
     fi
 
+    if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
+        log_warn "SANDBOX_AGENT_BASE_URL not set in backend/.env (compose default will be used)"
+    fi
+
+    if [ "${ENGINEERING_OPS_ENABLED:-true}" = "true" ]; then
+        if [ -z "${SANDBOX_AGENT_API_KEY:-}" ]; then
+            log_warn "ENGINEERING_OPS_ENABLED=true but SANDBOX_AGENT_API_KEY is empty; using compose default token"
+        fi
+        if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
+            log_warn "ENGINEERING_OPS_ENABLED=true and SANDBOX_AGENT_BASE_URL is empty; backend capabilities will report offline until configured"
+        fi
+    fi
+
     log_success "Environment file loaded"
 }
 
@@ -126,6 +140,35 @@ start_choreo() {
     return 1
 }
 
+# Start Sandbox Agent server for EngineeringOps developer worker
+start_sandbox_agent() {
+    log_section "Sandbox Agent (EngineeringOps)"
+    log_info "Starting sandbox-agent service..."
+    cd "$PROJECT_ROOT"
+
+    export SANDBOX_AGENT_API_KEY NEBIUS_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
+
+    docker-compose build sandbox-agent
+    docker-compose up -d sandbox-agent
+
+    log_info "Waiting for sandbox-agent to be ready..."
+    local max_attempts=30
+    local attempt=0
+    local token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -sf -H "Authorization: Bearer ${token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
+            log_success "sandbox-agent is ready (API: http://localhost:${SANDBOX_AGENT_PORT})"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "sandbox-agent failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs sandbox-agent"
+    return 1
+}
+
 # Build and start growth-browser-service (for Growth Engine)
 start_growth_browser_service() {
     log_section "Growth Browser Service (Demand Radar)"
@@ -133,7 +176,7 @@ start_growth_browser_service() {
     cd "$PROJECT_ROOT"
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY SANDBOX_AGENT_API_KEY
 
     # Build the growth-browser-service
     docker-compose build growth-browser-service
@@ -452,6 +495,13 @@ show_status() {
         fi
     fi
 
+    local sandbox_token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
+    if curl -sf -H "Authorization: Bearer ${sandbox_token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
+        echo -e "  Sandbox Agent:        ${GREEN}✓ Running${NC} (http://localhost:${SANDBOX_AGENT_PORT})"
+    else
+        echo -e "  Sandbox Agent:        ${RED}✗ Not running${NC}"
+    fi
+
     echo ""
     echo -e "${CYAN}Core Services:${NC}"
 
@@ -555,6 +605,7 @@ usage() {
     echo "  choreo        Start Choreo orchestration server"
     echo "  growth        Start only growth-browser-service (demand radar)"
     echo "  browsers      Start all browser services"
+    echo "  sandbox       Start sandbox-agent service (EngineeringOps)"
     echo "  agent         Start agent browser service (Auto mode)"
     echo "  bookkeeper    Start bookkeeper browser service (reconciliation)"
     echo "  research      Start research browser service (bank transaction research)"
@@ -585,6 +636,7 @@ main() {
             check_docker
             check_env
             start_choreo
+            start_sandbox_agent
             start_bookkeeper_browser_service
             start_research_browser_service
             start_all_browser_services
@@ -603,6 +655,7 @@ main() {
             check_docker
             check_env
             start_choreo
+            start_sandbox_agent
             start_bookkeeper_browser_service
             start_research_browser_service
             start_all_browser_services
@@ -629,6 +682,12 @@ main() {
             check_docker
             check_env
             start_all_browser_services
+            show_status
+            ;;
+        sandbox)
+            check_docker
+            check_env
+            start_sandbox_agent
             show_status
             ;;
         agent)

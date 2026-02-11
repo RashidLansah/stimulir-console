@@ -180,6 +180,20 @@ class Settings(BaseSettings):
     OPENCODE_DOCKER_IMAGE: str = "node:22-slim"
 
     # ============================================
+    # Engineering Ops / Developer Worker
+    # ============================================
+    ENGINEERING_OPS_ENABLED: bool = True
+    ENGINEERING_OPS_FILES_ENABLED: bool = False
+    ENGINEERING_OPS_WORKSPACE_ROOT: str = ""
+    SANDBOX_AGENT_BASE_URL: str = ""
+    SANDBOX_AGENT_API_KEY: str = ""
+    SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
+    SANDBOX_AGENT_DEFAULT_MODEL: str = "nebius-token-factory/MiniMaxAI/MiniMax-M2.1"
+    SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
+    SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
+    SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
+
+    # ============================================
     # Unified Agent Container Configuration
     # ============================================
     # Default model for agent tasks (browser + code modes)

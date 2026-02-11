@@ -34,7 +34,7 @@ interface StoredSession {
   updatedAt: string;
   messageCount: number;
   metadata?: {
-    domain?: 'finance_ops' | string;
+    domain?: 'finance_ops' | 'engineering_ops' | string;
     threadType?: 'task_thread' | 'month_workspace';
     operationType?: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
     modeContext?: 'swipe' | 'list' | 'kanban';

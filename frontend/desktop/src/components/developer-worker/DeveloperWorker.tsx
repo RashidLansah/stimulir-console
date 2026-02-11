@@ -3,7 +3,7 @@
  * Main interface for the containerized code/ops agent
  */
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import {
   Code,
@@ -12,29 +12,31 @@ import {
   Play,
   Square,
   RefreshCw,
-  Settings,
   GitBranch,
   Package,
-  Cpu,
-  HardDrive,
   X,
   ChevronLeft,
   ChevronRight,
   Maximize2,
   Minimize2,
   Loader2,
+  AlertTriangle,
+  Wrench,
 } from 'lucide-react';
 import { useDevSession } from '@/lib/hooks/useDevSession';
 import { TerminalOutput } from './TerminalOutput';
 import { FileBrowser } from './FileBrowser';
-import type { FileInfo, DevEnvironment } from '@/lib/types/developer-worker';
+import type { FileInfo, TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { useToast } from '@/components/ui/toaster';
+import { useAuth } from '@/lib/auth/auth-context';
 
 interface DeveloperWorkerProps {
   chatSessionId: string;
   isOpen?: boolean;
   onClose?: () => void;
   embedded?: boolean;
+  handoffTask?: TaskHandoffPayload | null;
+  handoffNonce?: number;
 }
 
 export function DeveloperWorker({
@@ -42,14 +44,35 @@ export function DeveloperWorker({
   isOpen = true,
   onClose,
   embedded = false,
+  handoffTask = null,
+  handoffNonce = 0,
 }: DeveloperWorkerProps) {
+  const { session: authSession } = useAuth();
   const [activeTab, setActiveTab] = useState<'terminal' | 'files'>('terminal');
   const [commandInput, setCommandInput] = useState('');
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [currentPath, setCurrentPath] = useState('/workspace');
   const [showSidebar, setShowSidebar] = useState(true);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [autoRetryExhausted, setAutoRetryExhausted] = useState(false);
+  const [autoRetryAttempts, setAutoRetryAttempts] = useState(0);
+  const [bootstrapTick, setBootstrapTick] = useState(0);
   const { addToast } = useToast();
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAttemptsRef = useRef(0);
+  const createInFlightRef = useRef(false);
+  const handoffSignatureRef = useRef<string | null>(null);
+  const MAX_AUTO_RETRIES = 4;
+
+  const notifyError = useCallback(
+    (err: string) => {
+      addToast(err, 'error', 4000, undefined, {
+        dedupeKey: `developer-worker:${chatSessionId}:${err}`,
+        dedupeMs: 60000,
+      });
+    },
+    [addToast, chatSessionId],
+  );
 
   const {
     session,
@@ -58,17 +81,21 @@ export function DeveloperWorker({
     isExecuting,
     currentOutput,
     error,
+    errorDetail,
+    capabilities,
     createSession,
+    refreshCapabilities,
     runCommand,
+    sendTaskHandoff,
     listFiles,
     readFile,
-    writeFile,
     deleteFile,
     cancelAction,
     terminateSession,
   } = useDevSession({
     chatSessionId,
-    onError: (err) => addToast(err, 'error'),
+    authToken: authSession?.access_token,
+    onError: notifyError,
     onActionComplete: (action) => {
       if (action.type === 'list_files' && action.result) {
         setFiles(action.result);
@@ -76,19 +103,110 @@ export function DeveloperWorker({
     },
   });
 
-  // Initialize session
-  useEffect(() => {
-    if (isOpen && !session) {
-      createSession({ workingDirectory: '/workspace' });
+  const filesEnabled = capabilities?.files ?? false;
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
     }
-  }, [isOpen, session, createSession]);
+  }, []);
+
+  const handleRetrySession = useCallback(async () => {
+    clearRetryTimer();
+    retryAttemptsRef.current = 0;
+    setAutoRetryAttempts(0);
+    setAutoRetryExhausted(false);
+    await refreshCapabilities();
+    setBootstrapTick((value) => value + 1);
+  }, [clearRetryTimer, refreshCapabilities]);
+
+  // Initialize session with bounded retry/backoff.
+  useEffect(() => {
+    if (
+      !isOpen ||
+      session ||
+      isLoading ||
+      autoRetryExhausted ||
+      createInFlightRef.current ||
+      retryTimerRef.current
+    ) {
+      return;
+    }
+    if (capabilities && !capabilities.enabled) {
+      return;
+    }
+
+    let cancelled = false;
+    createInFlightRef.current = true;
+    void createSession({ workingDirectory: '/workspace' })
+      .then(() => {
+        if (cancelled) return;
+        clearRetryTimer();
+        retryAttemptsRef.current = 0;
+        setAutoRetryAttempts(0);
+        setAutoRetryExhausted(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        retryAttemptsRef.current += 1;
+        const attempts = retryAttemptsRef.current;
+        setAutoRetryAttempts(attempts);
+        const shouldRetry = attempts < MAX_AUTO_RETRIES;
+        setAutoRetryExhausted(!shouldRetry);
+        if (shouldRetry) {
+          const delayMs = Math.min(1000 * 2 ** (attempts - 1), 12000);
+          clearRetryTimer();
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null;
+            setBootstrapTick((value) => value + 1);
+          }, delayMs);
+        }
+      })
+      .finally(() => {
+        createInFlightRef.current = false;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, session, isLoading, autoRetryExhausted, capabilities?.enabled, createSession, clearRetryTimer, bootstrapTick]);
 
   // Load files when path changes
   useEffect(() => {
-    if (session?.status === 'ready') {
+    if (filesEnabled && session?.status === 'ready') {
       handleRefreshFiles();
     }
-  }, [session?.status, currentPath]);
+  }, [filesEnabled, session?.status, currentPath]);
+
+  useEffect(() => {
+    if (!filesEnabled && activeTab === 'files') {
+      setActiveTab('terminal');
+    }
+  }, [activeTab, filesEnabled]);
+
+  // Auto-send executing task context to developer worker once per task/lane.
+  useEffect(() => {
+    if (!session || !handoffTask || handoffTask.lane !== 'executing') {
+      return;
+    }
+    const signature = [
+      session.id,
+      handoffTask.task_id,
+      handoffTask.status,
+      handoffTask.lane,
+      handoffNonce,
+    ].join(':');
+    if (handoffSignatureRef.current === signature) {
+      return;
+    }
+
+    handoffSignatureRef.current = signature;
+    void sendTaskHandoff(handoffTask).catch((err) => {
+      const message = err instanceof Error ? err.message : 'Failed to send task context to developer worker';
+      notifyError(message);
+    });
+  }, [session, handoffTask, handoffNonce, sendTaskHandoff, notifyError]);
 
   // Handle command submission
   const handleRunCommand = useCallback(async () => {
@@ -108,10 +226,11 @@ export function DeveloperWorker({
 
   // Refresh files
   const handleRefreshFiles = useCallback(async () => {
+    if (!filesEnabled) return;
     if (!session) return;
     const fileList = await listFiles(currentPath);
     setFiles(fileList);
-  }, [session, currentPath, listFiles]);
+  }, [filesEnabled, session, currentPath, listFiles]);
 
   // Handle file navigation
   const handleNavigate = useCallback((path: string) => {
@@ -133,7 +252,53 @@ export function DeveloperWorker({
     handleRefreshFiles();
   }, [deleteFile, handleRefreshFiles]);
 
+  useEffect(() => {
+    return () => {
+      clearRetryTimer();
+    };
+  }, [clearRetryTimer]);
+
+  useEffect(() => {
+    if (isOpen) {
+      return;
+    }
+    clearRetryTimer();
+    createInFlightRef.current = false;
+    retryAttemptsRef.current = 0;
+    setAutoRetryAttempts(0);
+    setAutoRetryExhausted(false);
+  }, [isOpen, clearRetryTimer]);
+
   if (!isOpen && !embedded) return null;
+
+  const capabilityUnavailable = Boolean(capabilities && !capabilities.enabled);
+  const setupHints = capabilities?.requiredConfig?.length
+    ? `Missing configuration: ${capabilities.requiredConfig.join(', ')}`
+    : null;
+  const offlineMessage =
+    capabilities?.errorMessage ||
+    capabilities?.reason ||
+    errorDetail?.message ||
+    error ||
+    'Developer worker is currently unavailable.';
+  const runState: 'Starting' | 'Ready' | 'Running' | 'Error' | 'Disconnected' =
+    isLoading
+      ? 'Starting'
+      : (error || capabilityUnavailable)
+        ? 'Error'
+        : isExecuting
+          ? 'Running'
+          : (session && isConnected)
+            ? 'Ready'
+            : 'Disconnected';
+  const runStateTone =
+    runState === 'Ready'
+      ? 'text-emerald-600'
+      : runState === 'Running'
+        ? 'text-indigo-600'
+        : runState === 'Error'
+          ? 'text-rose-600'
+          : 'text-muted-foreground';
 
   const content = (
     <div className={cn(
@@ -159,9 +324,15 @@ export function DeveloperWorker({
                 <div className="flex items-center gap-1 text-xs text-muted-foreground">
                   <span className={cn(
                     "w-1.5 h-1.5 rounded-full",
-                    isConnected ? "bg-green-500" : "bg-gray-400"
+                    runState === 'Ready'
+                      ? "bg-emerald-500"
+                      : runState === 'Running'
+                        ? "bg-indigo-500 animate-pulse"
+                        : runState === 'Error'
+                          ? "bg-rose-500"
+                          : "bg-gray-400"
                   )} />
-                  {session?.status || 'Disconnected'}
+                  <span className={runStateTone}>{runState}</span>
                 </div>
               </div>
             </div>
@@ -282,18 +453,20 @@ export function DeveloperWorker({
                 <TerminalIcon className="w-4 h-4" />
                 Terminal
               </button>
-              <button
-                onClick={() => setActiveTab('files')}
-                className={cn(
-                  "flex items-center gap-2 px-3 py-1.5 rounded text-sm transition-colors",
-                  activeTab === 'files'
-                    ? "bg-background shadow-sm"
-                    : "hover:bg-secondary-foreground/10"
-                )}
-              >
-                <FolderTree className="w-4 h-4" />
-                Files
-              </button>
+              {filesEnabled ? (
+                <button
+                  onClick={() => setActiveTab('files')}
+                  className={cn(
+                    "flex items-center gap-2 px-3 py-1.5 rounded text-sm transition-colors",
+                    activeTab === 'files'
+                      ? "bg-background shadow-sm"
+                      : "hover:bg-secondary-foreground/10"
+                  )}
+                >
+                  <FolderTree className="w-4 h-4" />
+                  Files
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -325,11 +498,59 @@ export function DeveloperWorker({
 
         {/* Content */}
         <div className="flex-1 overflow-hidden">
+          {(capabilityUnavailable || (error && !session)) && (
+            <div className="mx-4 mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium">{offlineMessage}</p>
+                  {setupHints ? <p className="mt-1 text-xs text-rose-600">{setupHints}</p> : null}
+                  {capabilities?.errorCode ? (
+                    <p className="mt-1 text-[11px] text-rose-600/90">
+                      Code: {capabilities.errorCode}
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  onClick={() => void handleRetrySession()}
+                  className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          )}
           {isLoading ? (
             <div className="flex items-center justify-center h-full">
               <div className="flex flex-col items-center gap-4">
                 <Loader2 className="w-8 h-8 animate-spin text-primary" />
                 <p className="text-sm text-muted-foreground">Starting developer environment...</p>
+              </div>
+            </div>
+          ) : !session ? (
+            <div className="flex h-full items-center justify-center p-6">
+              <div className="w-full max-w-md rounded-xl border border-border bg-card p-5 text-center">
+                <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[hsl(var(--accent,28_30%_95%))] text-primary">
+                  <Wrench className="h-5 w-5" />
+                </div>
+                <p className="text-sm font-semibold text-foreground">Developer worker disconnected</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {autoRetryExhausted
+                    ? 'Auto-retry is paused after repeated failures. Retry manually when the sandbox agent is healthy.'
+                    : 'Preparing developer environment...'}
+                </p>
+                {autoRetryAttempts > 0 ? (
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    Retry attempts: {autoRetryAttempts}/{MAX_AUTO_RETRIES}
+                  </p>
+                ) : null}
+                <button
+                  onClick={() => void handleRetrySession()}
+                  className="mt-4 inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary/60"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry connection
+                </button>
               </div>
             </div>
           ) : activeTab === 'terminal' ? (
@@ -373,22 +594,28 @@ export function DeveloperWorker({
             </div>
           ) : (
             <div className="h-full p-4">
-              <FileBrowser
-                files={files}
-                currentPath={currentPath}
-                onNavigate={handleNavigate}
-                onFileSelect={handleFileSelect}
-                onFileDelete={handleFileDelete}
-                onRefresh={handleRefreshFiles}
-                isLoading={isExecuting}
-                className="h-full"
-              />
+              {filesEnabled ? (
+                <FileBrowser
+                  files={files}
+                  currentPath={currentPath}
+                  onNavigate={handleNavigate}
+                  onFileSelect={handleFileSelect}
+                  onFileDelete={handleFileDelete}
+                  onRefresh={handleRefreshFiles}
+                  isLoading={isExecuting}
+                  className="h-full"
+                />
+              ) : (
+                <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-border bg-secondary/30 text-sm text-muted-foreground">
+                  File tools are disabled for this environment.
+                </div>
+              )}
             </div>
           )}
         </div>
 
         {/* Error display */}
-        {error && (
+        {error && session && !capabilityUnavailable && (
           <div className="mx-4 mb-4 p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-lg text-sm">
             {error}
           </div>

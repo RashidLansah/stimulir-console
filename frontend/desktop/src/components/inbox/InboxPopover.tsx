@@ -18,10 +18,12 @@ import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 import { useToast } from '@/components/ui/toaster';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import {
   deleteLocalChatHistorySession,
+  getAllowedChatDomains,
   getHistoryTagClass,
   getHistoryTags,
   getLocalChatHistorySessions,
@@ -122,6 +124,9 @@ export function InboxPopover({
   const navigate = useNavigate();
   const { addToast } = useToast();
   const { activeProfile } = useBusiness();
+  const { user } = useAuth();
+  const isOverlord = Boolean((user as any)?.is_superadmin);
+  const allowedDomains = useMemo(() => getAllowedChatDomains(isOverlord), [isOverlord]);
 
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'chats' | 'notifications'>('chats');
@@ -340,10 +345,10 @@ export function InboxPopover({
   // When opening the inbox, refresh both sources.
   useEffect(() => {
     if (!isOpen) return;
-    setHistorySessions(getLocalChatHistorySessions().slice(0, 30));
+    setHistorySessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 30));
     fetchNotifications();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, activeProfile?.id]);
+  }, [isOpen, activeProfile?.id, allowedDomains]);
 
   const openChatSession = (sessionItem: LocalChatHistorySession) => {
     const taskIdFromHistory = sessionItem.metadata?.topicId || fallbackTaskId;
@@ -353,7 +358,7 @@ export function InboxPopover({
     }
 
     const monthKey = sessionItem.metadata?.monthKey || currentMonthKey;
-    navigate(`/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
+    navigate(`/ops/finance/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
 
     const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
     setSeenMap(nextSeen);
