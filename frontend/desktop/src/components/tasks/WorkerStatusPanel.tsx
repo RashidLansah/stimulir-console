@@ -4,6 +4,12 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
+import { DemandRadar } from '@/components/growth/DemandRadar';
+import { ExperimentLab } from '@/components/growth/ExperimentLab';
+import { GrowthOverview } from '@/components/growth/GrowthOverview';
+import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
+import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
+import { growthOpsApi, workerApi, type GrowthOpsStatusResponse } from '@/lib/api/growth';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -71,7 +77,8 @@ interface WorkerStatus {
 interface WorkerStatusPopoverProps {
   isOpen: boolean;
   onClose: () => void;
-  opsDomain?: 'finance' | 'engineering';
+  opsDomain?: 'finance' | 'engineering' | 'growth';
+  onGrowthItemSelect?: (selection: GrowthContextSelection) => void;
   engineeringSnapshot?: {
     backlog: number;
     executing: number;
@@ -85,6 +92,17 @@ interface WorkerStatusPopoverProps {
       taskType?: string;
     } | null;
   };
+}
+
+export interface GrowthContextSelection {
+  id: string;
+  entityType: 'signal' | 'lead' | 'experiment' | 'monitor_event' | string;
+  entityId?: string;
+  sourceWorker: string;
+  stage?: string;
+  title: string;
+  timestamp?: string;
+  metadata?: Record<string, any>;
 }
 
 interface BookkeeperStatus {
@@ -113,16 +131,19 @@ interface BookkeeperStatus {
 }
 
 type WorkerTab = 'research' | 'bookkeeper';
+type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
 
 export function WorkerStatusPopover({
   isOpen,
   onClose,
   opsDomain = 'finance',
+  onGrowthItemSelect: _onGrowthItemSelect,
   engineeringSnapshot,
 }: WorkerStatusPopoverProps) {
   const { session, user } = useAuth();
   const { activeProfile } = useBusiness();
   const isEngineeringOps = opsDomain === 'engineering';
+  const isGrowthOps = opsDomain === 'growth';
   const developerChatSessionId = `engineering-ops:${(user as any)?.id || 'anonymous'}:${activeProfile?.id || 'global'}`;
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -137,6 +158,9 @@ export function WorkerStatusPopover({
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
   const [handoffNonce, setHandoffNonce] = useState(0);
+  const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
+  const [growthQueueStatus, setGrowthQueueStatus] = useState<Awaited<ReturnType<typeof workerApi.getStatus>> | null>(null);
+  const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
 
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
@@ -248,10 +272,25 @@ export function WorkerStatusPopover({
     }
   };
 
+  const fetchGrowthStatus = async (isManualRefresh = false) => {
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      const [opsStatus, queueStatus] = await Promise.all([
+        growthOpsApi.getOpsStatus(),
+        workerApi.getStatus(),
+      ]);
+      setGrowthStatus(opsStatus);
+      setGrowthQueueStatus(queueStatus);
+    } catch (_err) {
+      // Keep panel resilient; embedded modules have their own data/error surfaces.
+    } finally {
+      if (isManualRefresh) setRefreshing(false);
+    }
+  };
 
   // Use SSE for real-time streaming when popover is open
   useEffect(() => {
-    if (isEngineeringOps) return;
+    if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
     }
@@ -327,11 +366,11 @@ export function WorkerStatusPopover({
         clearInterval(diagnosticsInterval);
       }
     };
-  }, [activeProfile?.id, isEngineeringOps, isOpen, session?.access_token]);
+  }, [activeProfile?.id, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
 
   // Fetch bookkeeper status when tab changes or popover opens
   useEffect(() => {
-    if (isEngineeringOps) return;
+    if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
     }
@@ -342,28 +381,28 @@ export function WorkerStatusPopover({
       const interval = setInterval(fetchBookkeeperStatus, 5000);
       return () => clearInterval(interval);
     }
-  }, [activeProfile?.id, activeTab, isEngineeringOps, isOpen, session?.access_token]);
+  }, [activeProfile?.id, activeTab, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
 
 
   useEffect(() => {
-    if (isEngineeringOps) return;
+    if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen) {
       setShowLiveView(false);
     }
-  }, [isEngineeringOps, isOpen]);
+  }, [isEngineeringOps, isGrowthOps, isOpen]);
 
   // If execution ends, always hide any previously-open live view so we don't keep a stale iframe around.
   useEffect(() => {
-    if (isEngineeringOps) return;
+    if (isEngineeringOps || isGrowthOps) return;
     if (!status?.currently_executing && showLiveView) {
       setShowLiveView(false);
     }
-  }, [isEngineeringOps, showLiveView, status?.currently_executing]);
+  }, [isEngineeringOps, isGrowthOps, showLiveView, status?.currently_executing]);
 
   // Auto-show noVNC when a non-timeline browser task starts executing.
   // Timeline-first tasks (research/bookkeeper flows) should use timeline/milestones instead.
   useEffect(() => {
-    if (isEngineeringOps) return;
+    if (isEngineeringOps || isGrowthOps) return;
     const currentTaskType = status?.currently_executing?.task_type;
     const timelineFirst =
       currentTaskType === 'bank_transaction' ||
@@ -378,7 +417,14 @@ export function WorkerStatusPopover({
     if (status?.currently_executing?.execution_mode === 'browser' && status?.novnc_url) {
       setShowLiveView(true);
     }
-  }, [isEngineeringOps, showLiveView, status?.currently_executing?.execution_mode, status?.currently_executing?.task_type, status?.novnc_url]);
+  }, [isEngineeringOps, isGrowthOps, showLiveView, status?.currently_executing?.execution_mode, status?.currently_executing?.task_type, status?.novnc_url]);
+
+  useEffect(() => {
+    if (!isGrowthOps || !isOpen) return;
+    fetchGrowthStatus();
+    const interval = setInterval(() => fetchGrowthStatus(), 5000);
+    return () => clearInterval(interval);
+  }, [isGrowthOps, isOpen, session?.access_token]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -407,11 +453,15 @@ export function WorkerStatusPopover({
 
   if (!isOpen) return null;
 
+  const unifiedPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
+  const developerPanelClassName = "fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]";
+  const growthPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
+
   if (isEngineeringOps) {
     const runStateLabel =
       engineeringSnapshot?.executing && engineeringSnapshot.executing > 0
         ? 'Running'
-        : 'Ready';
+        : 'Idle';
     const handoffTask = engineeringSnapshot?.currentTask
       ? {
           task_id: engineeringSnapshot.currentTask.id,
@@ -425,11 +475,11 @@ export function WorkerStatusPopover({
     return (
       <>
         <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
-        <div className="fixed left-1/2 top-16 z-50 h-[min(82vh,760px)] w-[min(96vw,1100px)] -translate-x-1/2 overflow-hidden rounded-xl border border-border bg-card shadow-2xl">
+        <div className={developerPanelClassName}>
           <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
               <div className="h-2 w-2 rounded-full bg-indigo-500" />
-              <span className="text-sm font-semibold text-foreground">Developer Agent</span>
+              <span className="text-sm font-semibold text-foreground">Developer Worker</span>
             </div>
             <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
               Worker {runStateLabel}
@@ -442,8 +492,8 @@ export function WorkerStatusPopover({
               <X className="w-4 h-4 text-muted-foreground" />
             </button>
           </div>
-          <div className="h-[calc(100%-49px)] p-3 space-y-3">
-            <div className="grid grid-cols-5 gap-2">
+          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
+            <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
                 <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
                 <div className="text-[10px] uppercase text-yellow-800/80">Backlog</div>
@@ -466,7 +516,7 @@ export function WorkerStatusPopover({
               </div>
             </div>
 
-            <div className="flex items-center justify-between rounded-lg border border-border bg-secondary/20 px-3 py-2">
+            <div className="mb-3 flex items-center justify-between rounded-lg border border-border bg-secondary/20 px-3 py-2">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-foreground">
                   {handoffTask
@@ -476,6 +526,9 @@ export function WorkerStatusPopover({
                 {handoffTask ? (
                   <p className="text-[11px] text-muted-foreground">Task ID: {handoffTask.task_id}</p>
                 ) : null}
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Choreo updates lane state. Developer Worker auto-connects when a task moves to Executing.
+                </p>
               </div>
               <button
                 onClick={() => setHandoffNonce((value) => value + 1)}
@@ -491,13 +544,127 @@ export function WorkerStatusPopover({
               </button>
             </div>
 
-            <div className="h-[calc(100%-124px)]">
+            <div className="min-h-0 flex-1">
               <DeveloperWorker
                 chatSessionId={developerChatSessionId}
                 embedded
+                autoStart={Boolean(handoffTask)}
                 handoffTask={handoffTask}
                 handoffNonce={handoffNonce}
               />
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (isGrowthOps) {
+    const runStateLabel = growthStatus?.workers?.radar?.running || growthStatus?.workers?.experiment?.running ? 'Running' : 'Idle';
+    const queueByStatus = growthQueueStatus?.queue?.by_status || {};
+
+    return (
+      <>
+        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        <div className={growthPanelClassName}>
+          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <span className="text-sm font-semibold text-foreground">Growth Worker</span>
+            </div>
+            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              Worker {runStateLabel}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => fetchGrowthStatus(true)}
+                disabled={refreshing}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+                title="Refresh growth worker"
+              >
+                <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && 'animate-spin')} />
+              </button>
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                title="Close"
+              >
+                <X className="w-4 h-4 text-muted-foreground" />
+              </button>
+            </div>
+          </div>
+          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
+            <div className="mb-3 flex justify-center">
+              <div className="max-w-full overflow-x-auto">
+                <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-secondary/30 p-1">
+                {([
+                  ['overview', 'Overview'],
+                  ['radar', 'Signal'],
+                  ['simulation', 'Market Sim'],
+                  ['leads', 'Leads'],
+                  ['playbook', 'Playbook'],
+                ] as Array<[GrowthWorkerTab, string]>).map(([tabId, label]) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    onClick={() => setGrowthWorkerTab(tabId)}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
+                      growthWorkerTab === tabId ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
+              {growthWorkerTab === 'overview' ? (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="min-h-0 flex-1 overflow-auto p-3">
+                    <GrowthOverview compact />
+                  </div>
+                  <details className="border-t border-border bg-card">
+                    <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
+                      Diagnostics (raw queue states)
+                    </summary>
+                    <div className="grid grid-cols-2 gap-2 px-3 pb-3 text-[11px] text-muted-foreground sm:grid-cols-3">
+                      <div>pending: {queueByStatus.pending || 0}</div>
+                      <div>leased: {queueByStatus.leased || 0}</div>
+                      <div>running: {queueByStatus.running || 0}</div>
+                      <div>completed: {queueByStatus.completed || 0}</div>
+                      <div>failed: {queueByStatus.failed || 0}</div>
+                      <div>cancelled: {(queueByStatus.cancelled || queueByStatus.canceled || 0)}</div>
+                    </div>
+                  </details>
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'radar' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <DemandRadar compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'simulation' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <ExperimentLab compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'leads' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <LeadDiscovery compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'playbook' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <PlaybookBuilder compact />
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
@@ -551,7 +718,7 @@ export function WorkerStatusPopover({
 	      />
 
 	      {/* Popover */}
-	      <div className="fixed top-16 right-4 w-[420px] bg-card rounded-xl border border-border shadow-2xl z-50 overflow-hidden">
+	      <div className={unifiedPanelClassName}>
 	        {/* Header with Tabs */}
 	        <div className="px-4 py-3 border-b border-border bg-card">
 	          <div className="flex items-center justify-between mb-2">
@@ -562,9 +729,7 @@ export function WorkerStatusPopover({
 	                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
 	                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
-	              <span className="text-sm font-semibold text-foreground">
-	                {activeTab === 'research' ? 'Research Worker' : 'Bookkeeper Worker'}
-	              </span>
+		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
 	            </div>
 	            <div className="flex items-center gap-1">
 	              <button

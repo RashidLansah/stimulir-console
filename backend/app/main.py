@@ -1,18 +1,24 @@
-import asyncio
 import logging
 import sys
 import traceback
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+import httpx
 from app.core.config import settings
 from app.api.v1.api import api_router
 from app.api import deps
-from app.services import WorkerExecutor
-from app.services.growth_worker_executor import GrowthWorkerExecutor
+from app.services.runtime_launcher import (
+    RuntimeTasks,
+    includes_role,
+    normalize_role,
+    start_runtime_tasks,
+    stop_runtime_tasks,
+    sync_prompts,
+)
 from asyncpg.exceptions import CannotConnectNowError
 from sqlalchemy.exc import DisconnectionError, OperationalError
 
@@ -24,148 +30,24 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
-
-# Background worker tasks
-worker_task: asyncio.Task | None = None
-choreo_worker_task: asyncio.Task | None = None
-lease_cleanup_task: asyncio.Task | None = None
-growth_worker_task: asyncio.Task | None = None
-experiment_scheduler_task: asyncio.Task | None = None
-bookkeeper_worker_task: asyncio.Task | None = None
+APP_ROLE = normalize_role(settings.APP_ROLE)
+runtime_tasks = RuntimeTasks()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task, choreo_worker_task, lease_cleanup_task, growth_worker_task, experiment_scheduler_task, bookkeeper_worker_task
+    """Manage application lifespan for API and role-driven background workers."""
+    global runtime_tasks
+    logger.info("Application startup with APP_ROLE=%s", APP_ROLE)
 
-    # Sync prompts from seed files to database
-    logger.info("Syncing prompts from seed files...")
-    try:
-        from app.core.database import get_async_session
-        from app.services.prompt_manager import PromptManager
+    if includes_role(APP_ROLE, "api") or includes_role(APP_ROLE, "scheduler"):
+        await sync_prompts()
 
-        async with get_async_session() as db:
-            manager = PromptManager(db)
-            results = await manager.sync_all_prompts()
-            logger.info(f"Prompts synced: {results['synced']} synced, {results['skipped']} skipped, {results['failed']} failed")
-    except Exception as e:
-        logger.error(f"Failed to sync prompts on startup: {e}")
-
-    # Start the background worker (for research tasks)
-    # Use Choreo if enabled, otherwise fall back to legacy WorkerExecutor
-    if settings.CHOREO_ENABLED:
-        logger.info(f"Starting Choreo-based research worker, server={settings.CHOREO_SERVER_URL}")
-        from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
-
-        # Start lease cleanup worker (runs independently to clean expired leases)
-        lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
-        logger.info("Lease cleanup worker started")
-
-        # Simple startup like growth worker - let system handle restarts
-        choreo_worker_task = asyncio.create_task(start_choreo_worker())
-        logger.info("Choreo worker started")
-    else:
-        logger.info("Starting legacy research worker (WorkerExecutor)...")
-        worker = WorkerExecutor()
-        worker_task = asyncio.create_task(worker.run_loop())
-        logger.info("Legacy research worker task created")
-
-    # Outbox dispatcher removed - using direct Choreo event sending
-
-    # Start the growth worker (for growth engine tasks)
-    if getattr(settings, "GROWTH_WORKER_ENABLED", False):
-        logger.info("Starting growth worker...")
-        growth_worker = GrowthWorkerExecutor()
-        growth_worker_task = asyncio.create_task(growth_worker.run_loop())
-        logger.info("Growth worker started")
-    else:
-        logger.info("Growth worker disabled (set GROWTH_WORKER_ENABLED=true to enable)")
-
-    # Start experiment scheduler (for scheduled simulations)
-    if getattr(settings, "EXPERIMENT_SCHEDULER_ENABLED", False):
-        logger.info("Starting experiment scheduler...")
-        from app.services.experiment_scheduler import ExperimentScheduler
-        experiment_scheduler = ExperimentScheduler()
-        experiment_scheduler_task = asyncio.create_task(experiment_scheduler.run_loop())
-        logger.info("Experiment scheduler started")
-    else:
-        logger.info("Experiment scheduler disabled (set EXPERIMENT_SCHEDULER_ENABLED=true to enable)")
-
-    # Start bookkeeper worker (for Xero automation) if enabled
-    if getattr(settings, "BOOKKEEPER_ENABLED", False):
-        if settings.CHOREO_ENABLED:
-            # Register bookkeeper functions on the shared choreo worker
-            from app.services import bookkeeper_worker  # noqa: F401
-            logger.info("Bookkeeper functions registered with shared Choreo worker")
-        else:
-            logger.info("Starting bookkeeper worker...")
-            from app.services.bookkeeper_worker import start_bookkeeper_worker
-
-            async def _run_bookkeeper():
-                while True:
-                    try:
-                        await start_bookkeeper_worker()
-                    except asyncio.CancelledError:
-                        logger.info("Bookkeeper worker cancelled - shutdown")
-                        raise
-                    except Exception as e:
-                        logger.error(f"Bookkeeper worker crashed: {e}", exc_info=True)
-                        logger.info("Restarting bookkeeper worker in 5 seconds...")
-                        await asyncio.sleep(5)
-
-            bookkeeper_worker_task = asyncio.create_task(_run_bookkeeper())
-            logger.info("Bookkeeper worker task created")
-    else:
-        logger.info("Bookkeeper worker disabled (set BOOKKEEPER_ENABLED=true to enable)")
+    runtime_tasks = await start_runtime_tasks(APP_ROLE)
 
     yield
 
-    # Shutdown: stop the workers first
-    logger.info("Stopping workers...")
-    if worker_task:
-        worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
-
-    if choreo_worker_task:
-        choreo_worker_task.cancel()
-        try:
-            await choreo_worker_task
-        except asyncio.CancelledError:
-            pass
-
-    if lease_cleanup_task:
-        lease_cleanup_task.cancel()
-        try:
-            await lease_cleanup_task
-        except asyncio.CancelledError:
-            pass
-
-
-    if growth_worker_task:
-        growth_worker_task.cancel()
-        try:
-            await growth_worker_task
-        except asyncio.CancelledError:
-            pass
-
-    if experiment_scheduler_task:
-        experiment_scheduler_task.cancel()
-        try:
-            await experiment_scheduler_task
-        except asyncio.CancelledError:
-            pass
-
-    if bookkeeper_worker_task:
-        bookkeeper_worker_task.cancel()
-        try:
-            await bookkeeper_worker_task
-        except asyncio.CancelledError:
-            pass
-
-    logger.info("Workers stopped")
+    logger.info("Stopping runtime tasks for APP_ROLE=%s", APP_ROLE)
+    await stop_runtime_tasks(runtime_tasks)
 
     # Shutdown: close database connections
     logger.info("Closing database connections...")
@@ -236,9 +118,12 @@ app.add_middleware(
         "http://localhost:5175",
         "http://localhost:5176",
         "http://localhost:3000",
+        "https://console.stimulir.com",
+        "https://api.stimulir.com",
+        "https://downloads.stimulir.com",
         "chrome-extension://*",  # Allow Chrome extension
     ],
-    allow_origin_regex=r"(^https?://(localhost|127\.0\.0\.1)(:\d+)?$)|(^chrome-extension://.*$)",
+    allow_origin_regex=r"(^https?://(localhost|127\.0\.0\.1)(:\d+)?$)|(^chrome-extension://.*$)|(^https://([a-z0-9-]+\.)?stimulir\.com$)",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -250,7 +135,7 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 
 
 @app.get("/health")
-def health_check():
+async def health_check():
     """Health check endpoint with worker status and connection pool monitoring."""
     from app.services.choreo_worker import (
         CHOREO_WORKER_RUNNING,
@@ -259,7 +144,7 @@ def health_check():
         CHOREO_WORKER_POLL_COUNT,
         CHOREO_WORKER_LAST_POLL,
     )
-    from app.core.database import get_pool_status, engine
+    from app.core.database import get_pool_status
 
     pool_status = None
     db_healthy = False
@@ -279,9 +164,28 @@ def health_check():
         else:
             worker_status = "stopped"
 
+        # In split-role deployments APP_ROLE=api does not host the worker loop.
+        # Probe Choreo service health before declaring worker as stopped.
+        role = APP_ROLE.strip().lower()
+        hosts_research_worker = role in {"all", "worker-research"}
+        if not hosts_research_worker:
+            choreo_url = (settings.CHOREO_SERVER_URL or "").strip().rstrip("/")
+            if choreo_url:
+                try:
+                    async with httpx.AsyncClient(timeout=2.0) as client:
+                        response = await client.get(f"{choreo_url}/health")
+                    if response.status_code < 400:
+                        worker_status = "running"
+                    elif worker_status == "stopped":
+                        worker_status = "degraded"
+                except httpx.HTTPError:
+                    if worker_status == "stopped":
+                        worker_status = "degraded"
+
     return {
         "status": "ok",
         "version": "0.1.0",
+        "app_role": APP_ROLE,
         "database": {
             "healthy": db_healthy,
             "pool": pool_status,

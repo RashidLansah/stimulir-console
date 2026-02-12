@@ -178,7 +178,7 @@ describe('ArtifactFullscreen', () => {
 
   it('shows close button', () => {
     render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
-    expect(screen.getByText('Close')).toBeTruthy();
+    expect(screen.getByText('Back to chat')).toBeTruthy();
   });
 
   it('uses warm background for fullscreen overlay', () => {

@@ -135,7 +135,7 @@ describe('ChatMessage', () => {
     it('shows token count when present', () => {
       render(
         <ChatMessage
-          message={makeMessage({ tokens: { total: 1234, prompt: 500, completion: 734 } })}
+          message={makeMessage({ tokens: { total: 1234, input: 500, output: 734 } })}
         />
       );
       expect(screen.getByText('1,234 tokens')).toBeTruthy();
@@ -144,7 +144,7 @@ describe('ChatMessage', () => {
     it('does not show tokens while streaming', () => {
       render(
         <ChatMessage
-          message={makeMessage({ tokens: { total: 100, prompt: 50, completion: 50 }, status: 'streaming' })}
+          message={makeMessage({ tokens: { total: 100, input: 50, output: 50 }, status: 'streaming' })}
           isStreaming
         />
       );
@@ -204,7 +204,8 @@ describe('ChatMessage', () => {
     it('renders visible assistant summary when artifact is present', () => {
       const content = `- Summary line\n<antArtifact identifier="a" title="Art" type="text/markdown">x</antArtifact>`;
       render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
-      expect(screen.getByText('- Summary line')).toBeTruthy();
+      // Markdown list renders without the literal "-" prefix.
+      expect(screen.getByText('Summary line')).toBeTruthy();
       expect(screen.queryByText('Artifact ready. Open from the card below.')).toBeNull();
     });
 

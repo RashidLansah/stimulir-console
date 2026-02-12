@@ -2,8 +2,38 @@
 set -e
 
 echo "[backend] running alembic migrations..."
-if ! alembic upgrade head 2>&1; then
-    echo "[backend] WARNING: migrations failed (database unreachable?), continuing anyway..."
+# Migrations must run against the runtime DATABASE_URL (often injected at runtime).
+# We retry a few times to handle transient DNS/network hiccups on startup.
+attempt=1
+max_attempts="${ALEMBIC_MAX_ATTEMPTS:-8}"
+sleep_seconds="${ALEMBIC_RETRY_SLEEP_SECONDS:-2}"
+while :; do
+    if alembic upgrade head 2>&1; then
+        break
+    fi
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+        echo "[backend] WARNING: migrations failed after $attempt attempts, continuing anyway..."
+        break
+    fi
+
+    echo "[backend] migrations failed (attempt $attempt/$max_attempts); retrying in ${sleep_seconds}s..."
+    attempt=$((attempt + 1))
+    sleep "$sleep_seconds"
+    if [ "$sleep_seconds" -lt 30 ]; then
+        sleep_seconds=$((sleep_seconds * 2))
+        if [ "$sleep_seconds" -gt 30 ]; then
+            sleep_seconds=30
+        fi
+    fi
+done
+
+APP_ROLE=${APP_ROLE:-all}
+echo "[backend] APP_ROLE=$APP_ROLE"
+
+if [ "$APP_ROLE" != "api" ] && [ "$APP_ROLE" != "all" ]; then
+    echo "[backend] starting role runner..."
+    exec python -m app.role_runner
 fi
 
 echo "[backend] starting uvicorn..."

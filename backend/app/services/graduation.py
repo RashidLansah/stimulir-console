@@ -20,8 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.models.task import Task, TaskStatus
-from app.models.notification import Notification, NotificationType, NotificationPriority
-from app.models.user import ProfileMember
+from app.models.notification import NotificationPriority, NotificationType
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.core.config import settings
 from app.services.research_prompts import aggregate_research_results
@@ -695,14 +694,7 @@ async def notify_task_ready_for_review(
         title = "High-value transaction needs review"
 
     # Get profile members
-    result = await db.execute(
-        select(ProfileMember.user_id).where(
-            ProfileMember.profile_id == task.business_profile_id
-        )
-    )
-    member_ids = result.scalars().all()
-
-    # Build notification data
+    # Build notification payload
     notification_data = {
         'tags': tags,
         'confidence': task.confidence_score,
@@ -710,23 +702,20 @@ async def notify_task_ready_for_review(
     if context_request_id:
         notification_data['context_request_id'] = str(context_request_id)
 
-    # Create notifications for each member
-    for user_id in member_ids:
-        notification = Notification(
-            user_id=user_id,
-            business_profile_id=task.business_profile_id,
-            type=notification_type,
-            title=title,
-            message=task.summary,
-            priority=priority,
-            task_id=task.id,
-            context_request_id=context_request_id,
-            data=notification_data,
-        )
-        db.add(notification)
+    from app.api.v1.notifications import notify_profile_members
 
-    await db.commit()
-    logger.info(f"Created {len(member_ids)} notifications for task {task.id}")
+    notifications = await notify_profile_members(
+        db=db,
+        business_profile_id=task.business_profile_id,
+        notification_type=notification_type,
+        title=title,
+        message=task.summary,
+        priority=priority,
+        task_id=task.id,
+        context_request_id=context_request_id,
+        data=notification_data,
+    )
+    logger.info("Created %s notifications for task %s", len(notifications), task.id)
 
 
 async def get_source_transaction(

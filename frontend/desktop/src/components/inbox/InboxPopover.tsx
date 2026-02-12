@@ -216,6 +216,25 @@ export function InboxPopover({
     }
   };
 
+  const openNotification = async (notification: Notification) => {
+    try {
+      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
+      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+
+      // Keep local inbox state consistent (open marks read server-side).
+      const wasUnread = !notification.is_read;
+      setNotifications((prev) => prev.map((n) => (n.id === notification.id ? { ...n, is_read: true } : n)));
+      if (wasUnread) {
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      }
+
+      return deepLinkPath;
+    } catch (error) {
+      console.error('Failed to open notification:', error);
+      return undefined;
+    }
+  };
+
   const markAllAsRead = async () => {
     try {
       const params: Record<string, string> = {};
@@ -259,9 +278,9 @@ export function InboxPopover({
   };
 
   const handleNotificationClick = async (notification: Notification) => {
-    if (!notification.is_read) {
-      markAsRead(notification.id);
-    }
+    // Prefer the server canonical open flow for cross-device continuation.
+    // (It also marks the notification read.)
+    const deepLinkPath = await openNotification(notification);
 
     // Handle agent_needs_input notifications - open the Agent Input Form
     if (notification.type === 'agent_needs_input') {
@@ -299,7 +318,9 @@ export function InboxPopover({
       return;
     }
 
-    if (notification.task_id) {
+    if (deepLinkPath && deepLinkPath !== '/') {
+      navigate(deepLinkPath);
+    } else if (notification.task_id) {
       onOpenTask(notification.task_id);
     }
 

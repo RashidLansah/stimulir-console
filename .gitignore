@@ -172,3 +172,4 @@ playwright-report/
 # Docker
 docker-compose.override.yml
 
+.playwright-cli/

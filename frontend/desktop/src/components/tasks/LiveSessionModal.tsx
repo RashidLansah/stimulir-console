@@ -95,6 +95,11 @@ interface ExecutionDetail {
   blocked_reason?: string | null;
   context_freshness_seconds?: number | null;
   context_quality_score?: number | null;
+  auth_policy?: string;
+  auth_probe_final_url?: string | null;
+  auth_probe_at?: string | null;
+  auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
+  reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
 }
 
@@ -255,6 +260,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const customerFlowSteps = executionDetail?.customer_flow_steps || [];
   const authState = executionDetail?.auth_state || 'unknown';
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
+  const authProfileState = executionDetail?.auth_profile_state || 'unknown';
+  const authPolicy = executionDetail?.auth_policy || 'session_only';
   const canTakeover = !!executionDetail?.browser_context_request_id;
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
@@ -728,7 +735,10 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     {reauthRequired && (
                       <div className="max-w-2xl mx-auto mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
                         <p className="text-xs font-medium text-amber-800">
-                          Re-authentication required ({executionDetail?.blocked_reason || 'auth challenge'}). Automation is paused.
+                          Session refresh required ({executionDetail?.blocked_reason || 'auth challenge'}). Automation is paused.
+                        </p>
+                        <p className="text-[11px] text-amber-700 mt-0.5">
+                          Profile: {authProfileState} • Policy: {authPolicy}
                         </p>
                         <div className="mt-2 flex items-center gap-2">
                           <button
@@ -762,6 +772,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                           {typeof executionDetail?.context_quality_score === 'number' && (
                             <span className="text-[11px] text-amber-700">
                               Context quality: {executionDetail.context_quality_score}
+                            </span>
+                          )}
+                          {executionDetail?.auth_probe_final_url && (
+                            <span className="text-[11px] text-amber-700 truncate max-w-[260px]" title={executionDetail.auth_probe_final_url}>
+                              Probe: {executionDetail.auth_probe_final_url}
                             </span>
                           )}
                         </div>

@@ -8,6 +8,7 @@ import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
 import { experimentsApi, growthOpsApi, leadsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
+import { useAuth } from '@/lib/auth/auth-context';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -35,6 +36,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
 
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+  const { session } = useAuth();
   const { monthScope, setMonthScope } = useScopeStore();
 
   const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
@@ -53,6 +55,10 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
 
   const monthKey = useMemo(() => toMonthKey(monthScope.year, monthScope.month), [monthScope.year, monthScope.month]);
   const scopeKey = useMemo(() => `${taskId}:${monthKey}`, [taskId, monthKey]);
+  const contextPersistKey = useMemo(() => {
+    const profileKey = activeProfile?.id || 'no-profile';
+    return `stimulir_context_pins:${opsDomain}:${profileKey}:${scopeKey}`;
+  }, [activeProfile?.id, opsDomain, scopeKey]);
 
   // Mirror existing behavior: ensure `month=` is always present.
   useEffect(() => {
@@ -63,7 +69,14 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   }, [monthKey, searchParams, setSearchParams]);
 
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
-    if (!ctxRef) return null;
+    if (!ctxRef) {
+      try {
+        const raw = localStorage.getItem(contextPersistKey);
+        return raw ? (JSON.parse(raw) as ContextPack) : null;
+      } catch {
+        return null;
+      }
+    }
     if (sessionRef) return null; // prefer session-stored context pack when resuming
     return readContextPack(ctxRef);
   });
@@ -75,6 +88,32 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     const pack = readContextPack(ctxRef);
     if (pack) setFrozenContext(pack);
   }, [ctxRef, sessionRef]);
+
+  useEffect(() => {
+    if (ctxRef || sessionRef) return;
+    try {
+      const raw = localStorage.getItem(contextPersistKey);
+      setFrozenContext(raw ? (JSON.parse(raw) as ContextPack) : null);
+    } catch {
+      setFrozenContext(null);
+    }
+  }, [contextPersistKey, ctxRef, sessionRef]);
+
+  useEffect(() => {
+    if (!frozenContext) {
+      try {
+        localStorage.removeItem(contextPersistKey);
+      } catch {
+        // noop
+      }
+      return;
+    }
+    try {
+      localStorage.setItem(contextPersistKey, JSON.stringify(frozenContext));
+    } catch {
+      // noop
+    }
+  }, [contextPersistKey, frozenContext]);
 
   // Auto-resume most recent matching session (same logic as legacy ContextStudio).
   const autoResumeSessionId = useMemo(() => {
@@ -195,7 +234,10 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           addToast('Pin a lead first before using @apply-lead.', 'info');
           return;
         }
-        await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+        await leadsApi.assign(String(leadId), {
+          assigned_to: ['growth_ops_context'],
+          assigned_by: session?.user?.email || session?.user?.id || 'console',
+        });
         addToast('Applied current context to lead assignment', 'success');
         return;
       }

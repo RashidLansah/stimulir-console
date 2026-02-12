@@ -80,6 +80,9 @@ class SessionState:
     chat_session_id: str
     sandbox_session_id: str
     working_directory: str
+    execution_target: str = "cloud"
+    permission_profile: str = "default"
+    client_platform: str = "desktop"
     status: str = "initializing"
     created_at: datetime = field(default_factory=datetime.utcnow)
     last_activity_at: datetime = field(default_factory=datetime.utcnow)
@@ -97,6 +100,9 @@ class SessionState:
             "chatSessionId": self.chat_session_id,
             "status": self.status,
             "workingDirectory": self.working_directory,
+            "executionTarget": self.execution_target,
+            "permissionProfile": self.permission_profile,
+            "clientPlatform": self.client_platform,
             "gitBranch": git_status.get("branch") if isinstance(git_status, dict) else None,
             "lastActivityAt": self.last_activity_at.isoformat(),
         }
@@ -106,6 +112,9 @@ class SessionState:
             "id": self.id,
             "chatSessionId": self.chat_session_id,
             "status": self.status,
+            "executionTarget": self.execution_target,
+            "permissionProfile": self.permission_profile,
+            "clientPlatform": self.client_platform,
             "environment": self.environment or {"workingDirectory": self.working_directory, "runtimes": {}},
             "currentAction": current_action.to_dict() if current_action else None,
             "actionHistory": [item.to_dict() for item in history],
@@ -149,6 +158,10 @@ class InteractiveSessionAdapter(Protocol):
         user_id: str,
         chat_session_id: str,
         cwd: str,
+        execution_target: str,
+        permission_profile: str,
+        permission_mode: str,
+        client_platform: str,
     ) -> SessionState:
         ...
 

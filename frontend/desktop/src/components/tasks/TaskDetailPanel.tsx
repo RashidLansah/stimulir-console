@@ -123,6 +123,11 @@ interface ExecutionDetailResponse {
   blocked_reason?: string | null;
   context_freshness_seconds?: number | null;
   context_quality_score?: number | null;
+  auth_policy?: string;
+  auth_probe_final_url?: string | null;
+  auth_probe_at?: string | null;
+  auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
+  reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
 }
 
@@ -133,6 +138,36 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   const [loadingExecution, setLoadingExecution] = useState(false);
   const [executionFlowCollapsed, setExecutionFlowCollapsed] = useState(false);
   const [takeoverLoading, setTakeoverLoading] = useState(false);
+  const confidenceValue = typeof task?.confidence === 'number' && Number.isFinite(task.confidence)
+    ? task.confidence
+    : null;
+  const confidenceColor = getConfidenceColor(confidenceValue);
+  const extracted = (task?.extractedData || {}) as Record<string, any>;
+  const isGrowthTask =
+    String(extracted.domain || '').toLowerCase() === 'growth_ops' ||
+    String(task?.type || '').startsWith('growth_');
+  const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
+  const growthPostContent = extracted.post_content || extracted.raw?.content || null;
+  const growthComments: Array<{ author?: string; text?: string; score?: number; posted_ago?: string }> = Array.isArray(extracted.post_comments)
+    ? extracted.post_comments
+    : Array.isArray(extracted.raw?.comments)
+    ? extracted.raw.comments
+    : [];
+  const growthImpressions =
+    extracted.impressions ??
+    extracted.raw?.engagement?.impressions ??
+    extracted.raw?.impressions ??
+    extracted.raw?.views ??
+    null;
+  const growthReactions =
+    extracted.reactions ??
+    extracted.raw?.engagement?.likes ??
+    extracted.raw?.score ??
+    null;
+  const growthCommentsCount =
+    extracted.comments_count ??
+    extracted.raw?.num_comments ??
+    (growthComments.length > 0 ? growthComments.length : null);
 
   // Fetch execution details when task changes
   useEffect(() => {
@@ -193,6 +228,10 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
           : null;
   const authState = executionDetail?.auth_state || 'unknown';
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
+  const authPolicy = executionDetail?.auth_policy || 'session_only';
+  const authProfileState = executionDetail?.auth_profile_state || 'unknown';
+  const authProbeFinalUrl = executionDetail?.auth_probe_final_url;
+  const reauthRequestedAt = executionDetail?.reauth_requested_at;
   const isBookkeeperFinalized =
     task?.status === 'approved' &&
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
@@ -305,34 +344,34 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
             )}
 
             {/* Confidence Score */}
-            <div className={cn("rounded-xl p-4", getConfidenceColor(task.confidence).bg)}>
+            <div className={cn("rounded-xl p-4", confidenceColor.bg)}>
               <div className="flex items-center justify-between mb-2">
                 <p className="text-sm font-medium">AI Confidence</p>
                 <div className="flex items-center gap-2">
-                  {task.confidence === null ? (
-                    <Minus className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
-                  ) : task.confidence >= 70 ? (
-                    <TrendingUp className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
-                  ) : task.confidence >= 50 ? (
-                    <Minus className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
+                  {confidenceValue === null ? (
+                    <Minus className={cn("w-5 h-5", confidenceColor.text)} />
+                  ) : confidenceValue >= 70 ? (
+                    <TrendingUp className={cn("w-5 h-5", confidenceColor.text)} />
+                  ) : confidenceValue >= 50 ? (
+                    <Minus className={cn("w-5 h-5", confidenceColor.text)} />
                   ) : (
-                    <TrendingDown className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
+                    <TrendingDown className={cn("w-5 h-5", confidenceColor.text)} />
                   )}
-                  <span className={cn("text-2xl font-bold", getConfidenceColor(task.confidence).text)}>
-                    {task.confidence === null ? 'N/A' : `${parseFloat(task.confidence.toFixed(2))}%`}
+                  <span className={cn("text-2xl font-bold", confidenceColor.text)}>
+                    {confidenceValue === null ? 'N/A' : `${parseFloat(confidenceValue.toFixed(2))}%`}
                   </span>
                 </div>
               </div>
-              {task.confidence !== null && (
+              {confidenceValue !== null && (
                 <div className="h-3 bg-white/50 rounded-full overflow-hidden">
                   <div 
                     className={cn(
                       "h-full rounded-full transition-all",
-                      task.confidence >= 90 ? "bg-green-500" :
-                      task.confidence >= 70 ? "bg-yellow-500" :
-                      task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
+                      confidenceValue >= 90 ? "bg-green-500" :
+                      confidenceValue >= 70 ? "bg-yellow-500" :
+                      confidenceValue >= 50 ? "bg-orange-500" : "bg-red-500"
                     )}
-                    style={{ width: `${task.confidence}%` }}
+                    style={{ width: `${confidenceValue}%` }}
                   />
                 </div>
               )}
@@ -382,6 +421,12 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                       blocked: {executionDetail.blocked_reason}
                     </span>
                   )}
+                  <span className="text-xs text-muted-foreground">
+                    profile: {authProfileState}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    policy: {authPolicy}
+                  </span>
                   {typeof executionDetail.context_quality_score === 'number' && (
                     <span className="text-xs text-muted-foreground">
                       quality: {executionDetail.context_quality_score}
@@ -389,7 +434,11 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                   )}
                 </div>
                 {reauthRequired && (
-                  <div className="flex items-center gap-2">
+                  <div className="space-y-2">
+                    <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5">
+                      Session refresh required. Automation is paused until takeover is completed.
+                    </p>
+                    <div className="flex items-center gap-2">
                     <button
                       type="button"
                       disabled={!executionDetail.browser_context_request_id || takeoverLoading}
@@ -406,6 +455,70 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                     >
                       Resume Automation
                     </button>
+                    </div>
+                    {(reauthRequestedAt || authProbeFinalUrl) && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {reauthRequestedAt ? `Requested: ${formatDate(reauthRequestedAt)}` : 'Requested: -'}
+                        {authProbeFinalUrl ? ` • Probe URL: ${authProbeFinalUrl}` : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isGrowthTask && (
+              <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-4">
+                <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+                  Growth Signal Context
+                </h4>
+                {growthPostUrl && (
+                  <a
+                    href={String(growthPostUrl)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+                  >
+                    <Link2 className="h-4 w-4" />
+                    Open Original Post
+                  </a>
+                )}
+                {growthPostContent && (
+                  <div className="rounded-lg border border-border bg-card p-3">
+                    <p className="text-xs font-medium text-muted-foreground">Post</p>
+                    <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">
+                      {String(growthPostContent)}
+                    </p>
+                  </div>
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Impressions</p>
+                    <p className="text-lg font-semibold">{growthImpressions ?? 'N/A'}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Reactions</p>
+                    <p className="text-lg font-semibold">{growthReactions ?? 'N/A'}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Comments</p>
+                    <p className="text-lg font-semibold">{growthCommentsCount ?? 'N/A'}</p>
+                  </div>
+                </div>
+                {growthComments.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Top Comments</p>
+                    <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                      {growthComments.slice(0, 6).map((comment, index) => (
+                        <div key={`growth-comment-${index}`} className="rounded-lg border border-border bg-card p-2">
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <span>{comment.author || 'Unknown author'}</span>
+                            <span>{comment.posted_ago || ''}</span>
+                          </div>
+                          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{comment.text || ''}</p>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

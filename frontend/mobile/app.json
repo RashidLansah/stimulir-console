@@ -1,0 +1,21 @@
+{
+  "expo": {
+    "name": "Stimulir Console",
+    "slug": "stimulir-console",
+    "scheme": "stimulir",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.stimulir.console",
+      "infoPlist": {
+        "UIBackgroundModes": ["remote-notification"]
+      }
+    },
+    "extra": {
+      "apiUrl": "http://localhost:8000",
+      "supabaseUrl": "",
+      "supabaseAnonKey": ""
+    }
+  }
+}

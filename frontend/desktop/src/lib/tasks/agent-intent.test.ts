@@ -66,7 +66,7 @@ describe('buildSeedContext', () => {
 
   it('builds kanban seed with lane counts', () => {
     const seed = buildSeedContext('kanban', null, [], laneCounts);
-    expect(seed).toContain('Kanban lane counts');
+    expect(seed).toContain('Board lane counts');
     expect(seed).toContain('pending: 2');
   });
 });

@@ -41,5 +41,5 @@ export function buildSeedContext(
     return `List view with ${visibleTasks.length} visible tasks. Top tasks: ${top || 'none'}.`;
   }
 
-  return `Kanban lane counts -> leased: ${laneCounts.leased}, pending: ${laneCounts.pending}, needs_context: ${laneCounts.needs_context}, failed: ${laneCounts.failed}, approved: ${laneCounts.approved}, rejected: ${laneCounts.rejected}.`;
+  return `Board lane counts -> leased: ${laneCounts.leased}, pending: ${laneCounts.pending}, needs_context: ${laneCounts.needs_context}, failed: ${laneCounts.failed}, approved: ${laneCounts.approved}, rejected: ${laneCounts.rejected}.`;
 }

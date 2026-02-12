@@ -54,7 +54,11 @@ export function BusinessSwitcher({
   const isHeader = variant === 'header';
   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
   const isOverlord = Boolean((user as any)?.is_superadmin);
-  const activeOp = location.pathname.startsWith('/ops/engineering') ? 'engineering' : 'finance';
+  const activeOp = location.pathname.startsWith('/ops/growth')
+    ? 'growth'
+    : location.pathname.startsWith('/ops/engineering')
+    ? 'engineering'
+    : 'finance';
 
   const openFinanceOps = () => {
     const month = new URLSearchParams(location.search).get('month');
@@ -66,6 +70,16 @@ export function BusinessSwitcher({
   const openEngineeringOps = () => {
     const month = new URLSearchParams(location.search).get('month');
     const target = month ? `/ops/engineering?month=${month}` : '/ops/engineering';
+    setIsOpen(false);
+    navigate(target);
+  };
+
+  const openGrowthOps = () => {
+    const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+    const month = new URLSearchParams(location.search).get('month');
+    const target = enabled
+      ? (month ? `/ops/growth?month=${month}` : '/ops/growth')
+      : '/admin/growth';
     setIsOpen(false);
     navigate(target);
   };
@@ -194,6 +208,21 @@ export function BusinessSwitcher({
                     <Wrench className="h-4 w-4 text-primary" />
                     <span className="flex-1 text-left">EngineeringOps</span>
                     {activeOp === 'engineering' ? <Check className="h-4 w-4" /> : null}
+                  </button>
+                ) : null}
+                {isOverlord ? (
+                  <button
+                    onClick={openGrowthOps}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
+                      activeOp === 'growth'
+                        ? 'bg-primary/10 text-foreground'
+                        : 'text-foreground hover:bg-secondary'
+                    )}
+                  >
+                    <LayoutDashboard className="h-4 w-4 text-primary" />
+                    <span className="flex-1 text-left">GrowthOps</span>
+                    {activeOp === 'growth' ? <Check className="h-4 w-4" /> : null}
                   </button>
                 ) : null}
               </div>

@@ -515,9 +515,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const profileKey = activeProfile?.id || 'no-profile';
     return `stimulir_growthops_dock:${profileKey}`;
   }, [activeProfile?.id]);
+  const growthPinnedContextKey = useMemo(() => {
+    const profileKey = activeProfile?.id || 'no-profile';
+    return `stimulir_growthops_pins:${profileKey}:${monthKey}`;
+  }, [activeProfile?.id, monthKey]);
   const [isGrowthDockOpen, setIsGrowthDockOpen] = useState<boolean>(false);
   const [growthPinnedItems, setGrowthPinnedItems] = useState<ContextStudioPinnedItem[]>([]);
   const [growthPinnedAttachments, setGrowthPinnedAttachments] = useState<ChatAttachment[]>([]);
+  const growthPinsHydratedRef = useRef(false);
   useEffect(() => {
     if (opsDomain !== 'growth') return;
     try {
@@ -536,6 +541,45 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       // noop
     }
   }, [growthDockKey, isGrowthDockOpen, opsDomain]);
+  useEffect(() => {
+    if (opsDomain !== 'growth') return;
+    growthPinsHydratedRef.current = false;
+    try {
+      const raw = localStorage.getItem(growthPinnedContextKey);
+      if (!raw) {
+        setGrowthPinnedItems([]);
+        setGrowthPinnedAttachments([]);
+        growthPinsHydratedRef.current = true;
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        pinnedItems?: ContextStudioPinnedItem[];
+        pinnedAttachments?: ChatAttachment[];
+      };
+      setGrowthPinnedItems(Array.isArray(parsed?.pinnedItems) ? parsed.pinnedItems.slice(0, 8) : []);
+      setGrowthPinnedAttachments(Array.isArray(parsed?.pinnedAttachments) ? parsed.pinnedAttachments.slice(0, 8) : []);
+      growthPinsHydratedRef.current = true;
+    } catch {
+      setGrowthPinnedItems([]);
+      setGrowthPinnedAttachments([]);
+      growthPinsHydratedRef.current = true;
+    }
+  }, [growthPinnedContextKey, opsDomain]);
+  useEffect(() => {
+    if (opsDomain !== 'growth') return;
+    if (!growthPinsHydratedRef.current) return;
+    try {
+      localStorage.setItem(
+        growthPinnedContextKey,
+        JSON.stringify({
+          pinnedItems: growthPinnedItems.slice(0, 8),
+          pinnedAttachments: growthPinnedAttachments.slice(0, 8),
+        })
+      );
+    } catch {
+      // noop
+    }
+  }, [growthPinnedAttachments, growthPinnedContextKey, growthPinnedItems, opsDomain]);
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -1254,11 +1298,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // Show toast
     const statusLabels: Record<string, string> = {
-      approved: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Completed' : 'Approved',
-      rejected: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Failed' : 'Rejected',
+      approved: opsDomain === 'engineering' ? 'Completed' : 'Approved',
+      rejected: opsDomain === 'engineering' ? 'Failed' : 'Rejected',
       pending: 'Re-queued',
-      needs_context: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Marked blocked' : 'Marked for context',
-      leased: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Assigned to worker' : 'Assigned to agent',
+      needs_context: opsDomain === 'engineering' ? 'Marked blocked' : 'Marked for context',
+      leased: opsDomain === 'engineering' ? 'Assigned to worker' : 'Assigned to agent',
       failed: 'Marked failed'
     };
     addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
@@ -2373,6 +2417,7 @@ function GrowthOpsContextDock({
   onClose: () => void;
 }) {
   const { addToast } = useToast();
+  const { session } = useAuth();
   const scopeKey = useMemo(() => `growth_ops:${activeProfileId || 'no-profile'}:${monthKey}`, [activeProfileId, monthKey]);
   const taskPinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
     const items: ContextStudioPinnedItem[] = [];
@@ -2454,13 +2499,16 @@ function GrowthOpsContextDock({
       return;
     }
     try {
-      await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+      await leadsApi.assign(String(leadId), {
+        assigned_to: ['growth_ops_context'],
+        assigned_by: session?.user?.email || session?.user?.id || 'console',
+      });
       addToast('Applied current context to lead assignment', 'success');
     } catch (error) {
       console.error('Failed to apply context to lead:', error);
       addToast('Failed to apply context to lead', 'error');
     }
-  }, [addToast, pinnedLead]);
+  }, [addToast, pinnedLead, session?.user?.email, session?.user?.id]);
 
   const handleInvokeGrowthTool = useCallback(
     async (
@@ -2480,7 +2528,10 @@ function GrowthOpsContextDock({
           addToast('Pin a lead first before using @apply-lead.', 'info');
           return;
         }
-        await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+        await leadsApi.assign(String(leadId), {
+          assigned_to: ['growth_ops_context'],
+          assigned_by: session?.user?.email || session?.user?.id || 'console',
+        });
         addToast('Applied current context to lead assignment', 'success');
         return;
       }

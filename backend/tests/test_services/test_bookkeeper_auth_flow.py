@@ -101,8 +101,9 @@ def test_format_result_prefers_explicit_blocked_reason_from_output():
     assert "Validation failed" in formatted["error"]
 
 
-def test_probe_auth_sets_authenticated_when_go_xero_ok():
+def test_session_only_authenticated_probe_disallows_login():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="session_only",
         probe_authenticated=True,
         probe_blocked_reason=None,
         login_attempted=False,
@@ -113,8 +114,22 @@ def test_probe_auth_sets_authenticated_when_go_xero_ok():
     assert blocked_reason is None
 
 
-def test_probe_auth_sets_unauthenticated_when_redirect_to_login():
+def test_session_only_unauthenticated_probe_requires_takeover():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="session_only",
+        probe_authenticated=False,
+        probe_blocked_reason=None,
+        login_attempted=False,
+    )
+    assert auth_state == "unauthenticated"
+    assert allow_login is False
+    assert requires_handoff is True
+    assert blocked_reason == "login_wall"
+
+
+def test_controlled_login_mode_allows_single_login_attempt():
+    auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="controlled_login",
         probe_authenticated=False,
         probe_blocked_reason=None,
         login_attempted=False,
@@ -127,6 +142,7 @@ def test_probe_auth_sets_unauthenticated_when_redirect_to_login():
 
 def test_one_login_attempt_then_needs_human():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="controlled_login",
         probe_authenticated=False,
         probe_blocked_reason=None,
         login_attempted=True,
@@ -139,6 +155,7 @@ def test_one_login_attempt_then_needs_human():
 
 def test_probe_waf_fast_handoff():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="session_only",
         probe_authenticated=False,
         probe_blocked_reason="waf_block",
         login_attempted=False,

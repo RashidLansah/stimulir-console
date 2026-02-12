@@ -69,8 +69,20 @@ class InteractiveSessionRuntime:
         user_id: str,
         chat_session_id: str,
         cwd: str,
+        execution_target: str,
+        permission_profile: str,
+        permission_mode: str,
+        client_platform: str,
     ) -> Dict[str, Any]:
-        session = await self._adapter.create_session(user_id, chat_session_id, cwd)
+        session = await self._adapter.create_session(
+            user_id=user_id,
+            chat_session_id=chat_session_id,
+            cwd=cwd,
+            execution_target=execution_target,
+            permission_profile=permission_profile,
+            permission_mode=permission_mode,
+            client_platform=client_platform,
+        )
         async with self._lock:
             self._sessions[session.id] = session
             self.status.sessions_created += 1

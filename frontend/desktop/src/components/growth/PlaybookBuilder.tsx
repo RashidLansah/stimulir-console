@@ -46,7 +46,12 @@ const FALLBACK_PROMPT_TEMPLATES = [
   },
 ];
 
-export function PlaybookBuilder() {
+interface PlaybookBuilderProps {
+  onSelectPlaybook?: (playbook: GrowthPlaybook) => void;
+  compact?: boolean;
+}
+
+export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookBuilderProps) {
   const [playbooks, setPlaybooks] = useState<GrowthPlaybook[]>([]);
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
@@ -157,6 +162,7 @@ export function PlaybookBuilder() {
       setShowGenerateModal(false);
       setGenerateForm({ icp_id: '', name: '', competitors: '', selectedTemplateKey: '', additionalContext: '' });
       setSelectedPlaybook(playbook);
+      onSelectPlaybook?.(playbook);
       fetchPlaybooks();
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to generate playbook', 'error');
@@ -283,33 +289,39 @@ export function PlaybookBuilder() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
+      <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className={cn("w-full space-y-6", compact && "space-y-4")}>
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <h2 className="text-2xl font-bold">Playbook Builder</h2>
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Playbook Builder</h2>
           <p className="text-muted-foreground mt-1">
             Create and manage messaging playbooks for each ICP
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex w-full flex-col gap-2 sm:flex-row sm:justify-end lg:w-auto">
           <button
             onClick={() => setShowGenerateModal(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-purple-500 to-blue-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-blue-600 transition-colors"
+            className={cn(
+              "flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-purple-500 to-blue-500 font-medium text-white transition-colors hover:from-purple-600 hover:to-blue-600 sm:w-auto",
+              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+            )}
           >
             <Wand2 className="w-4 h-4" />
             Generate with AI
           </button>
           <button
             onClick={() => setShowForm(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+            className={cn(
+              "flex w-full items-center justify-center gap-2 rounded-lg bg-primary font-medium text-primary-foreground transition-colors hover:bg-primary/90 sm:w-auto",
+              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+            )}
           >
             <Plus className="w-4 h-4" />
             New Playbook
@@ -318,11 +330,11 @@ export function PlaybookBuilder() {
       </div>
 
       {/* View Toggle */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           onClick={() => setViewMode('active')}
           className={cn(
-            "flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors",
+            "flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
             viewMode === 'active'
               ? "bg-primary text-primary-foreground"
               : "bg-secondary text-muted-foreground hover:text-foreground"
@@ -348,7 +360,7 @@ export function PlaybookBuilder() {
       {/* Generate with AI Modal */}
       {showGenerateModal && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
+          <div className="bg-card border border-border rounded-xl p-5 sm:p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 mb-4">
               <div className="p-2 bg-gradient-to-r from-purple-500/20 to-blue-500/20 rounded-lg">
                 <Wand2 className="w-5 h-5 text-purple-500" />
@@ -457,10 +469,10 @@ export function PlaybookBuilder() {
                 />
               </div>
             </div>
-            <div className="flex justify-end gap-2 mt-6">
+            <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
                 onClick={() => setShowGenerateModal(false)}
-                className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
+                className="rounded-lg px-4 py-2 text-sm transition-colors hover:bg-secondary"
               >
                 Cancel
               </button>
@@ -468,7 +480,7 @@ export function PlaybookBuilder() {
                 onClick={handleGeneratePlaybook}
                 disabled={generating || !generateForm.icp_id}
                 className={cn(
-                  "flex items-center gap-2 px-4 py-2 text-sm text-white rounded-lg transition-colors",
+                  "flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm text-white transition-colors",
                   generating || !generateForm.icp_id
                     ? "bg-gray-400 cursor-not-allowed"
                     : "bg-gradient-to-r from-purple-500 to-blue-500 hover:from-purple-600 hover:to-blue-600"
@@ -496,13 +508,13 @@ export function PlaybookBuilder() {
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col">
             {/* Header */}
-            <div className="flex items-center justify-between p-4 border-b border-border">
-              <div className="flex items-center gap-3">
+            <div className="flex items-start justify-between gap-3 p-4 border-b border-border">
+              <div className="flex min-w-0 items-center gap-3">
                 <div className="p-2 bg-primary/10 rounded-lg">
                   <BookOpen className="w-5 h-5 text-primary" />
                 </div>
-                <div>
-                  <h3 className="text-lg font-semibold">{selectedPlaybook.name}</h3>
+                <div className="min-w-0">
+                  <h3 className="text-lg font-semibold truncate">{selectedPlaybook.name}</h3>
                   {selectedPlaybook.icp_name && (
                     <span className="text-sm text-muted-foreground">For: {selectedPlaybook.icp_name}</span>
                   )}
@@ -641,14 +653,14 @@ export function PlaybookBuilder() {
             </div>
 
             {/* Footer */}
-            <div className="flex items-center justify-between p-4 border-t border-border">
+            <div className="flex flex-col gap-3 p-4 border-t border-border sm:flex-row sm:items-center sm:justify-between">
               <span className="text-xs text-muted-foreground">
                 Last updated: {new Date(selectedPlaybook.updated_at).toLocaleString()}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => handleDuplicatePlaybook(selectedPlaybook)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-sm hover:bg-secondary rounded-lg transition-colors"
+                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-secondary"
                 >
                   <Copy className="w-4 h-4" />
                   Duplicate
@@ -697,7 +709,7 @@ export function PlaybookBuilder() {
       {/* New Playbook Form Modal */}
       {showForm && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-md">
+          <div className="bg-card border border-border rounded-xl p-5 sm:p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
             <h3 className="text-lg font-semibold mb-4">Create New Playbook</h3>
             <div className="space-y-4">
               <input
@@ -747,16 +759,16 @@ export function PlaybookBuilder() {
                 </div>
               </div>
             </div>
-            <div className="flex justify-end gap-2 mt-6">
+            <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
                 onClick={() => setShowForm(false)}
-                className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
+                className="rounded-lg px-4 py-2 text-sm transition-colors hover:bg-secondary"
               >
                 Cancel
               </button>
               <button
                 onClick={() => handleCreatePlaybook()}
-                className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                className="rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground transition-colors hover:bg-primary/90"
               >
                 Create Playbook
               </button>
@@ -771,15 +783,15 @@ export function PlaybookBuilder() {
           viewMode === 'archived' ? p.status === 'archived' : p.status !== 'archived'
         );
         return filteredPlaybooks.length > 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className={cn("grid gap-4", compact ? "grid-cols-1" : "grid-cols-[repeat(auto-fit,minmax(280px,1fr))]")}>
           {filteredPlaybooks.map((playbook) => (
             <div
               key={playbook.id}
-              className="bg-card border border-border rounded-xl p-5 hover:shadow-md transition-all flex flex-col"
+              className="bg-card border border-border rounded-xl p-5 hover:shadow-md transition-all flex h-full flex-col"
             >
               {/* Header */}
               <div className="flex items-start justify-between mb-3">
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <div className="p-2 bg-primary/10 rounded-lg">
                     <BookOpen className="w-5 h-5 text-primary" />
                   </div>
@@ -808,7 +820,7 @@ export function PlaybookBuilder() {
                 <div className="flex items-center gap-1 text-xs text-muted-foreground mb-2">
                   <span>{(playbook.stages || []).length} stages</span>
                 </div>
-                <div className="flex items-center gap-1 overflow-x-auto pb-1">
+                <div className="flex flex-wrap items-center gap-1 pb-1">
                   {(playbook.stages || []).map((stage, index) => (
                     <React.Fragment key={index}>
                       <span className="px-2 py-1 bg-secondary rounded text-xs whitespace-nowrap">
@@ -838,10 +850,13 @@ export function PlaybookBuilder() {
               </div>
 
               {/* Actions */}
-              <div className="flex items-center justify-between pt-3 border-t border-border">
+              <div className="mt-auto flex flex-col gap-2 pt-3 border-t border-border sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-1">
                   <button
-                    onClick={() => setSelectedPlaybook(playbook)}
+                    onClick={() => {
+                      setSelectedPlaybook(playbook);
+                      onSelectPlaybook?.(playbook);
+                    }}
                     className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground"
                     title="Edit"
                   >
@@ -882,8 +897,11 @@ export function PlaybookBuilder() {
                   )}
                 </div>
                 <button
-                  onClick={() => setSelectedPlaybook(playbook)}
-                  className="text-sm text-primary hover:text-primary/80 transition-colors font-medium"
+                  onClick={() => {
+                    setSelectedPlaybook(playbook);
+                    onSelectPlaybook?.(playbook);
+                  }}
+                  className="self-start text-sm font-medium text-primary transition-colors hover:text-primary/80 sm:self-auto"
                 >
                   View Details
                 </button>
@@ -906,7 +924,10 @@ export function PlaybookBuilder() {
           {viewMode !== 'archived' && (
             <button
               onClick={() => setShowGenerateModal(true)}
-              className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-purple-500 to-blue-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-blue-600 transition-colors"
+              className={cn(
+                "flex items-center gap-2 bg-gradient-to-r from-purple-500 to-blue-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-blue-600 transition-colors",
+                compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+              )}
             >
               <Wand2 className="w-4 h-4" />
               Generate with AI

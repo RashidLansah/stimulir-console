@@ -4,9 +4,9 @@ import asyncio
 import contextlib
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
 from app.api import deps, rbac
@@ -55,6 +55,10 @@ async def _require_engineering_ops_user_id(
 class CreateDevSessionRequest(BaseModel):
     chat_session_id: str = Field(alias="chatSessionId")
     working_directory: Optional[str] = Field(default="/workspace", alias="workingDirectory")
+    execution_target: Literal["cloud", "local_project"] = Field(default="cloud", alias="executionTarget")
+    permission_profile: Literal["default", "full"] = Field(default="default", alias="permissionProfile")
+    workspace_path: Optional[str] = Field(default=None, alias="workspacePath")
+    client_platform: Optional[Literal["web", "desktop", "mobile"]] = Field(default=None, alias="clientPlatform")
     image: Optional[str] = None
     env_vars: Optional[Dict[str, str]] = Field(default=None, alias="envVars")
     mounts: Optional[List[Dict[str, Any]]] = None
@@ -69,6 +73,24 @@ class ExecuteDevActionRequest(BaseModel):
 
     class Config:
         populate_by_name = True
+
+
+def _detect_client_platform(request: Request, explicit: Optional[str]) -> str:
+    if explicit in {"web", "desktop", "mobile"}:
+        return explicit
+    ua = (request.headers.get("user-agent") or "").lower()
+    if "electron" in ua:
+        return "desktop"
+    if "iphone" in ua or "ipad" in ua or "android" in ua or "reactnative" in ua or "mobile" in ua:
+        return "mobile"
+    return "web"
+
+
+def _map_permission_mode(permission_profile: str) -> str:
+    # Keep default conservative; map full to the existing permissive mode.
+    if permission_profile == "full":
+        return "bypass"
+    return "default"
 
 
 @router.get("/capabilities")
@@ -94,13 +116,47 @@ async def list_sessions(
 @router.post("/sessions")
 async def create_session(
     request: CreateDevSessionRequest,
+    raw_request: Request,
     user_id: str = Depends(_require_engineering_ops_user_id),
 ):
+    client_platform = _detect_client_platform(raw_request, request.client_platform)
+    execution_target = request.execution_target
+    if execution_target == "local_project" and client_platform != "desktop":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Local project execution is only available in the macOS desktop app.",
+                "errorCode": "LOCAL_EXECUTION_NOT_ALLOWED",
+                "retryable": False,
+                "platform": client_platform,
+                "executionTarget": execution_target,
+            },
+        )
+
+    # Permission duality is only meaningful for local project runtime.
+    # Cloud runtime always uses full/permissive policy in v1.
+    effective_permission_profile = request.permission_profile
+    if execution_target != "local_project":
+        effective_permission_profile = "full"
+
+    working_directory = request.workspace_path or request.working_directory or "/workspace"
+    logger.info(
+        "developer_worker_create_session user=%s platform=%s target=%s permission=%s chat_session_id=%s",
+        user_id,
+        client_platform,
+        execution_target,
+        effective_permission_profile,
+        request.chat_session_id,
+    )
     try:
         return await sandbox_agent_service.create_session(
             user_id=user_id,
             chat_session_id=request.chat_session_id,
-            working_directory=request.working_directory,
+            working_directory=working_directory,
+            execution_target=execution_target,
+            permission_profile=effective_permission_profile,
+            permission_mode=_map_permission_mode(effective_permission_profile),
+            client_platform=client_platform,
         )
     except Exception as exc:
         raise _service_error(exc)

@@ -24,6 +24,9 @@ interface TaskValidationChatBarProps {
   }>;
 }
 
+type ExecutionTarget = 'cloud' | 'local_project';
+type PermissionProfile = 'default' | 'full';
+
 export function TaskValidationChatBar({
   viewMode,
   currentTask,
@@ -40,6 +43,28 @@ export function TaskValidationChatBar({
 }: TaskValidationChatBarProps) {
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => {
+    try {
+      const raw = localStorage.getItem('stimulir_task_chat_exec_target_v1');
+      return raw === 'local_project' ? 'local_project' : 'cloud';
+    } catch {
+      return 'cloud';
+    }
+  });
+  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>(() => {
+    try {
+      const raw = localStorage.getItem('stimulir_task_chat_permission_profile_v1');
+      return raw === 'full' ? 'full' : 'default';
+    } catch {
+      return 'default';
+    }
+  });
+
+  const clientPlatform = useMemo<'desktop' | 'web'>(() => {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+    return ua.includes('electron') ? 'desktop' : 'web';
+  }, []);
+  const localModeAllowed = clientPlatform === 'desktop';
 
   const targetTask = useMemo(() => {
     if (viewMode === 'swipe') return currentTask;
@@ -55,6 +80,11 @@ export function TaskValidationChatBar({
     }
     return `Board overview: ${laneCounts.pending} pending · ${laneCounts.needs_context} needs context`;
   }, [viewMode, currentTask, visibleTasks.length, laneCounts.pending, laneCounts.needs_context]);
+
+  const executionHint = useMemo(() => {
+    if (executionTarget !== 'local_project') return 'Cloud runtime';
+    return localModeAllowed ? 'Local runtime (desktop)' : 'Local mode disabled on web';
+  }, [executionTarget, localModeAllowed]);
 
   const submit = async () => {
     const text = input.trim();
@@ -86,7 +116,8 @@ export function TaskValidationChatBar({
           setInput('');
           return;
         case 'ask': {
-          const seed = buildSeedContext(viewMode, targetTask, visibleTasks, laneCounts);
+          const baseSeed = buildSeedContext(viewMode, targetTask, visibleTasks, laneCounts);
+          const seed = `${baseSeed}\nExecution preference: target=${executionTarget}; permission_profile=${permissionProfile}.`;
           await onAsk(seed, text, targetTask?.id);
           setInput('');
           return;
@@ -94,6 +125,25 @@ export function TaskValidationChatBar({
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const setTarget = (value: ExecutionTarget) => {
+    const next = value === 'local_project' && !localModeAllowed ? 'cloud' : value;
+    setExecutionTarget(next);
+    try {
+      localStorage.setItem('stimulir_task_chat_exec_target_v1', next);
+    } catch {
+      // Ignore storage failures.
+    }
+  };
+
+  const setPermission = (value: PermissionProfile) => {
+    setPermissionProfile(value);
+    try {
+      localStorage.setItem('stimulir_task_chat_permission_profile_v1', value);
+    } catch {
+      // Ignore storage failures.
     }
   };
 
@@ -123,6 +173,33 @@ export function TaskValidationChatBar({
         <div className="flex items-center justify-between gap-3">
           <div className="text-[11px] text-muted-foreground/80">{contextHint}</div>
           <div className="text-[11px] text-muted-foreground/80">Esc to exit chat</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-muted-foreground/80">Continue in</span>
+          <select
+            value={executionTarget}
+            onChange={(e) => setTarget(e.target.value as ExecutionTarget)}
+            className="h-7 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
+          >
+            <option value="cloud">Cloud</option>
+            <option value="local_project" disabled={!localModeAllowed}>
+              Local
+            </option>
+          </select>
+          {executionTarget === 'local_project' ? (
+            <>
+              <span className="text-muted-foreground/80">Permissions</span>
+              <select
+                value={permissionProfile}
+                onChange={(e) => setPermission(e.target.value as PermissionProfile)}
+                className="h-7 rounded-md border border-border bg-background px-2 text-[11px] text-foreground"
+              >
+                <option value="default">Partial access</option>
+                <option value="full">Full access</option>
+              </select>
+            </>
+          ) : null}
+          <span className="text-muted-foreground/70">{executionHint}</span>
         </div>
         {input.includes('@') && (
           <div className="text-[11px] text-muted-foreground/80">

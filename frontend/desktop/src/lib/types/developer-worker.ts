@@ -69,7 +69,14 @@ export interface DevEnvironment {
     memoryLimit?: string;
     diskLimit?: string;
   };
+  executionTarget?: DevExecutionTarget;
+  permissionProfile?: DevPermissionProfile;
+  clientPlatform?: DevClientPlatform;
 }
+
+export type DevExecutionTarget = 'cloud' | 'local_project';
+export type DevPermissionProfile = 'default' | 'full';
+export type DevClientPlatform = 'web' | 'desktop' | 'mobile';
 
 export interface DevSession {
   id: string;
@@ -95,6 +102,9 @@ export interface DevSessionSummary {
   chatSessionId: string;
   status: DevSessionStatus;
   workingDirectory: string;
+  executionTarget?: DevExecutionTarget;
+  permissionProfile?: DevPermissionProfile;
+  clientPlatform?: DevClientPlatform;
   gitBranch?: string;
   lastActivityAt: string;
 }
@@ -260,6 +270,10 @@ export interface CreateDevSessionRequest {
   chatSessionId: string;
   /** Working directory (defaults to /workspace) */
   workingDirectory?: string;
+  executionTarget?: DevExecutionTarget;
+  permissionProfile?: DevPermissionProfile;
+  workspacePath?: string;
+  clientPlatform?: DevClientPlatform;
   /** Docker image to use */
   image?: string;
   /** Environment variables */
@@ -345,6 +359,9 @@ export interface DevCapabilities {
   streaming: boolean;
   files: boolean;
   search: boolean;
+  executionTargetsSupported?: DevExecutionTarget[];
+  permissionProfilesSupported?: DevPermissionProfile[];
+  platformLocalExecutionAllowed?: boolean;
   supportedActions: string[];
   upstreamHealthy?: boolean;
   reason?: string | null;

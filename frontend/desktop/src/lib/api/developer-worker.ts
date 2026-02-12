@@ -338,6 +338,7 @@ export function createDevStream(options: DevStreamOptions): {
   let reconnectAttempts = 0;
   let reconnectTimeout: NodeJS.Timeout | null = null;
   let intentionalClose = false;
+  let sawSocketError = false;
 
   const getWebSocketUrl = (): string => {
     const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -349,10 +350,18 @@ export function createDevStream(options: DevStreamOptions): {
     return url.toString();
   };
 
+  const isNonRetryableClose = (code: number, reason: string): boolean => {
+    if ([4401, 4403, 4404].includes(code)) {
+      return true;
+    }
+    return /(not found|forbidden|unauthorized|requires superadmin|disabled|engineeringops is disabled)/i.test(reason);
+  };
+
   const connect = () => {
     if (ws?.readyState === WebSocket.OPEN) return;
     
     intentionalClose = false;
+    sawSocketError = false;
     
     try {
       ws = new WebSocket(getWebSocketUrl());
@@ -382,16 +391,35 @@ export function createDevStream(options: DevStreamOptions): {
       };
 
       ws.onerror = () => {
-        onError?.('Connection error');
+        sawSocketError = true;
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         onDisconnect?.();
-        
-        if (!intentionalClose && autoReconnect && reconnectAttempts < 5) {
-          reconnectAttempts++;
+
+        if (intentionalClose) {
+          return;
+        }
+
+        const reason = (event.reason || '').trim();
+        if (isNonRetryableClose(event.code, reason)) {
+          onError?.(reason || 'Developer worker stream closed');
+          return;
+        }
+
+        if (autoReconnect && reconnectAttempts < 5) {
+          reconnectAttempts += 1;
           const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
           reconnectTimeout = setTimeout(connect, delay);
+          return;
+        }
+
+        if (reason) {
+          onError?.(reason);
+          return;
+        }
+        if (sawSocketError) {
+          onError?.('Developer worker stream disconnected');
         }
       };
     } catch (err) {

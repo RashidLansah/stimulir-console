@@ -28,7 +28,11 @@ const PIPELINE_STAGES: { id: PipelineStage | 'signal'; label: string; color: str
   { id: 'lost', label: 'Lost', color: 'bg-red-500' },
 ];
 
-export function PipelineKanban() {
+interface PipelineKanbanProps {
+  onSelectLead?: (lead: GrowthLead) => void;
+}
+
+export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
   const [leads, setLeads] = useState<GrowthLead[]>([]);
   const [signals, setSignals] = useState<DemandSignal[]>([]);
   const [stats, setStats] = useState<PipelineStats | null>(null);
@@ -371,7 +375,10 @@ export function PipelineKanban() {
                         createdAt={lead.created_at}
                         draggable={false}
                         onUnqualify={handleUnqualifyLead}
-                        onClick={(id) => setSelectedLeadId(id)}
+                        onClick={() => {
+                          setSelectedLeadId(lead.id);
+                          onSelectLead?.(lead);
+                        }}
                       />
                       {lead.deal_value && (
                         <div className="mt-1 px-3 py-1 bg-card border border-border rounded-b-lg text-xs text-muted-foreground">

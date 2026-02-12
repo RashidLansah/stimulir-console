@@ -3,7 +3,7 @@
  * Main interface for the containerized code/ops agent
  */
 
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import {
   Code,
@@ -13,7 +13,7 @@ import {
   Square,
   RefreshCw,
   GitBranch,
-  Package,
+  Search,
   X,
   ChevronLeft,
   ChevronRight,
@@ -26,7 +26,13 @@ import {
 import { useDevSession } from '@/lib/hooks/useDevSession';
 import { TerminalOutput } from './TerminalOutput';
 import { FileBrowser } from './FileBrowser';
-import type { FileInfo, TaskHandoffPayload } from '@/lib/types/developer-worker';
+import type {
+  DevClientPlatform,
+  DevExecutionTarget,
+  DevPermissionProfile,
+  FileInfo,
+  TaskHandoffPayload,
+} from '@/lib/types/developer-worker';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 
@@ -35,6 +41,7 @@ interface DeveloperWorkerProps {
   isOpen?: boolean;
   onClose?: () => void;
   embedded?: boolean;
+  autoStart?: boolean;
   handoffTask?: TaskHandoffPayload | null;
   handoffNonce?: number;
 }
@@ -44,9 +51,11 @@ export function DeveloperWorker({
   isOpen = true,
   onClose,
   embedded = false,
+  autoStart = true,
   handoffTask = null,
   handoffNonce = 0,
 }: DeveloperWorkerProps) {
+  const DESKTOP_PREFS_KEY = 'stimulir_dev_worker_prefs_v1';
   const { session: authSession } = useAuth();
   const [activeTab, setActiveTab] = useState<'terminal' | 'files'>('terminal');
   const [commandInput, setCommandInput] = useState('');
@@ -54,20 +63,71 @@ export function DeveloperWorker({
   const [currentPath, setCurrentPath] = useState('/workspace');
   const [showSidebar, setShowSidebar] = useState(true);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [executionTarget, setExecutionTarget] = useState<DevExecutionTarget>('cloud');
+  const [permissionProfile, setPermissionProfile] = useState<DevPermissionProfile>('default');
+  const [workspacePath, setWorkspacePath] = useState('/workspace');
   const [autoRetryExhausted, setAutoRetryExhausted] = useState(false);
   const [autoRetryAttempts, setAutoRetryAttempts] = useState(0);
   const [bootstrapTick, setBootstrapTick] = useState(0);
+  const [manualStartRequested, setManualStartRequested] = useState(false);
   const { addToast } = useToast();
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptsRef = useRef(0);
   const createInFlightRef = useRef(false);
   const handoffSignatureRef = useRef<string | null>(null);
   const MAX_AUTO_RETRIES = 4;
+  const clientPlatform: DevClientPlatform = useMemo(() => {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+    if (ua.includes('electron')) return 'desktop';
+    if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('android') || ua.includes('mobile')) return 'mobile';
+    return 'web';
+  }, []);
+  const localModeAllowed = clientPlatform === 'desktop';
+
+  useEffect(() => {
+    if (!localModeAllowed) return;
+    try {
+      const raw = localStorage.getItem(DESKTOP_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        executionTarget?: DevExecutionTarget;
+        permissionProfile?: DevPermissionProfile;
+        workspacePath?: string;
+      };
+      if (parsed.executionTarget === 'cloud' || parsed.executionTarget === 'local_project') {
+        setExecutionTarget(parsed.executionTarget);
+      }
+      if (parsed.permissionProfile === 'default' || parsed.permissionProfile === 'full') {
+        setPermissionProfile(parsed.permissionProfile);
+      }
+      if (typeof parsed.workspacePath === 'string' && parsed.workspacePath.trim()) {
+        setWorkspacePath(parsed.workspacePath.trim());
+      }
+    } catch {
+      // Ignore malformed local preference payloads.
+    }
+  }, [localModeAllowed]);
+
+  useEffect(() => {
+    if (!localModeAllowed) return;
+    try {
+      localStorage.setItem(
+        DESKTOP_PREFS_KEY,
+        JSON.stringify({
+          executionTarget,
+          permissionProfile,
+          workspacePath,
+        }),
+      );
+    } catch {
+      // Ignore storage write failures.
+    }
+  }, [localModeAllowed, executionTarget, permissionProfile, workspacePath]);
 
   const notifyError = useCallback(
     (err: string) => {
       addToast(err, 'error', 4000, undefined, {
-        dedupeKey: `developer-worker:${chatSessionId}:${err}`,
+        dedupeKey: `developer-worker:${chatSessionId}`,
         dedupeMs: 60000,
       });
     },
@@ -133,26 +193,45 @@ export function DeveloperWorker({
     ) {
       return;
     }
+    if (!autoStart && !manualStartRequested) {
+      return;
+    }
     if (capabilities && !capabilities.enabled) {
       return;
     }
 
     let cancelled = false;
     createInFlightRef.current = true;
-    void createSession({ workingDirectory: '/workspace' })
+    if (executionTarget === 'local_project' && !localModeAllowed) {
+      setExecutionTarget('cloud');
+      return;
+    }
+    const desiredWorkspace =
+      executionTarget === 'local_project'
+        ? (workspacePath.trim() || '/workspace')
+        : '/workspace';
+    void createSession({
+      workingDirectory: desiredWorkspace,
+      workspacePath: executionTarget === 'local_project' ? desiredWorkspace : undefined,
+      executionTarget,
+      permissionProfile,
+      clientPlatform,
+    })
       .then(() => {
         if (cancelled) return;
         clearRetryTimer();
         retryAttemptsRef.current = 0;
         setAutoRetryAttempts(0);
         setAutoRetryExhausted(false);
+        setManualStartRequested(false);
       })
-      .catch(() => {
+      .catch((err: any) => {
         if (cancelled) return;
+        const retryable = err?.__devWorkerDetail?.retryable;
         retryAttemptsRef.current += 1;
         const attempts = retryAttemptsRef.current;
         setAutoRetryAttempts(attempts);
-        const shouldRetry = attempts < MAX_AUTO_RETRIES;
+        const shouldRetry = retryable === false ? false : attempts < MAX_AUTO_RETRIES;
         setAutoRetryExhausted(!shouldRetry);
         if (shouldRetry) {
           const delayMs = Math.min(1000 * 2 ** (attempts - 1), 12000);
@@ -170,7 +249,23 @@ export function DeveloperWorker({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, session, isLoading, autoRetryExhausted, capabilities?.enabled, createSession, clearRetryTimer, bootstrapTick]);
+  }, [
+    isOpen,
+    session,
+    isLoading,
+    autoRetryExhausted,
+    manualStartRequested,
+    autoStart,
+    capabilities?.enabled,
+    executionTarget,
+    permissionProfile,
+    workspacePath,
+    localModeAllowed,
+    clientPlatform,
+    createSession,
+    clearRetryTimer,
+    bootstrapTick,
+  ]);
 
   // Load files when path changes
   useEffect(() => {
@@ -252,11 +347,48 @@ export function DeveloperWorker({
     handleRefreshFiles();
   }, [deleteFile, handleRefreshFiles]);
 
+  const handleChooseWorkspace = useCallback(async () => {
+    try {
+      const picker = window.electron?.chooseWorkspace;
+      if (typeof picker !== 'function') {
+        addToast('Workspace picker is available in the desktop app only.', 'warning');
+        return;
+      }
+      const selected = await picker();
+      if (selected) {
+        setWorkspacePath(selected);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to select workspace';
+      addToast(message, 'error');
+    }
+  }, [addToast]);
+
+  const handleOpenFullDiskAccessSettings = useCallback(async () => {
+    try {
+      const opener = window.electron?.openFullDiskAccessSettings;
+      if (typeof opener !== 'function') {
+        addToast('Open System Settings from macOS Privacy & Security > Full Disk Access.', 'info');
+        return;
+      }
+      await opener();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to open System Settings';
+      addToast(message, 'error');
+    }
+  }, [addToast]);
+
   useEffect(() => {
     return () => {
       clearRetryTimer();
     };
   }, [clearRetryTimer]);
+
+  useEffect(() => {
+    if (clientPlatform !== 'desktop' && executionTarget !== 'cloud') {
+      setExecutionTarget('cloud');
+    }
+  }, [clientPlatform, executionTarget]);
 
   useEffect(() => {
     if (isOpen) {
@@ -267,6 +399,7 @@ export function DeveloperWorker({
     retryAttemptsRef.current = 0;
     setAutoRetryAttempts(0);
     setAutoRetryExhausted(false);
+    setManualStartRequested(false);
   }, [isOpen, clearRetryTimer]);
 
   if (!isOpen && !embedded) return null;
@@ -299,6 +432,38 @@ export function DeveloperWorker({
         : runState === 'Error'
           ? 'text-rose-600'
           : 'text-muted-foreground';
+
+  const triggerManualStart = () => {
+    setManualStartRequested(true);
+    setBootstrapTick((value) => value + 1);
+  };
+
+  const quickActions = [
+    {
+      key: 'pwd',
+      label: 'Show workspace path',
+      command: 'pwd',
+      icon: FolderTree,
+    },
+    {
+      key: 'ls',
+      label: 'List workspace files',
+      command: 'ls -la',
+      icon: Search,
+    },
+    {
+      key: 'git_status',
+      label: 'Check git status',
+      command: 'git status --short --branch',
+      icon: GitBranch,
+    },
+    {
+      key: 'git_log',
+      label: 'Recent commits',
+      command: 'git log --oneline -n 5',
+      icon: TerminalIcon,
+    },
+  ] as const;
 
   const content = (
     <div className={cn(
@@ -356,6 +521,17 @@ export function DeveloperWorker({
                   <span className="truncate">{session.environment.workingDirectory}</span>
                 </div>
 
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="px-1.5 py-0.5 rounded text-xs bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400">
+                    {session.environment.executionTarget === 'local_project' ? 'Local' : 'Cloud'}
+                  </span>
+                  {session.environment.executionTarget === 'local_project' ? (
+                    <span className="px-1.5 py-0.5 rounded text-xs bg-slate-100 text-slate-700 dark:bg-slate-900/30 dark:text-slate-400">
+                      {session.environment.permissionProfile === 'full' ? 'Full access' : 'Partial access'}
+                    </span>
+                  ) : null}
+                </div>
+
                 {/* Runtimes */}
                 <div className="flex flex-wrap gap-1.5">
                   {session.environment.runtimes.node && (
@@ -375,38 +551,20 @@ export function DeveloperWorker({
 
           {/* Quick Actions */}
           <div className="p-3 border-b border-border space-y-1">
-            <button
-              onClick={() => runCommand('npm install')}
-              disabled={isExecuting || !session}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-            >
-              <Package className="w-4 h-4" />
-              npm install
-            </button>
-            <button
-              onClick={() => runCommand('npm run build')}
-              disabled={isExecuting || !session}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-            >
-              <Play className="w-4 h-4" />
-              npm run build
-            </button>
-            <button
-              onClick={() => runCommand('npm test')}
-              disabled={isExecuting || !session}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-            >
-              <Play className="w-4 h-4" />
-              npm test
-            </button>
-            <button
-              onClick={() => runCommand('git status')}
-              disabled={isExecuting || !session}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-            >
-              <GitBranch className="w-4 h-4" />
-              git status
-            </button>
+            {quickActions.map((action) => {
+              const ActionIcon = action.icon;
+              return (
+                <button
+                  key={action.key}
+                  onClick={() => runCommand(action.command)}
+                  disabled={isExecuting || !session}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
+                >
+                  <ActionIcon className="w-4 h-4" />
+                  {action.label}
+                </button>
+              );
+            })}
           </div>
 
           {/* Session management */}
@@ -470,7 +628,37 @@ export function DeveloperWorker({
             </div>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-2">
+            <div className="hidden md:flex items-center gap-2">
+              <select
+                value={executionTarget}
+                onChange={(event) => {
+                  const next = event.target.value as DevExecutionTarget;
+                  if (next === 'local_project' && !localModeAllowed) {
+                    addToast('Local mode is available in the desktop app only.', 'warning');
+                    setExecutionTarget('cloud');
+                    return;
+                  }
+                  setExecutionTarget(next);
+                }}
+                className="h-8 rounded-md border border-border bg-background px-2 text-xs"
+              >
+                <option value="cloud">Cloud</option>
+                <option value="local_project" disabled={!localModeAllowed}>
+                  Local
+                </option>
+              </select>
+              {executionTarget === 'local_project' ? (
+                <select
+                  value={permissionProfile}
+                  onChange={(event) => setPermissionProfile(event.target.value as DevPermissionProfile)}
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs"
+                >
+                  <option value="default">Partial access</option>
+                  <option value="full">Full access</option>
+                </select>
+              ) : null}
+            </div>
             {!embedded && (
               <>
                 <button
@@ -511,20 +699,42 @@ export function DeveloperWorker({
                     </p>
                   ) : null}
                 </div>
-                <button
-                  onClick={() => void handleRetrySession()}
-                  className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
-                >
-                  Retry
-                </button>
+                  <button
+                    onClick={() => void handleRetrySession()}
+                    className="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                  >
+                    Retry
+                  </button>
               </div>
             </div>
           )}
+          {executionTarget === 'local_project' ? (
+            <div className="mx-4 mt-4 rounded-xl border border-border bg-card/70 px-3 py-2 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Local workspace:</span>
+                <code className="rounded bg-secondary px-1.5 py-0.5 text-[11px] text-foreground">
+                  {workspacePath}
+                </code>
+                <button
+                  onClick={() => void handleChooseWorkspace()}
+                  className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-secondary/50"
+                >
+                  Choose folder
+                </button>
+                <button
+                  onClick={() => void handleOpenFullDiskAccessSettings()}
+                  className="rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-secondary/50"
+                >
+                  Full Disk Access help
+                </button>
+              </div>
+            </div>
+          ) : null}
           {isLoading ? (
             <div className="flex items-center justify-center h-full">
               <div className="flex flex-col items-center gap-4">
                 <Loader2 className="w-8 h-8 animate-spin text-primary" />
-                <p className="text-sm text-muted-foreground">Starting developer environment...</p>
+                <p className="text-sm text-muted-foreground">Connecting to developer worker runtime...</p>
               </div>
             </div>
           ) : !session ? (
@@ -535,7 +745,9 @@ export function DeveloperWorker({
                 </div>
                 <p className="text-sm font-semibold text-foreground">Developer worker disconnected</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {autoRetryExhausted
+                  {!autoStart && !manualStartRequested
+                    ? 'Worker auto-start is paused until a task enters Executing. You can connect manually anytime.'
+                    : autoRetryExhausted
                     ? 'Auto-retry is paused after repeated failures. Retry manually when the sandbox agent is healthy.'
                     : 'Preparing developer environment...'}
                 </p>
@@ -545,11 +757,17 @@ export function DeveloperWorker({
                   </p>
                 ) : null}
                 <button
-                  onClick={() => void handleRetrySession()}
+                  onClick={() => {
+                    if (!autoStart) {
+                      triggerManualStart();
+                      return;
+                    }
+                    void handleRetrySession();
+                  }}
                   className="mt-4 inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary/60"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Retry connection
+                  {!autoStart && !manualStartRequested ? 'Connect worker' : 'Retry connection'}
                 </button>
               </div>
             </div>

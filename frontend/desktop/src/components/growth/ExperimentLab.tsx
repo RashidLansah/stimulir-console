@@ -43,7 +43,11 @@ const REGIONS: { id: NetworkRegion; label: string }[] = [
 ];
 
 
-export function ExperimentLab() {
+interface ExperimentLabProps {
+  compact?: boolean;
+}
+
+export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [experiments, setExperiments] = useState<GrowthExperiment[]>([]);
   const [personas, setPersonas] = useState<GrowthPersona[]>([]);
   const [loading, setLoading] = useState(true);
@@ -235,25 +239,28 @@ export function ExperimentLab() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
+      <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className={cn("space-y-6", compact && "space-y-4")}>
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold">Experiment Lab</h2>
+      <div className={cn("flex flex-col justify-between gap-4", !compact && "sm:flex-row sm:items-center")}>
+        <div className="min-w-0">
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Experiment Lab</h2>
           <p className="text-muted-foreground mt-1">
             Run multi-agent simulations to test messaging
           </p>
         </div>
         <button
           onClick={() => setShowCreateModal(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+          className={cn(
+            "flex items-center gap-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors",
+            compact ? "self-start px-3 py-1.5 text-sm" : "px-4 py-2"
+          )}
         >
           <Plus className="w-4 h-4" />
           New Experiment
@@ -556,7 +563,7 @@ export function ExperimentLab() {
 
       {/* Experiments Grid */}
       {experiments.length > 0 ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className={cn("grid gap-6", compact ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2")}>
           {experiments.map((experiment) => (
             <div
               key={experiment.id}
@@ -583,14 +590,20 @@ export function ExperimentLab() {
                     <button
                       onClick={() => handleRunExperiment(experiment.id)}
                       disabled={isRunning}
-                      className="flex items-center gap-1 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                      className={cn(
+                        "flex items-center gap-1 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50",
+                        compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                      )}
                     >
                       <Play className="w-4 h-4" />
                       Run
                     </button>
                   )}
                   {experiment.status === 'running' && (
-                    <div className="flex items-center gap-1 px-3 py-1.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg text-sm font-medium">
+                    <div className={cn(
+                      "flex items-center gap-1 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium",
+                      compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                    )}>
                       <RefreshCw className="w-4 h-4 animate-spin" />
                       Running
                     </div>
@@ -646,7 +659,7 @@ export function ExperimentLab() {
                     return (
                       <>
                         {/* Stats */}
-                        <div className="grid grid-cols-4 gap-4 mb-4">
+                        <div className={cn("grid gap-4 mb-4", compact ? "grid-cols-2" : "grid-cols-4")}>
                           <div className="text-center">
                             <div className="text-2xl font-bold">{summary.total_interactions || aggregate.total_reactions || '—'}</div>
                             <div className="text-xs text-muted-foreground">Total</div>

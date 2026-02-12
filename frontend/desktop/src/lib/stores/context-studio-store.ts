@@ -21,6 +21,7 @@ interface ContextStudioStore {
 const STORAGE_KEY = 'stimulir_context_studio_state_v1';
 const MAX_ARTIFACTS_PER_SCOPE = 10;
 const MAX_ARTIFACT_CONTENT_CHARS = 200_000;
+const EMPTY_ARTIFACTS: ArtifactRecord[] = [];
 
 function clampSplitRatio(value: number): number {
   return Math.min(0.78, Math.max(0.22, value));
@@ -74,11 +75,13 @@ export const useContextStudioStore = create<ContextStudioStore>()(
           openArtifactId: null,
           mode: 'chat_only',
         }),
-      getArtifactsForScope: (scopeKey) => get().artifactsByScope[scopeKey] || [],
+      // IMPORTANT: must return a stable reference when empty. React will warn and can
+      // infinite-loop if getSnapshot returns a new array each call (e.g. `|| []`).
+      getArtifactsForScope: (scopeKey) => get().artifactsByScope[scopeKey] || EMPTY_ARTIFACTS,
       getOpenArtifactForScope: (scopeKey) => {
         const state = get();
         if (!state.openArtifactId) return null;
-        const artifacts = state.artifactsByScope[scopeKey] || [];
+        const artifacts = state.artifactsByScope[scopeKey] || EMPTY_ARTIFACTS;
         return artifacts.find((a) => a.id === state.openArtifactId) || null;
       },
     }),

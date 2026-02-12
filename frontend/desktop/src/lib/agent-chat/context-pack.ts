@@ -16,7 +16,7 @@ export interface ContextTaskAttachment {
 }
 
 export interface ContextPack {
-  domain: 'finance_ops' | 'engineering_ops';
+  domain: 'finance_ops' | 'engineering_ops' | 'growth_ops';
   threadType: ThreadTypeTag;
   operationType: 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates' | string;
   mode: 'swipe' | 'list' | 'kanban';
@@ -33,7 +33,7 @@ export function buildContextPack(params: {
   taskId?: string;
   tasks: Task[];
   seed?: string;
-  domain?: 'finance_ops' | 'engineering_ops';
+  domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
 }): ContextPack {
   const tasks = params.tasks.map((task) => ({
     id: task.id,
@@ -53,6 +53,8 @@ export function buildContextPack(params: {
   const operationType =
     params.domain === 'engineering_ops'
       ? (params.mode === 'kanban' ? 'engineering_delivery' : 'engineering_review')
+      : params.domain === 'growth_ops'
+      ? (params.mode === 'kanban' ? 'growth_ops' : 'growth_ops')
       : (params.mode === 'kanban' ? 'month_end_close' : 'reporting');
 
   return {

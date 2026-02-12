@@ -7,6 +7,7 @@ export function AuthCallback() {
   const { user, loading } = useAuth();
   const navigate = useNavigate();
   const [callbackError, setCallbackError] = useState<string | null>(null);
+  const [graceElapsed, setGraceElapsed] = useState(false);
 
   const parsedCallbackError = useMemo(() => {
     const searchParams = new URLSearchParams(window.location.search);
@@ -16,6 +17,18 @@ export function AuthCallback() {
       searchParams.get('error_description') ||
       hashParams.get('error_description') ||
       searchParams.get('error') ||
+      hashParams.get('error')
+    );
+  }, []);
+
+  const hasOAuthPayload = useMemo(() => {
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.substring(1));
+    return Boolean(
+      searchParams.get('code') ||
+      searchParams.get('error') ||
+      hashParams.get('access_token') ||
+      hashParams.get('refresh_token') ||
       hashParams.get('error')
     );
   }, []);
@@ -30,22 +43,33 @@ export function AuthCallback() {
   }, [parsedCallbackError]);
 
   useEffect(() => {
+    if (!hasOAuthPayload) {
+      setGraceElapsed(true);
+      return;
+    }
+    const timeoutId = setTimeout(() => setGraceElapsed(true), 4000);
+    return () => clearTimeout(timeoutId);
+  }, [hasOAuthPayload]);
+
+  useEffect(() => {
     // Wait for auth state to resolve
     if (!loading) {
       if (user) {
         // Successfully authenticated, redirect to home
         navigate('/', { replace: true });
-      } else if (!callbackError) {
+      } else if (!callbackError && (!hasOAuthPayload || graceElapsed)) {
         // Auth failed, redirect to login
         navigate('/login', { replace: true });
       }
     }
-  }, [callbackError, user, loading, navigate]);
+  }, [callbackError, graceElapsed, hasOAuthPayload, user, loading, navigate]);
+
+  const showLoadingState = !callbackError && (loading || (hasOAuthPayload && !graceElapsed));
 
   return (
     <div className="min-h-screen bg-secondary/30 flex items-center justify-center">
       <div className="bg-card border border-border rounded-xl shadow-lg p-8 text-center">
-        {loading && !callbackError ? (
+        {showLoadingState ? (
           <>
             <Loader2 className="w-12 h-12 animate-spin text-primary mx-auto mb-4" />
             <h2 className="text-xl font-semibold text-foreground">Completing sign in...</h2>

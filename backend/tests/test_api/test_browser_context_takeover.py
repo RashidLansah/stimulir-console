@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 import sys
 import types
+from fastapi import HTTPException
 
 if "supabase" not in sys.modules:
     supabase_stub = types.ModuleType("supabase")
@@ -15,6 +16,7 @@ if "supabase" not in sys.modules:
 
 from app.api.v1 import browser_context
 from app.models.browser_context import BrowserContextRequestStatus
+from app.api.v1.worker import ExecutionDetailResponse
 
 
 class _ScalarResult:
@@ -63,6 +65,34 @@ async def test_takeover_start_sets_waiting_state(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_takeover_start_idempotent(monkeypatch):
+    request_id = uuid4()
+    existing_session_id = str(uuid4())
+    context_request = SimpleNamespace(
+        id=request_id,
+        business_profile_id=uuid4(),
+        task_id=uuid4(),
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+        decline_reason="manual_takeover_in_progress",
+        context_metadata={"takeover_session_id": existing_session_id},
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_ScalarResult(context_request))
+    db.get = AsyncMock(return_value=None)
+    db.commit = AsyncMock()
+
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+
+    response = await browser_context.start_takeover(request_id, db=db, current_user={"id": str(uuid4())})
+
+    assert response.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
+    assert response.takeover_session_id == existing_session_id
+    db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
     request_id = uuid4()
     context_request = SimpleNamespace(
@@ -74,6 +104,7 @@ async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
         provided_at=None,
         decline_reason="manual_takeover_in_progress",
         context_metadata={},
+        encrypted_context={},
     )
     task = SimpleNamespace(
         id=context_request.task_id,
@@ -95,6 +126,7 @@ async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
     monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
     resume_mock = AsyncMock()
     monkeypatch.setattr(browser_context, "_resume_task_from_takeover", resume_mock)
+    monkeypatch.setattr(browser_context, "_has_fresh_stored_context", AsyncMock(return_value=True))
 
     payload = browser_context.TakeoverCompleteRequest(context_metadata={"source": "manual"})
     response = await browser_context.complete_takeover(request_id, payload, db=db, current_user={"id": str(uuid4())})
@@ -105,13 +137,61 @@ async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
     resume_mock.assert_awaited_once()
 
 
-def test_worker_execution_includes_additive_auth_fields():
-    model = browser_context.TakeoverStartResponse(
-        request_id=uuid4(),
-        takeover_session_id="session-1",
-        status="needs_reauth",
-        expires_at=datetime.utcnow(),
+@pytest.mark.asyncio
+async def test_takeover_complete_requires_fresh_context(monkeypatch):
+    request_id = uuid4()
+    context_request = SimpleNamespace(
+        id=request_id,
+        business_profile_id=uuid4(),
+        task_id=uuid4(),
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+        provided_at=None,
+        decline_reason="manual_takeover_in_progress",
+        context_metadata={},
+        encrypted_context={},
     )
 
-    assert model.status == "needs_reauth"
-    assert model.takeover_session_id == "session-1"
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_ScalarResult(context_request))
+    db.get = AsyncMock(return_value=None)
+    db.commit = AsyncMock()
+
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context, "_has_fresh_stored_context", AsyncMock(return_value=False))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await browser_context.complete_takeover(
+            request_id,
+            browser_context.TakeoverCompleteRequest(context_metadata={}),
+            db=db,
+            current_user={"id": str(uuid4())},
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "Fresh browser context not detected" in str(exc_info.value.detail)
+
+
+def test_worker_execution_includes_additive_auth_fields():
+    model = ExecutionDetailResponse(
+        task_id=str(uuid4()),
+        task_type="bookkeeping",
+        summary="Bookkeeper execution",
+        status="needs_human",
+        confidence_score=75.0,
+        is_executing=False,
+        attempt_count=1,
+        timeline=[],
+        auth_state="unauthenticated",
+        reauth_handoff_required=True,
+        blocked_reason="login_wall",
+        auth_policy="session_only",
+        auth_probe_final_url="https://login.xero.com/",
+        auth_probe_at=datetime.utcnow().isoformat(),
+        auth_profile_state="blocked",
+        reauth_requested_at=datetime.utcnow().isoformat(),
+    )
+
+    assert model.auth_policy == "session_only"
+    assert model.auth_probe_final_url == "https://login.xero.com/"
+    assert model.auth_profile_state == "blocked"

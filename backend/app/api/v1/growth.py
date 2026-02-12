@@ -226,6 +226,7 @@ class TopicResponse(BaseModel):
 class RadarRunRequest(BaseModel):
     topic_ids: Optional[List[UUID]] = None
     platforms: Optional[List[str]] = None  # Filter by platforms: reddit, linkedin, twitter, etc.
+    business_profile_id: Optional[UUID] = None
 
 class PlatformSearchRequest(BaseModel):
     """Request for direct platform search without pre-defined topics."""
@@ -830,6 +831,44 @@ class AnalysisWorkerStatusResponse(BaseModel):
     failed_count: int
 
 
+class GrowthOpsWorkerSectionResponse(BaseModel):
+    running: bool
+    last_tick: Optional[str] = None
+    last_error: Optional[str] = None
+    queued: int = 0
+    active: int = 0
+    completed_24h: int = 0
+    failed_24h: int = 0
+    active_task: Optional[Dict[str, Any]] = None
+    milestones: Optional[Dict[str, Any]] = None
+
+
+class GrowthOpsRecentActivityItem(BaseModel):
+    id: str
+    source_worker: str
+    entity_type: str
+    entity_id: Optional[str] = None
+    stage: Optional[str] = None
+    status: str
+    title: str
+    timestamp: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GrowthOpsStatusResponse(BaseModel):
+    success: bool = True
+    pipeline_counts: Dict[str, int]
+    workers: Dict[str, GrowthOpsWorkerSectionResponse]
+    recent_activity: List[GrowthOpsRecentActivityItem]
+
+
+class GrowthOpsWorkerTasksResponse(BaseModel):
+    success: bool = True
+    worker: str
+    count: int
+    tasks: List[Dict[str, Any]]
+
+
 # =============================================================================
 # PROJECT ENDPOINTS
 # =============================================================================
@@ -1277,9 +1316,10 @@ async def run_demand_radar(
     
     topic_ids = request.topic_ids if request else None
     platforms = request.platforms if request and hasattr(request, 'platforms') else None
+    business_profile_id = request.business_profile_id if request else None
     
     # Create tasks in the queue
-    task_ids = await create_radar_scan_tasks(topic_ids=topic_ids, platforms=platforms)
+    task_ids = await create_radar_scan_tasks(topic_ids=topic_ids, platforms=platforms, business_profile_id=business_profile_id)
     
     if not task_ids:
         return {
@@ -2971,7 +3011,7 @@ async def assign_lead(
 @router.post("/leads/{lead_id}/enrich")
 async def enrich_lead(
     lead_id: UUID,
-    background_tasks: BackgroundTasks,
+    business_profile_id: Optional[UUID] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
@@ -2985,11 +3025,16 @@ async def enrich_lead(
     db_lead.enrichment_status = "in_progress"
     await db.commit()
     
-    # Trigger enrichment in background
-    from app.services.growth_worker import trigger_lead_enrichment
-    background_tasks.add_task(trigger_lead_enrichment, lead_id)
-    
-    return {"success": True, "message": "Enrichment started"}
+    from app.services.growth_worker_executor import create_lead_enrichment_task, start_growth_worker
+
+    # Queue worker task (reliable execution + status visibility)
+    task_id = await create_lead_enrichment_task(lead_id, priority=0, business_profile_id=business_profile_id)
+    try:
+        await start_growth_worker()
+    except Exception as e:
+        logger.warning("Failed to start growth worker after enqueue: %s", e)
+
+    return {"success": True, "message": "Enrichment queued", "task_id": str(task_id)}
 
 
 # =============================================================================
@@ -3917,7 +3962,7 @@ async def update_experiment(
 @router.post("/experiments/{experiment_id}/run")
 async def run_experiment(
     experiment_id: UUID,
-    background_tasks: BackgroundTasks,
+    business_profile_id: Optional[UUID] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
@@ -3935,11 +3980,15 @@ async def run_experiment(
     db_experiment.started_at = datetime.utcnow()
     await db.commit()
 
-    # Run in background
-    from app.services.experiment_simulation import run_experiment_simulation
-    background_tasks.add_task(run_experiment_simulation, experiment_id)
+    from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
 
-    return {"success": True, "message": "Experiment started"}
+    task_id = await create_experiment_task(experiment_id, priority=0, business_profile_id=business_profile_id)
+    try:
+        await start_growth_worker()
+    except Exception as e:
+        logger.warning("Failed to start growth worker after enqueue: %s", e)
+
+    return {"success": True, "message": "Experiment queued", "task_id": str(task_id)}
 
 
 @router.post("/experiments/generate-society")
@@ -4396,6 +4445,300 @@ async def get_growth_worker_status(
     }
 
 
+@router.get("/ops/status", response_model=GrowthOpsStatusResponse)
+async def get_growth_ops_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unified GrowthOps status payload for DesktopSplitView.
+
+    Includes:
+    - Pipeline lane counts (signals + lead stages)
+    - Worker sections (radar, experiment, growth monitor)
+    - Recent unified activity list
+    """
+    from app.services.growth_worker_executor import get_worker_status
+
+    # Pipeline counts
+    signals_count_q = await db.execute(
+        select(func.count()).select_from(DemandSignal).where(
+            and_(
+                DemandSignal.dismissed == False,
+                or_(DemandSignal.lead_id.is_(None), DemandSignal.stage == PipelineStage.SIGNAL.value),
+            )
+        )
+    )
+    signals_count = int(signals_count_q.scalar() or 0)
+
+    lead_stage_rows = await db.execute(
+        select(GrowthLead.stage, func.count(GrowthLead.id)).group_by(GrowthLead.stage)
+    )
+    lead_stage_counts = {str(stage or "").lower(): int(count) for stage, count in lead_stage_rows.fetchall()}
+
+    pipeline_counts = {
+        "signals": signals_count,
+        "qualified": lead_stage_counts.get("qualified", 0),
+        "contacted": lead_stage_counts.get("contacted", 0),
+        "engaged": lead_stage_counts.get("engaged", 0),
+        "demo": lead_stage_counts.get("demo", 0),
+        "converted": lead_stage_counts.get("converted", 0) + lead_stage_counts.get("closed_won", 0),
+        "lost": lead_stage_counts.get("lost", 0) + lead_stage_counts.get("closed_lost", 0),
+    }
+
+    worker_status = get_worker_status()
+    now_utc = datetime.utcnow()
+    since_24h = now_utc - timedelta(hours=24)
+
+    radar_queued_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status == "pending")
+        )
+    )
+    radar_active_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"]))
+        )
+    )
+    radar_completed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status == "completed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+    radar_failed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status == "failed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+
+    experiment_queued_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status == "pending")
+        )
+    )
+    experiment_active_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"]))
+        )
+    )
+    experiment_completed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status == "completed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+    experiment_failed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status == "failed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+
+    latest_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).limit(1))
+    prev_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).offset(1).limit(1))
+    latest_metric = latest_metric_q.scalar_one_or_none()
+    prev_metric = prev_metric_q.scalar_one_or_none()
+
+    conversion_delta = 0
+    if latest_metric and prev_metric:
+        conversion_delta = int((latest_metric.conversions or 0) - (prev_metric.conversions or 0))
+
+    radar_active_task_q = await db.execute(
+        select(GrowthWorkerTask)
+        .where(and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
+        .limit(1)
+    )
+    radar_active_task = radar_active_task_q.scalar_one_or_none()
+
+    experiment_active_task_q = await db.execute(
+        select(GrowthWorkerTask)
+        .where(and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
+        .limit(1)
+    )
+    experiment_active_task = experiment_active_task_q.scalar_one_or_none()
+
+    workers = {
+        "radar": GrowthOpsWorkerSectionResponse(
+            running=bool(worker_status.get("running")),
+            last_tick=worker_status.get("heartbeat"),
+            last_error=worker_status.get("last_error"),
+            queued=int(radar_queued_q.scalar() or 0),
+            active=int(radar_active_q.scalar() or 0),
+            completed_24h=int(radar_completed_24h_q.scalar() or 0),
+            failed_24h=int(radar_failed_24h_q.scalar() or 0),
+            active_task=(
+                {
+                    "id": str(radar_active_task.id),
+                    "task_type": radar_active_task.task_type,
+                    "status": radar_active_task.status,
+                    "topic_id": str(radar_active_task.topic_id) if radar_active_task.topic_id else None,
+                    "platform": radar_active_task.platform,
+                    "updated_at": radar_active_task.updated_at.isoformat() if radar_active_task.updated_at else None,
+                }
+                if radar_active_task
+                else None
+            ),
+        ),
+        "experiment": GrowthOpsWorkerSectionResponse(
+            running=bool(worker_status.get("running")),
+            last_tick=worker_status.get("heartbeat"),
+            last_error=worker_status.get("last_error"),
+            queued=int(experiment_queued_q.scalar() or 0),
+            active=int(experiment_active_q.scalar() or 0),
+            completed_24h=int(experiment_completed_24h_q.scalar() or 0),
+            failed_24h=int(experiment_failed_24h_q.scalar() or 0),
+            active_task=(
+                {
+                    "id": str(experiment_active_task.id),
+                    "task_type": experiment_active_task.task_type,
+                    "status": experiment_active_task.status,
+                    "experiment_id": str(experiment_active_task.experiment_id) if experiment_active_task.experiment_id else None,
+                    "updated_at": experiment_active_task.updated_at.isoformat() if experiment_active_task.updated_at else None,
+                }
+                if experiment_active_task
+                else None
+            ),
+        ),
+        "monitor": GrowthOpsWorkerSectionResponse(
+            running=True if latest_metric else False,
+            last_tick=latest_metric.created_at.isoformat() if latest_metric and latest_metric.created_at else None,
+            last_error=None,
+            queued=0,
+            active=0,
+            completed_24h=int(latest_metric.conversions or 0) if latest_metric else 0,
+            failed_24h=0,
+            milestones={
+                "signals_today": int(latest_metric.signals_captured or 0) if latest_metric else 0,
+                "qualified_today": int(latest_metric.leads_qualified or 0) if latest_metric else 0,
+                "conversion_delta": conversion_delta,
+            },
+        ),
+    }
+
+    recent_tasks_q = await db.execute(
+        select(GrowthWorkerTask).order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at)).limit(25)
+    )
+    recent_tasks = recent_tasks_q.scalars().all()
+
+    recent_activity: List[GrowthOpsRecentActivityItem] = []
+    for task in recent_tasks:
+        source_worker = "monitor"
+        if task.task_type == "radar_scan":
+            source_worker = "radar"
+        elif task.task_type == "experiment_run":
+            source_worker = "experiment"
+
+        entity_type = "monitor_event"
+        entity_id: Optional[str] = None
+        if task.lead_id:
+            entity_type = "lead"
+            entity_id = str(task.lead_id)
+        elif task.signal_id:
+            entity_type = "signal"
+            entity_id = str(task.signal_id)
+        elif task.experiment_id:
+            entity_type = "experiment"
+            entity_id = str(task.experiment_id)
+        elif task.topic_id:
+            entity_type = "topic"
+            entity_id = str(task.topic_id)
+
+        timestamp = task.updated_at or task.completed_at or task.started_at or task.created_at
+        recent_activity.append(
+            GrowthOpsRecentActivityItem(
+                id=str(task.id),
+                source_worker=source_worker,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                stage=None,
+                status=task.status,
+                title=f"{task.task_type.replace('_', ' ')}",
+                timestamp=timestamp.isoformat() if timestamp else None,
+                metadata={
+                    "platform": task.platform,
+                    "prompt_name": task.prompt_name,
+                    "conversion_delta": conversion_delta,
+                },
+            )
+        )
+    return GrowthOpsStatusResponse(
+        success=True,
+        pipeline_counts=pipeline_counts,
+        workers=workers,
+        recent_activity=recent_activity[:15],
+    )
+
+
+@router.get("/ops/worker-tasks", response_model=GrowthOpsWorkerTasksResponse)
+async def get_growth_ops_worker_tasks(
+    worker: str = Query("radar"),
+    status: Optional[str] = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Lightweight worker-task feed for GrowthOps popover tabs.
+    """
+    worker_key = (worker or "").strip().lower()
+    task_type_map = {
+        "radar": ["radar_scan"],
+        "experiment": ["experiment_run"],
+        "monitor": ["growth_overview_update", "overview_update", "monitor_update"],
+    }
+    task_types = task_type_map.get(worker_key)
+    if not task_types:
+        raise HTTPException(status_code=400, detail="Invalid worker. Expected one of: radar, experiment, monitor")
+
+    query = select(GrowthWorkerTask).where(GrowthWorkerTask.task_type.in_(task_types))
+    if status:
+        query = query.where(GrowthWorkerTask.status == status)
+
+    query = query.order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at)).limit(limit)
+    result = await db.execute(query)
+    tasks = result.scalars().all()
+
+    payload: List[Dict[str, Any]] = []
+    for task in tasks:
+        payload.append(
+            {
+                "id": str(task.id),
+                "task_type": task.task_type,
+                "status": task.status,
+                "platform": task.platform,
+                "topic_id": str(task.topic_id) if task.topic_id else None,
+                "lead_id": str(task.lead_id) if task.lead_id else None,
+                "signal_id": str(task.signal_id) if task.signal_id else None,
+                "experiment_id": str(task.experiment_id) if task.experiment_id else None,
+                "attempt_count": task.attempt_count,
+                "max_attempts": task.max_attempts,
+                "last_error": task.last_error,
+                "created_at": task.created_at.isoformat() if task.created_at else None,
+                "started_at": task.started_at.isoformat() if task.started_at else None,
+                "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+                "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+            }
+        )
+
+    return GrowthOpsWorkerTasksResponse(success=True, worker=worker_key, count=len(payload), tasks=payload)
+
+
 @router.post("/worker/start")
 async def start_growth_worker_endpoint(
     background_tasks: BackgroundTasks,
@@ -4520,6 +4863,31 @@ async def retry_growth_worker_task(
     task.lease_expires_at = None
     
     await db.commit()
+
+    # Best-effort sync to Ops Task feed (if the task was created with business_profile_id).
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        raw_bp = (task.config or {}).get("business_profile_id")
+        bp_id = UUID(str(raw_bp)) if raw_bp else None
+        ops_task_id = await ensure_growth_ops_task(
+            db,
+            business_profile_id=bp_id,
+            growth_worker_task_id=task.id,
+            growth_task_type=task.task_type,
+            growth_status=task.status,
+            platform=task.platform,
+            prompt_name=task.prompt_name,
+            topic_id=task.topic_id,
+            lead_id=task.lead_id,
+            signal_id=task.signal_id,
+            experiment_id=task.experiment_id,
+            config=task.config or {},
+        )
+        if ops_task_id:
+            task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+    except Exception:
+        pass
     
     return {"success": True, "message": f"Task {task_id} queued for retry"}
 
@@ -4550,6 +4918,31 @@ async def cancel_growth_worker_task(
     
     task.status = GrowthTaskStatus.CANCELLED.value
     await db.commit()
+
+    # Best-effort sync CANCELLED -> rejected
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        raw_bp = (task.config or {}).get("business_profile_id")
+        bp_id = UUID(str(raw_bp)) if raw_bp else None
+        ops_task_id = await ensure_growth_ops_task(
+            db,
+            business_profile_id=bp_id,
+            growth_worker_task_id=task.id,
+            growth_task_type=task.task_type,
+            growth_status=task.status,
+            platform=task.platform,
+            prompt_name=task.prompt_name,
+            topic_id=task.topic_id,
+            lead_id=task.lead_id,
+            signal_id=task.signal_id,
+            experiment_id=task.experiment_id,
+            config=task.config or {},
+        )
+        if ops_task_id:
+            task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+    except Exception:
+        pass
     
     return {"success": True, "message": f"Task {task_id} cancelled"}
 
@@ -4578,6 +4971,37 @@ async def cancel_all_growth_worker_tasks(
     )
     cancelled_ids = result.scalars().all()
     await db.commit()
+
+    # Best-effort sync for each cancelled task (only if it had ops linkage in config).
+    # Avoid failing the endpoint if sync has issues.
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        for tid in cancelled_ids:
+            row = await db.execute(select(GrowthWorkerTask).where(GrowthWorkerTask.id == tid))
+            task = row.scalar_one_or_none()
+            if not task:
+                continue
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+        await db.commit()
+    except Exception:
+        pass
     
     return {
         "success": True, 

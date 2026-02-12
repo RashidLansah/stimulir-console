@@ -296,6 +296,62 @@ export interface TaskListResponse {
   tasks: GrowthWorkerTask[];
 }
 
+export interface GrowthOpsWorkerSection {
+  running: boolean;
+  last_tick?: string | null;
+  last_error?: string | null;
+  queued: number;
+  active: number;
+  completed_24h: number;
+  failed_24h: number;
+  active_task?: Record<string, any> | null;
+  milestones?: Record<string, any> | null;
+}
+
+export interface GrowthOpsRecentActivityItem {
+  id: string;
+  source_worker: 'radar' | 'experiment' | 'monitor' | string;
+  entity_type: 'signal' | 'lead' | 'experiment' | 'monitor_event' | string;
+  entity_id?: string | null;
+  stage?: string | null;
+  status: string;
+  title: string;
+  timestamp?: string | null;
+  metadata?: Record<string, any>;
+}
+
+export interface GrowthOpsStatusResponse {
+  success: boolean;
+  pipeline_counts: Record<'signals' | 'qualified' | 'contacted' | 'engaged' | 'demo' | 'converted' | 'lost', number>;
+  workers: Record<'radar' | 'experiment' | 'monitor', GrowthOpsWorkerSection>;
+  recent_activity: GrowthOpsRecentActivityItem[];
+}
+
+export interface GrowthOpsWorkerTask {
+  id: string;
+  task_type: string;
+  status: string;
+  platform?: string | null;
+  topic_id?: string | null;
+  lead_id?: string | null;
+  signal_id?: string | null;
+  experiment_id?: string | null;
+  attempt_count?: number;
+  max_attempts?: number;
+  last_error?: string | null;
+  created_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GrowthOpsWorkerTasksResponse {
+  success: boolean;
+  worker: 'radar' | 'experiment' | 'monitor' | string;
+  count: number;
+  tasks: GrowthOpsWorkerTask[];
+}
+
 export const workerApi = {
   /**
    * Get the status of the growth worker and task queue
@@ -355,6 +411,31 @@ export const workerApi = {
    */
   cancelAllTasks: async (): Promise<{ success: boolean; message: string; cancelled_count: number }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/cancel-all`);
+    return res.data;
+  },
+};
+
+export const growthOpsApi = {
+  getOpsStatus: async (): Promise<GrowthOpsStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/status`);
+    return res.data;
+  },
+
+  getStatus: async (): Promise<GrowthOpsStatusResponse> => {
+    return growthOpsApi.getOpsStatus();
+  },
+
+  runRadar: async (payload?: { topic_ids?: string[]; platforms?: string[]; business_profile_id?: string }): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, payload || {});
+    return res.data;
+  },
+
+  getWorkerTasks: async (params: {
+    worker: 'radar' | 'experiment' | 'monitor';
+    status?: string;
+    limit?: number;
+  }): Promise<GrowthOpsWorkerTasksResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/worker-tasks`, { params });
     return res.data;
   },
 };
@@ -1544,6 +1625,7 @@ export const growthApi = {
   agentActions: agentActionsApi,
   actionBatches: actionBatchesApi,
   workers: workersApi,
+  ops: growthOpsApi,
   recordings: recordingsApi,
 };
 

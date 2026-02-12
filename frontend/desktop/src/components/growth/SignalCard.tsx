@@ -90,6 +90,7 @@ interface SignalCardProps {
   onAnalyze?: (id: string) => void;
   hasInsight?: boolean;
   onClick?: () => void;
+  compact?: boolean;
   className?: string;
 }
 
@@ -123,6 +124,7 @@ export function SignalCard({
   onAnalyze,
   hasInsight,
   onClick,
+  compact = false,
   className,
 }: SignalCardProps) {
   const [isAutoConverting, setIsAutoConverting] = useState(false);
@@ -211,7 +213,8 @@ export function SignalCard({
   return (
     <div 
       className={cn(
-        "bg-card border border-border rounded-xl p-4 border-l-4 transition-all hover:shadow-md flex flex-col",
+        "bg-card border border-border rounded-xl border-l-4 transition-all hover:shadow-md flex flex-col",
+        compact ? "p-3" : "p-4",
         onClick && "cursor-pointer",
         statusColors[status],
         className
@@ -253,17 +256,17 @@ export function SignalCard({
       </div>
 
       {/* Title */}
-      <h4 className="font-semibold text-foreground mb-2 line-clamp-2">
+      <h4 className={cn("font-semibold text-foreground mb-2 line-clamp-2", compact && "text-base")}>
         {title}
       </h4>
 
       {/* Content preview */}
-      <p className="text-sm text-muted-foreground line-clamp-3 mb-3">
+      <p className={cn("text-sm text-muted-foreground line-clamp-3 mb-3", compact && "text-xs mb-2")}>
         {content}
       </p>
 
       {/* Engagement metrics - always show for consistent height */}
-      <div className="flex items-center gap-3 mb-3 text-xs text-muted-foreground min-h-[24px]">
+      <div className={cn("flex items-center gap-3 mb-3 text-xs text-muted-foreground min-h-[24px]", compact && "mb-2 gap-2")}>
         <span className={cn(
           "flex items-center gap-1 px-2 py-0.5 rounded",
           (score !== undefined || engagement?.likes !== undefined) ? "bg-secondary/50" : "bg-secondary/20 text-muted-foreground/50"
@@ -281,19 +284,23 @@ export function SignalCard({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between pt-3 border-t border-border">
+      <div className={cn("pt-3 border-t border-border", compact && "pt-2")}>
+        <div className={cn("flex items-center justify-between gap-2", compact && "flex-col items-start")}>
         <div className="flex items-center gap-1 text-xs text-muted-foreground" title={`Posted: ${new Date(capturedAt).toLocaleString()}`}>
           <Clock className="w-3 h-3" />
           <span>Posted {formatTimeAgo(capturedAt)}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className={cn("flex items-center gap-2", compact && "w-full flex-wrap gap-1.5")}>
           {status === 'new' && (
             <>
               {onDelete && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onDelete(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Delete permanently"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -302,7 +309,10 @@ export function SignalCard({
               {onDismiss && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onDismiss(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-orange-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-orange-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Dismiss"
                 >
                   <XCircle className="w-4 h-4" />
@@ -311,7 +321,10 @@ export function SignalCard({
               {onQualify && (status as string) !== 'qualified' && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onQualify(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Qualify"
                 >
                   <CheckCircle2 className="w-4 h-4" />
@@ -320,7 +333,10 @@ export function SignalCard({
               {onUnqualify && (status as string) === 'qualified' && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onUnqualify(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-amber-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-amber-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Unqualify (revert to signal)"
                 >
                   <RotateCcw className="w-4 h-4" />
@@ -332,7 +348,7 @@ export function SignalCard({
                   onClick={(e) => { e.stopPropagation(); handleAnalyze(); }}
                   disabled={isAnalyzing}
                   className={cn(
-                    "p-1.5 rounded-lg transition-colors",
+                    compact ? "p-1 rounded-lg transition-colors" : "p-1.5 rounded-lg transition-colors",
                     isAnalyzing
                       ? "bg-amber-100 text-amber-600 dark:bg-amber-900/30"
                       : "hover:bg-secondary text-muted-foreground hover:text-amber-600"
@@ -357,7 +373,8 @@ export function SignalCard({
                   onClick={(e) => { e.stopPropagation(); handleAutoConvert(); }}
                   disabled={isAutoConverting}
                   className={cn(
-                    "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
+                    "flex items-center gap-1 rounded text-xs font-medium transition-colors",
+                    compact ? "px-1.5 py-1" : "px-2 py-1",
                     isAutoConverting
                       ? "bg-blue-100 text-blue-600 dark:bg-blue-900/30"
                       : "bg-gradient-to-r from-blue-500 to-cyan-500 text-white hover:from-blue-600 hover:to-cyan-600"
@@ -369,7 +386,7 @@ export function SignalCard({
                   ) : (
                     <Sparkles className="w-3 h-3" />
                   )}
-                  <span>{isAutoConverting ? 'Converting...' : 'Auto-Convert'}</span>
+                  <span>{isAutoConverting ? (compact ? 'Converting' : 'Converting...') : (compact ? 'Auto' : 'Auto-Convert')}</span>
                 </button>
               )}
             </>
@@ -395,12 +412,16 @@ export function SignalCard({
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => e.stopPropagation()}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground",
+                    compact ? "p-1" : "p-1.5"
+                  )}
               title="View original"
             >
               <ExternalLink className="w-4 h-4" />
             </a>
           )}
+        </div>
         </div>
         {/* Auto-convert error message */}
         {autoConvertError && (

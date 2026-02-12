@@ -4,6 +4,8 @@ import pytest
 
 from app.core.config import settings
 from app.services.sandbox_agent_service import (
+    DevActionState,
+    DevSessionState,
     SandboxAgentService,
     SandboxAgentUnavailableError,
     UpstreamHealth,
@@ -66,7 +68,7 @@ async def test_run_command_stream_maps_to_output_and_completion_events(monkeypat
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
         return {}
 
-    async def fake_stream_events(_sandbox_session_id: str, _prompt: str):
+    async def fake_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
         yield {"type": "turn.started", "data": {}}
         yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "COMMAND:\npwd\n"}}
         yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "EXIT_CODE:\n0\n"}}
@@ -164,9 +166,11 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
         return {}
 
-    async def fake_stream_events(_sandbox_session_id: str, _prompt: str):
+    async def fake_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
+        yield {"type": "turn.started", "data": {}}
         yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "HANDOFF_ACK: accepted\n"}}
         yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": "NEXT_STEPS:\n- inspect repo\n"}}
+        yield {"type": "turn.ended", "data": {}}
 
     monkeypatch.setattr(service, "_check_upstream_health", fake_health)
     monkeypatch.setattr(service, "_request_json", fake_request_json)
@@ -201,3 +205,73 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
     final_action = await service.get_action("user-1", action_id)
     assert final_action["status"] == "completed"
     assert "HANDOFF_ACK" in (final_action.get("output") or "")
+
+
+@pytest.mark.asyncio
+async def test_stream_turn_handles_top_level_delta_and_turn_end() -> None:
+    service = SandboxAgentService()
+    session = DevSessionState(
+        id="dev-test-session",
+        user_id="user-1",
+        chat_session_id="chat-1",
+        sandbox_session_id="sandbox-1",
+        working_directory="/workspace",
+        status="executing",
+    )
+    action = DevActionState(
+        id="act-1",
+        session_id=session.id,
+        type="run_command",
+        params={"command": "pwd"},
+        status="executing",
+    )
+    service._sessions[session.id] = session
+
+    async def fake_iter_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
+        yield {"type": "turn.started", "session_id": "sandbox-1"}
+        yield {"type": "item.delta", "delta": "COMMAND:\npwd\n"}
+        yield {
+            "type": "item.completed",
+            "item": {
+                "item_id": "item-1",
+                "content": [{"type": "text", "text": "EXIT_CODE:\n0\nSTATUS:\nok"}],
+            },
+        }
+        yield {"type": "turn.ended", "status": "completed"}
+
+    service._iter_stream_events = fake_iter_stream_events  # type: ignore[method-assign]
+
+    await service._stream_turn(session, action, "<prompt/>")
+
+    assert "COMMAND:" in action.output
+    assert "EXIT_CODE" in action.output
+
+
+@pytest.mark.asyncio
+async def test_stream_turn_requires_completion_or_output() -> None:
+    service = SandboxAgentService()
+    session = DevSessionState(
+        id="dev-test-session-2",
+        user_id="user-2",
+        chat_session_id="chat-2",
+        sandbox_session_id="sandbox-2",
+        working_directory="/workspace",
+        status="executing",
+    )
+    action = DevActionState(
+        id="act-2",
+        session_id=session.id,
+        type="run_command",
+        params={"command": "pwd"},
+        status="executing",
+    )
+    service._sessions[session.id] = session
+
+    async def fake_iter_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
+        if False:
+            yield {}
+
+    service._iter_stream_events = fake_iter_stream_events  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="did not emit a completed turn"):
+        await service._stream_turn(session, action, "<prompt/>")

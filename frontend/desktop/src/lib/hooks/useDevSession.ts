@@ -22,9 +22,19 @@ import type {
 } from '../types/developer-worker';
 
 function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail {
+  const statusCode = error?.response?.status;
   const detail = error?.response?.data?.detail;
   if (typeof detail === 'string' && detail.trim()) {
-    return { message: detail.trim() };
+    const rawMessage = detail.trim();
+    if (statusCode === 404 && /^not found$/i.test(rawMessage)) {
+      return {
+        message: 'Developer worker API is unavailable. Restart backend and sandbox-agent services.',
+        errorCode: 'DEVELOPER_WORKER_ROUTE_MISSING',
+        retryable: false,
+        availabilityState: 'offline',
+      };
+    }
+    return { message: rawMessage };
   }
   if (detail && typeof detail === 'object') {
     const message = String(
@@ -46,6 +56,30 @@ function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail
     };
   }
   const message = String(error?.message || fallback).trim();
+  if (statusCode === 404) {
+    return {
+      message: 'Developer worker API is unavailable. Restart backend and sandbox-agent services.',
+      errorCode: 'DEVELOPER_WORKER_ROUTE_MISSING',
+      retryable: false,
+      availabilityState: 'offline',
+    };
+  }
+  if (statusCode === 403) {
+    return {
+      message: 'Developer worker requires Overlord permission for EngineeringOps.',
+      errorCode: 'DEVELOPER_WORKER_FORBIDDEN',
+      retryable: false,
+      availabilityState: 'offline',
+    };
+  }
+  if (statusCode === 401) {
+    return {
+      message: 'Session expired. Please sign in again to use Developer Worker.',
+      errorCode: 'DEVELOPER_WORKER_UNAUTHORIZED',
+      retryable: true,
+      availabilityState: 'degraded',
+    };
+  }
   return { message: message || fallback };
 }
 
@@ -215,9 +249,19 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
         chatSessionId,
         limit: 20,
       });
-      const attachable = existingSessions.find((item) => item.status !== 'terminated');
-      if (attachable) {
-        const existing = await developerWorkerApi.sessions.get(attachable.id);
+
+      const requestedExecutionTarget = opts?.executionTarget;
+      const requestedPermissionProfile = opts?.permissionProfile;
+
+      for (const candidate of existingSessions) {
+        if (candidate.status === 'terminated') continue;
+        const existing = await developerWorkerApi.sessions.get(candidate.id);
+        const existingTarget = existing.environment?.executionTarget;
+        const existingPermission = existing.environment?.permissionProfile;
+        const targetMatches = !requestedExecutionTarget || existingTarget === requestedExecutionTarget;
+        const permissionMatches = !requestedPermissionProfile || existingPermission === requestedPermissionProfile;
+        if (!targetMatches || !permissionMatches) continue;
+
         setSession(existing);
         if (autoConnect) {
           connectStream(existing.id);
@@ -244,7 +288,9 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       setError(parsed.message);
       setErrorDetail(parsed);
       onError?.(parsed.message);
-      throw err;
+      const wrapped = new Error(parsed.message) as Error & { __devWorkerDetail?: DevWorkerErrorDetail };
+      wrapped.__devWorkerDetail = parsed;
+      throw wrapped;
     } finally {
       setIsLoading(false);
     }
@@ -255,12 +301,29 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       const next = await developerWorkerApi.getCapabilities();
       setCapabilities(next);
       return next;
-    } catch (err) {
+    } catch (err: any) {
       const parsed = parseDevWorkerError(err, 'Failed to load developer worker capabilities');
-      setCapabilities(null);
+      const statusCode = err?.response?.status;
+      const fallbackCapabilities: DevCapabilities = {
+        enabled: false,
+        streaming: true,
+        files: false,
+        search: false,
+        supportedActions: [],
+        availabilityState: statusCode === 404 ? 'offline' : (parsed.availabilityState || 'degraded'),
+        errorCode:
+          statusCode === 404
+            ? 'DEVELOPER_WORKER_ROUTE_MISSING'
+            : (parsed.errorCode || 'DEVELOPER_WORKER_CAPABILITIES_ERROR'),
+        errorMessage: parsed.message,
+        reason: parsed.message,
+        retryable: statusCode === 404 ? false : (parsed.retryable ?? true),
+        lastCheckedAt: new Date().toISOString(),
+      };
+      setCapabilities(fallbackCapabilities);
       setError(parsed.message);
       setErrorDetail(parsed);
-      return null;
+      return fallbackCapabilities;
     }
   }, []);
 

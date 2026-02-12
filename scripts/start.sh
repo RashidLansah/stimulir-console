@@ -33,10 +33,12 @@ RESEARCH_BROWSER_SERVICE_PORT=8892
 BOOKKEEPER_BROWSER_SERVICE_PORT=8891
 AGENT_BROWSER_SERVICE_PORT=8890
 GROWTH_BROWSER_SERVICE_PORT=8889
+GROWTH_BROWSER_NOVNC_PORT=6081
 
 # Choreo orchestration
 CHOREO_PORT=8080
 SANDBOX_AGENT_PORT=2468
+AGENT_BROWSER_NOVNC_PORT=6082
 
 # Utilities
 is_port_listening() {
@@ -50,6 +52,114 @@ is_pid_running() {
         return 1
     fi
     kill -0 "$pid" > /dev/null 2>&1
+}
+
+is_true() {
+    # macOS ships Bash 3.2 at /bin/bash, which doesn't support `${var,,}`.
+    # Keep this script compatible by lowercasing via `tr`.
+    local v
+    v="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$v" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Hydrate runtime env from AWS Secrets Manager ARNs/IDs when enabled.
+# This lets local start.sh work even when backend/.env contains scrubbed secret values.
+hydrate_secrets_from_aws() {
+    if ! is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
+        return 0
+    fi
+
+    if [ -z "${AWS_SECRETS_MANAGER_SECRET_IDS:-}" ]; then
+        log_warn "USE_AWS_SECRETS_MANAGER=true but AWS_SECRETS_MANAGER_SECRET_IDS is empty"
+        return 0
+    fi
+
+    if ! command -v aws > /dev/null 2>&1; then
+        log_error "aws CLI is required to load secrets from AWS Secrets Manager"
+        return 1
+    fi
+
+    local runtime_env_file="/tmp/stimulir_runtime_secrets.env"
+    if ! python3 > "$runtime_env_file" <<'PY'
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+region = os.getenv("AWS_REGION", "eu-west-2")
+raw_ids = os.getenv("AWS_SECRETS_MANAGER_SECRET_IDS", "")
+secret_ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
+
+if not secret_ids:
+    sys.exit(0)
+
+merged = {}
+for secret_id in secret_ids:
+    try:
+        payload = subprocess.check_output(
+            [
+                "aws",
+                "secretsmanager",
+                "get-secret-value",
+                "--region",
+                region,
+                "--secret-id",
+                secret_id,
+                "--query",
+                "SecretString",
+                "--output",
+                "text",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError:
+        continue
+
+    if not payload or payload == "None":
+        continue
+
+    parsed = {}
+    try:
+        obj = json.loads(payload)
+        if isinstance(obj, dict):
+            parsed = {str(k): "" if v is None else str(v) for k, v in obj.items()}
+    except json.JSONDecodeError:
+        for raw_line in payload.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            parsed[key.strip()] = value.strip().strip("\"'")
+
+    merged.update(parsed)
+
+for key, value in merged.items():
+    if key:
+        print(f"{key}={shlex.quote(value)}")
+PY
+    then
+        log_error "Failed to materialize runtime secrets from AWS Secrets Manager"
+        return 1
+    fi
+
+    if [ -s "$runtime_env_file" ]; then
+        # shellcheck disable=SC1090
+        set -a
+        source "$runtime_env_file"
+        set +a
+        # Local compose containers usually do not have AWS credentials.
+        # Disable in-container Secrets Manager fetch once values are materialized.
+        export USE_AWS_SECRETS_MANAGER=false
+        export AWS_SECRETS_MANAGER_SECRET_IDS=""
+        log_success "Loaded runtime secrets from AWS Secrets Manager"
+    else
+        log_warn "No runtime secrets were loaded from AWS Secrets Manager"
+    fi
 }
 
 # Check if Docker is running
@@ -78,6 +188,23 @@ check_env() {
     source "$PROJECT_ROOT/backend/.env"
     set +a
 
+    hydrate_secrets_from_aws
+
+    # Bridge backend secret values to Vite runtime env for local frontend dev.
+    # This avoids storing frontend secrets in frontend/.env after scrubbing.
+    if [ -n "${SUPABASE_URL:-}" ] && [ -z "${VITE_SUPABASE_URL:-}" ]; then
+        export VITE_SUPABASE_URL="$SUPABASE_URL"
+    fi
+    if [ -n "${SUPABASE_ANON_KEY:-}" ] && [ -z "${VITE_SUPABASE_ANON_KEY:-}" ]; then
+        export VITE_SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
+    fi
+    if [ -z "${VITE_API_URL:-}" ]; then
+        export VITE_API_URL="http://localhost:${BACKEND_PORT}"
+    fi
+    if [ -z "${VITE_WS_URL:-}" ]; then
+        export VITE_WS_URL="ws://localhost:${BACKEND_PORT}/ws"
+    fi
+
     # Check for required env vars
     if [ -z "$NEBIUS_API_KEY" ]; then
         log_warn "NEBIUS_API_KEY is not set in backend/.env"
@@ -100,7 +227,8 @@ check_env() {
             log_warn "ENGINEERING_OPS_ENABLED=true but SANDBOX_AGENT_API_KEY is empty; using compose default token"
         fi
         if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
-            log_warn "ENGINEERING_OPS_ENABLED=true and SANDBOX_AGENT_BASE_URL is empty; backend capabilities will report offline until configured"
+            export SANDBOX_AGENT_BASE_URL="http://localhost:${SANDBOX_AGENT_PORT}"
+            log_info "ENGINEERING_OPS_ENABLED=true and SANDBOX_AGENT_BASE_URL is empty; defaulting to ${SANDBOX_AGENT_BASE_URL} for local startup"
         fi
     fi
 
@@ -576,6 +704,12 @@ stop_services() {
     if [ -f /tmp/stimulir_frontend.pid ]; then
         kill $(cat /tmp/stimulir_frontend.pid) 2>/dev/null || true
         rm /tmp/stimulir_frontend.pid
+    fi
+    # Kill stale Vite process bound to configured frontend port, even without PID file.
+    local stale_frontend_pids
+    stale_frontend_pids="$(lsof -tiTCP:${FRONTEND_PORT} -sTCP:LISTEN 2>/dev/null || true)"
+    if [ -n "$stale_frontend_pids" ]; then
+        kill $stale_frontend_pids 2>/dev/null || true
     fi
 
     log_success "All services stopped"

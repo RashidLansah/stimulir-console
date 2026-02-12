@@ -42,6 +42,7 @@ from app.models.integration import (
     AlertStatus
 )
 from app.models.task import BusinessProfile, Task, SourceStatus
+from app.models.user import ProfileMember
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 
@@ -129,19 +130,33 @@ async def get_user_business_profile(
     business_profile_id: UUID
 ) -> BusinessProfile:
     """Get business profile and verify user has access."""
-    # TODO: Add proper access control check via ProfileMember
+    user_uuid = UUID(user_id)
     result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
+        select(BusinessProfile)
+        .join(ProfileMember, ProfileMember.profile_id == BusinessProfile.id)
+        .where(
+            BusinessProfile.id == business_profile_id,
+            ProfileMember.user_id == user_uuid,
+        )
     )
     profile = result.scalar_one_or_none()
-    
-    if not profile:
+
+    if profile:
+        return profile
+
+    exists = await db.execute(
+        select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+    )
+    if exists.scalar_one_or_none() is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Business profile not found"
         )
-    
-    return profile
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Not authorized for this business profile",
+    )
 
 async def get_connection_for_user(
     db: AsyncSession,
@@ -149,19 +164,33 @@ async def get_connection_for_user(
     connection_id: UUID
 ) -> NangoConnection:
     """Get connection and verify user has access."""
+    user_uuid = UUID(user_id)
     result = await db.execute(
-        select(NangoConnection).where(NangoConnection.id == connection_id)
+        select(NangoConnection)
+        .join(ProfileMember, ProfileMember.profile_id == NangoConnection.business_profile_id)
+        .where(
+            NangoConnection.id == connection_id,
+            ProfileMember.user_id == user_uuid,
+        )
     )
     connection = result.scalar_one_or_none()
-    
-    if not connection:
+
+    if connection:
+        return connection
+
+    exists = await db.execute(
+        select(NangoConnection.id).where(NangoConnection.id == connection_id)
+    )
+    if exists.scalar_one_or_none() is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Connection not found"
         )
-    
-    # TODO: Verify user has access to the business profile
-    return connection
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Not authorized for this integration connection",
+    )
 
 async def log_audit(
     db: AsyncSession,
@@ -226,6 +255,7 @@ async def list_integrations(
     
     Optionally filter by a specific business profile.
     """
+    user_uuid = UUID(current_user["id"])
     query = select(NangoConnection)
     
     if business_profile_id:
@@ -233,8 +263,11 @@ async def list_integrations(
         await get_user_business_profile(db, current_user["id"], business_profile_id)
         query = query.where(NangoConnection.business_profile_id == business_profile_id)
     else:
-        # TODO: Filter by user's business profiles
-        pass
+        member_profile_ids = (
+            select(ProfileMember.profile_id)
+            .where(ProfileMember.user_id == user_uuid)
+        )
+        query = query.where(NangoConnection.business_profile_id.in_(member_profile_ids))
     
     query = query.order_by(desc(NangoConnection.created_at))
     result = await db.execute(query)
@@ -1040,4 +1073,3 @@ async def get_organisation(
             status_code=e.status_code or 500,
             detail=f"Failed to fetch data: {e.message}"
         )
-

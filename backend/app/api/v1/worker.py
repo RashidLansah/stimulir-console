@@ -42,6 +42,26 @@ LEASE_DURATION_SECONDS = 90  # 90 seconds lease duration
 LOW_CONFIDENCE_THRESHOLD = 50
 
 
+def _role_includes(app_role: str, role: str) -> bool:
+    normalized = (app_role or "all").strip().lower()
+    return normalized == "all" or normalized == role
+
+
+async def _probe_http_health(base_url: str, *, timeout_seconds: float = 2.0) -> tuple[bool, Optional[str]]:
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        return False, "Missing service URL"
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            response = await client.get(f"{url}/health")
+        if response.status_code >= 400:
+            return False, f"Health check returned {response.status_code}"
+        return True, None
+    except httpx.HTTPError as exc:
+        return False, str(exc)
+
+
 class LeaseTaskRequest(BaseModel):
     """Request to acquire a lease on the next runnable task."""
     business_profile_id: UUID
@@ -946,6 +966,19 @@ async def get_worker_status(
         worker_running = choreo_worker.CHOREO_WORKER_RUNNING
         worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
         worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+
+        # In split-role deployments APP_ROLE=api does not host the worker loop.
+        # Probe the Choreo service directly so status doesn't falsely show "stopped".
+        if not _role_includes(settings.APP_ROLE, "worker-research"):
+            choreo_ok, choreo_error = await _probe_http_health(settings.CHOREO_SERVER_URL)
+            worker_running = choreo_ok
+            if choreo_ok and worker_last_tick is None:
+                worker_last_tick = datetime.utcnow().isoformat()
+            if choreo_ok:
+                # Clear stale startup/connection errors once health probe is green.
+                worker_last_error = None
+            if not choreo_ok and not worker_last_error:
+                worker_last_error = choreo_error
     else:
         from app.services import worker_executor
         orchestrator = "legacy"
@@ -1165,6 +1198,11 @@ class ExecutionDetailResponse(BaseModel):
     blocked_reason: Optional[str] = None
     context_freshness_seconds: Optional[int] = None
     context_quality_score: Optional[int] = None
+    auth_policy: str = "session_only"
+    auth_probe_final_url: Optional[str] = None
+    auth_probe_at: Optional[str] = None
+    auth_profile_state: Literal["healthy", "stale", "blocked", "unknown"] = "unknown"
+    reauth_requested_at: Optional[str] = None
     browser_context_request_id: Optional[str] = None
 
 
@@ -1689,6 +1727,8 @@ async def get_execution_detail(
         blocked_reason = bookkeeper_error_meta.get("blocked_reason")
     if not blocked_reason and isinstance(research_results_meta, dict):
         blocked_reason = research_results_meta.get("blocked_reason")
+    if not blocked_reason and isinstance(extracted_data, dict):
+        blocked_reason = extracted_data.get("blocked_reason")
 
     auth_state_raw = extracted_data.get("auth_state", "unknown") if isinstance(extracted_data, dict) else "unknown"
     auth_state = str(auth_state_raw).lower()
@@ -1697,6 +1737,35 @@ async def get_execution_detail(
     reauth_handoff_required = bool(extracted_data.get("reauth_handoff_required", False)) if isinstance(extracted_data, dict) else False
     context_freshness_seconds = extracted_data.get("context_freshness_seconds") if isinstance(extracted_data, dict) else None
     context_quality_score = extracted_data.get("context_quality_score") if isinstance(extracted_data, dict) else None
+    auth_policy = str(extracted_data.get("auth_policy", getattr(settings, "BOOKKEEPER_AUTH_MODE", "session_only"))) if isinstance(extracted_data, dict) else str(getattr(settings, "BOOKKEEPER_AUTH_MODE", "session_only"))
+    if not auth_policy:
+        auth_policy = "session_only"
+    auth_probe_final_url = extracted_data.get("auth_probe_final_url") if isinstance(extracted_data, dict) else None
+    auth_probe_at = extracted_data.get("auth_probe_at") if isinstance(extracted_data, dict) else None
+    reauth_requested_at = extracted_data.get("reauth_requested_at") if isinstance(extracted_data, dict) else None
+    auth_profile_state_raw = extracted_data.get("auth_profile_state") if isinstance(extracted_data, dict) else None
+    if not auth_profile_state_raw and isinstance(extracted_data, dict):
+        probe_meta = extracted_data.get("auth_state_probe")
+        if isinstance(probe_meta, dict):
+            auth_probe_final_url = auth_probe_final_url or probe_meta.get("final_url")
+            auth_probe_at = auth_probe_at or probe_meta.get("ts")
+            probe_blocked_reason = probe_meta.get("blocked_reason")
+            if auth_state == "authenticated":
+                auth_profile_state_raw = "healthy"
+            elif probe_blocked_reason in {"waf_block", "policy_login_blocked"}:
+                auth_profile_state_raw = "blocked"
+            elif auth_state == "unauthenticated":
+                auth_profile_state_raw = "stale"
+    auth_profile_state = str(auth_profile_state_raw or "").lower()
+    if auth_profile_state not in {"healthy", "stale", "blocked", "unknown"}:
+        if blocked_reason in {"waf_block", "policy_login_blocked", "login_wall"}:
+            auth_profile_state = "blocked"
+        elif auth_state == "authenticated":
+            auth_profile_state = "healthy"
+        elif auth_state == "unauthenticated":
+            auth_profile_state = "stale"
+        else:
+            auth_profile_state = "unknown"
     browser_context_request_id = None
     if isinstance(extracted_data, dict):
         browser_context_request_id = (
@@ -1778,6 +1847,11 @@ async def get_execution_detail(
         blocked_reason=blocked_reason,
         context_freshness_seconds=context_freshness_seconds,
         context_quality_score=context_quality_score,
+        auth_policy=auth_policy,
+        auth_probe_final_url=str(auth_probe_final_url) if auth_probe_final_url else None,
+        auth_probe_at=str(auth_probe_at) if auth_probe_at else None,
+        auth_profile_state=auth_profile_state,  # type: ignore[arg-type]
+        reauth_requested_at=str(reauth_requested_at) if reauth_requested_at else None,
         browser_context_request_id=str(browser_context_request_id) if browser_context_request_id else None,
     )
 
@@ -2167,6 +2241,20 @@ async def get_bookkeeper_status(
         worker_running = bool(getattr(settings, "BOOKKEEPER_ENABLED", False)) and bool(choreo_worker.CHOREO_WORKER_RUNNING)
         worker_last_heartbeat = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
         worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+
+        # In split-role deployments APP_ROLE=api doesn't host bookkeeper workers.
+        # If feature is enabled, use Choreo service health as an operational signal.
+        hosts_bookkeeper = _role_includes(settings.APP_ROLE, "worker-bookkeeper") or _role_includes(settings.APP_ROLE, "worker-research")
+        if bool(getattr(settings, "BOOKKEEPER_ENABLED", False)) and not hosts_bookkeeper:
+            choreo_ok, choreo_error = await _probe_http_health(settings.CHOREO_SERVER_URL)
+            worker_running = choreo_ok
+            if choreo_ok and worker_last_heartbeat is None:
+                worker_last_heartbeat = datetime.utcnow().isoformat()
+            if choreo_ok:
+                # Clear stale startup/connection errors once health probe is green.
+                worker_last_error = None
+            if not choreo_ok and not worker_last_error:
+                worker_last_error = choreo_error
     else:
         orchestrator = "legacy"
         from app.services import bookkeeper_worker

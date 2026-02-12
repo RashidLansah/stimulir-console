@@ -98,8 +98,20 @@ class _SandboxSessionAdapter:
         user_id: str,
         chat_session_id: str,
         cwd: str,
+        execution_target: str,
+        permission_profile: str,
+        permission_mode: str,
+        client_platform: str,
     ) -> DevSessionState:
-        return await self._service._create_remote_session_state(user_id, chat_session_id, cwd)
+        return await self._service._create_remote_session_state(
+            user_id=user_id,
+            chat_session_id=chat_session_id,
+            working_directory=cwd,
+            execution_target=execution_target,
+            permission_profile=permission_profile,
+            permission_mode=permission_mode,
+            client_platform=client_platform,
+        )
 
     async def execute_action(self, session: DevSessionState, action: DevActionState) -> None:
         await self._service._ensure_upstream_available()
@@ -320,6 +332,9 @@ class SandboxAgentService:
             "streaming": True,
             "files": files_supported and file_toggles_requested and is_enabled,
             "search": files_supported and file_toggles_requested and is_enabled,
+            "executionTargetsSupported": ["cloud", "local_project"],
+            "permissionProfilesSupported": ["default", "full"],
+            "platformLocalExecutionAllowed": True,
             "supportedActions": list(SUPPORTED_ACTIONS),
             "upstreamHealthy": upstream.healthy,
             "reason": error_message,
@@ -356,11 +371,19 @@ class SandboxAgentService:
         user_id: str,
         chat_session_id: str,
         working_directory: Optional[str],
+        execution_target: str = "cloud",
+        permission_profile: str = "default",
+        permission_mode: str = "default",
+        client_platform: str = "desktop",
     ) -> Dict[str, Any]:
         return await self._session_runtime.create_session(
             user_id=user_id,
             chat_session_id=chat_session_id,
             cwd=working_directory or "/workspace",
+            execution_target=execution_target,
+            permission_profile=permission_profile,
+            permission_mode=permission_mode,
+            client_platform=client_platform,
         )
 
     async def _create_remote_session_state(
@@ -368,6 +391,10 @@ class SandboxAgentService:
         user_id: str,
         chat_session_id: str,
         working_directory: str,
+        execution_target: str,
+        permission_profile: str,
+        permission_mode: str,
+        client_platform: str,
     ) -> DevSessionState:
         await self._ensure_upstream_available()
         session_id = f"dev-{uuid4().hex[:12]}"
@@ -377,7 +404,7 @@ class SandboxAgentService:
         payload = {
             "agent": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode"),
             "agentMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build"),
-            "permissionMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass"),
+            "permissionMode": permission_mode,
             "model": getattr(
                 settings,
                 "SANDBOX_AGENT_DEFAULT_MODEL",
@@ -417,11 +444,17 @@ class SandboxAgentService:
             chat_session_id=chat_session_id,
             sandbox_session_id=sandbox_session_id,
             working_directory=workspace,
+            execution_target=execution_target,
+            permission_profile=permission_profile,
+            client_platform=client_platform,
             status="ready",
             environment={
                 "workingDirectory": workspace,
                 "runtimes": {},
                 "provider": "sandbox-agent",
+                "executionTarget": execution_target,
+                "permissionProfile": permission_profile,
+                "clientPlatform": client_platform,
                 "agent": payload["agent"],
                 "model": payload["model"],
                 "permissionMode": payload.get("permissionMode", "bypass"),

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { cn } from "@/lib/utils"
-import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal } from 'lucide-react';
+import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal, ExternalLink } from 'lucide-react';
 import { LiveSessionModal } from './LiveSessionModal';
 import { ExecutorBadge } from './ExecutorBadge';
 import { formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, type TaskType } from './task-card-utils';
@@ -25,7 +25,7 @@ export interface Task {
   summary: string;
   amount?: number;
   currency?: string;
-  confidence: number | null;
+  confidence: number | null | undefined;
   status: 'pending' | 'approved' | 'rejected' | 'needs_context' | 'needs_human' | 'leased' | 'failed' | 'completed' | 'booked';
   createdAt: string;
   extractedData?: Record<string, any>;
@@ -80,7 +80,10 @@ const formatTimeAgo = (dateString: string) => {
 
 export function TaskCard({ task, className, style, onDelete, showDeleteButton = true }: TaskCardProps) {
   const [showLiveSession, setShowLiveSession] = useState(false);
-  const confidenceColors = getConfidenceColor(task.confidence);
+  const confidenceValue = typeof task.confidence === 'number' && Number.isFinite(task.confidence)
+    ? task.confidence
+    : null;
+  const confidenceColors = getConfidenceColor(confidenceValue);
   const typeColor = getTypeColor(task.type);
   const isSourceDisconnected = task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired';
   const isBrowserMode = task.executionMode === 'browser';
@@ -91,6 +94,18 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
   const category = typeof extracted.category === 'string' && extracted.category.trim() ? extracted.category : null;
   const extractedDate = typeof extracted.date === 'string' && extracted.date.trim() ? extracted.date : null;
   const description = typeof extracted.description === 'string' && extracted.description.trim() ? extracted.description : null;
+  const originalPostUrl = typeof extracted.original_post_url === 'string' && extracted.original_post_url.trim()
+    ? extracted.original_post_url
+    : null;
+  const isGrowthTask = task.type === 'growth_signal' || task.type === 'growth_lead' || task.type === 'growth_task';
+  const labelVendor = isGrowthTask ? 'Source' : 'Vendor';
+  const labelCategory = isGrowthTask ? 'Stage' : 'Category';
+  const labelDate = isGrowthTask ? 'Captured' : 'Date';
+  const labelDescription = isGrowthTask ? 'Post Context' : 'Description';
+  const visibleTags = (task.tags || []).filter((tag) => {
+    const lower = String(tag).toLowerCase();
+    return lower !== 'growth_ops' && !lower.startsWith('growth_stage:');
+  });
 
   const handleDelete = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -216,14 +231,14 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
             </div>
           )}
 
-          <h3 className="mt-4 text-lg font-semibold text-foreground leading-tight">
+          <h3 className="mt-4 min-h-[3.25rem] line-clamp-2 text-lg font-semibold text-foreground leading-tight">
             {task.summary}
           </h3>
 
           {/* Tags */}
-          {task.tags && task.tags.length > 0 && (
+          {visibleTags.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-1.5">
-              {task.tags.map((tag) => {
+              {visibleTags.map((tag) => {
                 const style = TAG_STYLES[tag] || { bg: 'bg-gray-100', text: 'text-gray-600', label: tag };
                 return (
                   <span
@@ -256,22 +271,34 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         {/* Extracted Data */}
         <div className="grid grid-cols-2 gap-3">
           <div className={cn('rounded-lg p-3', vendor ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">Vendor</p>
+            <p className="text-xs text-muted-foreground">{labelVendor}</p>
             <p className={cn('text-sm', vendor ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{vendor || 'Not available'}</p>
           </div>
           <div className={cn('rounded-lg p-3', category ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">Category</p>
+            <p className="text-xs text-muted-foreground">{labelCategory}</p>
             <p className={cn('text-sm', category ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{category || 'Not available'}</p>
           </div>
           <div className={cn('rounded-lg p-3', extractedDate ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">Date</p>
+            <p className="text-xs text-muted-foreground">{labelDate}</p>
             <p className={cn('text-sm', extractedDate ? 'font-medium text-foreground' : 'text-muted-foreground')}>{extractedDate || 'Not available'}</p>
           </div>
           <div className={cn('col-span-2 rounded-lg p-3', description ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">Description</p>
-            <p className={cn('text-sm', description ? 'font-medium text-foreground' : 'text-muted-foreground')}>
+            <p className="text-xs text-muted-foreground">{labelDescription}</p>
+            <p className={cn('text-sm line-clamp-2', description ? 'font-medium text-foreground' : 'text-muted-foreground')}>
               {description || 'No extracted context'}
             </p>
+            {originalPostUrl && (
+              <a
+                href={originalPostUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-1 inline-flex max-w-full items-center gap-1 text-xs font-medium text-primary hover:underline"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <span className="truncate">Open source post</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              </a>
+            )}
           </div>
         </div>
       </div>
@@ -280,19 +307,19 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
       <div className={cn("px-5 py-4 border-t border-border/50", confidenceColors.bg)}>
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            {task.confidence === null ? (
+            {confidenceValue === null ? (
               <Minus className={cn("w-5 h-5", confidenceColors.text)} />
-            ) : task.confidence >= 70 ? (
+            ) : confidenceValue >= 70 ? (
               <TrendingUp className={cn("w-5 h-5", confidenceColors.text)} />
-            ) : task.confidence >= 50 ? (
+            ) : confidenceValue >= 50 ? (
               <Minus className={cn("w-5 h-5", confidenceColors.text)} />
             ) : (
               <TrendingDown className={cn("w-5 h-5", confidenceColors.text)} />
             )}
             <span className={cn("font-semibold", confidenceColors.text)}>
-              {task.confidence === null 
+              {confidenceValue === null 
                 ? "N/A" 
-                : `${parseFloat(task.confidence.toFixed(2))}% Confidence`}
+                : `${parseFloat(confidenceValue.toFixed(2))}% Confidence`}
             </span>
           </div>
           <div className="text-xs text-muted-foreground">
@@ -301,15 +328,15 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         </div>
         
         {/* Confidence bar */}
-        {task.confidence !== null && (
+        {confidenceValue !== null && (
           <div className="mt-3 h-2 bg-white/50 rounded-full overflow-hidden">
             <div
               className={cn("h-full rounded-full transition-all",
-                task.confidence >= 90 ? "bg-green-500" :
-                task.confidence >= 70 ? "bg-yellow-500" :
-                task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
+                confidenceValue >= 90 ? "bg-green-500" :
+                confidenceValue >= 70 ? "bg-yellow-500" :
+                confidenceValue >= 50 ? "bg-orange-500" : "bg-red-500"
               )}
-              style={{ width: `${task.confidence}%` }}
+              style={{ width: `${confidenceValue}%` }}
             />
           </div>
         )}

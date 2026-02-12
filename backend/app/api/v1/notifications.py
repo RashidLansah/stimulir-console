@@ -14,8 +14,10 @@ from sqlalchemy.future import select
 from sqlalchemy import and_, func, update
 from app.core.database import get_db
 from app.api import deps
-from app.models.notification import Notification, NotificationType, NotificationPriority
+from app.models.notification import Notification, NotificationPriority
 from app.models.user import ProfileMember
+from app.services.notification_delivery import enqueue_notification_for_delivery
+from app.services.continuation import build_continuation_context
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime
@@ -69,6 +71,12 @@ class CreateNotificationRequest(BaseModel):
     context_request_id: Optional[UUID] = None
     data: dict = {}
 
+class NotificationOpenResponse(BaseModel):
+    status: str
+    notification_id: str
+    deep_link_path: str
+    continuation_context: dict
+
 
 @router.get("/", response_model=NotificationListResponse)
 async def list_notifications(
@@ -93,7 +101,7 @@ async def list_notifications(
         conditions.append(Notification.business_profile_id == business_profile_id)
 
     if unread_only:
-        conditions.append(Notification.is_read == False)
+        conditions.append(Notification.is_read.is_(False))
 
     # Get total and unread counts
     total_result = await db.execute(
@@ -107,7 +115,7 @@ async def list_notifications(
         select(func.count(Notification.id)).where(
             and_(
                 Notification.user_id == user_id,
-                Notification.is_read == False
+                Notification.is_read.is_(False)
             )
         )
     )
@@ -158,7 +166,7 @@ async def get_unread_count(
 
     conditions = [
         Notification.user_id == user_id,
-        Notification.is_read == False
+        Notification.is_read.is_(False)
     ]
 
     if business_profile_id:
@@ -203,6 +211,77 @@ async def mark_notification_read(
 
     return {"status": "read", "notification_id": str(notification_id)}
 
+@router.post("/{notification_id}/open", response_model=NotificationOpenResponse)
+async def open_notification(
+    notification_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Resume from a notification.
+
+    Marks the notification as read and returns a canonical deep-link path plus
+    a continuation context payload for cross-device continuation.
+    """
+    user_id = UUID(current_user["id"])
+    result = await db.execute(
+        select(Notification).where(
+            and_(
+                Notification.id == notification_id,
+                Notification.user_id == user_id,
+            )
+        )
+    )
+    notification = result.scalar_one_or_none()
+    if not notification:
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    if not notification.is_read:
+        notification.is_read = True
+        notification.read_at = datetime.utcnow()
+        await db.commit()
+
+    data = notification.data or {}
+    continuation = data.get("continuation_context") if isinstance(data, dict) else None
+    deep_link_path = None
+    if isinstance(data, dict):
+        deep_link_path = data.get("deep_link_path")
+    if not deep_link_path and notification.task_id:
+        inferred_domain = None
+        if isinstance(continuation, dict):
+            inferred_domain = continuation.get("ops_domain")
+        if inferred_domain in {"finance", "engineering", "growth"}:
+            deep_link_path = f"/ops/{inferred_domain}/context/{notification.task_id}"
+        else:
+            deep_link_path = f"/ops/finance/context/{notification.task_id}"
+    if not deep_link_path:
+        deep_link_path = "/"
+
+    if not isinstance(continuation, dict):
+        continuation = {
+            "task_id": str(notification.task_id) if notification.task_id else None,
+            "business_profile_id": str(notification.business_profile_id) if notification.business_profile_id else None,
+            "ops_domain": "finance",
+            "latest_status": "",
+            "last_actor": None,
+            "next_recommended_action": "view",
+            "deep_link_path": deep_link_path,
+        }
+
+    logger.info(
+        "continuation_opened user=%s notification_id=%s task_id=%s",
+        str(user_id),
+        str(notification_id),
+        str(notification.task_id) if notification.task_id else None,
+    )
+
+    return NotificationOpenResponse(
+        status="opened",
+        notification_id=str(notification_id),
+        deep_link_path=str(deep_link_path),
+        continuation_context=continuation,
+    )
+
 
 @router.post("/mark-all-read")
 async def mark_all_notifications_read(
@@ -217,7 +296,7 @@ async def mark_all_notifications_read(
 
     conditions = [
         Notification.user_id == user_id,
-        Notification.is_read == False
+        Notification.is_read.is_(False)
     ]
 
     if business_profile_id:
@@ -321,13 +400,21 @@ async def create_notification(
     business_profile_id: Optional[UUID] = None,
     task_id: Optional[UUID] = None,
     context_request_id: Optional[UUID] = None,
-    data: dict = {},
+    data: Optional[dict] = None,
 ) -> Notification:
     """
     Create a notification for a user.
 
     This is an internal function used by services to create notifications.
     """
+    # v1 continuation metadata is stored in Notification.data so mobile/web can deep-link
+    # even if push delivery is delayed.
+    hydrated_data = dict(data or {})
+    if task_id and isinstance(hydrated_data, dict):
+        hydrated_data.setdefault("target_type", "task")
+        hydrated_data.setdefault("target_id", str(task_id))
+        hydrated_data.setdefault("deep_link_path", f"/ops/finance/context/{task_id}")
+
     notification = Notification(
         user_id=user_id,
         business_profile_id=business_profile_id,
@@ -337,13 +424,42 @@ async def create_notification(
         priority=priority,
         task_id=task_id,
         context_request_id=context_request_id,
-        data=data,
+        data=hydrated_data,
     )
     db.add(notification)
-    await db.commit()
+    await db.flush()
     await db.refresh(notification)
 
-    logger.info(f"Notification created: type={notification_type}, user={user_id}")
+    # Best-effort: attach a full continuation context card if task is present.
+    if task_id:
+        try:
+            from app.models.task import Task
+
+            task_result = await db.execute(select(Task).where(Task.id == task_id))
+            task = task_result.scalar_one_or_none()
+            if task:
+                ctx = build_continuation_context(task)
+                existing = notification.data or {}
+                if isinstance(existing, dict):
+                    existing["continuation_context"] = ctx.to_dict()
+                    existing.setdefault("deep_link_path", ctx.deep_link_path)
+                    existing.setdefault("target_type", "task")
+                    existing.setdefault("target_id", str(task_id))
+                    notification.data = existing
+                    await db.flush()
+        except Exception:
+            # Continuation is best-effort; do not break notification creation.
+            pass
+
+    enqueued = await enqueue_notification_for_delivery(db, notification)
+    await db.commit()
+
+    logger.info(
+        "Notification created: type=%s, user=%s, outbox_enqueued=%s",
+        notification_type,
+        user_id,
+        enqueued,
+    )
     return notification
 
 
@@ -356,7 +472,7 @@ async def notify_profile_members(
     priority: str = NotificationPriority.NORMAL.value,
     task_id: Optional[UUID] = None,
     context_request_id: Optional[UUID] = None,
-    data: dict = {},
+    data: Optional[dict] = None,
     exclude_user_id: Optional[UUID] = None,
 ) -> List[Notification]:
     """
@@ -387,7 +503,7 @@ async def notify_profile_members(
             business_profile_id=business_profile_id,
             task_id=task_id,
             context_request_id=context_request_id,
-            data=data,
+            data=data or {},
         )
         notifications.append(notification)
 

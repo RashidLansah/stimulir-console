@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Bell, Check, X, MessageSquare, AlertCircle, CheckCircle, RefreshCw, Zap, Link2, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
@@ -90,6 +91,7 @@ interface NotificationBellProps {
 }
 
 export function NotificationBell({ onOpenTask }: NotificationBellProps) {
+  const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -191,6 +193,23 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
     }
   };
 
+  const openNotification = async (notification: Notification) => {
+    try {
+      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
+      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+
+      const wasUnread = !notification.is_read;
+      setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, is_read: true } : n));
+      if (wasUnread) {
+        setUnreadCount(prev => Math.max(0, prev - 1));
+      }
+      return deepLinkPath;
+    } catch (error) {
+      console.error('Failed to open notification:', error);
+      return undefined;
+    }
+  };
+
   const markAllAsRead = async () => {
     try {
       const params: Record<string, string> = {};
@@ -235,9 +254,7 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   };
 
   const handleNotificationClick = async (notification: Notification) => {
-    if (!notification.is_read) {
-      markAsRead(notification.id);
-    }
+    const deepLinkPath = await openNotification(notification);
 
     // Handle agent_needs_input notifications - open the Agent Input Form
     if (notification.type === 'agent_needs_input') {
@@ -280,7 +297,9 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
       return;
     }
 
-    if (notification.task_id && onOpenTask) {
+    if (deepLinkPath && deepLinkPath !== '/') {
+      navigate(deepLinkPath);
+    } else if (notification.task_id && onOpenTask) {
       onOpenTask(notification.task_id);
     }
 

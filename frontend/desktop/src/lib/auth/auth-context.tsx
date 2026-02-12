@@ -132,6 +132,41 @@ const broadcastLogoutToExtension = () => {
   }
 };
 
+const CLIENT_ENDPOINT_TOKEN_KEY = 'stimulir_client_endpoint_token';
+
+const getOrCreateClientEndpointToken = (): string => {
+  try {
+    const existing = localStorage.getItem(CLIENT_ENDPOINT_TOKEN_KEY);
+    if (existing) return existing;
+    const token = `web-${crypto.randomUUID()}`;
+    localStorage.setItem(CLIENT_ENDPOINT_TOKEN_KEY, token);
+    return token;
+  } catch {
+    return `web-${Date.now()}`;
+  }
+};
+
+const registerClientNotificationEndpoint = async (session: Session) => {
+  try {
+    const token = getOrCreateClientEndpointToken();
+    const isDesktop = typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('electron');
+
+    await apiClient.post('/api/v1/notification-endpoints/', {
+      platform: isDesktop ? 'macos' : 'web',
+      channel: 'email',
+      token,
+      environment: 'production',
+      metadata: {
+        app: isDesktop ? 'desktop' : 'web',
+        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+        user_id: session.user.id,
+      }
+    });
+  } catch (error) {
+    console.log('Failed to register client notification endpoint:', error);
+  }
+};
+
 interface AuthContextType {
   user: User | null
   session: Session | null
@@ -176,51 +211,97 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
+    let isMounted = true;
+
     // Handle OAuth callback (query-code and hash token flows)
-    const handleOAuthCallback = async () => {
+    const handleOAuthCallback = async (): Promise<boolean> => {
       const searchParams = new URLSearchParams(window.location.search);
       const hashParams = new URLSearchParams(window.location.hash.substring(1));
 
       const authCode = searchParams.get('code');
+      const hashHasAuthPayload = Boolean(
+        hashParams.get('access_token') ||
+        hashParams.get('refresh_token') ||
+        hashParams.get('error')
+      );
+      const hasOAuthCallbackPayload = Boolean(authCode || hashHasAuthPayload);
+
+      if (!hasOAuthCallbackPayload) {
+        return false;
+      }
+
       if (authCode) {
         const { data, error } = await supabase.auth.exchangeCodeForSession(authCode);
         if (error) {
           console.error('OAuth code exchange failed:', error);
-          return;
+          if (isMounted) setLoading(false);
+          return true;
         }
         if (data.session) {
+          if (!isMounted) return true;
+          setSession(data.session);
+          setUser(data.session.user);
+          setLoading(false);
+          setIsSynced(false);
+          syncUserWithBackend();
+          broadcastSessionToExtension(data.session);
+          registerClientNotificationEndpoint(data.session);
           window.history.replaceState(null, '', window.location.pathname);
+        } else if (isMounted) {
+          setLoading(false);
         }
-        return;
+        return true;
       }
 
-      if (hashParams.get('access_token') || hashParams.get('refresh_token') || hashParams.get('error')) {
+      if (hashHasAuthPayload) {
         // OAuth callback detected, let Supabase hydrate session
         const { data: { session } } = await supabase.auth.getSession();
         if (session) {
+          if (!isMounted) return true;
+          setSession(session);
+          setUser(session.user);
+          setLoading(false);
+          setIsSynced(false);
+          syncUserWithBackend();
+          broadcastSessionToExtension(session);
+          registerClientNotificationEndpoint(session);
           // Clear hash from URL
           window.history.replaceState(null, '', window.location.pathname);
+        } else if (isMounted) {
+          setLoading(false);
         }
+        return true;
       }
-    };
-    
-    handleOAuthCallback();
 
-    // Check active session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session)
-      setUser(session?.user ?? null)
-      setLoading(false)
+      return false;
+    };
+
+    
+    const initAuthState = async () => {
+      const callbackHandled = await handleOAuthCallback();
+      if (callbackHandled || !isMounted) {
+        return;
+      }
+
+      // Standard boot path (non-callback pages)
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!isMounted) return;
+      setSession(session);
+      setUser(session?.user ?? null);
+      setLoading(false);
       if (session?.user) {
         setIsSynced(false);
         syncUserWithBackend();
+        registerClientNotificationEndpoint(session);
       }
-    })
+    };
+    void initAuthState();
 
     // Listen for changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!isMounted) return;
       setSession(session)
       
       // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
@@ -243,6 +324,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
+        registerClientNotificationEndpoint(session);
       } else if (session?.user && event === 'TOKEN_REFRESHED') {
         // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
@@ -259,6 +341,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const handleStorageChange = (e: StorageEvent) => {
         if (e.key === 'stimulir_auth_sync') {
             supabase.auth.getSession().then(({ data: { session } }) => {
+                if (!isMounted) return;
                 setSession(session)
                 setUser(prevUser => {
                   if (!session?.user) return null;
@@ -274,6 +357,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     window.addEventListener('storage', handleStorageChange)
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe()
       window.removeEventListener('storage', handleStorageChange)
     }

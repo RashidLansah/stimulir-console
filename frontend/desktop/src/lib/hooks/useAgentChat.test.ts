@@ -52,7 +52,7 @@ describe('useAgentChat pinned attachments', () => {
     expect(userMsg?.attachments).toBeUndefined();
     expect(capturedRequests.length).toBe(1);
     const firstReqMessages = capturedRequests[0].messages as Array<{ role: string; content: string }>;
-    expect(firstReqMessages.some((m) => m.role === 'system' && /Pinned context: attached tasks/i.test(m.content))).toBe(true);
+    expect(firstReqMessages.some((m) => m.role === 'system' && /Pinned context: attachments/i.test(m.content))).toBe(true);
 
     await act(async () => {
       await result.current.sendMessage(
@@ -71,7 +71,7 @@ describe('useAgentChat pinned attachments', () => {
 
     expect(capturedRequests.length).toBe(2);
     const secondReqMessages = capturedRequests[1].messages as Array<{ role: string; content: string }>;
-    const pinnedCount = secondReqMessages.filter((m) => m.role === 'system' && /Pinned context: attached tasks/i.test(m.content)).length;
+    const pinnedCount = secondReqMessages.filter((m) => m.role === 'system' && /Pinned context: attachments/i.test(m.content)).length;
     expect(pinnedCount).toBe(1);
   });
 });

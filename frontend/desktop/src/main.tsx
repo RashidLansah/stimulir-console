@@ -24,6 +24,18 @@ function LegacyContextRedirect() {
   return <Navigate to={`/ops/finance/context/${taskId}${location.search || ''}`} replace />;
 }
 
+function GrowthOpsRoute() {
+  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  if (!enabled) return <Navigate to="/admin/growth" replace />;
+  return <DesktopSplitView opsDomain="growth" />;
+}
+
+function GrowthOpsContextRoute() {
+  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  if (!enabled) return <Navigate to="/admin/growth" replace />;
+  return <ContextStudio opsDomain="growth" />;
+}
+
 const router = createBrowserRouter([
   {
     path: "/login",
@@ -70,6 +82,26 @@ const router = createBrowserRouter([
           <RequireAuth>
             <RequireOverlord>
               <ContextStudio opsDomain="engineering" />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/growth",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <GrowthOpsRoute />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/growth/context/:taskId",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <GrowthOpsContextRoute />
             </RequireOverlord>
           </RequireAuth>
         ),

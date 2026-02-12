@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { SignalCard } from './SignalCard';
 import { SignalDetailModal } from './SignalDetailModal';
+import { computeDemandSignalConfidence, resolveSignalTimestamp } from '@/lib/growth/signal-metrics';
 import { WorkerStatusBar } from './WorkerStatusBar';
 import { AnalysisConfigPanel } from './AnalysisConfigPanel';
 import { SignalFilters, SignalFiltersState } from './SignalFilters';
@@ -80,7 +81,12 @@ function PlatformFilterIcon({ platform }: { platform: typeof PLATFORMS[number] }
 
 type PlatformId = typeof PLATFORMS[number]['id'];
 
-export function DemandRadar() {
+export interface DemandRadarProps {
+  onSelectSignal?: (signal: DemandSignal) => void;
+  compact?: boolean;
+}
+
+export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProps) {
   // Project state
   const [projects, setProjects] = useState<GrowthProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
@@ -1040,7 +1046,7 @@ export function DemandRadar() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
+      <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
       </div>
     );
@@ -1049,7 +1055,7 @@ export function DemandRadar() {
   const browserReady = browserStatus?.running === true;
 
   return (
-    <div className="space-y-6">
+    <div className={cn("space-y-6", compact && "space-y-4")}>
       {/* Browser Service Warning */}
       {browserStatus && !browserReady && (
         <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-4">
@@ -1081,16 +1087,16 @@ export function DemandRadar() {
       )}
 
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold">Demand Radar</h2>
+      <div className={cn("flex flex-col justify-between gap-4", !compact && "sm:flex-row sm:items-center")}>
+        <div className="min-w-0">
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Demand Radar</h2>
           <p className="text-muted-foreground mt-1">
             Capture buying signals from communities and social platforms
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className={cn("flex items-center gap-2", compact && "flex-wrap")}>
           {/* Browser Status Indicator */}
-          <div className="flex items-center gap-2 text-sm">
+          <div className={cn("flex items-center gap-2 text-sm", compact && "w-full")}>
             <div className={cn(
               "w-2 h-2 rounded-full",
               browserReady ? "bg-green-500" : browserStatus?.configured ? "bg-amber-500" : "bg-red-500"
@@ -1117,7 +1123,10 @@ export function DemandRadar() {
           {isRunningRadar ? (
             <button
               onClick={handleCancelRadar}
-              className="flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-colors bg-red-500 text-white hover:bg-red-600"
+              className={cn(
+                "flex items-center gap-2 rounded-lg font-medium transition-colors bg-red-500 text-white hover:bg-red-600",
+                compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+              )}
             >
               <X className="w-4 h-4" />
               Cancel
@@ -1128,7 +1137,8 @@ export function DemandRadar() {
               disabled={!browserReady}
               title={!browserReady ? 'Start the growth browser service first' : undefined}
               className={cn(
-                "flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-colors",
+                "flex items-center gap-2 rounded-lg font-medium transition-colors",
+                compact ? "px-3 py-1.5 text-sm" : "px-4 py-2",
                 !browserReady
                   ? "bg-secondary text-muted-foreground cursor-not-allowed"
                   : "bg-primary text-primary-foreground hover:bg-primary/90"
@@ -1147,7 +1157,7 @@ export function DemandRadar() {
       )}
 
       {/* Platform Tabs & Direct Search */}
-      <div className="bg-card border border-border rounded-xl p-4 space-y-4">
+      <div className={cn("bg-card border border-border rounded-xl space-y-4", compact ? "p-3" : "p-4")}>
         {/* Platform Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto pb-2">
           {PLATFORMS.map((platform) => {
@@ -1159,7 +1169,8 @@ export function DemandRadar() {
                 key={platform.id}
                 onClick={() => setSelectedPlatform(platform.id)}
                 className={cn(
-                  "flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors",
+                  "flex items-center gap-2 rounded-lg font-medium whitespace-nowrap transition-colors",
+                  compact ? "px-2.5 py-1.5 text-xs" : "px-3 py-2 text-sm",
                   isSelected
                     ? "bg-primary text-primary-foreground"
                     : "bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground"
@@ -1180,7 +1191,7 @@ export function DemandRadar() {
         
         {/* Direct Search Bar */}
         {selectedPlatform !== 'all' && (
-          <div className="flex items-center gap-3">
+          <div className={cn("flex items-center gap-3", compact && "flex-col items-stretch")}>
             <div className="flex-1 relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
               <input
@@ -1188,18 +1199,22 @@ export function DemandRadar() {
                 value={directSearchKeywords}
                 onChange={(e) => setDirectSearchKeywords(e.target.value)}
                 placeholder={`Search ${PLATFORMS.find(p => p.id === selectedPlatform)?.label} for keywords (comma-separated)...`}
-                className="w-full pl-10 pr-4 py-2.5 bg-secondary rounded-lg focus:outline-none focus:ring-2 focus:ring-primary"
+                className={cn(
+                  "w-full pl-10 pr-4 bg-secondary rounded-lg focus:outline-none focus:ring-2 focus:ring-primary",
+                  compact ? "py-2 text-sm" : "py-2.5"
+                )}
                 onKeyDown={(e) => e.key === 'Enter' && handleDirectSearch()}
               />
             </div>
             <button
               onClick={handleDirectSearch}
               disabled={isSearching || !browserReady || !directSearchKeywords.trim()}
-              className={cn(
-                "flex items-center gap-2 px-4 py-2.5 rounded-lg font-medium transition-colors",
-                isSearching || !browserReady || !directSearchKeywords.trim()
-                  ? "bg-secondary text-muted-foreground cursor-not-allowed"
-                  : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600"
+                className={cn(
+                  "flex items-center gap-2 rounded-lg font-medium transition-colors",
+                  compact ? "w-full justify-center px-3 py-2 text-sm" : "px-4 py-2.5",
+                  isSearching || !browserReady || !directSearchKeywords.trim()
+                    ? "bg-secondary text-muted-foreground cursor-not-allowed"
+                    : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600"
               )}
             >
               {isSearching ? (
@@ -1928,7 +1943,7 @@ export function DemandRadar() {
             <RefreshCw className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
         ) : filteredSignals.length > 0 ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className={cn("grid gap-4", compact ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2")}>
             {filteredSignals.map((signal) => {
               // Convert numeric sentiment to string for SignalCard
               const sentimentLabel = signal.sentiment !== undefined
@@ -1955,9 +1970,9 @@ export function DemandRadar() {
                   painPoints={signal.pain_points}
                   buyingTriggers={signal.buying_triggers}
                   engagement={signal.engagement}
-                  intentScore={signal.urgency_score !== undefined ? Math.round(signal.urgency_score * 100) : undefined}
+                  intentScore={computeDemandSignalConfidence(signal) ?? undefined}
                   sentiment={sentimentLabel}
-                  capturedAt={signal.captured_at || signal.created_at}
+                  capturedAt={resolveSignalTimestamp(signal) ?? signal.created_at ?? ''}
                   status={getSignalStatus(signal)}
                   leadId={signal.lead_id}
                   hasInsight={signal.has_insight}
@@ -1967,7 +1982,11 @@ export function DemandRadar() {
                   onDelete={handleDeleteSignal}
                   onAutoConvert={handleAutoConvertSignal}
                   onAnalyze={(id) => selectedTopic && fetchSignals(selectedTopic)}
-                  onClick={() => setSelectedSignal(signal)}
+                  compact={compact}
+                  onClick={() => {
+                    setSelectedSignal(signal);
+                    onSelectSignal?.(signal);
+                  }}
                 />
               );
             })}
@@ -2006,12 +2025,10 @@ export function DemandRadar() {
                 : selectedSignal.sentiment < -0.3 ? 'negative' 
                 : 'neutral'
               : undefined,
-            urgency_score: selectedSignal.urgency_score !== undefined 
-              ? Math.round(selectedSignal.urgency_score * 100) 
-              : undefined,
+            urgency_score: computeDemandSignalConfidence(selectedSignal) ?? undefined,
             stage: selectedSignal.stage,
             lead_id: selectedSignal.lead_id,
-            captured_at: selectedSignal.captured_at || selectedSignal.created_at,
+	            captured_at: resolveSignalTimestamp(selectedSignal) ?? selectedSignal.created_at ?? '',
             created_at: selectedSignal.created_at,
           }}
           isOpen={!!selectedSignal}

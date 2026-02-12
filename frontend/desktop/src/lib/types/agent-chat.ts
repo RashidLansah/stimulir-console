@@ -268,6 +268,11 @@ export interface StreamEvent {
 export interface UseAgentChatOptions {
   sessionId?: string;
   mode?: AgentMode;
+  /**
+   * Which SSE "simple chat" transport to use for mode='chat'.
+   * Defaults to 'finance' to preserve existing behavior.
+   */
+  transport?: 'finance' | 'growth';
   autoConnect?: boolean;
   onMessage?: (message: ChatMessage) => void;
   onStreamEvent?: (event: StreamEvent) => void;

@@ -271,6 +271,31 @@ class GrowthWorkerExecutor:
             task.attempt_count += 1
             task.last_attempt_at = datetime.utcnow()
             task.updated_at = datetime.utcnow()
+
+            # Best-effort sync to Ops Task feed (requires business_profile_id in config).
+            try:
+                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+                raw_bp = (task.config or {}).get("business_profile_id")
+                bp_id = UUID(str(raw_bp)) if raw_bp else None
+                ops_task_id = await ensure_growth_ops_task(
+                    db,
+                    business_profile_id=bp_id,
+                    growth_worker_task_id=task.id,
+                    growth_task_type=task.task_type,
+                    growth_status=task.status,
+                    platform=task.platform,
+                    prompt_name=task.prompt_name,
+                    topic_id=task.topic_id,
+                    lead_id=task.lead_id,
+                    signal_id=task.signal_id,
+                    experiment_id=task.experiment_id,
+                    config=task.config or {},
+                )
+                if ops_task_id:
+                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            except Exception:
+                pass
         
         await db.commit()
         return tasks
@@ -411,6 +436,32 @@ class GrowthWorkerExecutor:
         task.status = GrowthTaskStatus.RUNNING.value
         task.started_at = datetime.utcnow()
         await db.commit()
+
+        # Best-effort sync RUNNING -> leased in Ops (we keep Task.status=leased while executing).
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
         
         # Log mode selection to durable session
         if fork:
@@ -857,6 +908,32 @@ class GrowthWorkerExecutor:
         task.lease_expires_at = None
         
         await db.commit()
+
+        # Best-effort sync COMPLETED -> approved in Ops feed.
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
     
     async def _release_task(
         self, 
@@ -881,6 +958,32 @@ class GrowthWorkerExecutor:
         
         await db.commit()
 
+        # Best-effort sync PENDING/FAILED in Ops feed.
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
+
 
 # =============================================================================
 # TASK CREATION HELPERS
@@ -889,6 +992,7 @@ class GrowthWorkerExecutor:
 async def create_radar_scan_tasks(
     topic_ids: Optional[List[UUID]] = None,
     platforms: Optional[List[str]] = None,
+    business_profile_id: Optional[UUID] = None,
 ) -> List[UUID]:
     """
     Create radar scan tasks for topics.
@@ -950,11 +1054,28 @@ async def create_radar_scan_tasks(
                                     "use_auth": prompt_obj.requires_auth,
                                     "subreddit": subreddit,
                                     "keyword": keyword,
+                                    "business_profile_id": str(business_profile_id) if business_profile_id else None,
                                 },
                                 priority=1,
                                 max_attempts=3,
                             )
                             db.add(task)
+                            await db.flush()
+                            if business_profile_id:
+                                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                ops_task_id = await ensure_growth_ops_task(
+                                    db,
+                                    business_profile_id=business_profile_id,
+                                    growth_worker_task_id=task.id,
+                                    growth_task_type=task.task_type,
+                                    growth_status=task.status,
+                                    platform=task.platform,
+                                    prompt_name=task.prompt_name,
+                                    topic_id=task.topic_id,
+                                    config=task.config or {},
+                                )
+                                if ops_task_id:
+                                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                             created_task_ids.append(task.id)
                             
                 elif platform == "hackernews":
@@ -972,11 +1093,28 @@ async def create_radar_scan_tasks(
                                 "prompt": prompt_obj.prompt,
                                 "use_auth": prompt_obj.requires_auth,
                                 "keyword": keyword,
+                                "business_profile_id": str(business_profile_id) if business_profile_id else None,
                             },
                             priority=1,
                             max_attempts=3,
                         )
                         db.add(task)
+                        await db.flush()
+                        if business_profile_id:
+                            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                            ops_task_id = await ensure_growth_ops_task(
+                                db,
+                                business_profile_id=business_profile_id,
+                                growth_worker_task_id=task.id,
+                                growth_task_type=task.task_type,
+                                growth_status=task.status,
+                                platform=task.platform,
+                                prompt_name=task.prompt_name,
+                                topic_id=task.topic_id,
+                                config=task.config or {},
+                            )
+                            if ops_task_id:
+                                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                         created_task_ids.append(task.id)
                         
                 elif platform == "linkedin":
@@ -1003,11 +1141,28 @@ async def create_radar_scan_tasks(
                                         "use_auth": True,  # LinkedIn always requires auth
                                         "group": group,
                                         "keyword": keyword,
+                                        "business_profile_id": str(business_profile_id) if business_profile_id else None,
                                     },
                                     priority=1,
                                     max_attempts=3,
                                 )
                                 db.add(task)
+                                await db.flush()
+                                if business_profile_id:
+                                    from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                    ops_task_id = await ensure_growth_ops_task(
+                                        db,
+                                        business_profile_id=business_profile_id,
+                                        growth_worker_task_id=task.id,
+                                        growth_task_type=task.task_type,
+                                        growth_status=task.status,
+                                        platform=task.platform,
+                                        prompt_name=task.prompt_name,
+                                        topic_id=task.topic_id,
+                                        config=task.config or {},
+                                    )
+                                    if ops_task_id:
+                                        task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                                 created_task_ids.append(task.id)
                     else:
                         # General LinkedIn search by keywords
@@ -1025,11 +1180,28 @@ async def create_radar_scan_tasks(
                                     "prompt": prompt_obj.prompt,
                                     "use_auth": True,
                                     "keyword": keyword,
+                                    "business_profile_id": str(business_profile_id) if business_profile_id else None,
                                 },
                                 priority=1,
                                 max_attempts=3,
                             )
                             db.add(task)
+                            await db.flush()
+                            if business_profile_id:
+                                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                ops_task_id = await ensure_growth_ops_task(
+                                    db,
+                                    business_profile_id=business_profile_id,
+                                    growth_worker_task_id=task.id,
+                                    growth_task_type=task.task_type,
+                                    growth_status=task.status,
+                                    platform=task.platform,
+                                    prompt_name=task.prompt_name,
+                                    topic_id=task.topic_id,
+                                    config=task.config or {},
+                                )
+                                if ops_task_id:
+                                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                             created_task_ids.append(task.id)
         
         await db.commit()
@@ -1038,7 +1210,7 @@ async def create_radar_scan_tasks(
         return created_task_ids
 
 
-async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0) -> UUID:
+async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create a lead enrichment task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
@@ -1046,15 +1218,30 @@ async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0) -> UUID:
             lead_id=lead_id,
             priority=priority,
             max_attempts=3,
+            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
         )
         db.add(task)
+        await db.flush()
+        if business_profile_id:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                lead_id=task.lead_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
         await db.commit()
         
         logger.info(f"Created lead enrichment task {task.id} for lead {lead_id}")
         return task.id
 
 
-async def create_experiment_task(experiment_id: UUID, priority: int = 0) -> UUID:
+async def create_experiment_task(experiment_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create an experiment run task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
@@ -1062,8 +1249,23 @@ async def create_experiment_task(experiment_id: UUID, priority: int = 0) -> UUID
             experiment_id=experiment_id,
             priority=priority,
             max_attempts=2,  # Experiments are expensive, fewer retries
+            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
         )
         db.add(task)
+        await db.flush()
+        if business_profile_id:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
         await db.commit()
         
         logger.info(f"Created experiment task {task.id} for experiment {experiment_id}")

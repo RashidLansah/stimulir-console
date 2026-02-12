@@ -13,6 +13,7 @@ from datetime import datetime
 from uuid import UUID
 
 from app.services import durable_sessions as ds
+from app.services.continuation import build_continuation_context
 
 router = APIRouter()
 
@@ -104,6 +105,15 @@ class TaskOut(TaskBase):
     class Config:
         from_attributes = True
 
+class TaskContinuationOut(BaseModel):
+    task_id: str
+    business_profile_id: Optional[str] = None
+    ops_domain: str
+    latest_status: str
+    last_actor: Optional[str] = None
+    next_recommended_action: str
+    deep_link_path: str
+
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
     skip: int = 0, 
@@ -140,6 +150,28 @@ async def read_tasks(
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))
     tasks = result.scalars().all()
     return tasks
+
+@router.get("/{task_id}/continuation", response_model=TaskContinuationOut)
+async def get_task_continuation(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Return a normalized continuation payload for cross-device continuation.
+    """
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    task = result.scalars().first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    ctx = build_continuation_context(task)
+    return TaskContinuationOut(**ctx.to_dict())
 
 @router.post("/", response_model=TaskOut)
 async def create_task(

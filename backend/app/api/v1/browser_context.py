@@ -18,7 +18,8 @@ from app.models.browser_context import (
     BrowserContextRequest,
     BrowserContextRequestStatus,
     BrowserContextAuditLog,
-    PreAuthorizedDomain
+    PreAuthorizedDomain,
+    StoredBrowserContext,
 )
 from fastapi import Request
 from app.models.task import Task, BusinessProfile, TaskStatus, TaskType
@@ -119,12 +120,67 @@ class TakeoverCompleteResponse(BaseModel):
     resumed: bool
 
 
+async def _emit_task_durable_event(
+    *,
+    db: AsyncSession,
+    task_id: UUID,
+    event_type: str,
+    payload: Optional[dict] = None,
+    key_suffix: Optional[str] = None,
+) -> None:
+    """Best-effort durable event append for takeover lifecycle observability."""
+    try:
+        from app.services import durable_sessions as ds
+
+        fork = await ds.get_latest_fork(db, session_id=task_id)
+        if not fork:
+            fork = await ds.create_fork(
+                db,
+                session_id=task_id,
+                created_by="browser-context-api",
+                reason="takeover_lifecycle",
+            )
+        await ds.append_event(
+            db,
+            session_id=task_id,
+            fork_id=fork.id,
+            event_type=event_type,
+            actor_type="system",
+            actor_id="browser-context-api",
+            idempotency_key=f"takeover:{task_id}:{event_type}:{key_suffix or 'default'}",
+            payload=payload or {},
+        )
+    except Exception as exc:
+        logger.warning("Failed to append durable takeover event %s for task %s: %s", event_type, task_id, exc)
+
+
+async def _has_fresh_stored_context(db: AsyncSession, business_profile_id: UUID) -> bool:
+    result = await db.execute(
+        select(StoredBrowserContext).where(
+            StoredBrowserContext.business_profile_id == business_profile_id
+        )
+    )
+    stored = result.scalar_one_or_none()
+    if not stored or not stored.cookies:
+        return False
+
+    updated_at = getattr(stored, "updated_at", None)
+    if not updated_at:
+        return False
+    ttl_seconds = int(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TTL_SECONDS", 300))
+    return (datetime.utcnow() - updated_at).total_seconds() <= ttl_seconds
+
+
 async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> None:
     """Resume a task after manual takeover has completed."""
-    existing = task.extracted_data or {}
+    now_iso = datetime.utcnow().isoformat()
+    existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
     existing["reauth_handoff_required"] = False
     existing["auth_state"] = "authenticated"
-    existing["takeover_completed_at"] = datetime.utcnow().isoformat()
+    existing["takeover_completed_at"] = now_iso
+    existing["auth_profile_state"] = "healthy"
+    existing["auth_probe_at"] = now_iso
+    existing.pop("blocked_reason", None)
     task.extracted_data = existing
 
     task.lease_id = None
@@ -485,34 +541,66 @@ async def start_takeover(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
-    if context_request.expires_at and context_request.expires_at < datetime.utcnow():
+    now = datetime.utcnow()
+    metadata = context_request.context_metadata or {}
+    existing_takeover_session = str(metadata.get("takeover_session_id") or "").strip()
+    takeover_completed_at = metadata.get("takeover_completed_at")
+
+    # Idempotent start: if takeover already in progress and not completed/expired, return existing session.
+    if (
+        context_request.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
+        and existing_takeover_session
+        and not takeover_completed_at
+        and context_request.expires_at
+        and context_request.expires_at >= now
+    ):
+        return TakeoverStartResponse(
+            request_id=request_id,
+            takeover_session_id=existing_takeover_session,
+            status=context_request.status,
+            expires_at=context_request.expires_at,
+        )
+
+    if context_request.expires_at and context_request.expires_at < now:
         context_request.status = BrowserContextRequestStatus.EXPIRED.value
         await db.commit()
         raise HTTPException(status_code=400, detail="Context request has expired")
 
     takeover_session_id = str(uuid.uuid4())
-    expires_at = datetime.utcnow() + timedelta(seconds=CONTEXT_REQUEST_TTL_SECONDS)
+    expires_at = now + timedelta(seconds=CONTEXT_REQUEST_TTL_SECONDS)
     context_request.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
     context_request.expires_at = expires_at
     context_request.decline_reason = "manual_takeover_in_progress"
-    metadata = context_request.context_metadata or {}
     metadata["takeover_session_id"] = takeover_session_id
-    metadata["takeover_started_at"] = datetime.utcnow().isoformat()
+    metadata["takeover_started_at"] = now.isoformat()
     context_request.context_metadata = metadata
 
     task = await db.get(Task, context_request.task_id)
     if task:
-        existing = task.extracted_data or {}
+        existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         existing["reauth_handoff_required"] = True
         existing["auth_state"] = "unauthenticated"
         existing["blocked_reason"] = existing.get("blocked_reason") or "login_wall"
         existing["takeover_session_id"] = takeover_session_id
+        existing["reauth_requested_at"] = now.isoformat()
+        existing["auth_profile_state"] = "blocked"
         task.extracted_data = existing
         task.status = TaskStatus.NEEDS_HUMAN.value
         task.lease_id = None
         task.leased_by = None
         task.leased_at = None
         task.lease_expires_at = None
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="TAKEOVER_REQUIRED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+                "blocked_reason": existing.get("blocked_reason") or "login_wall",
+            },
+        )
 
     await db.commit()
 
@@ -543,18 +631,59 @@ async def complete_takeover(
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
+    now = datetime.utcnow()
     metadata = context_request.context_metadata or {}
+    # Idempotent complete: if already completed, return success without mutating state.
+    if (
+        context_request.status == BrowserContextRequestStatus.PROVIDED.value
+        and metadata.get("takeover_completed_at")
+    ):
+        return TakeoverCompleteResponse(
+            request_id=request_id,
+            status=context_request.status,
+            resumed=False,
+        )
+
+    has_fresh_context = await _has_fresh_stored_context(db, context_request.business_profile_id)
+    provided_context_refreshed = bool((payload.context_metadata or {}).get("context_refreshed"))
+    has_request_context = bool(context_request.encrypted_context)
+    if not (has_fresh_context or provided_context_refreshed or has_request_context):
+        raise HTTPException(
+            status_code=400,
+            detail="Fresh browser context not detected. Refresh session context before resuming automation.",
+        )
+
     metadata.update(payload.context_metadata or {})
-    metadata["takeover_completed_at"] = datetime.utcnow().isoformat()
+    metadata["takeover_completed_at"] = now.isoformat()
     context_request.context_metadata = metadata
     context_request.status = BrowserContextRequestStatus.PROVIDED.value
-    context_request.provided_at = datetime.utcnow()
+    context_request.provided_at = now
     context_request.decline_reason = None
 
     resumed = False
     task = await db.get(Task, context_request.task_id)
     if task:
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="TAKEOVER_COMPLETED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+            },
+        )
         await _resume_task_from_takeover(task, db)
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="AUTOMATION_RESUMED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+            },
+        )
         resumed = True
 
     await db.commit()

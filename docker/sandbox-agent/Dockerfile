@@ -5,8 +5,7 @@ RUN apt-get update \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @sandbox-agent/cli \
-    && sandbox-agent install-agent opencode
+RUN npm install -g @sandbox-agent/cli
 
 WORKDIR /workspace
 

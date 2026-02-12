@@ -20,7 +20,12 @@ import { LeadCard } from './LeadCard';
 import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
 
-export function LeadDiscovery() {
+interface LeadDiscoveryProps {
+  onSelectLead?: (lead: GrowthLead) => void;
+  compact?: boolean;
+}
+
+export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryProps) {
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [leads, setLeads] = useState<GrowthLead[]>([]);
   const [loading, setLoading] = useState(true);
@@ -329,18 +334,18 @@ export function LeadDiscovery() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
+      <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className={cn("space-y-6", compact && "space-y-4")}>
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold">Lead Discovery</h2>
+      <div className={cn("flex flex-col justify-between gap-4", !compact && "sm:flex-row sm:items-center")}>
+        <div className="min-w-0">
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Lead Discovery</h2>
           <p className="text-muted-foreground mt-1">
             Manage ICPs and discover qualified leads
           </p>
@@ -348,7 +353,10 @@ export function LeadDiscovery() {
         <div className="flex items-center gap-2">
           <button
             onClick={() => setShowLeadForm(true)}
-            className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+            className={cn(
+              "flex items-center gap-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors",
+              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
+            )}
           >
             <Plus className="w-4 h-4" />
             Add Lead
@@ -366,14 +374,20 @@ export function LeadDiscovery() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => setShowAIGenerateModal(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg text-sm font-medium hover:from-purple-600 hover:to-pink-600 transition-colors"
+              className={cn(
+                "flex items-center gap-1.5 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-pink-600 transition-colors",
+                compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+              )}
             >
               <Sparkles className="w-4 h-4" />
               Generate with AI
             </button>
             <button
               onClick={() => setShowICPForm(!showICPForm)}
-              className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
+              className={cn(
+                "flex items-center gap-1 text-primary hover:text-primary/80 transition-colors",
+                compact ? "text-xs" : "text-sm"
+              )}
             >
               <Plus className="w-4 h-4" />
               Manual
@@ -398,7 +412,7 @@ export function LeadDiscovery() {
               className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
               rows={2}
             />
-            <div className="grid grid-cols-2 gap-3">
+            <div className={cn("grid gap-3", compact ? "grid-cols-1" : "grid-cols-2")}>
               <input
                 type="text"
                 placeholder="Industries (comma-separated)"
@@ -451,7 +465,7 @@ export function LeadDiscovery() {
         )}
 
         {/* ICP Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className={cn("grid gap-3", compact ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4")}>
           <button
             onClick={() => setSelectedICP(null)}
             className={cn(
@@ -608,7 +622,7 @@ export function LeadDiscovery() {
             <RefreshCw className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
         ) : filteredLeads.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className={cn("grid gap-4", compact ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3")}>
             {filteredLeads.map((lead) => (
               <LeadCard
                 key={lead.id}
@@ -630,7 +644,11 @@ export function LeadDiscovery() {
                 onUnqualify={handleUnqualifyLead}
                 onGenerateArtifact={handleGenerateArtifact}
                 onViewArtifacts={handleViewArtifacts}
-                onClick={(id) => { setSelectedLeadId(id); setOpenArtifactsTab(false); }}
+                onClick={() => {
+                  setSelectedLeadId(lead.id);
+                  setOpenArtifactsTab(false);
+                  onSelectLead?.(lead);
+                }}
               />
             ))}
           </div>
@@ -749,7 +767,10 @@ export function LeadDiscovery() {
               <button
                 onClick={handleGenerateICP}
                 disabled={generatingICP || !aiGenerateForm.description.trim()}
-                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-pink-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className={cn(
+                  "w-full flex items-center justify-center gap-2 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-lg font-medium hover:from-purple-600 hover:to-pink-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                  compact ? "px-3 py-2 text-sm" : "px-4 py-2.5"
+                )}
               >
                 {generatingICP ? (
                   <>

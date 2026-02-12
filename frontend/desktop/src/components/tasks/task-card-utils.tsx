@@ -1,7 +1,15 @@
 import React from 'react';
-import { Banknote, FileText, Receipt, RefreshCw } from 'lucide-react';
+import { Banknote, FileText, Receipt, RefreshCw, Radar, UserRound } from 'lucide-react';
 
-export type TaskType = 'invoice' | 'expense' | 'reconciliation' | 'bank_transaction' | 'bookkeeping';
+export type TaskType =
+  | 'invoice'
+  | 'expense'
+  | 'reconciliation'
+  | 'bank_transaction'
+  | 'bookkeeping'
+  | 'growth_signal'
+  | 'growth_lead'
+  | 'growth_task';
 
 export type ConfidenceColor = { bg: string; text: string; border: string };
 
@@ -23,6 +31,12 @@ export function getTypeIcon(type: TaskType, className: string = 'w-5 h-5') {
       return <RefreshCw className={className} />;
     case 'bank_transaction':
       return <Banknote className={className} />;
+    case 'growth_signal':
+      return <Radar className={className} />;
+    case 'growth_lead':
+      return <UserRound className={className} />;
+    case 'growth_task':
+      return <RefreshCw className={className} />;
     default:
       return <FileText className={className} />;
   }
@@ -38,6 +52,12 @@ export function getTypeColor(type: TaskType): string {
       return 'bg-orange-100 text-orange-700';
     case 'bank_transaction':
       return 'bg-emerald-100 text-emerald-700';
+    case 'growth_signal':
+      return 'bg-blue-100 text-blue-700';
+    case 'growth_lead':
+      return 'bg-cyan-100 text-cyan-700';
+    case 'growth_task':
+      return 'bg-indigo-100 text-indigo-700';
     default:
       return 'bg-gray-100 text-gray-700';
   }
@@ -47,4 +67,3 @@ export function formatCurrency(amount: number, currency: string = 'GBP'): string
   const symbols: Record<string, string> = { GBP: '£', USD: '$', EUR: '€' };
   return `${symbols[currency] || currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
-

@@ -41,9 +41,8 @@ export function EngineeringOps() {
       </header>
 
       <main className="min-h-0 flex-1 p-4">
-        <DeveloperWorker chatSessionId={chatSessionId} embedded />
+        <DeveloperWorker chatSessionId={chatSessionId} embedded autoStart={false} />
       </main>
     </div>
   );
 }
-

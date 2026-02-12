@@ -52,6 +52,7 @@ export function Login() {
         // Don't navigate immediately - user needs to verify email
       } else {
         await signInWithPassword(email.trim(), password);
+        navigate(from, { replace: true });
       }
     } catch (err: any) {
       console.error('Auth failed:', err);
