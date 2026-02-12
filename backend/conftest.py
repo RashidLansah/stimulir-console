@@ -12,6 +12,18 @@ os.environ["SUPABASE_ANON_KEY"] = "test-key"
 os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "test-service-key"
 os.environ["SECRET_KEY"] = "test-secret-key-for-testing"
 os.environ["CONTEXT_ENCRYPTION_KEY"] = "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
+os.environ["INTEGRATION_ENCRYPTION_KEY"] = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+
+# Some tests import Settings before conftest runs, leaving `app.core.config.settings`
+# with empty strings from `.env`. Force-sync critical fields from env so auth tests
+# have a configured default unless they explicitly override settings.
+try:
+    import app.core.config as _config_module  # type: ignore
+
+    _config_module.settings.SUPABASE_URL = os.environ["SUPABASE_URL"]
+    _config_module.settings.SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+except Exception:
+    pass
 
 
 @pytest.fixture(scope="session")

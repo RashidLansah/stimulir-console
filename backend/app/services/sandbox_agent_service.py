@@ -146,6 +146,54 @@ class SandboxAgentService:
         self._health_cache: Optional[UpstreamHealth] = None
         self._health_checked_at: Optional[datetime] = None
 
+    async def ensure_remote_session(self, sandbox_session_id: str) -> None:
+        """
+        Ensure a sandbox-agent session exists.
+
+        This is used by EngineeringOps chat endpoints that want a stable session id
+        without going through the developer-worker action model.
+        """
+        await self._ensure_upstream_available()
+        sid = (sandbox_session_id or "").strip()
+        if not sid:
+            raise ValueError("sandbox_session_id is required")
+
+        payload = {
+            "agent": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode"),
+            "agentMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build"),
+            "permissionMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass"),
+            "model": getattr(
+                settings,
+                "SANDBOX_AGENT_DEFAULT_MODEL",
+                "nebius-token-factory/MiniMaxAI/MiniMax-M2.1",
+            ),
+        }
+
+        # Accept 409/400 variants as "already exists" depending on upstream.
+        await self._request_json(
+            method="POST",
+            path=f"/v1/sessions/{quote(sid)}",
+            payload=payload,
+            expected_statuses={200, 201, 202, 204, 409, 400},
+            allow_empty=True,
+        )
+
+    async def iter_prompt_events(
+        self,
+        *,
+        sandbox_session_id: str,
+        prompt: str,
+        timeout_seconds: int = 90,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream raw sandbox-agent events for a prompt."""
+        await self._ensure_upstream_available()
+        async for event in self._iter_stream_events(
+            sandbox_session_id,
+            prompt,
+            timeout_seconds=timeout_seconds,
+        ):
+            yield event
+
     @property
     def _base_url(self) -> str:
         return (getattr(settings, "SANDBOX_AGENT_BASE_URL", "") or "").strip().rstrip("/")

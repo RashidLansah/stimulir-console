@@ -24,6 +24,7 @@ import type {
 const AGENT_CHAT_BASE = '/api/v1/agent-chat';
 const GROWTH_CHAT_BASE = '/api/v1/growth';
 const FINANCE_CHAT_BASE = '/api/v1/finance-chat';
+const ENGINEERING_CHAT_BASE = '/api/v1/engineering-chat';
 
 // =============================================================================
 // SIMPLE CHAT API (uses /api/v1/finance-chat/chat)
@@ -54,7 +55,9 @@ export const simpleChatApi = {
    * @param signal - Optional AbortSignal for cancellation
    */
   chat: async (request: SimpleChatRequest, signal?: AbortSignal): Promise<SimpleChatResponse> => {
-    const res = await apiClient.post(`${FINANCE_CHAT_BASE}/chat`, request, { signal });
+    const domain = String(request?.context?.domain || request?.context?.metadata?.domain || '').toLowerCase().trim();
+    const base = domain === 'engineering_ops' ? ENGINEERING_CHAT_BASE : FINANCE_CHAT_BASE;
+    const res = await apiClient.post(`${base}/chat`, request, { signal });
     return res.data;
   },
 
@@ -75,7 +78,9 @@ export const simpleChatApi = {
     signal?: AbortSignal,
   ): Promise<void> => {
     const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-    const url = `${baseUrl}${FINANCE_CHAT_BASE}/chat/stream`;
+    const domain = String(request?.context?.domain || request?.context?.metadata?.domain || '').toLowerCase().trim();
+    const base = domain === 'engineering_ops' ? ENGINEERING_CHAT_BASE : FINANCE_CHAT_BASE;
+    const url = `${baseUrl}${base}/chat/stream`;
     
     // Get auth token from Supabase session (same as apiClient)
     const { data: { session } } = await supabase.auth.getSession();
@@ -154,6 +159,112 @@ export const simpleChatApi = {
     } catch (err: any) {
       if (err.name === 'AbortError') {
         // Request was cancelled, not an error
+        onDone();
+      } else {
+        onError(err.message || 'Streaming request failed');
+      }
+    }
+  },
+};
+
+// =============================================================================
+// GROWTH SIMPLE CHAT API (uses /api/v1/growth/chat)
+// =============================================================================
+
+export const growthSimpleChatApi = {
+  /**
+   * Send a chat message and get a response (non-streaming)
+   */
+  chat: async (request: SimpleChatRequest, signal?: AbortSignal): Promise<SimpleChatResponse> => {
+    const res = await apiClient.post(`${GROWTH_CHAT_BASE}/chat`, request, { signal });
+    return res.data;
+  },
+
+  /**
+   * Send a chat message and stream the response using SSE
+   */
+  chatStream: async (
+    request: SimpleChatRequest,
+    onChunk: (content: string) => void,
+    onDone: () => void,
+    onError: (error: string) => void,
+    onEvent?: (event: Record<string, any>) => void,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const url = `${baseUrl}${GROWTH_CHAT_BASE}/chat/stream`;
+
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token;
+
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(request),
+        signal,
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        onError(`HTTP ${response.status}: ${errorText}`);
+        return;
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        onError('No response body');
+        return;
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+
+        if (done) {
+          onDone();
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const dataStr = line.slice(6);
+
+          if (dataStr.trim() === '[DONE]') {
+            onDone();
+            return;
+          }
+
+          try {
+            const data = JSON.parse(dataStr);
+            if (data.type === 'content' && data.content) {
+              onChunk(data.content);
+            } else if (data.type === 'done') {
+              onDone();
+              return;
+            } else if (data.type === 'error') {
+              onError(data.error || 'Unknown streaming error');
+              return;
+            } else {
+              onEvent?.(data);
+            }
+          } catch {
+            // Skip malformed JSON
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
         onDone();
       } else {
         onError(err.message || 'Streaming request failed');

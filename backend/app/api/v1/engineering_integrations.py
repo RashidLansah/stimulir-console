@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api import deps, rbac
+from app.core.database import get_db
+from app.models.engineering_ops import EngineeringIntegrationConfig
+from app.models.task import BusinessProfile
+from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
+from app.services.linear_api import validate_linear_token
+from app.services.notion_mcp import NotionMCPClient
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+Provider = Literal["github_mcp", "linear_mcp", "notion_mcp"]
+ALLOWED_PROVIDERS: set[str] = {"github_mcp", "linear_mcp", "notion_mcp"}
+
+
+class EngineeringIntegrationOut(BaseModel):
+    provider: str
+    enabled: bool
+    auth_type: str
+    has_token: bool
+    config: Dict[str, Any]
+    last_validated_at: Optional[datetime] = None
+    last_error: Optional[str] = None
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class EngineeringIntegrationUpsertIn(BaseModel):
+    enabled: Optional[bool] = None
+    token: Optional[str] = Field(default=None, description="Plaintext token. Set null to clear token.")
+    config: Optional[Dict[str, Any]] = None
+
+
+class EngineeringIntegrationValidateOut(BaseModel):
+    ok: bool
+    provider: str
+    validated_at: datetime
+    details: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+async def _require_business_exists(db: AsyncSession, business_profile_id: UUID) -> BusinessProfile:
+    result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_profile_id))
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+    return profile
+
+
+async def _get_or_create_config(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    provider: str,
+    created_by: Optional[UUID],
+) -> EngineeringIntegrationConfig:
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.provider == provider,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row:
+        return row
+    row = EngineeringIntegrationConfig(
+        business_profile_id=business_profile_id,
+        provider=provider,
+        enabled=False,
+        auth_type="token",
+        token_encrypted=None,
+        config={},
+        created_by=created_by,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+@router.get("/{business_profile_id}", response_model=List[EngineeringIntegrationOut])
+async def list_engineering_integrations(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(deps.get_current_user),
+    __: Any = Depends(rbac.superadmin_only),
+):
+    await _require_business_exists(db, business_profile_id)
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.business_profile_id == business_profile_id)
+    )
+    rows = result.scalars().all()
+
+    # Ensure we always return all supported providers (even if not yet configured).
+    by_provider = {r.provider: r for r in rows}
+    out: List[EngineeringIntegrationOut] = []
+    for provider in sorted(ALLOWED_PROVIDERS):
+        row = by_provider.get(provider)
+        if not row:
+            out.append(
+                EngineeringIntegrationOut(
+                    provider=provider,
+                    enabled=False,
+                    auth_type="token",
+                    has_token=False,
+                    config={},
+                    last_validated_at=None,
+                    last_error=None,
+                    updated_at=datetime.utcnow(),
+                )
+            )
+            continue
+        out.append(
+            EngineeringIntegrationOut(
+                provider=row.provider,
+                enabled=bool(row.enabled),
+                auth_type=row.auth_type,
+                has_token=bool(row.token_encrypted),
+                config=row.config or {},
+                last_validated_at=row.last_validated_at,
+                last_error=row.last_error,
+                updated_at=row.updated_at,
+            )
+        )
+    return out
+
+
+@router.put("/{business_profile_id}/{provider}", response_model=EngineeringIntegrationOut)
+async def upsert_engineering_integration(
+    business_profile_id: UUID,
+    provider: Provider,
+    payload: EngineeringIntegrationUpsertIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+    __: Any = Depends(rbac.superadmin_only),
+):
+    if provider not in ALLOWED_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+    if payload.token is not None and not has_configured_key():
+        raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
+
+    await _require_business_exists(db, business_profile_id)
+    created_by = UUID(current_user["id"])
+    row = await _get_or_create_config(db, business_profile_id=business_profile_id, provider=provider, created_by=created_by)
+
+    if payload.enabled is not None:
+        row.enabled = bool(payload.enabled)
+    if payload.config is not None:
+        row.config = payload.config or {}
+
+    # token semantics:
+    # - omitted: keep existing
+    # - token == "": treat as clear
+    # - token == None explicitly: clear (the client can send null)
+    if payload.token is not None:
+        token = (payload.token or "").strip()
+        if not token:
+            row.token_encrypted = None
+        else:
+            row.token_encrypted = encrypt_secret(token).value
+
+    row.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(row)
+
+    return EngineeringIntegrationOut(
+        provider=row.provider,
+        enabled=bool(row.enabled),
+        auth_type=row.auth_type,
+        has_token=bool(row.token_encrypted),
+        config=row.config or {},
+        last_validated_at=row.last_validated_at,
+        last_error=row.last_error,
+        updated_at=row.updated_at,
+    )
+
+
+async def _validate_github_pat(token: str) -> Dict[str, Any]:
+    headers = {
+        "Authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "stimulir-console",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://api.github.com/user", headers=headers)
+    if resp.status_code >= 400:
+        raise ValueError(f"GitHub token invalid: HTTP {resp.status_code}: {resp.text[:300]}")
+    user = resp.json()
+    return {"login": user.get("login"), "id": user.get("id")}
+
+
+@router.post("/{business_profile_id}/{provider}/validate", response_model=EngineeringIntegrationValidateOut)
+async def validate_engineering_integration(
+    business_profile_id: UUID,
+    provider: Provider,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(deps.get_current_user),
+    __: Any = Depends(rbac.superadmin_only),
+):
+    if provider not in ALLOWED_PROVIDERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    await _require_business_exists(db, business_profile_id)
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.provider == provider,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row or not row.token_encrypted:
+        raise HTTPException(status_code=400, detail="Integration token not configured")
+    if not has_configured_key():
+        raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
+
+    token = decrypt_secret(row.token_encrypted)
+    ok = False
+    details: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    now = datetime.utcnow()
+
+    try:
+        if provider == "linear_mcp":
+            details = await validate_linear_token(token)
+            ok = bool(details.get("ok"))
+        elif provider == "github_mcp":
+            details = {"ok": True, "user": await _validate_github_pat(token)}
+            ok = True
+        elif provider == "notion_mcp":
+            client = NotionMCPClient(integration_token=token)
+            # Use a trivial search; this validates token + MCP connectivity.
+            results = await client.search("stimulir")
+            details = {"ok": True, "result_count": len(results)}
+            ok = True
+        else:
+            raise ValueError("Unsupported provider")
+    except Exception as exc:
+        error = str(exc)
+        ok = False
+        logger.warning("Integration validation failed for %s/%s: %s", business_profile_id, provider, error)
+
+    # Persist validation outcome
+    if not row:
+        # Shouldn't happen, but keep behavior consistent.
+        row = EngineeringIntegrationConfig(business_profile_id=business_profile_id, provider=provider, enabled=False, auth_type="token", config={})
+        db.add(row)
+    row.last_validated_at = now if ok else row.last_validated_at
+    row.last_error = None if ok else error
+    row.updated_at = now
+    await db.commit()
+
+    return EngineeringIntegrationValidateOut(
+        ok=ok,
+        provider=provider,
+        validated_at=now,
+        details=details if ok else None,
+        error=error if not ok else None,
+    )
+

@@ -40,6 +40,7 @@ class RuntimeTasks:
     experiment_scheduler_task: Optional[asyncio.Task] = None
     bookkeeper_worker_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
+    linear_ingestion_task: Optional[asyncio.Task] = None
 
     def iter_tasks(self):
         for task in (
@@ -50,6 +51,7 @@ class RuntimeTasks:
             self.experiment_scheduler_task,
             self.bookkeeper_worker_task,
             self.notification_dispatcher_task,
+            self.linear_ingestion_task,
         ):
             if task:
                 yield task
@@ -153,6 +155,12 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.notification_dispatcher_task = asyncio.create_task(start_notification_dispatcher())
         logger.info("Started notification dispatcher")
+
+    if run_scheduler and getattr(settings, "LINEAR_INGESTION_ENABLED", False):
+        from app.services.linear_ingestion_worker import run_loop as run_linear_ingestion_loop
+
+        tasks.linear_ingestion_task = asyncio.create_task(run_linear_ingestion_loop())
+        logger.info("Started Linear ingestion worker")
 
     return tasks
 

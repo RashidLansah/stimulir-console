@@ -32,6 +32,23 @@ from app.models.business_operation import (
     BusinessOperationType,
     BusinessOperationThreadType,
 )
+from app.models.engineering_ops import (
+    EngineeringIntegrationConfig,
+    LinearIssue,
+    LinearSyncState,
+    EngineeringOpsLink,
+    EngineeringSandboxSession,
+)
+from app.models.notification import Notification, NotificationPriority, NotificationType
+from app.models.notification_delivery import (
+    NotificationChannel,
+    NotificationDeliveryAttempt,
+    NotificationDeliveryStatus,
+    NotificationEndpoint,
+    NotificationOutbox,
+    NotificationOutboxStatus,
+    NotificationPreference,
+)
 
 # Durable session (append-only session log + forks)
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent

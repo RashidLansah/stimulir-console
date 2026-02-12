@@ -4,7 +4,7 @@
  */
 
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { agentChatApi, createChatStream, simpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
@@ -116,8 +116,8 @@ function hashAttachments(attachments: ChatAttachment[]): string {
 }
 
 function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleChatMessage | null {
-  const tasks = attachments.filter((a) => a.type === 'task');
-  const payload = tasks.map((att) => {
+  if (!attachments || attachments.length === 0) return null;
+  const payload = attachments.map((att) => {
     let parsed: any = null;
     if (att.content) {
       try {
@@ -129,20 +129,18 @@ function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleC
 
     return {
       id: att.id,
-      type: parsed?.type ?? undefined,
-      status: parsed?.status ?? undefined,
-      summary: parsed?.summary ?? att.name,
-      amount: parsed?.amount ?? undefined,
-      currency: parsed?.currency ?? undefined,
-      confidence: parsed?.confidence ?? undefined,
+      type: att.type,
+      name: att.name,
+      metadata: att.metadata ?? undefined,
+      data: parsed ?? (att.content ? att.content : undefined),
     };
   });
 
   return {
     role: 'system',
     content:
-      'Pinned context: attached tasks\n' +
-      'Instruction: Use task IDs when referencing items; ask for missing info explicitly.\n\n' +
+      'Pinned context: attachments\n' +
+      'Instruction: Treat pinned items as source of truth; reference their IDs when you mention them.\n\n' +
       JSON.stringify(payload, null, 2),
   };
 }
@@ -207,10 +205,34 @@ async function saveConversationWithGeneratedTitle(
   allMessages: ChatMessage[],
   userContent: string,
   assistantContent: string,
-  isFirstResponse: boolean
+  isFirstResponse: boolean,
+  transport: 'finance' | 'growth' = 'finance'
 ) {
   if (!isFirstResponse) {
     saveConversationToStorage(sessionId, allMessages);
+    return;
+  }
+
+  // Unit tests (and some offline dev flows) run without a backend. Avoid hanging on
+  // the summary endpoint and fall back to local title/summary derivation.
+  if (import.meta.env.MODE === 'test') {
+    const cleanedAssistant = stripArtifactMarkupFromText(assistantContent || '').replace(/\s+/g, ' ').trim();
+    const fallback = parseSessionSummaryResponse(undefined, userContent, cleanedAssistant);
+    saveConversationToStorage(sessionId, allMessages, {
+      title: sanitizeSessionTitle(fallback.title || generateSessionTitleFallback(allMessages)).slice(0, 50),
+      summary: fallback.summary,
+    });
+    return;
+  }
+
+  // Growth transport does not use finance-chat session-summary.
+  if (transport === 'growth') {
+    const cleanedAssistant = stripArtifactMarkupFromText(assistantContent || '').replace(/\s+/g, ' ').trim();
+    const fallback = parseSessionSummaryResponse(undefined, userContent, cleanedAssistant);
+    saveConversationToStorage(sessionId, allMessages, {
+      title: sanitizeSessionTitle(fallback.title || generateSessionTitleFallback(allMessages)).slice(0, 50),
+      summary: fallback.summary,
+    });
     return;
   }
 
@@ -252,6 +274,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const {
     sessionId: initialSessionId,
     mode: initialMode = 'browser',
+    transport = 'finance',
     autoConnect = true,
     onMessage,
     onStreamEvent,
@@ -784,7 +807,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 allMessagesToSave,
                 content,
                 responseContent,
-                isFirstResponse
+                isFirstResponse,
+                transport
               );
             }
           } else {
@@ -889,7 +913,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 allMessagesToSave,
                 content,
                 accumulatedContent,
-                isFirstResponse
+                isFirstResponse,
+                transport
               );
             }
           } else {
@@ -1015,7 +1040,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 allMessagesToSave,
                 content,
                 accumulatedContent,
-                isFirstResponse
+                isFirstResponse,
+                transport
               );
             }
           } else {
@@ -1054,6 +1080,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         month_key: session?.context?.metadata?.monthKey,
         task_id: session?.context?.topicId,
         business_profile_id: session?.context?.metadata?.businessProfileId,
+        chat_session_id: session?.id,
         artifact_type: artifactPreferences.artifactType,
         visualization_required: artifactPreferences.visualizationRequired,
         output_style: artifactPreferences.outputStyle,
@@ -1116,7 +1143,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 allMessagesToSave,
                 content,
                 accumulatedContent,
-                isFirstResponse
+                isFirstResponse,
+                transport
               );
             }
           } else {
@@ -1143,7 +1171,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } else if (useStreaming) {
         // Use streaming API (no attachments)
         try {
-          await simpleChatApi.chatStream(
+          const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
+          await simpleApi.chatStream(
             {
               messages: conversationRef.current,
               mode: initialMode,
@@ -1188,7 +1217,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     allMessagesToSave,
                     content,
                     accumulatedContent,
-                    isFirstResponse
+                    isFirstResponse,
+                    transport
                   );
                 }
 
@@ -1254,7 +1284,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } else {
         // Use non-streaming API (fallback)
         try {
-          const response = await simpleChatApi.chat(
+          const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
+          const response = await simpleApi.chat(
             {
               messages: conversationRef.current,
               mode: initialMode,

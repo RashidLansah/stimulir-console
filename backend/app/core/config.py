@@ -182,9 +182,17 @@ class Settings(BaseSettings):
     BOOKKEEPER_LEASE_LOCK_KEY: int = 438722  # Different from research worker (438721)
     BOOKKEEPER_LEASE_DURATION_SECONDS: int = 600  # 10 minutes
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
-    # Xero login credentials — used when cookies expire and agent needs to type credentials
+    # Xero credentials are optional in session-first mode and only used by legacy login flows.
     XERO_LOGIN_EMAIL: str = ""
     XERO_LOGIN_PASSWORD: str = ""
+    # Kernel-inspired managed auth policy:
+    # - session_only: never automate credential entry, require takeover on unauthenticated probe
+    # - controlled_login: allow one controlled automated login attempt
+    BOOKKEEPER_AUTH_MODE: str = "session_only"
+    BOOKKEEPER_AUTH_PROBE_TTL_SECONDS: int = 300
+    BOOKKEEPER_REAUTH_COOLDOWN_SECONDS: int = 600
+    # Comma-separated domain list used for context quality checks.
+    BOOKKEEPER_AUTH_REQUIRED_DOMAINS: str = ".xero.com,login.xero.com,go.xero.com"
     # Reauth/context reliability: request fresh extension context before each bookkeeper run.
     # If fresh context times out, worker may fall back to recent stored cookies.
     BOOKKEEPER_REQUIRE_FRESH_CONTEXT: bool = True
@@ -217,6 +225,18 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
+
+    # ============================================
+    # Engineering Ops Integrations (MCP) + Ingestion
+    # ============================================
+    # Base64-encoded 32-byte key used to encrypt per-business integration tokens at rest.
+    # Generate: python -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())"
+    INTEGRATION_ENCRYPTION_KEY: str = ""
+    # Linear GraphQL API endpoint (background ingestion + token validation).
+    LINEAR_GRAPHQL_URL: str = "https://api.linear.app/graphql"
+    # Enable/disable the Linear ingestion worker loop (scheduler role).
+    LINEAR_INGESTION_ENABLED: bool = False
+    LINEAR_INGESTION_POLL_INTERVAL_SECONDS: int = 300
 
     # ============================================
     # Unified Agent Container Configuration
