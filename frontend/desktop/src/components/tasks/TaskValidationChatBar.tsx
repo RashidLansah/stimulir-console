@@ -16,6 +16,12 @@ interface TaskValidationChatBarProps {
   onContext: (taskId: string) => Promise<void> | void;
   onAsk: (seed: string, query: string, taskId?: string) => Promise<void> | void;
   onError: (message: string) => void;
+  extraActions?: Array<{
+    id: string;
+    label: string;
+    onClick: () => Promise<void> | void;
+    disabled?: boolean;
+  }>;
 }
 
 export function TaskValidationChatBar({
@@ -30,6 +36,7 @@ export function TaskValidationChatBar({
   onContext,
   onAsk,
   onError,
+  extraActions,
 }: TaskValidationChatBarProps) {
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -46,7 +53,7 @@ export function TaskValidationChatBar({
     if (viewMode === 'list') {
       return `${visibleTasks.length} tasks in current list scope`;
     }
-    return `Kanban overview: ${laneCounts.pending} pending · ${laneCounts.needs_context} needs context`;
+    return `Board overview: ${laneCounts.pending} pending · ${laneCounts.needs_context} needs context`;
   }, [viewMode, currentTask, visibleTasks.length, laneCounts.pending, laneCounts.needs_context]);
 
   const submit = async () => {
@@ -93,10 +100,35 @@ export function TaskValidationChatBar({
   return (
     <div className="border-t border-border bg-card px-4 py-4">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-2">
+        {extraActions && extraActions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            {extraActions.map((action) => (
+              <button
+                key={action.id}
+                type="button"
+                onClick={action.onClick}
+                disabled={action.disabled || isSubmitting}
+                className={cn(
+                  'rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors',
+                  action.disabled || isSubmitting
+                    ? 'border-border bg-secondary/50 text-muted-foreground cursor-not-allowed'
+                    : 'border-border bg-card text-foreground hover:bg-secondary/70'
+                )}
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3">
           <div className="text-[11px] text-muted-foreground/80">{contextHint}</div>
           <div className="text-[11px] text-muted-foreground/80">Esc to exit chat</div>
         </div>
+        {input.includes('@') && (
+          <div className="text-[11px] text-muted-foreground/80">
+            Tools run in full Context Studio. Open context, then use <code>@radar</code>, <code>@experiment</code>, or <code>@apply-lead</code>.
+          </div>
+        )}
         <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <textarea

@@ -6,6 +6,8 @@ import { useBusiness } from '@/lib/business-context';
 import { readContextPack, type ContextPack } from '@/lib/agent-chat/context-pack';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
+import { experimentsApi, growthOpsApi, leadsApi } from '@/lib/api/growth';
+import { useToast } from '@/components/ui/toaster';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -32,6 +34,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const sessionRef = searchParams.get('session') || '';
 
   const { activeProfile } = useBusiness();
+  const { addToast } = useToast();
   const { monthScope, setMonthScope } = useScopeStore();
 
   const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
@@ -174,6 +177,44 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     window.location.assign(`${origin}${opsBasePath}`);
   }, [opsBasePath]);
 
+  const handleInvokeGrowthTool = useCallback(
+    async (
+      tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
+      payload?: { pinnedItems?: ContextStudioPinnedItem[] }
+    ) => {
+      if (opsDomain !== 'growth') return;
+      if (tool === 'growth_apply_lead') {
+        const leadFromPins = (payload?.pinnedItems || []).find(
+          (item) => item.json?.entityType === 'lead' || item.json?.extractedData?.growth_entity_type === 'lead'
+        );
+        const leadId =
+          leadFromPins?.json?.entityId ||
+          leadFromPins?.json?.extractedData?.growth_entity_id ||
+          null;
+        if (!leadId) {
+          addToast('Pin a lead first before using @apply-lead.', 'info');
+          return;
+        }
+        await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+        addToast('Applied current context to lead assignment', 'success');
+        return;
+      }
+      if (tool === 'growth_radar') {
+        await growthOpsApi.runRadar();
+        addToast('Demand Radar triggered', 'success');
+        return;
+      }
+      const drafts = await experimentsApi.list('draft');
+      if (!drafts || drafts.length === 0) {
+        addToast('No draft experiment found', 'warning');
+        return;
+      }
+      await experimentsApi.run(drafts[0].id);
+      addToast(`Experiment triggered: ${drafts[0].name}`, 'success');
+    },
+    [addToast, frozenContext?.tasks, opsDomain]
+  );
+
   return (
     <WorkspaceContextStudio
       workspace={{
@@ -209,6 +250,13 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
         systemPreamble: seed || undefined,
         initialPrompt: prompt || undefined,
         autoSendInitialPrompt: !!prompt,
+        availableTools: opsDomain === 'growth' ? ['growth_radar', 'growth_experiment', 'growth_apply_lead'] : undefined,
+        onInvokeTool:
+          opsDomain === 'growth'
+            ? async (tool, payload) => {
+                await handleInvokeGrowthTool(tool, { pinnedItems: payload.pinnedItems });
+              }
+            : undefined,
       }}
       pinnedContext={{
         items: pinnedItems,

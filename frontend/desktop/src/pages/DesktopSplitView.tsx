@@ -5,7 +5,7 @@ import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
 import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
-import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
+import { LiveButton, WorkerStatusPopover, type GrowthContextSelection } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
 import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
@@ -36,6 +36,15 @@ import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
+import type { ChatAttachment } from '@/lib/types/agent-chat';
+import { experimentsApi, growthOpsApi, leadsApi, signalsApi } from '@/lib/api/growth';
+import {
+  buildGrowthBoardCards,
+  mapGrowthBoardCardToTask,
+  normalizeLeadStageToGrowthLane,
+  type GrowthPipelineLane,
+} from '@/lib/growth/board-mapper';
 
 
 // Mock session data for demo
@@ -75,11 +84,12 @@ const MOCK_SESSION: BrowserSession = {
 
 type ViewMode = 'swipe' | 'list' | 'kanban';
 type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
-type OpsDomain = 'finance' | 'engineering';
-type ContextDomain = 'finance_ops' | 'engineering_ops';
+type BoardLane = KanbanStatus | GrowthPipelineLane;
+type OpsDomain = 'finance' | 'engineering' | 'growth';
+type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops';
 
 interface KanbanLaneConfig {
-  id: KanbanStatus;
+  id: BoardLane;
   label: string;
   description: string;
   empty: string;
@@ -88,7 +98,7 @@ interface KanbanLaneConfig {
 }
 
 interface QuickFilterConfig {
-  id: KanbanStatus;
+  id: BoardLane;
   label: string;
   hideWhenZero?: boolean;
 }
@@ -144,6 +154,65 @@ const FINANCE_KANBAN_LANES: KanbanLaneConfig[] = [
   },
 ];
 
+const GROWTH_KANBAN_LANES: KanbanLaneConfig[] = [
+  {
+    id: 'signals',
+    label: 'Signals',
+    description: 'Drag to Qualified to convert',
+    empty: 'No signals captured',
+    dot: 'bg-blue-500',
+    dropHint: 'Drop to qualify',
+  },
+  {
+    id: 'qualified',
+    label: 'Qualified',
+    description: 'Ready for outreach',
+    empty: 'No leads in qualified',
+    dot: 'bg-cyan-500',
+    dropHint: 'Drop to move to qualified',
+  },
+  {
+    id: 'contacted',
+    label: 'Contacted',
+    description: 'Outreach sent',
+    empty: 'No leads in contacted',
+    dot: 'bg-indigo-500',
+    dropHint: 'Drop to move to contacted',
+  },
+  {
+    id: 'engaged',
+    label: 'Engaged',
+    description: 'Two-way conversation started',
+    empty: 'No leads in engaged',
+    dot: 'bg-green-500',
+    dropHint: 'Drop to move to engaged',
+  },
+  {
+    id: 'demo',
+    label: 'Demo',
+    description: 'Demo in progress',
+    empty: 'No leads in demo',
+    dot: 'bg-yellow-500',
+    dropHint: 'Drop to move to demo',
+  },
+  {
+    id: 'converted',
+    label: 'Converted',
+    description: 'Won opportunities',
+    empty: 'No leads in converted',
+    dot: 'bg-emerald-500',
+    dropHint: 'Drop to mark converted',
+  },
+  {
+    id: 'lost',
+    label: 'Lost',
+    description: 'Closed lost',
+    empty: 'No leads in lost',
+    dot: 'bg-red-500',
+    dropHint: 'Drop to mark lost',
+  },
+];
+
 const ENGINEERING_KANBAN_LANES: KanbanLaneConfig[] = [
   {
     id: 'pending',
@@ -156,10 +225,10 @@ const ENGINEERING_KANBAN_LANES: KanbanLaneConfig[] = [
   {
     id: 'leased',
     label: 'Executing',
-    description: 'Developer agent is actively running',
+    description: 'Developer worker is actively running',
     empty: 'No tasks currently executing',
     dot: 'bg-indigo-500',
-    dropHint: 'Drop to assign to developer agent',
+    dropHint: 'Drop to assign to developer worker',
   },
   {
     id: 'needs_context',
@@ -200,6 +269,16 @@ const FINANCE_QUICK_FILTERS: QuickFilterConfig[] = [
   { id: 'approved', label: 'approved' },
   { id: 'rejected', label: 'rejected' },
   { id: 'needs_context', label: 'context', hideWhenZero: true },
+];
+
+const GROWTH_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'signals', label: 'signals' },
+  { id: 'qualified', label: 'qualified' },
+  { id: 'contacted', label: 'contacted', hideWhenZero: true },
+  { id: 'engaged', label: 'engaged', hideWhenZero: true },
+  { id: 'demo', label: 'demo', hideWhenZero: true },
+  { id: 'converted', label: 'converted', hideWhenZero: true },
+  { id: 'lost', label: 'lost', hideWhenZero: true },
 ];
 
 const ENGINEERING_QUICK_FILTERS: QuickFilterConfig[] = [
@@ -253,11 +332,35 @@ function isEngineeringTask(task: Task): boolean {
   return false;
 }
 
+function isGrowthTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'growth_ops' || rawDomain === 'growth') return true;
+  if (tagSet.has('growth_ops') || tagSet.has('growth')) return true;
+  if (taskType === 'growth_task' || taskType.startsWith('growth_')) return true;
+  return false;
+}
+
 function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   if (opsDomain === 'engineering') {
     return isEngineeringTask(task);
   }
-  return !isEngineeringTask(task);
+  if (opsDomain === 'growth') {
+    return isGrowthTask(task);
+  }
+  return !isEngineeringTask(task) && !isGrowthTask(task);
 }
 
 // Check if a leased task's lease has expired
@@ -300,7 +403,44 @@ const getKanbanStatus = (task: Task): KanbanStatus | null => {
   return null;
 };
 
-const getFilterStatus = (task: Task): string => {
+const GROWTH_STAGE_TAG_PREFIX = 'growth_stage:';
+
+const getGrowthPipelineLane = (task: Task): GrowthPipelineLane => {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const tagMatch = (task.tags || []).find((tag) => String(tag).toLowerCase().startsWith(GROWTH_STAGE_TAG_PREFIX));
+  if (tagMatch) {
+    const tagStage = String(tagMatch).slice(GROWTH_STAGE_TAG_PREFIX.length).trim();
+    if (tagStage) return normalizeLeadStageToGrowthLane(tagStage);
+  }
+
+  const rawExtractedStage =
+    extracted.growth_stage ??
+      extracted.pipeline_stage ??
+      extracted.stage ??
+      extracted.funnel_stage ??
+      extracted.lead_stage;
+  if (rawExtractedStage) return normalizeLeadStageToGrowthLane(rawExtractedStage);
+
+  const taskType = String(task.type || '').toLowerCase();
+  if (taskType.includes('radar') || taskType.includes('signal')) return 'signals';
+  if (taskType.includes('lead')) return 'qualified';
+  if (taskType.includes('playbook')) return 'engaged';
+  if (taskType.includes('experiment')) return 'demo';
+  if (task.status === 'approved') return 'converted';
+  if (task.status === 'failed' || task.status === 'rejected') return 'lost';
+  if (task.status === 'leased') return 'contacted';
+  return 'signals';
+};
+
+const getBoardLane = (task: Task, opsDomain: OpsDomain): BoardLane | null => {
+  if (opsDomain === 'growth') return getGrowthPipelineLane(task);
+  return getKanbanStatus(task);
+};
+
+const getFilterStatus = (task: Task, opsDomain: OpsDomain): string => {
+  if (opsDomain === 'growth') {
+    return getGrowthPipelineLane(task);
+  }
   const lane = getKanbanStatus(task);
   if (lane === 'pending' || lane === 'needs_context' || lane === 'approved' || lane === 'rejected') {
     return lane;
@@ -326,16 +466,17 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [loading, setLoading] = useState(true);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [showReplay, setShowReplay] = useState(false);
   const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>(opsDomain === 'engineering' ? 'kanban' : 'swipe');
+  const [viewMode, setViewMode] = useState<ViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
-  const [dragOverLane, setDragOverLane] = useState<KanbanStatus | null>(null);
+  const [dragOverLane, setDragOverLane] = useState<BoardLane | null>(null);
   const [isKanbanPanning, setIsKanbanPanning] = useState(false);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
@@ -353,10 +494,48 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
-  const contextDomain: ContextDomain = opsDomain === 'engineering' ? 'engineering_ops' : 'finance_ops';
-  const contextPathBase = opsDomain === 'engineering' ? '/ops/engineering/context' : '/ops/finance/context';
-  const kanbanLanes = opsDomain === 'engineering' ? ENGINEERING_KANBAN_LANES : FINANCE_KANBAN_LANES;
-  const quickFilters = opsDomain === 'engineering' ? ENGINEERING_QUICK_FILTERS : FINANCE_QUICK_FILTERS;
+  const contextDomain: ContextDomain =
+    opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
+  const contextPathBase =
+    opsDomain === 'engineering' ? '/ops/engineering/context' : opsDomain === 'growth' ? '/ops/growth/context' : '/ops/finance/context';
+  const kanbanLanes =
+    opsDomain === 'engineering'
+      ? ENGINEERING_KANBAN_LANES
+      : opsDomain === 'growth'
+      ? GROWTH_KANBAN_LANES
+      : FINANCE_KANBAN_LANES;
+  const quickFilters =
+    opsDomain === 'engineering'
+      ? ENGINEERING_QUICK_FILTERS
+      : opsDomain === 'growth'
+      ? GROWTH_QUICK_FILTERS
+      : FINANCE_QUICK_FILTERS;
+
+  const growthDockKey = useMemo(() => {
+    const profileKey = activeProfile?.id || 'no-profile';
+    return `stimulir_growthops_dock:${profileKey}`;
+  }, [activeProfile?.id]);
+  const [isGrowthDockOpen, setIsGrowthDockOpen] = useState<boolean>(false);
+  const [growthPinnedItems, setGrowthPinnedItems] = useState<ContextStudioPinnedItem[]>([]);
+  const [growthPinnedAttachments, setGrowthPinnedAttachments] = useState<ChatAttachment[]>([]);
+  useEffect(() => {
+    if (opsDomain !== 'growth') return;
+    try {
+      const v = localStorage.getItem(growthDockKey);
+      if (v === null) return;
+      setIsGrowthDockOpen(v === 'true');
+    } catch {
+      // noop
+    }
+  }, [growthDockKey, opsDomain]);
+  useEffect(() => {
+    if (opsDomain !== 'growth') return;
+    try {
+      localStorage.setItem(growthDockKey, String(isGrowthDockOpen));
+    } catch {
+      // noop
+    }
+  }, [growthDockKey, isGrowthDockOpen, opsDomain]);
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -369,8 +548,32 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, []);
 
   useEffect(() => {
-    setViewMode(opsDomain === 'engineering' ? 'kanban' : 'swipe');
+    setViewMode(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   }, [opsDomain]);
+
+  useEffect(() => {
+    const update = () => {
+      try {
+        setIsNarrowViewport(window.matchMedia('(max-width: 1023px)').matches);
+      } catch {
+        setIsNarrowViewport(false);
+      }
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  useEffect(() => {
+    // Prevent cross-ops visual bleed while the next scoped fetch is loading.
+    setLoading(true);
+    setTasks([]);
+    setAllTasks([]);
+    setSelectedTask(null);
+    setSelectedTaskIds(new Set());
+    setLastSelectedTaskId(null);
+    setFocusedTaskId(null);
+  }, [opsDomain, activeProfile?.id]);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -387,6 +590,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
     return counts;
   }, [allTasks]);
+
+  const boardLaneCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const lane of kanbanLanes) counts[lane.id] = 0;
+    for (const task of allTasks) {
+      const lane = getBoardLane(task, opsDomain);
+      if (lane && lane in counts) counts[lane] += 1;
+    }
+    return counts;
+  }, [allTasks, kanbanLanes, opsDomain]);
 
   const engineeringSnapshot = useMemo(() => {
     if (opsDomain !== 'engineering') {
@@ -476,9 +689,96 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     [monthScope.month, monthScope.year, navigate, viewMode, contextDomain, contextPathBase]
   );
 
+  const openGrowthContextDock = useCallback((selection: GrowthContextSelection) => {
+    setIsGrowthDockOpen(true);
+    const entityId = selection.entityId || selection.id;
+    const itemId = `${selection.entityType}:${entityId}`;
+    const pinnedItem: ContextStudioPinnedItem = {
+      id: itemId,
+      title: selection.title,
+      subtitle: `${selection.sourceWorker}${selection.stage ? ` · ${selection.stage}` : ''}`,
+      json: selection,
+    };
+    const attachmentType: ChatAttachment['type'] =
+      selection.entityType === 'signal'
+        ? 'signal'
+        : selection.entityType === 'lead'
+        ? 'lead'
+        : selection.entityType === 'experiment'
+        ? 'artifact'
+        : 'task';
+    const attachment: ChatAttachment = {
+      id: itemId,
+      type: attachmentType,
+      name: selection.title,
+      content: JSON.stringify(selection),
+      metadata: {
+        entityType: selection.entityType,
+        entityId,
+        sourceWorker: selection.sourceWorker,
+        stage: selection.stage,
+        timestamp: selection.timestamp,
+        ...(selection.metadata || {}),
+      },
+    };
+    setGrowthPinnedItems((prev) => {
+      const next = [pinnedItem, ...prev.filter((it) => it.id !== pinnedItem.id)];
+      return next.slice(0, 8);
+    });
+    setGrowthPinnedAttachments((prev) => {
+      const next = [attachment, ...prev.filter((it) => it.id !== attachment.id)];
+      return next.slice(0, 8);
+    });
+  }, []);
+
+  const pinGrowthContextItem = useCallback((pinnedItem: ContextStudioPinnedItem, attachment: ChatAttachment) => {
+    setIsGrowthDockOpen(true);
+    setGrowthPinnedItems((prev) => {
+      const next = [pinnedItem, ...prev.filter((it) => it.id !== pinnedItem.id)];
+      return next.slice(0, 8);
+    });
+    setGrowthPinnedAttachments((prev) => {
+      const next = [attachment, ...prev.filter((it) => it.id !== attachment.id)];
+      return next.slice(0, 8);
+    });
+  }, []);
+
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
     try {
+      if (opsDomain === 'growth') {
+        // Growth API enforces limit <= 200; fetch in pages to avoid 422.
+        const pageSize = 200;
+        const fetchAllSignals = async () => {
+          const collected: Awaited<ReturnType<typeof signalsApi.list>> = [];
+          let offset = 0;
+          while (true) {
+            const page = await signalsApi.list({ stage: 'signal', limit: pageSize, offset });
+            collected.push(...(page || []));
+            if (!page || page.length < pageSize) break;
+            offset += pageSize;
+          }
+          return collected;
+        };
+        const fetchAllLeads = async () => {
+          const collected: Awaited<ReturnType<typeof leadsApi.list>> = [];
+          let offset = 0;
+          while (true) {
+            const page = await leadsApi.list({ limit: pageSize, offset });
+            collected.push(...(page || []));
+            if (!page || page.length < pageSize) break;
+            offset += pageSize;
+          }
+          return collected;
+        };
+
+        const [signals, leads] = await Promise.all([fetchAllSignals(), fetchAllLeads()]);
+        const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
+        const mappedGrowthTasks = filterTasksByMonth(growthTasks, monthScope);
+        setAllTasks(mappedGrowthTasks);
+        return;
+      }
+
       const url = activeProfile
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
@@ -508,7 +808,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     let filtered = [...allTasks];
 
     if (filters.status.length > 0) {
-      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t, opsDomain)));
     } else if (viewMode === 'swipe') {
       // Default: only show pending tasks when no filter is active (swipe mode)
       filtered = filtered.filter(t => t.status === 'pending');
@@ -526,13 +826,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     });
 
     setTasks(filtered);
-  }, [filters, allTasks, viewMode]);
+  }, [filters, allTasks, viewMode, opsDomain]);
 
   const kanbanTasks = useMemo(() => {
     let filtered = [...allTasks];
 
     if (filters.status.length > 0) {
-      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t, opsDomain)));
     }
 
     if (filters.type.length > 0) {
@@ -546,25 +846,19 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     });
 
     return filtered;
-  }, [allTasks, filters]);
+  }, [allTasks, filters, opsDomain]);
 
   const kanbanGroups = useMemo(() => {
-    const groups: Record<KanbanStatus, Task[]> = {
-      pending: [],
-      needs_context: [],
-      approved: [],
-      rejected: [],
-      leased: [],
-      failed: [],
-    };
+    const groups: Record<string, Task[]> = {};
+    for (const lane of kanbanLanes) groups[lane.id] = [];
 
     for (const task of kanbanTasks) {
-      const lane = getKanbanStatus(task);
-      if (lane) groups[lane].push(task);
+      const lane = getBoardLane(task, opsDomain);
+      if (lane && groups[lane]) groups[lane].push(task);
     }
 
     return groups;
-  }, [kanbanTasks]);
+  }, [kanbanLanes, kanbanTasks, opsDomain]);
 
   // Quick filter function for clicking stat badges
   const setQuickFilter = (status: string) => {
@@ -577,7 +871,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
   };
 
-  const quickFilterStyles: Record<KanbanStatus, { active: string; idle: string }> = {
+  const quickFilterStyles: Record<string, { active: string; idle: string }> = {
     pending: {
       active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
       idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
@@ -602,6 +896,34 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       active: 'bg-rose-200/70 text-rose-900 border-rose-300',
       idle: 'bg-rose-100/60 text-rose-900 border-rose-200 hover:bg-rose-100',
     },
+    signals: {
+      active: 'bg-blue-200/70 text-blue-900 border-blue-300',
+      idle: 'bg-blue-100/60 text-blue-900 border-blue-200 hover:bg-blue-100',
+    },
+    qualified: {
+      active: 'bg-cyan-200/70 text-cyan-900 border-cyan-300',
+      idle: 'bg-cyan-100/60 text-cyan-900 border-cyan-200 hover:bg-cyan-100',
+    },
+    contacted: {
+      active: 'bg-indigo-200/70 text-indigo-900 border-indigo-300',
+      idle: 'bg-indigo-100/60 text-indigo-900 border-indigo-200 hover:bg-indigo-100',
+    },
+    engaged: {
+      active: 'bg-green-200/70 text-green-900 border-green-300',
+      idle: 'bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100',
+    },
+    demo: {
+      active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
+      idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
+    },
+    converted: {
+      active: 'bg-emerald-200/70 text-emerald-900 border-emerald-300',
+      idle: 'bg-emerald-100/60 text-emerald-900 border-emerald-200 hover:bg-emerald-100',
+    },
+    lost: {
+      active: 'bg-red-200/70 text-red-900 border-red-300',
+      idle: 'bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100',
+    },
   };
 
   // Keyboard shortcuts
@@ -623,6 +945,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return;
       }
 
+      if (opsDomain === 'growth' && isGrowthDockOpen && e.key === 'Escape') {
+        e.preventDefault();
+        setIsGrowthDockOpen(false);
+        return;
+      }
+
       if (viewMode === 'list' && isSelectAllShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey })) {
         e.preventDefault();
         const allIds = tasks.map((task) => task.id);
@@ -637,7 +965,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         if (!selectedTask && tasks[0]) {
           setSelectedTask(tasks[0]);
         }
-        setIsValidationChatOpen(true);
+        if (opsDomain === 'growth') {
+          setIsGrowthDockOpen(true);
+        } else {
+          setIsValidationChatOpen(true);
+        }
         return;
       }
 
@@ -675,7 +1007,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask]);
+  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, isGrowthDockOpen, opsDomain]);
 
   useEffect(() => {
     if (!session) return;
@@ -815,7 +1147,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
 
-    // For "down" (Context), open inline validation chat in this workspace.
+    if (opsDomain === 'growth' && direction !== 'down') {
+      addToast('Use board drag-and-drop to move Growth pipeline stages', 'info', 2000);
+      return;
+    }
+
+    // For "down" (Context), open inline validation chat in this workspace (or Growth dock).
     if (direction === "down") {
       setSelectedTask(task);
       setIsValidationChatOpen(true);
@@ -884,7 +1221,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [tasks, addToast]);
+  }, [tasks, addToast, opsDomain]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
@@ -893,6 +1230,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   // Handle status change from detail panel
   const handleStatusChange = useCallback(async (taskId: string, newStatus: string) => {
+    if (opsDomain === 'growth') {
+      addToast('Use board drag-and-drop to move Growth pipeline stages', 'info', 2000);
+      return;
+    }
     const task = allTasks.find(t => t.id === taskId);
     if (!task) return;
 
@@ -913,11 +1254,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // Show toast
     const statusLabels: Record<string, string> = {
-      approved: opsDomain === 'engineering' ? 'Completed' : 'Approved',
-      rejected: opsDomain === 'engineering' ? 'Failed' : 'Rejected',
+      approved: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Completed' : 'Approved',
+      rejected: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Failed' : 'Rejected',
       pending: 'Re-queued',
-      needs_context: opsDomain === 'engineering' ? 'Marked blocked' : 'Marked for context',
-      leased: opsDomain === 'engineering' ? 'Assigned to developer agent' : 'Assigned to agent',
+      needs_context: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Marked blocked' : 'Marked for context',
+      leased: opsDomain === 'engineering' || opsDomain === 'growth' ? 'Assigned to worker' : 'Assigned to agent',
       failed: 'Marked failed'
     };
     addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
@@ -953,31 +1294,68 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
   }, [allTasks, selectedTask, addToast, opsDomain]);
 
-  const canDropInLane = useCallback((task: Task, targetLane: KanbanStatus) => {
+  const canDropInLane = useCallback((task: Task, targetLane: BoardLane) => {
+    if (opsDomain === 'growth') {
+      const currentLane = getGrowthPipelineLane(task);
+      if (currentLane === targetLane) return false;
+      const extracted = (task.extractedData || {}) as Record<string, any>;
+      const entityType = String(extracted.growth_entity_type || '');
+      if (entityType === 'signal') {
+        // Signal cards are only draggable to Qualified (conversion path).
+        return targetLane === 'qualified';
+      }
+      if (entityType === 'lead') {
+        return ['signals', 'qualified', 'contacted', 'engaged', 'demo', 'converted', 'lost'].includes(String(targetLane));
+      }
+      return false;
+    }
+
     const currentLane = getKanbanStatus(task);
     if (!currentLane || currentLane === targetLane) return false;
     if (currentLane === 'failed') return false;
-    if (targetLane === 'failed') return false;
-    if (targetLane === 'pending') return false;
+    if (targetLane === 'failed' || targetLane === 'pending') return false;
 
-    if (targetLane === 'leased') {
-      // Allow dragging from needs_context back to leased (cancels context request)
-      return currentLane === 'pending' || currentLane === 'needs_context';
-    }
-
-    if (targetLane === 'needs_context') {
-      return currentLane === 'pending';
-    }
-
+    if (targetLane === 'leased') return currentLane === 'pending' || currentLane === 'needs_context';
+    if (targetLane === 'needs_context') return currentLane === 'pending';
     if (targetLane === 'approved' || targetLane === 'rejected') {
       return currentLane === 'pending' || currentLane === 'needs_context';
     }
-
     return false;
-  }, []);
+  }, [opsDomain]);
 
-  const handleLaneDrop = useCallback(async (task: Task, targetLane: KanbanStatus) => {
+  const handleLaneDrop = useCallback(async (task: Task, targetLane: BoardLane) => {
     if (!canDropInLane(task, targetLane)) return;
+
+    if (opsDomain === 'growth') {
+      const nextLane = targetLane as GrowthPipelineLane;
+      const extracted = (task.extractedData || {}) as Record<string, any>;
+      const entityType = String(extracted.growth_entity_type || '');
+      const entityId = String(extracted.growth_entity_id || '');
+
+      try {
+        if (entityType === 'signal') {
+          if (nextLane !== 'qualified') {
+            addToast('Signals can only be moved to Qualified', 'info', 2000);
+            return;
+          }
+          await signalsApi.qualify(entityId);
+          addToast('Signal qualified and lead created', 'success', 2000);
+        } else if (entityType === 'lead') {
+          if (nextLane === 'signals') {
+            await leadsApi.unqualify(entityId);
+            addToast('Lead unqualified and moved back to Signals', 'success', 2000);
+          } else {
+            await leadsApi.updateStage(entityId, { stage: nextLane as any });
+            addToast(`Moved to ${nextLane}`, 'success', 2000);
+          }
+        }
+        await fetchTasks(true);
+      } catch (error) {
+        console.error('Failed to move growth pipeline lane:', error);
+        addToast('Failed to update lane', 'error');
+      }
+      return;
+    }
     
     const currentLane = getKanbanStatus(task);
     
@@ -1021,8 +1399,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
     }
     
-    handleStatusChange(task.id, targetLane);
-  }, [canDropInLane, handleStatusChange, selectedTask, addToast]);
+    handleStatusChange(task.id, targetLane as KanbanStatus);
+  }, [canDropInLane, handleStatusChange, selectedTask, addToast, opsDomain, fetchTasks]);
 
   const handleKanbanWheel = useCallback((event: WheelEvent) => {
     const container = kanbanScrollRef.current;
@@ -1096,6 +1474,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const task = allTasks.find(t => t.id === taskId);
     if (!task) return;
 
+    const extracted = (task.extractedData || {}) as Record<string, any>;
+    const entityType = String(extracted.growth_entity_type || '');
+    const entityId = String(extracted.growth_entity_id || '');
+
     // Optimistic UI update - remove from lists
     setAllTasks(prev => prev.filter(t => t.id !== taskId));
     setTasks(prev => prev.filter(t => t.id !== taskId));
@@ -1109,7 +1491,15 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // API call
     try {
-      await apiClient.delete(`/api/v1/tasks/${taskId}`);
+      if (opsDomain === 'growth' && entityType && entityId) {
+        if (entityType === 'lead') {
+          await leadsApi.delete(entityId);
+        } else if (entityType === 'signal') {
+          await signalsApi.delete(entityId);
+        }
+      } else {
+        await apiClient.delete(`/api/v1/tasks/${taskId}`);
+      }
     } catch (error) {
       console.error("Failed to delete task:", error);
       addToast("Failed to delete task", "error");
@@ -1117,7 +1507,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       setAllTasks(prev => [...prev, task]);
       setTasks(prev => [...prev, task]);
     }
-  }, [allTasks, selectedTask, addToast]);
+  }, [allTasks, selectedTask, addToast, opsDomain]);
 
   if (loading) {
     return (
@@ -1154,11 +1544,25 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       : [];
   const actionTaskCount = actionTasks.length;
   const canAct = actionTaskCount > 0;
+  const canModerate = canAct;
 
   const handleApproveFromBar = async () => {
     if (!canAct) return;
     if (viewMode === 'swipe' && currentTask) {
       await handleSwipe(currentTask.id, 'right');
+      return;
+    }
+    if (opsDomain === 'growth') {
+      for (const task of actionTasks) {
+        const extracted = (task.extractedData || {}) as Record<string, any>;
+        const entityType = String(extracted.growth_entity_type || '');
+        if (entityType === 'signal') {
+          await handleLaneDrop(task, 'qualified');
+        } else if (entityType === 'lead') {
+          await handleLaneDrop(task, 'converted');
+        }
+      }
+      if (selectedTaskIds.size > 0) setSelectedTaskIds(new Set());
       return;
     }
     for (const task of actionTasks) {
@@ -1173,6 +1577,27 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (!canAct) return;
     if (viewMode === 'swipe' && currentTask) {
       await handleSwipe(currentTask.id, 'left');
+      return;
+    }
+    if (opsDomain === 'growth') {
+      for (const task of actionTasks) {
+        const extracted = (task.extractedData || {}) as Record<string, any>;
+        const entityType = String(extracted.growth_entity_type || '');
+        const entityId = String(extracted.growth_entity_id || '');
+        if (entityType === 'signal') {
+          try {
+            await signalsApi.dismiss(entityId);
+            addToast('Signal dismissed', 'success', 2000);
+          } catch (error) {
+            console.error('Failed to dismiss signal:', error);
+            addToast('Failed to dismiss signal', 'error');
+          }
+        } else if (entityType === 'lead') {
+          await handleLaneDrop(task, 'lost');
+        }
+      }
+      await fetchTasks(true);
+      if (selectedTaskIds.size > 0) setSelectedTaskIds(new Set());
       return;
     }
     for (const task of actionTasks) {
@@ -1262,7 +1687,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
-            <MonthYearSelector />
+            <div className="hidden sm:block">
+              <MonthYearSelector />
+            </div>
 
             <div className="h-6 w-px bg-border hidden xl:block" />
 
@@ -1276,10 +1703,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     ? "bg-accent text-foreground ring-1 ring-primary/25"
                     : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title={opsDomain === 'engineering' ? 'Queue view' : 'Swipe view'}
+                title={opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue view' : 'Swipe view'}
               >
                 <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">{opsDomain === 'engineering' ? 'Queue' : 'Swipe'}</span>
+                <span className="hidden xl:inline">{opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue' : 'Swipe'}</span>
               </button>
               <button
                 onClick={() => setViewMode('list')}
@@ -1302,10 +1729,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     ? "bg-accent text-foreground ring-1 ring-primary/25"
                     : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title={opsDomain === 'engineering' ? 'Board view' : 'Kanban view'}
+                title="Board view"
               >
                 <KanbanIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span className="hidden xl:inline">{opsDomain === 'engineering' ? 'Board' : 'Kanban'}</span>
+                <span className="hidden xl:inline">Board</span>
               </button>
             </div>
 
@@ -1319,7 +1746,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
             <div className="hidden xl:flex items-center gap-1 text-xs min-w-0 shrink">
               {quickFilters
-                .filter((item) => !item.hideWhenZero || laneCounts[item.id] > 0)
+                .filter((item) => !item.hideWhenZero || (boardLaneCounts[item.id] || 0) > 0)
                 .map((item) => (
                   <button
                     key={item.id}
@@ -1328,11 +1755,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     className={cn(
                       "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
                       filters.status.includes(item.id)
-                        ? quickFilterStyles[item.id].active
-                        : quickFilterStyles[item.id].idle
+                        ? (quickFilterStyles[item.id]?.active || quickFilterStyles.pending.active)
+                        : (quickFilterStyles[item.id]?.idle || quickFilterStyles.pending.idle)
                     )}
                   >
-                    {laneCounts[item.id]} <span className="hidden 2xl:inline ml-0.5">{item.label}</span>
+                    {boardLaneCounts[item.id] || 0} <span className="hidden 2xl:inline ml-0.5">{item.label}</span>
                   </button>
                 ))}
             </div>
@@ -1398,7 +1825,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   </div>
                   <p className="text-2xl font-semibold text-foreground">All caught up!</p>
                   <p className="text-sm mt-2">
-                    {opsDomain === 'engineering' ? 'No queued tasks to execute.' : 'No pending tasks to verify.'}
+                    {opsDomain === 'engineering' || opsDomain === 'growth'
+                      ? 'No queued tasks to execute.'
+                      : 'No pending tasks to verify.'}
                   </p>
                   <button
                     onClick={() => fetchTasks(true)}
@@ -1444,7 +1873,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
               >
                 <div className="inline-flex h-full w-max gap-4 px-4 py-6">
                   {kanbanLanes.map((lane) => {
-                    const laneTasks = kanbanGroups[lane.id];
+                    const laneTasks = kanbanGroups[lane.id] || [];
                     const isDragTarget = dragOverLane === lane.id;
                     const draggedTask = draggedTaskId
                       ? allTasks.find(task => task.id === draggedTaskId) || null
@@ -1505,8 +1934,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                             </div>
                           ) : (
                             laneTasks.map((task) => {
-                              const taskLane = getKanbanStatus(task);
-                              const isLocked = taskLane === 'leased' || taskLane === 'failed';
+                              const taskLane = getBoardLane(task, opsDomain);
+                              const isLocked = opsDomain === 'growth'
+                                ? false
+                                : taskLane === 'leased' || taskLane === 'failed';
                               return (
                                 <div
                                   key={task.id}
@@ -1570,10 +2001,17 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                     >
                       <div 
                         onClick={(event) =>
-                          handleListTaskSelect(task, {
+                          (() => {
+                            handleListTaskSelect(task, {
                             shiftKey: event.shiftKey,
                             ctrlOrMetaKey: event.ctrlKey || event.metaKey,
-                          })
+                            });
+                            // On narrow viewports we treat list taps as "open details" because
+                            // the split panel toggle is hidden and there is no keyboard.
+                            if (isNarrowViewport) {
+                              handleTaskSelect(task);
+                            }
+                          })()
                         }
                         className={cn(
                           "relative cursor-pointer transition-all hover:scale-[1.02]",
@@ -1631,7 +2069,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   color="red"
                   onClick={handleRejectFromBar}
                   shortcut="← or X"
-                  disabled={!canAct}
+                  disabled={!canModerate}
                 />
                 <ActionButton 
                   icon={<SkipForward className="w-6 h-6" />} 
@@ -1639,7 +2077,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   color="gray"
                   onClick={handleSkipFromBar}
                   shortcut="↑"
-                  disabled={!canAct}
+                  disabled={!canModerate}
                 />
                 <ActionButton 
                   icon={<MessageSquare className="w-6 h-6" />} 
@@ -1655,7 +2093,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   color="green"
                   onClick={handleApproveFromBar}
                   shortcut="→ or Space"
-                  disabled={!canAct}
+                  disabled={!canModerate}
                 />
               </div>
             </div>
@@ -1679,12 +2117,23 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 await handleSwipe(taskId, 'up');
               }}
               onContext={async (taskId) => {
+                if (opsDomain === 'growth') {
+                  const contextTasks = actionTasks.filter((t) => t.id === taskId);
+                  openContextStudio(taskId, undefined, undefined, contextTasks);
+                  setIsValidationChatOpen(false);
+                  return;
+                }
                 const contextTasks = actionTasks.filter((t) => t.id === taskId);
                 openContextStudio(taskId, undefined, undefined, contextTasks);
               }}
               onAsk={async (seed, query, taskId) => {
                 if (!taskId) {
                   addToast('Select a task first to start agent conversation', 'info');
+                  return;
+                }
+                if (opsDomain === 'growth') {
+                  openContextStudio(taskId, seed, query, actionTasks);
+                  setIsValidationChatOpen(false);
                   return;
                 }
                 openContextStudio(taskId, seed, query, actionTasks);
@@ -1696,7 +2145,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
         {/* Right Panel - Details */}
         <AnimatePresence>
-          {isPanelOpen && (
+          {isPanelOpen && !isNarrowViewport && (
             <motion.div
               initial={{ width: 0, opacity: 0 }}
               animate={{ width: 400, opacity: 1 }}
@@ -1744,15 +2193,140 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* GrowthOps Docked Context Studio */}
+        <AnimatePresence>
+          {opsDomain === 'growth' && isGrowthDockOpen && !isNarrowViewport && (
+            <motion.div
+              key="growth-context-dock"
+              initial={{ width: 0, opacity: 0 }}
+              animate={{ width: 760, opacity: 1 }}
+              exit={{ width: 0, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 300, damping: 30 }}
+              className="overflow-hidden flex-shrink-0 border-l border-border bg-[hsl(var(--chat-bg,30_25%_98%))]"
+            >
+              <GrowthOpsContextDock
+                monthKey={monthKey}
+                activeProfileId={activeProfile?.id || ''}
+                activeProfileName={activeProfile?.name || 'Stimulir'}
+                selectedTasks={actionTasks}
+                pinnedItems={growthPinnedItems}
+                pinnedAttachments={growthPinnedAttachments}
+                onPinContextItem={pinGrowthContextItem}
+                onClose={() => setIsGrowthDockOpen(false)}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Mobile Drawer - Details */}
+        <AnimatePresence>
+          {isPanelOpen && isNarrowViewport && (
+            <>
+              <motion.div
+                key="task-detail-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40 bg-black/20"
+                onClick={() => setIsPanelOpen(false)}
+              />
+              <motion.div
+                key="task-detail-drawer"
+                initial={{ x: '100%', opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={{ x: '100%', opacity: 0 }}
+                transition={{ type: 'spring', stiffness: 340, damping: 34 }}
+                className="fixed inset-y-0 right-0 z-50 w-full max-w-[520px] overflow-hidden shadow-2xl"
+              >
+                <TaskDetailPanel
+                  task={selectedTask || currentTask || null}
+                  onClose={() => setIsPanelOpen(false)}
+                  onStatusChange={handleStatusChange}
+                  onRequestContext={(task) => {
+                    setSelectedTask(task);
+                    setIsValidationChatOpen(true);
+                    setIsPanelOpen(false);
+                  }}
+                  onDelete={handleDeleteTask}
+                  onCancelContextRequest={async (taskId) => {
+                    const task = allTasks.find(t => t.id === taskId);
+                    if (task) {
+                      const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
+                      try {
+                        await apiClient.put(`/api/v1/tasks/${taskId}`, {
+                          status: 'leased',
+                          tags: updatedTags,
+                        });
+                        setAllTasks(prev => prev.map(t =>
+                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                        ));
+                        setTasks(prev => prev.map(t =>
+                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                        ));
+                        if (selectedTask?.id === taskId) {
+                          setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
+                        }
+                        addToast('Context request cancelled, task returned to agent', 'info', 3000);
+                      } catch (error) {
+                        console.error('Failed to update task status:', error);
+                        addToast('Failed to update task status', 'error');
+                      }
+                    }
+                  }}
+                />
+              </motion.div>
+            </>
+          )}
+        </AnimatePresence>
+
+        {/* Mobile Drawer - Growth Context Dock */}
+        <AnimatePresence>
+          {opsDomain === 'growth' && isGrowthDockOpen && isNarrowViewport && (
+            <>
+              <motion.div
+                key="growth-context-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40 bg-black/20"
+                onClick={() => setIsGrowthDockOpen(false)}
+              />
+              <motion.div
+                key="growth-context-drawer"
+                initial={{ x: '100%', opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={{ x: '100%', opacity: 0 }}
+                transition={{ type: 'spring', stiffness: 340, damping: 34 }}
+                className="fixed inset-y-0 right-0 z-50 w-full overflow-hidden shadow-2xl border-l border-border bg-[hsl(var(--chat-bg,30_25%_98%))]"
+              >
+                <GrowthOpsContextDock
+                  monthKey={monthKey}
+                  activeProfileId={activeProfile?.id || ''}
+                  activeProfileName={activeProfile?.name || 'Stimulir'}
+                  selectedTasks={actionTasks}
+                  pinnedItems={growthPinnedItems}
+                  pinnedAttachments={growthPinnedAttachments}
+                  onPinContextItem={pinGrowthContextItem}
+                  onClose={() => setIsGrowthDockOpen(false)}
+                />
+              </motion.div>
+            </>
+          )}
+        </AnimatePresence>
       </div>
 
       {/* Bottom Stats Bar */}
       <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">{laneCounts.approved}</span>{' '}
-        {opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
-        <span className="text-red-600 font-medium ml-1">{opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}</span>{' '}
-        {opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
-        <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
+        <span className="text-green-600 font-medium">
+          {opsDomain === 'growth' ? (boardLaneCounts.converted || 0) : laneCounts.approved}
+        </span>{' '}
+        {opsDomain === 'growth' ? 'converted' : opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
+        <span className="text-red-600 font-medium ml-1">
+          {opsDomain === 'growth' ? (boardLaneCounts.lost || 0) : opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}
+        </span>{' '}
+        {opsDomain === 'growth' ? 'lost' : opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
+        <span className="hidden sm:inline text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
       </div>
 
       {/* Session Replay Modal */}
@@ -1770,11 +2344,250 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
         opsDomain={opsDomain}
+        onGrowthItemSelect={openGrowthContextDock}
         engineeringSnapshot={engineeringSnapshot}
       />
 
 
     </div>
+  );
+}
+
+function GrowthOpsContextDock({
+  monthKey,
+  activeProfileId,
+  activeProfileName,
+  selectedTasks,
+  pinnedItems,
+  pinnedAttachments,
+  onPinContextItem,
+  onClose,
+}: {
+  monthKey: string;
+  activeProfileId: string;
+  activeProfileName: string;
+  selectedTasks: Task[];
+  pinnedItems: ContextStudioPinnedItem[];
+  pinnedAttachments: ChatAttachment[];
+  onPinContextItem: (item: ContextStudioPinnedItem, attachment: ChatAttachment) => void;
+  onClose: () => void;
+}) {
+  const { addToast } = useToast();
+  const scopeKey = useMemo(() => `growth_ops:${activeProfileId || 'no-profile'}:${monthKey}`, [activeProfileId, monthKey]);
+  const taskPinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
+    const items: ContextStudioPinnedItem[] = [];
+    for (const t of selectedTasks) {
+      items.push({
+        id: t.id,
+        title: t.summary,
+        subtitle: `${t.status || 'unknown'}${t.type ? ` · ${t.type}` : ''}`,
+        json: t,
+      });
+    }
+    // Keep unique by id, most-recent first.
+    const seen = new Set<string>();
+    return items.filter((it) => {
+      if (seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
+    }).slice(0, 8);
+  }, [selectedTasks]);
+
+  const taskPinnedAttachments: ChatAttachment[] = useMemo(() => {
+    const attachments: ChatAttachment[] = [];
+    for (const t of selectedTasks) {
+      attachments.push({
+        id: t.id,
+        type: 'task',
+        name: t.summary,
+        content: JSON.stringify(t),
+        metadata: { status: t.status, taskType: t.type },
+      });
+    }
+    return attachments;
+  }, [selectedTasks]);
+
+  const mergedPinnedItems = useMemo(() => {
+    const all = [...pinnedItems, ...taskPinnedItems];
+    const seen = new Set<string>();
+    return all.filter((it) => {
+      if (seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
+    }).slice(0, 8);
+  }, [pinnedItems, taskPinnedItems]);
+
+  const mergedPinnedAttachments = useMemo(() => {
+    const all = [...pinnedAttachments, ...taskPinnedAttachments];
+    const seen = new Set<string>();
+    return all.filter((it) => {
+      if (seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
+    }).slice(0, 8);
+  }, [pinnedAttachments, taskPinnedAttachments]);
+
+  const sessionTopicId = useMemo(() => {
+    return activeProfileId ? `growth_ops:${activeProfileId}:${monthKey}` : `growth_ops:${monthKey}`;
+  }, [activeProfileId, monthKey]);
+
+  const systemPreamble = useMemo(() => {
+    return [
+      'You are Growth Ops.',
+      'When you generate an artifact, ALWAYS output it inside <antArtifact> markup so it can be opened in the Artifact Pane.',
+      'Use pinned context to generate ICPs, qualify leads, draft playbooks, and produce artifacts.',
+      'Available tools: growth_radar and growth_experiment. Use them when the user asks to run scan/simulation.',
+      'If a pinned item came from a worker, treat its metadata as execution context.',
+      'Prefer concise, practical outputs.',
+      'If the user pinned context, treat it as the source of truth.',
+    ].join('\\n');
+  }, []);
+
+  const pinnedLead = useMemo(() => {
+    return mergedPinnedAttachments.find((attachment) => attachment.type === 'lead');
+  }, [mergedPinnedAttachments]);
+
+  const applyPinnedContextToLead = useCallback(async () => {
+    const leadId = pinnedLead?.metadata?.entityId || pinnedLead?.id;
+    if (!leadId) {
+      addToast('Pin a lead first before applying ICP/playbook context', 'info');
+      return;
+    }
+    try {
+      await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+      addToast('Applied current context to lead assignment', 'success');
+    } catch (error) {
+      console.error('Failed to apply context to lead:', error);
+      addToast('Failed to apply context to lead', 'error');
+    }
+  }, [addToast, pinnedLead]);
+
+  const handleInvokeGrowthTool = useCallback(
+    async (
+      tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
+      payload: { scopeKey: string; sessionId?: string; pinnedItems: ContextStudioPinnedItem[] }
+    ) => {
+      if (tool === 'growth_apply_lead') {
+        const leadFromPins = payload.pinnedItems.find(
+          (item) => item.json?.entityType === 'lead' || item.json?.extractedData?.growth_entity_type === 'lead'
+        );
+        const leadId =
+          leadFromPins?.json?.entityId ||
+          leadFromPins?.json?.extractedData?.growth_entity_id ||
+          pinnedLead?.metadata?.entityId ||
+          pinnedLead?.id;
+        if (!leadId) {
+          addToast('Pin a lead first before using @apply-lead.', 'info');
+          return;
+        }
+        await leadsApi.assign(String(leadId), { assigned_to: ['growth_ops_context'] });
+        addToast('Applied current context to lead assignment', 'success');
+        return;
+      }
+
+      if (tool === 'growth_radar') {
+        const topicIds = payload.pinnedItems
+          .filter((item) => item.json?.sourceWorker === 'radar' && item.json?.metadata?.topicId)
+          .map((item) => String(item.json.metadata.topicId));
+        await growthOpsApi.runRadar({ topic_ids: topicIds.length > 0 ? topicIds : undefined });
+        addToast('Demand Radar triggered', 'success');
+        return;
+      }
+
+      const experimentFromPins = payload.pinnedItems.find((item) => item.json?.entityType === 'experiment');
+      const experimentId = experimentFromPins?.json?.entityId || experimentFromPins?.json?.metadata?.experimentId;
+      if (experimentId) {
+        await experimentsApi.run(String(experimentId));
+        addToast('Experiment run triggered', 'success');
+        return;
+      }
+
+      const experiments = await experimentsApi.list('draft');
+      const fallback = experiments[0];
+      if (!fallback) {
+        addToast('No draft experiment found to run', 'warning');
+        return;
+      }
+      await experimentsApi.run(fallback.id);
+      addToast(`Experiment run triggered: ${fallback.name}`, 'success');
+    },
+    [addToast]
+  );
+
+  const growthRightControls = (
+    <button
+      type="button"
+      onClick={applyPinnedContextToLead}
+      className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
+      title="Apply generated ICP/playbook context to pinned lead"
+    >
+      Apply To Lead
+    </button>
+  );
+
+  const handlePinArtifactToContext = useCallback(
+    (artifact: { id: string; title: string; type: string; content: string; version: number; updatedAt: string }) => {
+      const itemId = `artifact:${artifact.id}`;
+      onPinContextItem(
+        {
+          id: itemId,
+          title: artifact.title,
+          subtitle: `${artifact.type} · v${artifact.version}`,
+          json: {
+            artifactId: artifact.id,
+            artifactType: artifact.type,
+            updatedAt: artifact.updatedAt,
+          },
+        },
+        {
+          id: itemId,
+          type: 'artifact',
+          name: artifact.title,
+          content: artifact.content,
+          metadata: {
+            artifactId: artifact.id,
+            artifactType: artifact.type,
+            updatedAt: artifact.updatedAt,
+            source: 'context_studio_artifact',
+          },
+        }
+      );
+      addToast('Artifact pinned to context', 'success');
+    },
+    [addToast, onPinContextItem]
+  );
+
+  return (
+    <WorkspaceContextStudio
+      workspace={{
+        scopeKey,
+        title: 'GrowthOps Agent',
+        subtitle: activeProfileName,
+        rightControls: growthRightControls,
+        onExit: onClose,
+      }}
+      chat={{
+        transport: 'growth',
+        sessionTopicId,
+        sessionMetadata: {
+          domain: 'growth_ops',
+          threadType: 'growth_ops_workspace',
+          operationType: 'growth_ops',
+          monthKey,
+          businessProfileId: activeProfileId || undefined,
+        },
+        pinnedAttachments: mergedPinnedAttachments,
+        systemPreamble,
+        autoResume: true,
+        availableTools: ['growth_radar', 'growth_experiment', 'growth_apply_lead'],
+        onInvokeTool: handleInvokeGrowthTool,
+      }}
+      pinnedContext={{
+        items: mergedPinnedItems,
+      }}
+      onPinArtifactToContext={handlePinArtifactToContext}
+      layout={{ variant: 'dock', defaultMode: 'split_artifact' }}
+    />
   );
 }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { 
@@ -32,7 +32,6 @@ import {
   FileText,
   FlaskConical,
   MessageSquare,
-  Rocket,
   Radar,
   Target,
   BookOpen,
@@ -189,6 +188,7 @@ const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces'
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
+  const enableAdminGrowthChat = import.meta.env.VITE_ENABLE_ADMIN_GROWTH_CHAT === 'true';
   // Initialize from cache for instant display
   const [stats, setStats] = useState<AdminStats | null>(() => {
     try {
@@ -232,7 +232,8 @@ export function AdminDashboard() {
 
   // Growth Engine state
   const [searchParams, setSearchParams] = useSearchParams();
-  const growthView = searchParams.get('view') || 'overview';
+  const rawGrowthView = searchParams.get('view') || 'overview';
+  const growthView = !enableAdminGrowthChat && rawGrowthView === 'chat' ? 'overview' : rawGrowthView;
   const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
   const [growthRefreshKey, setGrowthRefreshKey] = useState(0);
   
@@ -247,9 +248,15 @@ export function AdminDashboard() {
     { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'Collaborate' },
   ] as const;
   
-  const currentGrowthView = GROWTH_VIEWS.find(v => v.id === growthView) || GROWTH_VIEWS[0];
+  const growthViews = useMemo(
+    () => (enableAdminGrowthChat ? GROWTH_VIEWS : GROWTH_VIEWS.filter((view) => view.id !== 'chat')),
+    [enableAdminGrowthChat]
+  );
+
+  const currentGrowthView = growthViews.find(v => v.id === growthView) || growthViews[0];
   
   const setGrowthView = (viewId: string) => {
+    if (!enableAdminGrowthChat && viewId === 'chat') return;
     setSearchParams({ view: viewId });
     setShowGrowthDropdown(false);
   };
@@ -283,6 +290,13 @@ export function AdminDashboard() {
     return null;
   };
   const cachedSuperadmin = useRef<boolean | null>(getCachedSuperadmin());
+
+  useEffect(() => {
+    if (activeTab === 'growth' && !enableAdminGrowthChat && rawGrowthView === 'chat') {
+      setSearchParams({ view: 'overview' }, { replace: true });
+      return;
+    }
+  }, [activeTab, enableAdminGrowthChat, rawGrowthView, setSearchParams]);
 
   useEffect(() => {
     if (tab !== activeTab) {
@@ -918,18 +932,6 @@ export function AdminDashboard() {
               Businesses
             </button>
             <button
-              onClick={() => navigate('/admin/growth')}
-              className={cn(
-                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
-                activeTab === 'growth'
-                  ? "bg-accent text-foreground ring-1 ring-primary/25"
-                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
-              )}
-            >
-              <Rocket className="w-4 h-4 inline-block mr-2" />
-              Growth
-            </button>
-            <button
               onClick={() => navigate('/admin/integrations')}
               className={cn(
                 "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
@@ -987,7 +989,8 @@ export function AdminDashboard() {
       </header>
 
       <main className={cn(
-        "max-w-7xl mx-auto px-8 py-8",
+        "mx-auto w-full px-4 py-6 sm:px-6 lg:px-8",
+        activeTab === 'growth' ? "max-w-[92rem]" : "max-w-7xl",
         activeTab === 'growth' && growthView === 'chat' ? "pb-4" : "pb-20"
       )}>
         {activeTab === 'businesses' && (
@@ -1630,10 +1633,11 @@ export function AdminDashboard() {
           <TracesViewer />
         )}
 
+        {/* shared-by-growthops: keep this admin growth module render path available for fallback while GrowthOps rollout is active */}
         {activeTab === 'growth' && (
           <div className="space-y-6">
             {/* Growth Header with Dropdown */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-4">
                 <div className="relative">
                   <button
@@ -1641,7 +1645,7 @@ export function AdminDashboard() {
                       e.stopPropagation();
                       setShowGrowthDropdown(!showGrowthDropdown);
                     }}
-                    className="flex items-center gap-3 px-4 py-2.5 bg-card border border-border rounded-xl hover:bg-secondary/50 transition-colors min-w-[220px]"
+                    className="flex w-full items-center gap-3 rounded-xl border border-border bg-card px-4 py-2.5 transition-colors hover:bg-secondary/50 sm:min-w-[220px]"
                   >
                     <div className="p-1.5 bg-primary/10 rounded-lg">
                       <currentGrowthView.icon className="w-4 h-4 text-primary" />
@@ -1664,7 +1668,7 @@ export function AdminDashboard() {
                         exit={{ opacity: 0, y: -10 }}
                         className="absolute top-full left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
                       >
-                        {GROWTH_VIEWS.map((view) => {
+                        {growthViews.map((view) => {
                           const Icon = view.icon;
                           const isActive = growthView === view.id;
                           return (
