@@ -558,6 +558,17 @@ start_frontend() {
         return 1
     fi
 
+    # Ensure local dev dependencies exist (Vite is a local dev dependency).
+    # When node_modules is missing, `npm run dev` fails with "vite: command not found".
+    if [ ! -x "$PROJECT_ROOT/frontend/desktop/node_modules/.bin/vite" ]; then
+        log_info "Installing frontend dependencies (missing node_modules/.bin/vite)..."
+        if [ -f "$PROJECT_ROOT/frontend/desktop/package-lock.json" ]; then
+            npm ci
+        else
+            npm install
+        fi
+    fi
+
     # Start Vite in background on a deterministic port/host
     npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" > /tmp/stimulir_frontend.log 2>&1 &
     FRONTEND_PID=$!
