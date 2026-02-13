@@ -1,0 +1,536 @@
+provider "aws" {
+  region = var.aws_region
+}
+
+provider "aws" {
+  alias  = "us_east_1"
+  region = "us-east-1"
+}
+
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+
+data "aws_caller_identity" "current" {}
+
+locals {
+  name_prefix = "stimulir-${var.environment}"
+  tags = {
+    project     = "stimulir-console"
+    environment = var.environment
+    managed_by  = "terraform"
+  }
+
+  app_domain                      = "console.${var.root_domain}"
+  api_domain                      = "api.${var.root_domain}"
+  downloads_domain                = "downloads.${var.root_domain}"
+  service_discovery_namespace     = trimspace(var.service_discovery_namespace) != "" ? trimspace(var.service_discovery_namespace) : "${var.environment}.stimulir.internal"
+  api_internal_url                = "http://stimulir-api.${local.service_discovery_namespace}:8000"
+  sandbox_agent_internal_url      = "http://stimulir-sandbox-agent.${local.service_discovery_namespace}:2468"
+  choreo_internal_url             = "http://stimulir-choreo.${local.service_discovery_namespace}:8080"
+  agent_ping_internal_url         = "http://stimulir-agent-ping.${local.service_discovery_namespace}:8091"
+  growth_browser_internal_url     = "http://stimulir-growth-browser-service.${local.service_discovery_namespace}:8888"
+  agent_browser_internal_url      = "http://stimulir-agent-browser-service.${local.service_discovery_namespace}:8888"
+  bookkeeper_browser_internal_url = "http://stimulir-bookkeeper-browser-service.${local.service_discovery_namespace}:8888"
+  research_browser_internal_url   = "http://stimulir-research-browser-service.${local.service_discovery_namespace}:8888"
+
+  repositories = [
+    "stimulir-api",
+    "stimulir-worker-research",
+    "stimulir-worker-bookkeeper",
+    "stimulir-worker-growth",
+    "stimulir-scheduler",
+    "stimulir-sandbox-agent",
+    "stimulir-choreo",
+    "stimulir-agent-ping",
+    "stimulir-growth-browser-service",
+    "stimulir-agent-browser-service",
+    "stimulir-bookkeeper-browser-service",
+    "stimulir-research-browser-service",
+  ]
+
+  runtime_secret_arns = [
+    module.secrets_manager.secret_arns["backend/supabase"],
+    module.secrets_manager.secret_arns["backend/nango"],
+    module.secrets_manager.secret_arns["backend/nebius"],
+    module.secrets_manager.secret_arns["backend/notification"],
+  ]
+  choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${module.ecr.repository_urls["stimulir-choreo"]}:${var.image_tag}"
+  agent_ping_image_effective = trimspace(var.agent_ping_image) != "" ? trimspace(var.agent_ping_image) : "ghcr.io/tosi-n/agent-ping:0.1.0"
+
+  runtime_env_base = {
+    AWS_REGION                                    = var.aws_region
+    AWS_SES_FROM_EMAIL                            = "hello@stimulir.com"
+    USE_AWS_SECRETS_MANAGER                       = "true"
+    AWS_SECRETS_MANAGER_SECRET_IDS                = join(",", local.runtime_secret_arns)
+    CHOREO_ENABLED                                = var.enable_choreo ? "true" : "false"
+    CHOREO_SERVER_URL                             = local.choreo_internal_url
+    AGENT_PING_ENABLED                            = var.enable_agent_ping ? "true" : "false"
+    AGENT_PING_SERVER_URL                         = local.agent_ping_internal_url
+    AGENT_PING_TOKEN                              = var.agent_ping_token
+    BOOKKEEPER_ENABLED                            = var.enable_bookkeeper_worker ? "true" : "false"
+    GROWTH_WORKER_ENABLED                         = var.enable_growth_worker ? "true" : "false"
+    EXPERIMENT_SCHEDULER_ENABLED                  = var.enable_experiment_scheduler ? "true" : "false"
+    ENGINEERING_OPS_ENABLED                       = "true"
+    SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
+    GROWTH_BROWSER_SERVICE_URL                    = local.growth_browser_internal_url
+    AGENT_BROWSER_SERVICE_URL                     = local.agent_browser_internal_url
+    BOOKKEEPER_BROWSER_SERVICE_URL                = local.bookkeeper_browser_internal_url
+    RESEARCH_BROWSER_SERVICE_URL                  = local.research_browser_internal_url
+    NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK = "true"
+  }
+
+  api_certificate_arn_effective = trimspace(var.api_certificate_arn) != "" ? trimspace(var.api_certificate_arn) : (
+    var.manage_certificates_in_terraform && length(module.acm_api) > 0 ? (
+      var.wait_for_certificate_validation ? coalesce(module.acm_api[0].validated_certificate_arn, module.acm_api[0].certificate_arn) : module.acm_api[0].certificate_arn
+    ) : ""
+  )
+
+  cloudfront_certificate_arn_effective = trimspace(var.cloudfront_certificate_arn) != "" ? trimspace(var.cloudfront_certificate_arn) : (
+    var.manage_certificates_in_terraform && length(module.acm_cloudfront) > 0 ? (
+      var.wait_for_certificate_validation ? coalesce(module.acm_cloudfront[0].validated_certificate_arn, module.acm_cloudfront[0].certificate_arn) : module.acm_cloudfront[0].certificate_arn
+    ) : ""
+  )
+
+  api_listener_certificate_arn      = var.enable_custom_domains ? local.api_certificate_arn_effective : ""
+  cloudfront_viewer_certificate_arn = var.enable_custom_domains ? local.cloudfront_certificate_arn_effective : ""
+  cloudfront_aliases = var.enable_custom_domains && local.cloudfront_certificate_arn_effective != "" ? [
+    local.app_domain,
+  ] : []
+  cloudfront_downloads_aliases = var.enable_custom_domains && local.cloudfront_certificate_arn_effective != "" && var.enable_downloads_alias ? [
+    local.downloads_domain,
+  ] : []
+
+  service_definitions = {
+    "stimulir-api" = {
+      image                             = "${module.ecr.repository_urls["stimulir-api"]}:${var.image_tag}"
+      cpu                               = 1024
+      memory                            = 2048
+      port                              = 8000
+      container_port                    = 8000
+      desired_count                     = var.api_desired_count
+      health_check_grace_period_seconds = 180
+      target_group_arn                  = module.alb.api_target_group_arn
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE = "api"
+      })
+    }
+    "stimulir-worker-research" = {
+      image         = "${module.ecr.repository_urls["stimulir-worker-research"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.worker_research_desired_count
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE = "worker-research"
+      })
+    }
+    "stimulir-worker-bookkeeper" = {
+      image         = "${module.ecr.repository_urls["stimulir-worker-bookkeeper"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.worker_bookkeeper_desired_count
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE = "worker-bookkeeper"
+      })
+    }
+    "stimulir-worker-growth" = {
+      image         = "${module.ecr.repository_urls["stimulir-worker-growth"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.worker_growth_desired_count
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE = "worker-growth"
+      })
+    }
+    "stimulir-scheduler" = {
+      image         = "${module.ecr.repository_urls["stimulir-scheduler"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.scheduler_desired_count
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE                        = "scheduler"
+        NOTIFICATION_DISPATCHER_ENABLED = "true"
+      })
+    }
+    "stimulir-sandbox-agent" = {
+      image         = "${module.ecr.repository_urls["stimulir-sandbox-agent"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      port          = 2468
+      desired_count = var.sandbox_agent_desired_count
+      environment = merge(local.runtime_env_base, {
+        APP_ROLE = "api"
+      })
+      secrets = {
+        SANDBOX_AGENT_API_KEY = "${module.secrets_manager.secret_arns["backend/notification"]}:SANDBOX_AGENT_API_KEY::"
+      }
+    }
+    "stimulir-choreo" = {
+      image         = local.choreo_image_effective
+      cpu           = 1024
+      memory        = 2048
+      port          = 8080
+      desired_count = var.choreo_desired_count
+      environment = {
+        CHOREO__SERVER__HOST   = "0.0.0.0"
+        CHOREO__SERVER__PORT   = "8080"
+        CHOREO__DATABASE__TYPE = "sqlite"
+        CHOREO__DATABASE__PATH = "/tmp/choreo.db"
+      }
+    }
+    "stimulir-agent-ping" = {
+      image         = local.agent_ping_image_effective
+      cpu           = 512
+      memory        = 1024
+      port          = 8091
+      desired_count = var.agent_ping_desired_count
+      environment = {
+        RUST_LOG                            = "info"
+        AGENT_PING_TOKEN                    = var.agent_ping_token
+        AGENT_PING_BACKEND_WEBHOOK_URL      = "${local.api_internal_url}/api/v1/agent-ping/inbound"
+        AGENT_PING_BACKEND_MEDIA_UPLOAD_URL = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
+        AGENT_PING_BACKEND_TOKEN            = var.agent_ping_token
+      }
+    }
+    "stimulir-growth-browser-service" = {
+      image         = "${module.ecr.repository_urls["stimulir-growth-browser-service"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      port          = 8888
+      desired_count = var.growth_browser_service_desired_count
+      environment = {
+        SERVICE_NAME        = "growth-engine"
+        HEADLESS            = "true"
+        ENABLE_WORKER_POOL  = "true"
+        VNC_ENABLED         = "false"
+        WORKER_POOL_MIN     = "1"
+        WORKER_POOL_MAX     = "10"
+        WORKER_IDLE_TIMEOUT = "300"
+        STREAM_FPS          = "5"
+        THUMBNAIL_WIDTH     = "160"
+        THUMBNAIL_HEIGHT    = "90"
+      }
+      secrets = {
+        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+      }
+    }
+    "stimulir-agent-browser-service" = {
+      image         = "${module.ecr.repository_urls["stimulir-agent-browser-service"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      port          = 8888
+      desired_count = var.agent_browser_service_desired_count
+      environment = {
+        SERVICE_NAME        = "agent-worker"
+        HEADLESS            = "true"
+        ENABLE_WORKER_POOL  = "false"
+        VNC_ENABLED         = "false"
+        DEFAULT_AGENT_MODEL = "minimax-m2.1"
+      }
+      secrets = {
+        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+      }
+    }
+    "stimulir-bookkeeper-browser-service" = {
+      image         = "${module.ecr.repository_urls["stimulir-bookkeeper-browser-service"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      port          = 8888
+      desired_count = var.bookkeeper_browser_service_desired_count
+      environment = {
+        SERVICE_NAME        = "bookkeeper"
+        HEADLESS            = "true"
+        ENABLE_WORKER_POOL  = "false"
+        VNC_ENABLED         = "false"
+        DEFAULT_AGENT_MODEL = "minimax-m2.1"
+      }
+      secrets = {
+        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+      }
+    }
+    "stimulir-research-browser-service" = {
+      image         = "${module.ecr.repository_urls["stimulir-research-browser-service"]}:${var.image_tag}"
+      cpu           = 1024
+      memory        = 2048
+      port          = 8888
+      desired_count = var.research_browser_service_desired_count
+      environment = {
+        SERVICE_NAME              = "research"
+        HEADLESS                  = "true"
+        ENABLE_WORKER_POOL        = "false"
+        WORKER_POOL_MIN           = "1"
+        WORKER_POOL_MAX           = "1"
+        WORKER_IDLE_TIMEOUT       = "300"
+        SCREENSHOT_RETENTION_DAYS = "90"
+      }
+      secrets = {
+        DATABASE_URL   = "${module.secrets_manager.secret_arns["backend/supabase"]}:DATABASE_URL::"
+        SUPABASE_URL   = "${module.secrets_manager.secret_arns["backend/supabase"]}:SUPABASE_URL::"
+        SUPABASE_KEY   = "${module.secrets_manager.secret_arns["backend/supabase"]}:SUPABASE_SERVICE_ROLE_KEY::"
+        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+      }
+    }
+  }
+}
+
+module "vpc" {
+  source = "../../modules/vpc"
+
+  name                 = local.name_prefix
+  cidr_block           = var.vpc_cidr
+  azs                  = slice(data.aws_availability_zones.available.names, 0, 2)
+  public_subnet_cidrs  = var.public_subnet_cidrs
+  private_subnet_cidrs = var.private_subnet_cidrs
+  tags                 = local.tags
+}
+
+module "iam" {
+  source = "../../modules/iam"
+
+  name_prefix = local.name_prefix
+  tags        = local.tags
+}
+
+module "ecr" {
+  source = "../../modules/ecr"
+
+  name_prefix  = local.name_prefix
+  repositories = local.repositories
+  tags         = local.tags
+}
+
+module "acm_api" {
+  count  = var.manage_certificates_in_terraform && trimspace(var.api_certificate_arn) == "" ? 1 : 0
+  source = "../../modules/acm"
+
+  domain_name               = local.api_domain
+  subject_alternative_names = []
+  zone_name                 = var.route53_zone_name
+  manage_dns_in_route53     = var.manage_dns_in_route53
+  wait_for_validation       = var.wait_for_certificate_validation
+  tags                      = local.tags
+}
+
+module "acm_cloudfront" {
+  count  = var.manage_certificates_in_terraform && trimspace(var.cloudfront_certificate_arn) == "" ? 1 : 0
+  source = "../../modules/acm"
+
+  providers = {
+    aws = aws.us_east_1
+  }
+
+  domain_name               = local.app_domain
+  subject_alternative_names = [local.downloads_domain]
+  zone_name                 = var.route53_zone_name
+  manage_dns_in_route53     = var.manage_dns_in_route53
+  wait_for_validation       = var.wait_for_certificate_validation
+  tags                      = local.tags
+}
+
+module "alb" {
+  source = "../../modules/alb"
+
+  name              = local.name_prefix
+  vpc_id            = module.vpc.vpc_id
+  public_subnet_ids = module.vpc.public_subnet_ids
+  certificate_arn   = local.api_listener_certificate_arn
+  tags              = local.tags
+}
+
+resource "aws_s3_bucket" "web" {
+  bucket        = "${local.name_prefix}-${data.aws_caller_identity.current.account_id}-web"
+  force_destroy = false
+  tags          = local.tags
+}
+
+resource "aws_s3_bucket_versioning" "web" {
+  bucket = aws_s3_bucket.web.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "web" {
+  bucket = aws_s3_bucket.web.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket" "downloads" {
+  bucket        = "${local.name_prefix}-${data.aws_caller_identity.current.account_id}-downloads"
+  force_destroy = false
+  tags          = local.tags
+}
+
+resource "aws_s3_bucket_versioning" "downloads" {
+  bucket = aws_s3_bucket.downloads.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "downloads" {
+  bucket = aws_s3_bucket.downloads.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+module "cloudfront" {
+  source = "../../modules/cloudfront"
+
+  name                            = local.name_prefix
+  aliases                         = local.cloudfront_aliases
+  certificate_arn                 = local.cloudfront_viewer_certificate_arn
+  web_bucket_regional_domain_name = aws_s3_bucket.web.bucket_regional_domain_name
+  tags                            = local.tags
+}
+
+module "cloudfront_downloads" {
+  source = "../../modules/cloudfront"
+
+  name                            = "${local.name_prefix}-downloads"
+  aliases                         = local.cloudfront_downloads_aliases
+  certificate_arn                 = local.cloudfront_viewer_certificate_arn
+  web_bucket_regional_domain_name = aws_s3_bucket.downloads.bucket_regional_domain_name
+  default_root_object             = null
+  spa_fallback                    = false
+  tags                            = local.tags
+}
+
+resource "aws_s3_bucket_policy" "web_cloudfront" {
+  bucket = aws_s3_bucket.web.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowCloudFrontServicePrincipalReadOnly"
+        Effect    = "Allow"
+        Principal = { Service = "cloudfront.amazonaws.com" }
+        Action    = ["s3:GetObject"]
+        Resource  = ["${aws_s3_bucket.web.arn}/*"]
+        Condition = {
+          StringEquals = {
+            "AWS:SourceArn" = module.cloudfront.distribution_arn
+          }
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_s3_bucket_policy" "downloads_cloudfront" {
+  bucket = aws_s3_bucket.downloads.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowCloudFrontServicePrincipalReadOnly"
+        Effect    = "Allow"
+        Principal = { Service = "cloudfront.amazonaws.com" }
+        Action    = ["s3:GetObject"]
+        Resource  = ["${aws_s3_bucket.downloads.arn}/*"]
+        Condition = {
+          StringEquals = {
+            "AWS:SourceArn" = module.cloudfront_downloads.distribution_arn
+          }
+        }
+      }
+    ]
+  })
+}
+
+module "ecs" {
+  source = "../../modules/ecs"
+
+  cluster_name                     = "${local.name_prefix}-cluster"
+  vpc_id                           = module.vpc.vpc_id
+  private_subnet_ids               = module.vpc.private_subnet_ids
+  execution_role_arn               = module.iam.execution_role_arn
+  task_role_arn                    = module.iam.task_role_arn
+  service_definitions              = local.service_definitions
+  service_discovery_namespace_name = local.service_discovery_namespace
+  tags                             = local.tags
+}
+
+resource "aws_security_group_rule" "alb_to_api_ecs" {
+  type                     = "ingress"
+  description              = "Allow ALB to reach API tasks on port 8000"
+  from_port                = 8000
+  to_port                  = 8000
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.alb.alb_security_group_id
+}
+
+module "route53" {
+  count  = var.manage_dns_in_route53 && var.enable_custom_domains ? 1 : 0
+  source = "../../modules/route53"
+
+  zone_name = var.route53_zone_name
+  alias_records = {
+    app = {
+      name    = local.app_domain
+      target  = module.cloudfront.distribution_domain_name
+      zone_id = module.cloudfront.distribution_hosted_zone_id
+    }
+    downloads = {
+      name    = local.downloads_domain
+      target  = module.cloudfront_downloads.distribution_domain_name
+      zone_id = module.cloudfront_downloads.distribution_hosted_zone_id
+    }
+    api = {
+      name    = local.api_domain
+      target  = module.alb.alb_dns_name
+      zone_id = module.alb.alb_zone_id
+    }
+  }
+}
+
+module "secrets_manager" {
+  source = "../../modules/secrets_manager"
+
+  name_prefix = local.name_prefix
+  secret_names = [
+    "backend/supabase",
+    "backend/nango",
+    "backend/nebius",
+    "backend/notification",
+    "apple/signing",
+  ]
+  tags = local.tags
+}
+
+module "sns" {
+  source = "../../modules/sns"
+
+  name                        = "${local.name_prefix}-apns"
+  create_platform_application = false
+}
+
+module "cloudwatch" {
+  source = "../../modules/cloudwatch"
+
+  name_prefix   = local.name_prefix
+  service_names = keys(local.service_definitions)
+  tags          = local.tags
+}
+
+module "ses" {
+  count  = var.enable_ses ? 1 : 0
+  source = "../../modules/ses"
+
+  domain                = var.root_domain
+  zone_name             = var.route53_zone_name
+  zone_id               = var.manage_dns_in_route53 && var.enable_custom_domains ? module.route53[0].zone_id : ""
+  manage_dns_in_route53 = var.manage_dns_in_route53
+}

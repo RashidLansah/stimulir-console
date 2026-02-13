@@ -173,3 +173,19 @@ playwright-report/
 docker-compose.override.yml
 
 .playwright-cli/
+
+# ===============================
+# Terraform
+# ===============================
+# NOTE: repo-wide `env/` is ignored above for Python virtualenvs, but we *do*
+# track Terraform environment roots under infra/terraform/env/.
+!infra/terraform/env/
+!infra/terraform/env/**
+
+**/.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+crash.log
+*.tfvars
+!*.tfvars.example
