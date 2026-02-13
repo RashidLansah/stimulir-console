@@ -439,6 +439,14 @@ async def research_bank_transaction(ctx, step):
         locked_business_profile_id = business_profile_id
         profile_lock_conn = await _try_acquire_business_profile_lock(business_profile_id)
         if not profile_lock_conn:
+            # Make lock contention visible in durable trace; otherwise the UI shows
+            # "executing" with no steps, which looks like a hang.
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_SKIPPED, {
+                "step": "business_profile_lock",
+                "reason": "busy",
+                "business_profile_id": business_profile_id,
+                "retry_owner": "choreo",
+            })
             # Don't burn attempts for lock contention; put the task back into the queue.
             await _rollback_load_task_attempt(
                 task_id,
