@@ -1,0 +1,692 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bell,
+  Check,
+  MessageCircle,
+  RefreshCw,
+  Trash2,
+  X,
+  AlertCircle,
+  CheckCircle,
+  Zap,
+  Link2,
+  Link2Off,
+  Loader2,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useNavigate } from 'react-router-dom';
+import { cn } from '@/lib/utils';
+import apiClient from '@/lib/api/client';
+import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
+import { useToast } from '@/components/ui/toaster';
+import { AgentInputForm } from '@/components/context/AgentInputForm';
+import {
+  deleteLocalChatHistorySession,
+  getAllowedChatDomains,
+  getHistoryTagClass,
+  getHistoryTags,
+  getLocalChatHistorySessions,
+  type LocalChatHistorySession,
+} from '@/lib/agent-chat/history';
+
+// Simple relative time formatter (avoids date-fns dependency)
+function formatRelativeTime(dateString: string): string {
+  const date = new Date(dateString);
+  const now = new Date();
+  const diffMs = now.getTime() - date.getTime();
+  const diffSecs = Math.floor(diffMs / 1000);
+  const diffMins = Math.floor(diffSecs / 60);
+  const diffHours = Math.floor(diffMins / 60);
+  const diffDays = Math.floor(diffHours / 24);
+
+  if (diffSecs < 60) return 'just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  if (diffHours < 24) return `${diffHours}h ago`;
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString();
+}
+
+interface Notification {
+  id: string;
+  type: string;
+  title: string;
+  message?: string;
+  priority: string;
+  task_id?: string;
+  context_request_id?: string;
+  business_profile_id?: string;
+  data: Record<string, any>;
+  is_read: boolean;
+  created_at: string;
+}
+
+// Context request interface for Agent GUI Protocol
+interface ContextRequest {
+  id: string;
+  task_id: string;
+  request_type: string;
+  message: string;
+  status: string;
+  created_at: string;
+  input_schema?: Record<string, any>;
+  requested_by_agent?: boolean;
+  agent_context?: Record<string, any>;
+}
+
+const NOTIFICATION_ICONS: Record<string, React.ReactNode> = {
+  task_needs_review: <RefreshCw className="h-4 w-4 text-blue-600" />,
+  task_high_value: <Zap className="h-4 w-4 text-purple-600" />,
+  context_requested: <MessageCircle className="h-4 w-4 text-amber-700" />,
+  context_provided: <CheckCircle className="h-4 w-4 text-green-700" />,
+  agent_needs_input: <AlertCircle className="h-4 w-4 text-orange-700" />,
+  task_approved: <Check className="h-4 w-4 text-green-700" />,
+  task_rejected: <X className="h-4 w-4 text-red-600" />,
+  research_completed: <CheckCircle className="h-4 w-4 text-blue-600" />,
+  research_failed: <AlertCircle className="h-4 w-4 text-red-600" />,
+  integration_connected: <Link2 className="h-4 w-4 text-green-700" />,
+  integration_disconnected: <Link2Off className="h-4 w-4 text-red-600" />,
+};
+
+const PRIORITY_COLORS: Record<string, string> = {
+  urgent: 'ring-2 ring-red-500/50',
+  high: 'ring-2 ring-orange-400/50',
+  normal: '',
+  low: 'opacity-90',
+};
+
+const CHAT_SEEN_KEY = 'stimulir_inbox_chat_seen_v1';
+
+type SeenMap = Record<string, string>; // sessionId -> ISO timestamp
+
+function readSeenMap(): SeenMap {
+  try {
+    const raw = localStorage.getItem(CHAT_SEEN_KEY);
+    return raw ? (JSON.parse(raw) as SeenMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSeenMap(map: SeenMap) {
+  localStorage.setItem(CHAT_SEEN_KEY, JSON.stringify(map));
+}
+
+export function InboxPopover({
+  fallbackTaskId,
+  currentMonthKey,
+  onOpenTask,
+}: {
+  fallbackTaskId: string | null;
+  currentMonthKey: string;
+  onOpenTask: (taskId: string) => void;
+}) {
+  const navigate = useNavigate();
+  const { addToast } = useToast();
+  const { activeProfile } = useBusiness();
+  const { user } = useAuth();
+  const isOverlord = Boolean((user as any)?.is_superadmin);
+  const allowedDomains = useMemo(() => getAllowedChatDomains(isOverlord), [isOverlord]);
+
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'chats' | 'notifications'>('chats');
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  // Chats
+  const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
+  const [historyOperationFilter, setHistoryOperationFilter] = useState<
+    'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
+  >('all');
+  const [seenMap, setSeenMap] = useState<SeenMap>(() => readSeenMap());
+
+  const filteredHistorySessions = useMemo(() => {
+    if (historyOperationFilter === 'all') return historySessions;
+    return historySessions.filter((s) => s.metadata?.operationType === historyOperationFilter);
+  }, [historySessions, historyOperationFilter]);
+
+  const unseenChatCount = useMemo(() => {
+    return filteredHistorySessions.filter((session) => {
+      const seenAt = seenMap[session.id];
+      if (!seenAt) return true;
+      return new Date(session.updatedAt).getTime() > new Date(seenAt).getTime();
+    }).length;
+  }, [filteredHistorySessions, seenMap]);
+
+  // Notifications
+  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const lastVisibleFetchAtRef = useRef(0);
+
+  // Agent Input Modal state
+  const [showAgentInputModal, setShowAgentInputModal] = useState(false);
+  const [selectedContextRequest, setSelectedContextRequest] = useState<ContextRequest | null>(null);
+  const [loadingContextRequest, setLoadingContextRequest] = useState(false);
+
+  const badgeCount = unseenChatCount + unreadCount;
+
+  // Close on click outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const fetchUnreadCount = async () => {
+    try {
+      const params: Record<string, string> = {};
+      if (activeProfile?.id) {
+        params.business_profile_id = activeProfile.id;
+      }
+      const response = await apiClient.get('/api/v1/notifications/unread-count', { params });
+      setUnreadCount(response.data.count);
+    } catch (error) {
+      console.log('Failed to fetch unread count:', error);
+    }
+  };
+
+  const fetchNotifications = async () => {
+    setLoading(true);
+    try {
+      const params: Record<string, any> = { limit: 20 };
+      if (activeProfile?.id) {
+        params.business_profile_id = activeProfile.id;
+      }
+      const response = await apiClient.get('/api/v1/notifications/', { params });
+      setNotifications(response.data.notifications);
+      setUnreadCount(response.data.unread_count);
+    } catch (error) {
+      console.log('Failed to fetch notifications:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const markAsRead = async (notificationId: string) => {
+    try {
+      await apiClient.post(`/api/v1/notifications/${notificationId}/read`);
+      setNotifications((prev) => prev.map((n) => (n.id === notificationId ? { ...n, is_read: true } : n)));
+      setUnreadCount((prev) => Math.max(0, prev - 1));
+    } catch (error) {
+      console.error('Failed to mark notification as read:', error);
+    }
+  };
+
+  const openNotification = async (notification: Notification) => {
+    try {
+      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
+      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+
+      // Keep local inbox state consistent (open marks read server-side).
+      const wasUnread = !notification.is_read;
+      setNotifications((prev) => prev.map((n) => (n.id === notification.id ? { ...n, is_read: true } : n)));
+      if (wasUnread) {
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      }
+
+      return deepLinkPath;
+    } catch (error) {
+      console.error('Failed to open notification:', error);
+      return undefined;
+    }
+  };
+
+  const markAllAsRead = async () => {
+    try {
+      const params: Record<string, string> = {};
+      if (activeProfile?.id) {
+        params.business_profile_id = activeProfile.id;
+      }
+      await apiClient.post('/api/v1/notifications/mark-all-read', null, { params });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setUnreadCount(0);
+    } catch (error) {
+      console.error('Failed to mark all as read:', error);
+    }
+  };
+
+  const deleteNotification = async (notificationId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await apiClient.delete(`/api/v1/notifications/${notificationId}`);
+      const wasUnread = notifications.find((n) => n.id === notificationId)?.is_read === false;
+      setNotifications((prev) => prev.filter((n) => n.id !== notificationId));
+      if (wasUnread) {
+        setUnreadCount((prev) => Math.max(0, prev - 1));
+      }
+    } catch (error) {
+      console.error('Failed to delete notification:', error);
+    }
+  };
+
+  const clearAllNotifications = async () => {
+    try {
+      const params: Record<string, string> = {};
+      if (activeProfile?.id) {
+        params.business_profile_id = activeProfile.id;
+      }
+      await apiClient.delete('/api/v1/notifications/clear-all', { params });
+      setNotifications([]);
+      setUnreadCount(0);
+    } catch (error) {
+      console.error('Failed to clear all notifications:', error);
+    }
+  };
+
+  const handleNotificationClick = async (notification: Notification) => {
+    // Prefer the server canonical open flow for cross-device continuation.
+    // (It also marks the notification read.)
+    const deepLinkPath = await openNotification(notification);
+
+    // Handle agent_needs_input notifications - open the Agent Input Form
+    if (notification.type === 'agent_needs_input') {
+      setLoadingContextRequest(true);
+      setIsOpen(false);
+
+      try {
+        let contextRequest: ContextRequest | null = null;
+
+        // Try to fetch by context_request_id first
+        if (notification.context_request_id) {
+          const response = await apiClient.get(`/api/v1/context/requests/${notification.context_request_id}`);
+          contextRequest = response.data;
+        } else if (notification.task_id) {
+          // Fallback: find pending context request for this task (for old notifications)
+          const response = await apiClient.get(`/api/v1/context/requests/task/${notification.task_id}`);
+          if (response.data && response.data.length > 0) {
+            const pendingRequest = response.data.find((r: ContextRequest) => r.status === 'pending');
+            contextRequest = pendingRequest || response.data[0];
+          }
+        }
+
+        if (contextRequest) {
+          setSelectedContextRequest(contextRequest);
+          setShowAgentInputModal(true);
+        } else {
+          addToast('This notification is from an older version. Please check the task directly.', 'info');
+        }
+      } catch (error) {
+        console.error('Failed to fetch context request:', error);
+        addToast('Failed to load context request. Please try again.', 'error');
+      } finally {
+        setLoadingContextRequest(false);
+      }
+      return;
+    }
+
+    if (deepLinkPath && deepLinkPath !== '/') {
+      navigate(deepLinkPath);
+    } else if (notification.task_id) {
+      onOpenTask(notification.task_id);
+    }
+
+    setIsOpen(false);
+  };
+
+  const handleAgentInputSubmitted = () => {
+    setShowAgentInputModal(false);
+    setSelectedContextRequest(null);
+    fetchNotifications();
+  };
+
+  // Poll unread notifications in the background.
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastVisibleFetchAtRef.current > 5000) {
+          lastVisibleFetchAtRef.current = now;
+          fetchUnreadCount();
+        }
+      }
+    };
+
+    if (document.visibilityState === 'visible') {
+      fetchUnreadCount();
+    }
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        fetchUnreadCount();
+      }
+    }, 30000);
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProfile?.id]);
+
+  // When opening the inbox, refresh both sources.
+  useEffect(() => {
+    if (!isOpen) return;
+    setHistorySessions(getLocalChatHistorySessions({ allowedDomains }).slice(0, 30));
+    fetchNotifications();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, activeProfile?.id, allowedDomains]);
+
+  const openChatSession = (sessionItem: LocalChatHistorySession) => {
+    const taskIdFromHistory = sessionItem.metadata?.topicId || fallbackTaskId;
+    if (!taskIdFromHistory) {
+      addToast('This conversation has no linked task in the current scope.', 'error');
+      return;
+    }
+
+    const monthKey = sessionItem.metadata?.monthKey || currentMonthKey;
+    navigate(`/ops/finance/context/${taskIdFromHistory}?month=${monthKey}&session=${sessionItem.id}`);
+
+    const nextSeen = { ...seenMap, [sessionItem.id]: new Date().toISOString() };
+    setSeenMap(nextSeen);
+    writeSeenMap(nextSeen);
+
+    setIsOpen(false);
+  };
+
+  const deleteChatSession = (sessionId: string) => {
+    deleteLocalChatHistorySession(sessionId);
+    setHistorySessions((prev) => prev.filter((s) => s.id !== sessionId));
+    const nextSeen = { ...seenMap };
+    delete nextSeen[sessionId];
+    setSeenMap(nextSeen);
+    writeSeenMap(nextSeen);
+  };
+
+  return (
+    <div className="relative" ref={dropdownRef}>
+      <button
+        onClick={() => setIsOpen((prev) => !prev)}
+        className={cn(
+          'relative p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors',
+          isOpen && 'bg-accent text-foreground ring-1 ring-primary/25'
+        )}
+        title="Inbox"
+        aria-label="Inbox"
+      >
+        <MessageCircle className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
+        {badgeCount > 0 && (
+          <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-semibold text-white">
+            {badgeCount > 99 ? '99+' : badgeCount}
+          </span>
+        )}
+      </button>
+
+      <AnimatePresence>
+        {isOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: 10, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 10, scale: 0.98 }}
+            transition={{ duration: 0.12 }}
+            className="absolute right-0 z-50 mt-2 w-[420px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-border bg-secondary/30 px-4 py-3">
+              <div className="text-sm font-semibold text-foreground">Inbox</div>
+              <div className="flex items-center gap-3">
+                {activeTab === 'notifications' && unreadCount > 0 && (
+                  <button
+                    onClick={markAllAsRead}
+                    className="text-xs font-medium text-primary hover:text-primary/80"
+                  >
+                    Mark all read
+                  </button>
+                )}
+                {activeTab === 'notifications' && notifications.length > 0 && (
+                  <button
+                    onClick={clearAllNotifications}
+                    className="text-xs font-medium text-muted-foreground hover:text-destructive transition-colors"
+                    title="Delete all notifications"
+                  >
+                    Clear
+                  </button>
+                )}
+
+                {activeTab === 'chats' && (
+                  <select
+                    value={historyOperationFilter}
+                    onChange={(e) =>
+                      setHistoryOperationFilter(
+                        e.target.value as 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
+                      )
+                    }
+                    className="rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-foreground"
+                    aria-label="Filter chats by business operation"
+                  >
+                    <option value="all">All ops</option>
+                    <option value="month_end_close">Month-end close</option>
+                    <option value="reporting">Reporting</option>
+                    <option value="forecasting">Forecasting</option>
+                    <option value="board_updates">Board updates</option>
+                  </select>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 border-b border-border bg-card px-3 py-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('chats')}
+                className={cn(
+                  'rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors',
+                  activeTab === 'chats'
+                    ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                    : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
+                )}
+              >
+                Chats{' '}
+                <span className="text-[10px] text-muted-foreground/70">
+                  ({Math.min(unseenChatCount, 99)})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('notifications')}
+                className={cn(
+                  'rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors',
+                  activeTab === 'notifications'
+                    ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                    : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground'
+                )}
+              >
+                Notifications{' '}
+                <span className="text-[10px] text-muted-foreground/70">
+                  ({Math.min(unreadCount, 99)})
+                </span>
+              </button>
+            </div>
+
+            <div className="max-h-[420px] overflow-y-auto">
+              {activeTab === 'chats' ? (
+                filteredHistorySessions.length === 0 ? (
+                  <div className="px-4 py-10 text-center text-sm text-muted-foreground">
+                    No chat history yet
+                  </div>
+                ) : (
+                  <div className="p-2">
+                    {filteredHistorySessions.map((sessionItem) => {
+                      const tags = getHistoryTags(sessionItem);
+                      const sessionSummary = sessionItem.metadata?.summary?.trim();
+                      const isUnseen = (() => {
+                        const seenAt = seenMap[sessionItem.id];
+                        if (!seenAt) return true;
+                        return new Date(sessionItem.updatedAt).getTime() > new Date(seenAt).getTime();
+                      })();
+
+                      return (
+                        <div key={sessionItem.id} className="group relative rounded-lg hover:bg-secondary/50">
+                          <button
+                            onClick={() => openChatSession(sessionItem)}
+                            className="w-full rounded-lg px-2 py-2 pr-9 text-left"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="truncate text-sm font-medium text-foreground">
+                                {sessionItem.title || 'Conversation'}
+                              </p>
+                              {isUnseen ? <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-primary" /> : null}
+                            </div>
+                            {sessionSummary ? (
+                              <p className="truncate text-[11px] text-muted-foreground">{sessionSummary}</p>
+                            ) : null}
+                            <p className="text-[10px] text-muted-foreground/80">
+                              {new Date(sessionItem.updatedAt).toLocaleString()}
+                            </p>
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className={cn('rounded-full border px-2 py-0.5 text-[10px]', getHistoryTagClass(tag))}
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              deleteChatSession(sessionItem.id);
+                            }}
+                            className="absolute right-1.5 top-1.5 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100"
+                            aria-label={`Delete ${sessionItem.title || 'conversation'}`}
+                            title="Delete conversation"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : loading ? (
+                <div className="p-10 text-center text-muted-foreground">
+                  <RefreshCw className="mx-auto mb-2 h-6 w-6 animate-spin" />
+                  <p className="text-sm">Loading...</p>
+                </div>
+              ) : notifications.length === 0 ? (
+                <div className="p-10 text-center text-muted-foreground">
+                  <Bell className="mx-auto mb-2 h-8 w-8 opacity-50" />
+                  <p className="text-sm">No notifications yet</p>
+                </div>
+              ) : (
+                <div className="divide-y divide-border">
+                  {notifications.map((notification) => (
+                    <div
+                      key={notification.id}
+                      className={cn(
+                        'relative group w-full p-3 text-left transition-colors hover:bg-secondary/50 cursor-pointer',
+                        !notification.is_read && 'bg-primary/5',
+                        PRIORITY_COLORS[notification.priority]
+                      )}
+                      onClick={() => handleNotificationClick(notification)}
+                    >
+                      <button
+                        onClick={(e) => deleteNotification(notification.id, e)}
+                        className="absolute top-2 right-2 p-1 rounded-md opacity-0 group-hover:opacity-100 hover:bg-secondary transition-all text-muted-foreground hover:text-destructive"
+                        title="Dismiss notification"
+                        aria-label="Dismiss notification"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+
+                      <div className="flex items-start gap-3 pr-6">
+                        <div className="mt-0.5 flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-secondary/40 shrink-0">
+                          {NOTIFICATION_ICONS[notification.type] || <Bell className="h-4 w-4 text-muted-foreground" />}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <p
+                              className={cn(
+                                'text-sm truncate',
+                                !notification.is_read ? 'font-semibold text-foreground' : 'font-medium text-foreground'
+                              )}
+                            >
+                              {notification.title}
+                            </p>
+                            {!notification.is_read && <span className="h-2 w-2 rounded-full bg-primary shrink-0" />}
+                          </div>
+                          {notification.message ? (
+                            <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{notification.message}</p>
+                          ) : null}
+                          <p className="mt-1 text-[10px] text-muted-foreground">
+                            {formatRelativeTime(notification.created_at)}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Agent Input Modal (notification-driven) */}
+      <AnimatePresence>
+        {showAgentInputModal && selectedContextRequest && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => {
+                setShowAgentInputModal(false);
+                setSelectedContextRequest(null);
+              }}
+              className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50"
+            />
+
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            >
+              <div className="bg-card rounded-2xl shadow-2xl border border-border w-full max-w-lg overflow-hidden max-h-[90vh] overflow-y-auto">
+                <div className="sticky top-0 px-5 py-3 bg-card border-b border-border flex items-center justify-between">
+                  <span className="text-sm text-muted-foreground">Agent Input Request</span>
+                  <button
+                    onClick={() => {
+                      setShowAgentInputModal(false);
+                      setSelectedContextRequest(null);
+                    }}
+                    className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
+                  >
+                    <X className="w-4 h-4 text-muted-foreground" />
+                  </button>
+                </div>
+
+                <div className="p-4">
+                  <AgentInputForm
+                    request={selectedContextRequest}
+                    onResponseAdded={handleAgentInputSubmitted}
+                    onCancel={() => {
+                      setShowAgentInputModal(false);
+                      setSelectedContextRequest(null);
+                    }}
+                  />
+                </div>
+              </div>
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
+
+      {loadingContextRequest && (
+        <div className="fixed inset-0 bg-black/30 backdrop-blur-sm z-50 flex items-center justify-center">
+          <div className="bg-card p-6 rounded-xl shadow-lg flex items-center gap-3">
+            <Loader2 className="w-5 h-5 animate-spin text-primary" />
+            <span className="text-sm text-foreground">Loading...</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

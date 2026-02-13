@@ -1,0 +1,189 @@
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { ArtifactPane, ArtifactFullscreen } from './ArtifactPane';
+import type { ArtifactRecord } from '@/lib/types/artifacts';
+
+vi.mock('mermaid', () => ({
+  default: {
+    initialize: vi.fn(),
+    render: vi.fn().mockResolvedValue({ svg: '<svg>mock</svg>' }),
+  },
+}));
+
+vi.mock('./ReactArtifactSandbox', () => ({
+  ReactArtifactSandbox: ({ title }: { title: string }) => <div data-testid="react-sandbox">{title}</div>,
+}));
+
+function makeArtifact(overrides: Partial<ArtifactRecord> = {}): ArtifactRecord {
+  return {
+    id: 'art-1',
+    taskId: 'task-1',
+    monthKey: '2026-02',
+    title: 'Monthly Summary',
+    type: 'text/markdown',
+    version: 1,
+    content: '# Summary\n\nThis is the summary.',
+    status: 'complete',
+    createdAt: '2026-02-10T00:00:00Z',
+    updatedAt: '2026-02-10T00:00:00Z',
+    ...overrides,
+  };
+}
+
+describe('ArtifactPane', () => {
+  const defaultProps = {
+    onClose: vi.fn(),
+    onExpand: vi.fn(),
+  };
+
+  describe('header', () => {
+    it('renders artifact title', () => {
+      render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} />);
+      expect(screen.getByText('Monthly Summary')).toBeTruthy();
+    });
+
+    it('displays human-readable type for markdown', () => {
+      render(<ArtifactPane artifact={makeArtifact({ type: 'text/markdown' })} {...defaultProps} />);
+      expect(screen.getByText(/Document/)).toBeTruthy();
+    });
+
+    it('displays human-readable type for HTML', () => {
+      render(<ArtifactPane artifact={makeArtifact({ type: 'text/html', content: '<p>Hello</p>' })} {...defaultProps} />);
+      expect(screen.getByText(/Rich content/)).toBeTruthy();
+    });
+
+    it('displays human-readable type for SVG', () => {
+      render(<ArtifactPane artifact={makeArtifact({ type: 'image/svg+xml', content: '<svg></svg>' })} {...defaultProps} />);
+      expect(screen.getByText(/SVG graphic/)).toBeTruthy();
+    });
+
+    it('displays human-readable type for mermaid', () => {
+      render(<ArtifactPane artifact={makeArtifact({ type: 'application/vnd.ant.mermaid', content: 'graph TD; A-->B' })} {...defaultProps} />);
+      expect(screen.getByText(/Diagram/)).toBeTruthy();
+    });
+
+    it('displays human-readable type for react', () => {
+      render(<ArtifactPane artifact={makeArtifact({ type: 'application/vnd.ant.react', content: 'export default () => <div/>' })} {...defaultProps} />);
+      expect(screen.getByText(/Interactive/)).toBeTruthy();
+    });
+
+    it('displays version number', () => {
+      render(<ArtifactPane artifact={makeArtifact({ version: 3 })} {...defaultProps} />);
+      expect(screen.getByText(/Version 3/)).toBeTruthy();
+    });
+  });
+
+  describe('content rendering', () => {
+    it('renders markdown content through ReactMarkdown', () => {
+      render(<ArtifactPane artifact={makeArtifact({ content: '# Hello World' })} {...defaultProps} />);
+      expect(screen.getByText('Hello World')).toBeTruthy();
+    });
+
+    it('applies chat-prose class to markdown content', () => {
+      const { container } = render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} />);
+      const prose = container.querySelector('.chat-prose');
+      expect(prose).toBeTruthy();
+    });
+
+    it('renders actual HTML artifacts with dangerouslySetInnerHTML', () => {
+      const { container } = render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'text/html',
+            content: '<div><p>Rendered HTML</p></div>',
+          })}
+          {...defaultProps}
+        />
+      );
+      expect(container.textContent).toContain('Rendered HTML');
+    });
+
+    it('falls back to markdown rendering for markdown-in-HTML artifacts', () => {
+      const { container } = render(
+        <ArtifactPane
+          artifact={makeArtifact({
+            type: 'text/html',
+            content: '**Bold text**\n\n## Heading\n\n- List item',
+          })}
+          {...defaultProps}
+        />
+      );
+      // Should render through ReactMarkdown, so should have chat-prose
+      const prose = container.querySelector('.chat-prose');
+      expect(prose).toBeTruthy();
+      expect(container.textContent).toContain('Bold text');
+    });
+
+    it('renders react artifacts through sandbox', () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({ type: 'application/vnd.ant.react', content: 'export default () => <div/>' })}
+          {...defaultProps}
+        />
+      );
+      expect(screen.getByTestId('react-sandbox')).toBeTruthy();
+    });
+
+    it('renders unknown types as preformatted text', () => {
+      const { container } = render(
+        <ArtifactPane
+          artifact={makeArtifact({ type: 'text/plain' as any, content: 'plain text here' })}
+          {...defaultProps}
+        />
+      );
+      const pre = container.querySelector('pre');
+      expect(pre).toBeTruthy();
+      expect(pre?.textContent).toBe('plain text here');
+    });
+  });
+
+  describe('warm styling', () => {
+    it('uses warm background on content area', () => {
+      const { container } = render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} />);
+      const contentArea = container.querySelector('[class*="chat-bg"]');
+      expect(contentArea).toBeTruthy();
+    });
+
+    it('uses warm surface color on header', () => {
+      const { container } = render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} />);
+      const header = container.querySelector('[class*="chat-surface"]');
+      expect(header).toBeTruthy();
+    });
+  });
+});
+
+describe('ArtifactFullscreen', () => {
+  const defaultProps = {
+    onExit: vi.fn(),
+    onClose: vi.fn(),
+  };
+
+  it('renders artifact title', () => {
+    render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
+    // Title appears in both fullscreen header and nested ArtifactPane
+    const titles = screen.getAllByText('Monthly Summary');
+    expect(titles.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders human-readable type in fullscreen header', () => {
+    render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
+    const typeLabels = screen.getAllByText(/Document/);
+    expect(typeLabels.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('shows exit fullscreen button', () => {
+    render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
+    expect(screen.getByText('Exit fullscreen')).toBeTruthy();
+  });
+
+  it('shows close button', () => {
+    render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
+    expect(screen.getByText('Back to chat')).toBeTruthy();
+  });
+
+  it('uses warm background for fullscreen overlay', () => {
+    const { container } = render(<ArtifactFullscreen artifact={makeArtifact()} {...defaultProps} />);
+    const overlay = container.querySelector('[class*="chat-bg"]');
+    expect(overlay).toBeTruthy();
+  });
+});

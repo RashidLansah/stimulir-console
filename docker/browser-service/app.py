@@ -1,406 +1,582 @@
 """
-Browser-Service API
+Unified Browser Service API
 
-Runs browser-use inside the browser-service container so noVNC can display
-the live browser session. Backend calls /execute with a storage_state.
+Used by:
+- growth-browser-service
+- bookkeeper-browser-service
+- agent-browser-service
 
-Features:
-- Session recording via ffmpeg for audit/replay
-- Recordings stored in /tmp/recordings/{task_id}.webm
-- Endpoint to download recordings
+Shared runtime is centralized in runtime.py to keep model/browser behavior
+consistent across worker contexts.
 """
 import asyncio
 import json
 import logging
-import os
-import subprocess
-import tempfile
-import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi import Query
 from pydantic import BaseModel
 
-# Nebius AI Studio configuration
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "moonshotai/Kimi-K2-Thinking"
-
-# Recording configuration
-RECORDINGS_DIR = Path("/tmp/recordings")
-RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+from runtime import WorkerRuntime, WorkerRuntimeConfig
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
-_execution_lock = asyncio.Lock()
-_BROWSER_USE_BRANDING_PATCHED = False
 
-def disable_browser_use_branding() -> None:
-    """
-    Disable browser-use branding overlays comprehensively.
+app = FastAPI(title="Browser Service", version="2.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-    Patches multiple entry points:
-    1. AboutBlankWatchdog DVD screensaver overlay
-    2. Any other watchdog overlays
-    3. Demo mode panel if present
-    """
-    global _BROWSER_USE_BRANDING_PATCHED
-    if _BROWSER_USE_BRANDING_PATCHED:
-        return
+config = WorkerRuntimeConfig()
+runtime = WorkerRuntime(config)
 
-    patches_applied = []
-
-    # Patch 1: AboutBlankWatchdog DVD screensaver
-    try:
-        from browser_use.browser.watchdogs import aboutblank_watchdog
-
-        async def _noop_show_dvd_screensaver(self, *args, **kwargs) -> None:
-            return None
-
-        aboutblank_watchdog.AboutBlankWatchdog._show_dvd_screensaver_on_about_blank_tabs = (
-            _noop_show_dvd_screensaver
-        )
-        patches_applied.append("AboutBlankWatchdog._show_dvd_screensaver")
-    except Exception as exc:
-        logger.debug("Could not patch AboutBlankWatchdog: %s", exc)
-
-    # Patch 2: Try to disable the watchdog entirely if possible
-    try:
-        from browser_use.browser.watchdogs import aboutblank_watchdog
-
-        # Patch the run method to be a no-op
-        async def _noop_run(self, *args, **kwargs) -> None:
-            return None
-
-        if hasattr(aboutblank_watchdog.AboutBlankWatchdog, 'run'):
-            aboutblank_watchdog.AboutBlankWatchdog.run = _noop_run
-            patches_applied.append("AboutBlankWatchdog.run")
-    except Exception as exc:
-        logger.debug("Could not patch AboutBlankWatchdog.run: %s", exc)
-
-    # Patch 3: Try to disable any highlight injection
-    try:
-        from browser_use.dom import service as dom_service
-
-        # Override highlight_element if it exists
-        if hasattr(dom_service, 'highlight_element'):
-            def _noop_highlight(*args, **kwargs):
-                return None
-            dom_service.highlight_element = _noop_highlight
-            patches_applied.append("dom_service.highlight_element")
-    except Exception as exc:
-        logger.debug("Could not patch dom_service: %s", exc)
-
-    _BROWSER_USE_BRANDING_PATCHED = True
-    if patches_applied:
-        logger.info(f"Browser-use branding patches applied: {patches_applied}")
+# Keep legacy recording path behavior.
+RECORDINGS_DIR = Path("/tmp/recordings")
+RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 class ExecuteRequest(BaseModel):
     task_description: str
-    storage_state: dict[str, Any]
-    extension_context: dict[str, Any] = {}
-    task_id: str | None = None  # Optional task ID for recording filename
-    record_session: bool = True  # Whether to record the session
-    include_branding: bool = True  # Whether to show browser-use branding overlays
+    task_id: str | None = None
+    storage_state: dict | None = None
+    extension_context: dict | None = None
+    user_provided_input: dict | None = None
+    record_session: bool = True
+    include_branding: bool = False
+    platform: str | None = None
+    model: str | None = None
 
 
 class ExecuteResponse(BaseModel):
     success: bool
     output: Any | None = None
-    history: list[dict[str, Any]] = []
-    needs_reauth: bool | None = None
-    reason: str | None = None
+    history: list = []
+    task_id: str | None = None
     message: str | None = None
-    recording_path: str | None = None  # Path to recording file in container
-    recording_duration: float | None = None  # Duration in seconds
 
 
-class ScreenRecorder:
-    """Records the X11 display using ffmpeg."""
+class ProbeAuthRequest(BaseModel):
+    provider: str = "xero"
+    task_id: str | None = None
+    storage_state: dict | None = None
 
-    def __init__(self, task_id: str, display: str = ":99"):
-        self.task_id = task_id
-        self.display = display
-        self.output_path = RECORDINGS_DIR / f"{task_id}.webm"
-        self.process: subprocess.Popen | None = None
-        self.start_time: float | None = None
 
-    def start(self) -> bool:
-        """Start recording the display."""
-        try:
-            # ffmpeg command to record X11 display to WebM (VP8)
-            # Using lower quality settings for smaller file size
-            cmd = [
-                "ffmpeg",
-                "-y",  # Overwrite output
-                "-f", "x11grab",
-                "-video_size", "1920x1080",
-                "-framerate", "10",  # Lower framerate for smaller files
-                "-i", self.display,
-                "-c:v", "libvpx",  # VP8 codec
-                "-b:v", "500k",  # Target bitrate
-                "-crf", "35",  # Quality (higher = lower quality, smaller file)
-                "-deadline", "realtime",
-                "-cpu-used", "8",  # Faster encoding
-                "-an",  # No audio
-                str(self.output_path),
-            ]
+class ProbeAuthResponse(BaseModel):
+    provider: str
+    authenticated: bool
+    final_url: str | None = None
+    blocked_reason: str | None = None
+    message: str | None = None
 
-            self.process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            self.start_time = time.time()
-            logger.info(f"Started recording for task {self.task_id} -> {self.output_path}")
+
+def _normalize_history(result: Any) -> list[dict[str, Any]]:
+    history: list[dict[str, Any]] = []
+    steps = getattr(result, "history", None)
+    if not steps:
+        return history
+
+    for idx, step in enumerate(steps):
+        history.append(
+            {
+                "type": "action",
+                "description": str(step) if step else f"Step {idx + 1}",
+                "step_number": idx + 1,
+            }
+        )
+    return history
+
+
+def _history_contains_login_xero(history: list[dict[str, Any]]) -> bool:
+    for step in history:
+        text = f"{step.get('description', '')} {step.get('url', '')}".lower()
+        if "login.xero.com" in text:
             return True
-        except Exception as e:
-            logger.error(f"Failed to start recording: {e}")
-            return False
-
-    def stop(self) -> tuple[str | None, float | None]:
-        """Stop recording and return (path, duration)."""
-        duration = None
-        if self.start_time:
-            duration = round(time.time() - self.start_time, 2)
-
-        if self.process:
-            try:
-                # Send q to stdin to stop gracefully (ffmpeg way)
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait(timeout=2)
-                logger.info(f"Stopped recording for task {self.task_id}, duration: {duration}s")
-            except Exception as e:
-                logger.warning(f"Error stopping recording: {e}")
-                try:
-                    self.process.kill()
-                except Exception:
-                    pass
-
-        # Wait a moment for file to be finalized
-        time.sleep(0.5)
-
-        if self.output_path.exists() and self.output_path.stat().st_size > 0:
-            logger.info(f"Recording saved: {self.output_path} ({self.output_path.stat().st_size} bytes)")
-            return str(self.output_path), duration
-
-        logger.warning(f"Recording file not found or empty: {self.output_path}")
-        return None, duration
+    return False
 
 
-@app.on_event("startup")
-async def startup_event():
-    """Pre-apply branding patches at startup to ensure they're in place before any request."""
-    disable_browser_use_branding()
-    logger.info("Browser-service started with branding patches pre-applied")
+def _is_xero_authenticated(final_url: str | None) -> bool:
+    if not final_url:
+        return False
+    url = final_url.lower()
+    if "login.xero.com" in url:
+        return False
+    if "/identity/user/login" in url:
+        return False
+    # go.xero.com (and app.xero.com) are acceptable authenticated landing pages.
+    if "go.xero.com" in url or "app.xero.com" in url:
+        return True
+    return False
 
 
-@app.get("/health")
-async def health() -> dict[str, Any]:
-    return {"ok": True}
+def _coerce_json(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return value
+        try:
+            return json.loads(text)
+        except Exception:
+            return value
+    return value
 
 
-@app.get("/recordings/{task_id}")
-async def get_recording(task_id: str) -> FileResponse:
-    """Download a session recording by task ID."""
-    recording_path = RECORDINGS_DIR / f"{task_id}.webm"
-    if not recording_path.exists():
-        raise HTTPException(status_code=404, detail="Recording not found")
-
-    return FileResponse(
-        path=str(recording_path),
-        media_type="video/webm",
-        filename=f"session_{task_id}.webm",
+async def _detect_waf_from_page(page: Any) -> bool:
+    try:
+        content = await page.content()
+    except Exception:
+        return False
+    lowered = (content or "").lower()
+    return (
+        "access denied" in lowered
+        or "akamai" in lowered
+        or "edgesuite" in lowered
+        or "captcha" in lowered
+        or "bot detection" in lowered
+        or "challenge" in lowered
     )
 
 
-@app.delete("/recordings/{task_id}")
-async def delete_recording(task_id: str) -> dict[str, Any]:
-    """Delete a session recording by task ID."""
-    recording_path = RECORDINGS_DIR / f"{task_id}.webm"
-    if recording_path.exists():
-        recording_path.unlink()
-        return {"deleted": True, "task_id": task_id}
-    return {"deleted": False, "task_id": task_id, "reason": "not_found"}
+def _infer_success_from_output(output: Any) -> bool:
+    """Infer success for shared browser-service responses.
+
+    browser-use's "done" can mean completion even when the task failed. For our
+    worker callers, success implies a non-empty final output.
+    """
+    if output is None:
+        return False
+    if isinstance(output, str) and not output.strip():
+        return False
+
+    coerced = _coerce_json(output)
+    if isinstance(coerced, dict):
+        if coerced.get("success") is False:
+            return False
+        if coerced.get("reauth_required") or coerced.get("blocked_reason"):
+            return False
+        return True
+
+    return True
+
+
+async def _classify_xero_probe_page(page: Any) -> tuple[bool, str | None, str | None]:
+    """Return (authenticated, blocked_reason, final_url).
+
+    This is intentionally deterministic + LLM-free:
+    - Use final URL + minimal DOM/content heuristics
+    - Detect WAF/challenge pages to fast-fail to takeover
+    """
+    def _coerce_url(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        try:
+            return str(value)
+        except Exception:
+            return None
+
+    async def _get_page_url(p: Any) -> str | None:
+        """Best-effort URL extraction across Playwright + browser-use wrappers."""
+        # Playwright Page: `page.url` is a string property.
+        try:
+            url_attr = getattr(p, "url", None)
+            if isinstance(url_attr, str) and url_attr:
+                return url_attr
+            # Some wrappers expose a callable `url()`.
+            if callable(url_attr):
+                try:
+                    return _coerce_url(url_attr())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # Nested wrappers sometimes expose the underlying Playwright page as `.page`.
+        try:
+            inner = getattr(p, "page", None)
+            if inner is not None:
+                inner_url = getattr(inner, "url", None)
+                if isinstance(inner_url, str) and inner_url:
+                    return inner_url
+        except Exception:
+            pass
+
+        # Last resort: evaluate location.href if supported.
+        try:
+            if hasattr(p, "evaluate"):
+                href = await p.evaluate("() => window.location.href")
+                return _coerce_url(href)
+        except Exception:
+            pass
+
+        return None
+
+    final_url = await _get_page_url(page)
+
+    # First: URL-based decision.
+    if _is_xero_authenticated(final_url):
+        # Guard against false positives where the URL hasn't redirected yet.
+        # If a password field exists, treat as unauthenticated.
+        try:
+            pwd = await page.query_selector('input[type="password"], input[name*="pass" i], #password')
+            if pwd is not None:
+                return False, "login_wall", str(final_url) if final_url else None
+        except Exception:
+            pass
+        return True, None, str(final_url) if final_url else None
+
+    # If we're on login pages, it's unauthenticated.
+    if final_url and ("login.xero.com" in final_url.lower() or "/identity/user/login" in final_url.lower()):
+        return False, "login_wall", str(final_url)
+
+    # Content-based WAF detection (fallback).
+    try:
+        content = await page.content()
+        lowered = (content or "").lower()
+        if (
+            "access denied" in lowered
+            or "akamai" in lowered
+            or "edgesuite" in lowered
+            or "captcha" in lowered
+            or "bot detection" in lowered
+            or "challenge" in lowered
+        ):
+            return False, "waf_block", str(final_url) if final_url else None
+    except Exception:
+        pass
+
+    return False, None, str(final_url) if final_url else None
+
+
+async def _probe_goto_xero(page: Any) -> None:
+    """Navigate to Xero probe URL with compatibility fallback for page wrappers."""
+    try:
+        await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+        return
+    except TypeError as exc:
+        # Some page wrappers in browser-use do not accept wait_until.
+        if "wait_until" not in str(exc):
+            raise
+        logger.info("probe_auth: page.goto does not support wait_until, retrying without it")
+
+    await page.goto("https://go.xero.com/")
+
+
+@app.get("/health")
+async def health_check():
+    return {
+        "status": "healthy",
+        "service": config.service_name,
+        "version": "2.1.0",
+        "model": config.llm_model,
+        "headless": config.headless,
+    }
+
+
+@app.get("/probe-auth", response_model=ProbeAuthResponse)
+async def probe_auth(
+    provider: str = Query("xero"),
+    task_id: str | None = Query(None),
+):
+    """Probe auth status for a provider using a previously-saved storage state.
+
+    This endpoint is intentionally LLM-free. If you need to supply a storage_state
+    directly, use POST /probe-auth instead.
+    """
+    if (provider or "").lower() != "xero":
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+    if not task_id:
+        raise HTTPException(status_code=400, detail="task_id is required for GET probe")
+
+    storage_state_path = str(runtime.config.sessions_dir / f"{task_id}.json")
+    if not Path(storage_state_path).exists():
+        raise HTTPException(status_code=404, detail="storage_state not found for task_id")
+
+    browser = None
+    try:
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+        page = await runtime.open_page_for_capture(browser)
+        if page and hasattr(page, "goto"):
+            await _probe_goto_xero(page)
+            # Give redirects a chance to complete. Some Xero sessions redirect after initial paint.
+            try:
+                if hasattr(page, "wait_for_load_state"):
+                    await page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+
+            authenticated, blocked_reason, final_url = await _classify_xero_probe_page(page)
+            return ProbeAuthResponse(
+                provider="xero",
+                authenticated=authenticated,
+                blocked_reason=blocked_reason,
+                final_url=final_url,
+            )
+
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None)
+    except Exception as e:
+        logger.exception("probe_auth failed: %s", e)
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None, message=str(e))
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+
+
+@app.post("/probe-auth", response_model=ProbeAuthResponse)
+async def probe_auth_post(request: ProbeAuthRequest):
+    """Probe auth status for a provider, accepting storage_state directly (LLM-free)."""
+    provider = (request.provider or "").lower()
+    if provider != "xero":
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+
+    task_id = request.task_id or str(uuid.uuid4())
+    browser = None
+    storage_state_path = None
+    try:
+        storage_state_path = runtime.save_storage_state(task_id, request.storage_state)
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+        page = await runtime.open_page_for_capture(browser)
+        if page and hasattr(page, "goto"):
+            await _probe_goto_xero(page)
+            try:
+                if hasattr(page, "wait_for_load_state"):
+                    await page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                pass
+            await asyncio.sleep(2.0)
+
+            authenticated, blocked_reason, final_url = await _classify_xero_probe_page(page)
+            return ProbeAuthResponse(
+                provider="xero",
+                authenticated=authenticated,
+                blocked_reason=blocked_reason,
+                final_url=final_url,
+            )
+
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None)
+    except Exception as e:
+        logger.exception("probe_auth_post failed: %s", e)
+        return ProbeAuthResponse(provider="xero", authenticated=False, blocked_reason=None, final_url=None, message=str(e))
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+        if storage_state_path:
+            runtime.cleanup_storage_state(task_id)
 
 
 @app.post("/execute", response_model=ExecuteResponse)
-async def execute_task(request: ExecuteRequest) -> ExecuteResponse:
-    nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
-    if not nebius_api_key:
-        return ExecuteResponse(
-            success=False,
-            reason="no_nebius_api_key",
-            message="NEBIUS_API_KEY is not configured in browser-service",
+async def execute_task(request: ExecuteRequest):
+    task_id = request.task_id or str(uuid.uuid4())
+    browser = None
+    storage_state_path = None
+    page = None
+    # Track Xero login traffic that would indicate a genuine auth redirect.
+    # IMPORTANT: Xero may load assets/iframes from login.xero.com even while authenticated.
+    # We only want to treat *navigation/document* requests as an auth wall.
+    policy_login_blocked = {"hit": False, "hit_navigation": False, "urls": []}
+
+    cookie_count = (
+        len(request.storage_state.get("cookies", []))
+        if isinstance(request.storage_state, dict)
+        else 0
+    )
+    logger.info(
+        "browser_execute service=%s task_id=%s model=%s storage_state_present=%s storage_state_cookie_count=%s",
+        config.service_name,
+        task_id,
+        request.model or config.llm_model,
+        bool(request.storage_state),
+        cookie_count,
+    )
+
+    try:
+        storage_state_path = runtime.save_storage_state(task_id, request.storage_state)
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+        page = await runtime.open_page_for_capture(browser)
+
+        llm = runtime.build_llm(request.model)
+        task_description = request.task_description
+        policy_block_login_xero = bool((request.extension_context or {}).get("policy_block_login_xero"))
+
+        # Deterministic runtime policy: block navigation/requests to Xero login if told to.
+        # This avoids relying on the model to respect prompt-only constraints.
+        if policy_block_login_xero and page is not None and hasattr(page, "route"):
+            try:
+                async def _route_guard(route, req):  # type: ignore[no-redef]
+                    try:
+                        url = str(getattr(req, "url", "") or "")
+                        if "login.xero.com" in url.lower():
+                            policy_login_blocked["hit"] = True
+                            policy_login_blocked["urls"].append(url)
+                            # Only abort *navigation/document* requests. Allow subresources so we
+                            # don't break the app and we don't incorrectly force takeover.
+                            is_nav = False
+                            try:
+                                is_nav_fn = getattr(req, "is_navigation_request", None)
+                                if callable(is_nav_fn):
+                                    is_nav = bool(is_nav_fn())
+                            except Exception:
+                                pass
+
+                            resource_type = ""
+                            try:
+                                resource_type = str(getattr(req, "resource_type", "") or "")
+                            except Exception:
+                                resource_type = ""
+
+                            if is_nav or resource_type.lower() == "document":
+                                policy_login_blocked["hit_navigation"] = True
+                                await route.abort()
+                                return
+                    except Exception:
+                        # If anything goes wrong, fall back to allow the request.
+                        pass
+                    await route.continue_()
+
+                # Broad match with explicit check in handler (safer across Playwright versions).
+                await page.route("**/*", _route_guard)
+            except Exception:
+                logger.exception("Failed to install login.xero.com route guard (policy_block_login_xero)")
+
+        if policy_block_login_xero:
+            task_description = (
+                "RUNTIME POLICY: Navigate directly to https://go.xero.com/ (or deep links under go.xero.com) using stored cookies. "
+                "Do not navigate to login.xero.com or attempt any credential entry. "
+                "If login is required, finish immediately with reauth_required=true.\n\n"
+                + task_description
+            )
+
+        agent = runtime.build_agent(
+            task=task_description,
+            llm=llm,
+            browser=browser,
         )
+        result = await agent.run(max_steps=30)
+        history = _normalize_history(result)
 
-    # Serialize executions to avoid overlapping sessions on the same display
-    async with _execution_lock:
-        storage_state_path = None
-        browser = None
-        recorder = None
-        recording_path = None
-        recording_duration = None
-
-        # Use provided task_id or generate one
-        task_id = request.task_id or str(uuid.uuid4())
-
-        try:
-            # Start recording if enabled
-            if request.record_session:
-                recorder = ScreenRecorder(task_id)
-                if not recorder.start():
-                    logger.warning("Failed to start recording, continuing without it")
-                    recorder = None
-
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                suffix=".json",
-                delete=False,
-                prefix="browser_service_storage_state_",
-            ) as f:
-                json.dump(request.storage_state, f)
-                storage_state_path = f.name
-
-            from browser_use import Agent, Browser, ChatOpenAI
-
-            if not request.include_branding:
-                disable_browser_use_branding()
-                logger.info("Browser-use branding disabled via monkey-patch")
-
-            # browser-use 0.11.x API - pass params directly to Browser
-            browser = Browser(
-                storage_state=storage_state_path,
-                headless=False,  # Must be headed for noVNC
-                highlight_elements=False,  # Disable red boundary highlighting
-            )
-
-            # Navigate to about:blank to clear any lingering browser-use branding
-            # This pattern is used by jack-operator to ensure clean recordings
-            if not request.include_branding:
-                try:
-                    context = await browser.get_context()
-                    pages = context.pages
-                    for page in pages:
-                        if page.url in ["about:blank", ""]:
-                            await page.goto("about:blank")
-                            logger.debug("Navigated to about:blank to clear branding")
-                except Exception as nav_err:
-                    logger.debug(f"Could not navigate to about:blank: {nav_err}")
-
-            llm = ChatOpenAI(
-                model=NEBIUS_MODEL,
-                api_key=nebius_api_key,
-                base_url=NEBIUS_BASE_URL,
-                temperature=0.3,
-                top_p=0.85,
-            )
-
-            context_info = ""
-            open_tabs = request.extension_context.get("openTabs", [])
-            recent_history = request.extension_context.get("recentHistory", [])
-            if open_tabs:
-                tabs_str = "\n".join(
-                    f"  - {tab.get('title', 'Unknown')}: {tab.get('url', '')}"
-                    for tab in open_tabs[:10]
-                )
-                context_info += f"\nOpen tabs:\n{tabs_str}"
-            if recent_history:
-                history_str = "\n".join(
-                    f"  - {h.get('title', 'Unknown')}: {h.get('url', '')}"
-                    for h in recent_history[:10]
-                )
-                context_info += f"\nRecent history:\n{history_str}"
-
-            full_task = request.task_description
-            if context_info:
-                full_task += f"\n\nContext from user's browser:{context_info}"
-
-            agent = Agent(
-                task=full_task,
-                llm=llm,
-                browser=browser,
-                use_vision=False,  # Kimi K2 Thinking doesn't support vision
-            )
-
-            result = await agent.run()
-
-            history: list[dict[str, Any]] = []
-            if hasattr(result, "history") and result.history:
-                for step in result.history:
-                    history.append(
-                        {
-                            "type": getattr(step, "type", "action"),
-                            "description": getattr(step, "description", str(step)),
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
-
-            # Stop recording and get path
-            if recorder:
-                recording_path, recording_duration = recorder.stop()
-
-            return ExecuteResponse(
-                success=result.is_done() if hasattr(result, "is_done") else True,
-                output=result.final_result() if hasattr(result, "final_result") else str(result),
-                history=history,
-                recording_path=recording_path,
-                recording_duration=recording_duration,
-            )
-
-        except Exception as exc:
-            # Stop recording on error too
-            if recorder:
-                recording_path, recording_duration = recorder.stop()
-
-            error_str = str(exc).lower()
-            auth_keywords = [
-                "authentication",
-                "login",
-                "sign in",
-                "signin",
-                "2fa",
-                "verify",
-                "captcha",
-                "session expired",
-            ]
-            if any(kw in error_str for kw in auth_keywords):
-                return ExecuteResponse(
-                    success=False,
-                    needs_reauth=True,
-                    reason="session_binding_failed",
-                    message="Session may have expired, 2FA required, or IP mismatch detected.",
-                    recording_path=recording_path,
-                    recording_duration=recording_duration,
-                )
-
-            logger.exception("Browser-service execution failed: %s", exc)
+        # Enforce policy even if history doesn't contain URLs (route guard is preferred).
+        if policy_block_login_xero and policy_login_blocked["hit_navigation"]:
             return ExecuteResponse(
                 success=False,
-                reason="execution_failed",
-                message=str(exc),
-                recording_path=recording_path,
-                recording_duration=recording_duration,
+                output={
+                    "reauth_required": True,
+                    "blocked_reason": "policy_login_blocked",
+                    "policy_urls": policy_login_blocked["urls"][:5],
+                },
+                history=history,
+                task_id=task_id,
+                message="policy_login_blocked",
             )
 
-        finally:
-            if browser:
-                try:
-                    await browser.close()
-                except Exception as close_error:
-                    logger.warning("Failed to close browser: %s", close_error)
-            if storage_state_path and os.path.exists(storage_state_path):
-                try:
-                    os.unlink(storage_state_path)
-                except Exception as cleanup_error:
-                    logger.warning("Failed to clean up storage_state file: %s", cleanup_error)
+        # If the model actually navigated to the login page (captured in history), treat it as auth blocked.
+        if policy_block_login_xero and _history_contains_login_xero(history):
+            return ExecuteResponse(
+                success=False,
+                output={"reauth_required": True, "blocked_reason": "policy_login_blocked"},
+                history=history,
+                task_id=task_id,
+                message="policy_login_blocked",
+            )
+
+        output = result.final_result() if hasattr(result, "final_result") else str(result)
+        # Prefer explicit result.success when present; otherwise infer from output shape.
+        success_attr = getattr(result, "success", None)
+        success = bool(success_attr) if isinstance(success_attr, bool) else _infer_success_from_output(output)
+
+        # If the run doesn't produce usable output but the current page is clearly a WAF/challenge,
+        # surface it as an auth-block so callers trigger takeover rather than treating it as a
+        # generic model/schema failure.
+        if not success and page is not None and await _detect_waf_from_page(page):
+            output = {"reauth_required": True, "blocked_reason": "waf_block"}
+
+        # If we saw *non-navigation* login.xero.com requests, attach them for debugging, but do not
+        # override the agent result or force takeover.
+        coerced = _coerce_json(output)
+        if (
+            policy_block_login_xero
+            and policy_login_blocked["hit"]
+            and not policy_login_blocked["hit_navigation"]
+            and isinstance(coerced, dict)
+        ):
+            coerced.setdefault("policy_urls", policy_login_blocked["urls"][:3])
+
+        return ExecuteResponse(
+            success=success,
+            output=coerced,
+            history=history,
+            task_id=task_id,
+        )
+    except Exception as e:
+        # Agent tool/action parsing can sometimes throw validation errors. When that happens,
+        # try to deterministically classify WAF/login walls so the caller can trigger takeover
+        # instead of burning retries on non-actionable failures.
+        err_text = str(e)
+        logger.exception("Task %s failed: %s", task_id, err_text)
+
+        try:
+            if page is not None and await _detect_waf_from_page(page):
+                return ExecuteResponse(
+                    success=False,
+                    output={"reauth_required": True, "blocked_reason": "waf_block"},
+                    history=[],
+                    task_id=task_id,
+                    message="waf_block",
+                )
+        except Exception:
+            # If classification fails, fall through to generic error.
+            pass
+
+        lowered = err_text.lower()
+        if "actionmodelunion" in lowered or "validation errors" in lowered:
+            return ExecuteResponse(
+                success=False,
+                output={"blocked_reason": "model_action_schema_error"},
+                history=[],
+                task_id=task_id,
+                message="model_action_schema_error",
+            )
+
+        return ExecuteResponse(success=False, message=err_text, task_id=task_id)
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+        if storage_state_path:
+            runtime.cleanup_storage_state(task_id)
+
+
+@app.get("/recordings/{task_id}.webm")
+async def get_recording(task_id: str):
+    recording_path = RECORDINGS_DIR / f"{task_id}.webm"
+    if recording_path.exists():
+        return FileResponse(
+            path=recording_path,
+            media_type="video/webm",
+            filename=f"{task_id}.webm",
+        )
+    raise HTTPException(status_code=404, detail="Recording not found")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8888)

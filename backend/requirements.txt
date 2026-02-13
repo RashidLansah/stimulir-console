@@ -11,12 +11,20 @@ python-multipart>=0.0.6
 psycopg2-binary>=2.9.9
 asyncpg>=0.29.0
 httpx>=0.25.1
+boto3>=1.35.0
 redis>=5.0.1
 celery>=5.3.6
 python-dotenv>=1.0.0
 PyYAML>=6.0.1
+croniter>=2.0.1
+playwright>=1.40.0
 
 # OASIS - Multi-agent social simulation (optional)
 # Install with: pip install camel-oasis
 # Requires Python >=3.10,<3.12
-camel-oasis>=0.1.0
+camel-oasis>=0.1.0; python_version < "3.12"
+
+# Choreo - Durable workflow orchestration (enable with CHOREO_ENABLED=true)
+# Local dev override: pip install -e ../../choreo/sdks/python
+# Public fallback (source archive): avoids missing wheel assets on releases.
+choreo-sdk @ https://github.com/tosi-n/choreo/archive/refs/tags/v0.1.2.tar.gz#subdirectory=sdks/python

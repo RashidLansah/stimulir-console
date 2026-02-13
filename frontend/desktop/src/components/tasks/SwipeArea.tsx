@@ -84,9 +84,9 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
 
       <motion.div 
         style={{ opacity: contextOpacity }}
-        className="absolute inset-0 bg-blue-500/20 rounded-3xl flex items-end justify-center pb-8 pointer-events-none"
+        className="absolute inset-0 rounded-3xl flex items-end justify-center pb-8 pointer-events-none bg-[hsl(var(--primary,28_41%_63%))]/15"
       >
-        <div className="bg-blue-500 text-white p-4 rounded-full">
+        <div className="bg-[hsl(var(--primary,28_41%_63%))] text-white p-4 rounded-full shadow-sm">
           <MessageSquare className="w-8 h-8" />
         </div>
       </motion.div>
@@ -134,7 +134,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
 
           <motion.div 
             style={{ opacity: contextOpacity, scale: contextOpacity }}
-            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-blue-500 text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
+            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-[hsl(var(--primary,28_41%_63%))] text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
           >
             NEED CONTEXT 📝
           </motion.div>
@@ -146,7 +146,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
         <div className="absolute left-2 top-1/2 -translate-y-1/2 text-red-300/50 text-2xl">←</div>
         <div className="absolute right-2 top-1/2 -translate-y-1/2 text-green-300/50 text-2xl">→</div>
         <div className="absolute top-2 left-1/2 -translate-x-1/2 text-gray-300/50 text-2xl">↑</div>
-        <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-blue-300/50 text-2xl">↓</div>
+        <div className="absolute bottom-2 left-1/2 -translate-x-1/2 text-[hsl(var(--primary,28_41%_63%))]/40 text-2xl">↓</div>
       </div>
     </div>
   );

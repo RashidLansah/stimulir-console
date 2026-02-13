@@ -1,22 +1,32 @@
 # Browser-Use Service Dependencies
 
 # Browser automation
-browser-use>=0.1.0
-playwright>=1.40.0
+browser-use==0.11.9
+playwright>=1.42.0
 
-# LangChain for LLM integration
-langchain>=0.1.0
-langchain-openai>=0.0.2
+# LLM provider runtime (Nebius via OpenAI-compatible API)
+openai>=2.7.2,<3.0.0
 
 # API server
 fastapi>=0.110.0
 uvicorn[standard]>=0.29.0
 
 # Async HTTP client
-httpx>=0.25.0
+httpx>=0.28.1
 aiohttp>=3.9.0
 
 # Utilities
-pydantic>=2.0.0
+pydantic>=2.11.5
 python-dotenv>=1.0.0
 loguru>=0.7.0
+
+# Multi-worker mode dependencies
+pillow>=10.0.0          # Screenshot compression to JPEG for MJPEG streaming
+websockets>=12.0        # WebSocket support (for async websocket connections)
+
+# Data analysis (for code execution)
+pandas>=2.0.0           # Data manipulation
+numpy>=1.24.0           # Numerical computing
+openpyxl>=3.1.0         # Excel file support
+matplotlib>=3.7.0       # Plotting (optional)
+requests>=2.31.0        # HTTP requests for code tasks

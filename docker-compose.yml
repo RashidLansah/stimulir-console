@@ -2,11 +2,95 @@
 #
 # Services:
 # - backend: FastAPI backend server
-# - browser-service: Browser-use with noVNC for live view (verification tasks)
+# - choreo: Durable workflow orchestration server
+# - browser-service: Legacy browser-use with noVNC (DEPRECATED - kept as fallback)
 # - growth-browser-service: Browser-use for Growth Engine research (separate container)
 # - db: PostgreSQL database (optional, for local dev)
 
 services:
+  # Choreo - Durable Workflow Orchestration
+  # Replaces the hacky WorkerExecutor with proper step-level checkpointing
+  choreo:
+    image: ghcr.io/tosi-n/choreo:0.1.2
+    # Local dev override (uncomment to build from source):
+    # build:
+    #   context: ../choreo
+    #   dockerfile: Dockerfile
+    environment:
+      # Choreo uses CHOREO__ prefix with __ separator for nested config
+      - CHOREO__DATABASE__TYPE=sqlite
+      - CHOREO__DATABASE__PATH=/data/choreo.db
+      - CHOREO__SERVER__HOST=0.0.0.0
+      - CHOREO__SERVER__PORT=8080
+    volumes:
+      - choreo-data:/data
+    ports:
+      - "8080:8080"
+    networks:
+      - stimulir-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Agent-Ping - Channel transport daemon
+  agent-ping:
+    image: ghcr.io/tosi-n/agent-ping:0.1.0
+    platform: linux/amd64
+    environment:
+      - RUST_LOG=info
+      - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+      - AGENT_PING_BACKEND_WEBHOOK_URL=http://backend:8000/api/v1/agent-ping/inbound
+      - AGENT_PING_BACKEND_MEDIA_UPLOAD_URL=http://backend:8000/api/v1/agent-ping/media/upload
+      - AGENT_PING_BACKEND_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+    ports:
+      - "8091:8091"
+    volumes:
+      - agent-ping-data:/home/appuser/.agent-ping
+    networks:
+      - stimulir-network
+
+  # Sandbox Agent Service (EngineeringOps Developer Worker)
+  sandbox-agent:
+    build:
+      context: ./docker/sandbox-agent
+      dockerfile: Dockerfile
+    environment:
+      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    command:
+      - sh
+      - -lc
+      - sandbox-agent server --token "${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}" --host 0.0.0.0 --port 2468
+    volumes:
+      - ./:/workspace
+      - sandbox-agent-data:/root/.local/share/sandbox-agent
+    ports:
+      - "2468:2468"
+    networks:
+      - stimulir-network
+
+  # Lightpanda Browser Service (DISABLED - using bookkeeper-browser-service instead)
+  # Keeping for reference - can be re-enabled if needed
+  # lightpanda:
+  #   image: lightpanda/browser:nightly
+  #   command: ["lightpanda", "serve", "--host", "0.0.0.0", "--port", "9222"]
+  #   ports:
+  #     - "9222:9222"  # CDP endpoint
+  #   networks:
+  #     - stimulir-network
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         cpus: '1'
+  #         memory: 512M
+  #       reservations:
+  #         cpus: '0.25'
+  #         memory: 128M
+
   # Backend API Server
   backend:
     build:
@@ -15,18 +99,55 @@ services:
     ports:
       - "8000:8000"
     environment:
+      # Runtime secrets/materialized values.
+      # IMPORTANT: Use ./scripts/start.sh to load backend/.env and/or hydrate from AWS Secrets
+      # Manager into the shell environment before starting docker-compose. We intentionally
+      # do not rely on env_file here because this repo keeps scrubbed .env values.
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
-      - SUPABASE_KEY=${SUPABASE_KEY}
-      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - SECRET_KEY=${SECRET_KEY}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
-      - BROWSER_SERVICE_URL=http://browser-service:8888
+      - AWS_REGION=${AWS_REGION:-eu-west-2}
+      - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
+      - USE_AWS_SECRETS_MANAGER=${USE_AWS_SECRETS_MANAGER:-false}
+      - AWS_SECRETS_MANAGER_SECRET_IDS=${AWS_SECRETS_MANAGER_SECRET_IDS}
+      # Service URLs (override .env with container network addresses)
+      # Legacy BROWSER_SERVICE_URL removed - research now uses choreo_worker with dedicated services
       - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
+      - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888
+      - BOOKKEEPER_BROWSER_SERVICE_URL=http://bookkeeper-browser-service:8888
+      - RESEARCH_BROWSER_SERVICE_URL=http://research-browser-service:8888
+      - AGENT_AUTH_SERVICE_URL=http://agent-auth-service:8888
+      - AGENT_AUTH_PUBLIC_URL=http://localhost:8893
+      - AGENT_CODE_SANDBOX_URL=http://agent-code-sandbox:7777
+      - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
+      - CHOREO_SERVER_URL=http://choreo:8080
+      - CHOREO_ENABLED=true
+      - APP_ROLE=${APP_ROLE:-all}
+      - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
+      - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
+      - SANDBOX_AGENT_DEFAULT_AGENT=opencode
+      - SANDBOX_AGENT_DEFAULT_MODEL=nebius-token-factory/moonshotai/Kimi-K2.5
+      - SANDBOX_AGENT_DEFAULT_PERMISSION_MODE=bypass
+      - SANDBOX_AGENT_DEFAULT_AGENT_MODE=build
+      # Lightpanda (DISABLED - using bookkeeper-browser-service instead)
+      # - LIGHTPANDA_URL=ws://lightpanda:9222
+      # - USE_LIGHTPANDA=true
+      # Agent-Ping daemon service
+      - AGENT_PING_SERVER_URL=http://agent-ping:8091
+      - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
     volumes:
       - ./backend:/app
     depends_on:
-      - browser-service
+      - choreo
+      - agent-ping
+      - sandbox-agent
+      - research-browser-service
+      - bookkeeper-browser-service
+      - agent-auth-service
     networks:
       - stimulir-network
     healthcheck:
@@ -35,35 +156,42 @@ services:
       timeout: 10s
       retries: 3
 
-  # Browser-Use Service (with noVNC) - for verification tasks
-  browser-service:
+  # Optional split-role scheduler process (run with: docker-compose --profile workers up)
+  backend-scheduler:
     build:
-      context: ./docker/browser-service
+      context: ./backend
       dockerfile: Dockerfile
     environment:
+      # See note in backend service about secrets/materialized values.
+      - DATABASE_URL=${DATABASE_URL}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - SECRET_KEY=${SECRET_KEY}
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
-      - DISPLAY=:99
-      - VNC_PASSWORD=${VNC_PASSWORD:-none}
-    ports:
-      - "6080:6080"  # noVNC web client
-      - "5901:5900"  # VNC server (optional, for native VNC clients) - mapped to 5901 to avoid conflicts
-      - "8888:8888"  # browser-use API
+      - AWS_REGION=${AWS_REGION:-eu-west-2}
+      - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
+      - USE_AWS_SECRETS_MANAGER=${USE_AWS_SECRETS_MANAGER:-false}
+      - AWS_SECRETS_MANAGER_SECRET_IDS=${AWS_SECRETS_MANAGER_SECRET_IDS}
+      - APP_ROLE=scheduler
+      - CHOREO_SERVER_URL=http://choreo:8080
+      - AGENT_PING_SERVER_URL=http://agent-ping:8091
+      - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+      - NOTIFICATION_DISPATCHER_ENABLED=${NOTIFICATION_DISPATCHER_ENABLED:-false}
     volumes:
-      - /tmp/browser-sessions:/tmp/browser-sessions
+      - ./backend:/app
+    depends_on:
+      - choreo
+      - agent-ping
     networks:
       - stimulir-network
-    # Resource limits for browser instances
-    deploy:
-      resources:
-        limits:
-          cpus: '2'
-          memory: 4G
-        reservations:
-          cpus: '0.5'
-          memory: 1G
+    profiles:
+      - workers
 
   # Growth Engine Browser Service (separate from verification)
   # Handles demand radar, lead enrichment, and experiment simulations
+  # Supports multi-worker mode with up to 10 parallel headless browsers
   growth-browser-service:
     build:
       context: ./docker/browser-service
@@ -73,12 +201,53 @@ services:
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=growth-engine
+      # Multi-worker mode configuration
+      - HEADLESS=true                    # Enable headless mode for parallel workers
+      - ENABLE_WORKER_POOL=true          # Enable dynamic worker pool
+      - VNC_ENABLED=false
+      - WORKER_POOL_MIN=1                # Minimum workers (always running)
+      - WORKER_POOL_MAX=10               # Maximum parallel workers
+      - WORKER_IDLE_TIMEOUT=300          # Despawn idle workers after 5 minutes
+      - STREAM_FPS=5                     # MJPEG stream frame rate
+      - THUMBNAIL_WIDTH=160              # Thumbnail width for multi-view
+      - THUMBNAIL_HEIGHT=90              # Thumbnail height for multi-view
     ports:
-      - "6081:6080"  # noVNC web client (different port from main browser-service)
-      - "5902:5900"  # VNC server
-      - "8889:8888"  # browser-use API
+      - "8889:8888"  # browser-use API (noVNC not used in headless mode)
     volumes:
       - /tmp/growth-browser-sessions:/tmp/browser-sessions
+      - /tmp/growth-recordings:/tmp/recordings
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '4'       # Increased for parallel workers
+          memory: 8G      # Increased for parallel workers
+        reservations:
+          cpus: '1'
+          memory: 2G
+
+  # Research Browser Service - Dedicated headless browser for bank transaction research
+  # Single-worker mode, headless with intelligent timeline + screenshot support
+  research-browser-service:
+    build:
+      context: ./docker/research-browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - SERVICE_NAME=research
+      # Single worker, headless - sequential research tasks
+      - HEADLESS=true
+      - ENABLE_WORKER_POOL=false
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
+      # Screenshot retention for timeline display (90 days)
+      - SCREENSHOT_RETENTION_DAYS=90
+    ports:
+      - "8892:8888"  # Dedicated port for research
+    volumes:
+      - /tmp/research-browser-sessions:/tmp/browser-sessions
+      - /tmp/research-recordings:/tmp/recordings
     networks:
       - stimulir-network
     deploy:
@@ -89,6 +258,132 @@ services:
         reservations:
           cpus: '0.5'
           memory: 1G
+
+  # Bookkeeper Browser Service - Dedicated headless browser for Xero automation
+  # Single-worker mode, simpler config than growth service
+  bookkeeper-browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - SERVICE_NAME=bookkeeper
+      # Single worker, headless - sequential bookkeeping tasks
+      - HEADLESS=true
+      - ENABLE_WORKER_POOL=false
+      - VNC_ENABLED=false
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
+    ports:
+      - "8891:8888"  # Dedicated port for bookkeeper
+    volumes:
+      - /tmp/bookkeeper-browser-sessions:/tmp/browser-sessions
+      - /tmp/bookkeeper-recordings:/tmp/recordings
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Unified Agent Container (Browser + Code Terminal)
+  # Dedicated single-worker container with noVNC showing browser + terminal split view
+  # Supports multi-model via Nebius AI: Kimi-K2.5 (primary), MiniMax-M2.1 (fallback), GLM-4.7
+  agent-browser-service:
+    build:
+      context: ./docker/browser-service
+      dockerfile: Dockerfile
+    environment:
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - SERVICE_NAME=agent-worker
+      # CRITICAL: Single-worker mode with headed browser + terminal for noVNC live view
+      - HEADLESS=false
+      - ENABLE_WORKER_POOL=false
+      - VNC_ENABLED=true
+      # Default model for agent tasks
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
+    ports:
+      - "8890:8888"  # Unified agent API (browser + code endpoints)
+      - "6082:6080"  # noVNC web client (shows browser on left, terminal on right)
+      - "5902:5900"  # VNC server
+    volumes:
+      - /tmp/agent-browser-sessions:/tmp/browser-sessions
+      - /tmp/agent-recordings:/tmp/recordings
+      - /tmp/agent-code-workspace:/tmp/code-workspace  # Code execution workspace
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Agent Auth Service (Managed Auth Overlay)
+  # Dedicated headed browser + noVNC UI for session-only auth refresh.
+  # This is used for manual takeovers (mobile/desktop friendly).
+  agent-auth-service:
+    build:
+      context: ./docker/agent-auth-service
+      dockerfile: Dockerfile
+    environment:
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - NOVNC_PUBLIC_PORT=6083
+      - PUBLIC_BASE_URL=http://localhost:8893
+      - AUTH_SESSION_TTL_SECONDS=1800
+    ports:
+      - "8893:8888"  # Auth control plane + themed takeover UI
+      - "6083:6080"  # noVNC web client
+      - "5903:5900"  # VNC server
+    volumes:
+      - /tmp/agent-auth-sessions:/tmp/auth-sessions
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Agent Code Sandbox (Auto mode)
+  agent-code-sandbox:
+    image: node:22-slim
+    working_dir: /workspace
+    command: ["sleep", "infinity"]
+    ports:
+      - "7777:7777"
+    networks:
+      - stimulir-network
+
+  # OASIS Simulation Service (Experiment Lab)
+  oasis-simulation-service:
+    build:
+      context: .
+      dockerfile: ./docker/oasis-simulation-service/Dockerfile
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - OASIS_ENABLED=true
+    volumes:
+      - ./backend:/app
+    ports:
+      - "9010:9010"
+    networks:
+      - stimulir-network
 
   # PostgreSQL Database (for local development)
   # Comment out if using Supabase hosted
@@ -114,5 +409,7 @@ networks:
   stimulir-network:
     driver: bridge
 
-# volumes:
-#   postgres_data:
+volumes:
+  choreo-data:
+  agent-ping-data:
+  sandbox-agent-data:

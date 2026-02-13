@@ -14,6 +14,8 @@ TASK_DOMAIN_MAP = {
     'invoice': ['.xero.com', '.quickbooks.com', '.google.com'],
     'expense': ['.xero.com', '.quickbooks.com', '.google.com'],
     'reconciliation': ['.xero.com', '.quickbooks.com'],
+    # Bookkeeper runs on the bookkeeping task type but still needs Xero session context.
+    'bookkeeping': ['.xero.com', 'login.xero.com', 'go.xero.com'],
     # Growth Engine research tasks
     'growth_research': ['.linkedin.com', '.twitter.com', '.x.com', '.reddit.com'],
     'linkedin_research': ['.linkedin.com'],

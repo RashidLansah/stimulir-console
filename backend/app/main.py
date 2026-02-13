@@ -1,74 +1,113 @@
-import asyncio
 import logging
+import sys
+import traceback
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+import httpx
 from app.core.config import settings
 from app.api.v1.api import api_router
 from app.api import deps
-from app.services import WorkerExecutor
-from app.services.growth_worker_executor import GrowthWorkerExecutor
+from app.services.runtime_launcher import (
+    RuntimeTasks,
+    includes_role,
+    normalize_role,
+    start_runtime_tasks,
+    stop_runtime_tasks,
+    sync_prompts,
+)
+from asyncpg.exceptions import CannotConnectNowError
+from sqlalchemy.exc import DisconnectionError, OperationalError
+
+# Configure logging so app/choreo loggers output to stderr (visible in uvicorn)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    stream=sys.stderr,
+)
 
 logger = logging.getLogger(__name__)
-
-# Background worker tasks
-worker_task: asyncio.Task | None = None
-growth_worker_task: asyncio.Task | None = None
+APP_ROLE = normalize_role(settings.APP_ROLE)
+runtime_tasks = RuntimeTasks()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage application lifespan - start/stop background worker and sync prompts."""
-    global worker_task
+    """Manage application lifespan for API and role-driven background workers."""
+    global runtime_tasks
+    logger.info("Application startup with APP_ROLE=%s", APP_ROLE)
 
-    # Sync prompts from seed files to database
-    logger.info("Syncing prompts from seed files...")
-    try:
-        from app.core.database import get_async_session
-        from app.services.prompt_manager import PromptManager
+    if includes_role(APP_ROLE, "api") or includes_role(APP_ROLE, "scheduler"):
+        await sync_prompts()
 
-        async with get_async_session() as db:
-            manager = PromptManager(db)
-            results = await manager.sync_all_prompts()
-            logger.info(f"Prompts synced: {results['synced']} synced, {results['skipped']} skipped, {results['failed']} failed")
-    except Exception as e:
-        logger.error(f"Failed to sync prompts on startup: {e}")
-
-    # Start the background worker (for research tasks)
-    logger.info("Starting background worker...")
-    worker = WorkerExecutor()
-    worker_task = asyncio.create_task(worker.run_loop())
-    logger.info("Background worker started")
-    
-    # Start the growth worker (for growth engine tasks)
-    logger.info("Starting growth worker...")
-    growth_worker = GrowthWorkerExecutor()
-    growth_worker_task = asyncio.create_task(growth_worker.run_loop())
-    logger.info("Growth worker started")
+    runtime_tasks = await start_runtime_tasks(APP_ROLE)
 
     yield
 
-    # Shutdown: stop the workers
-    logger.info("Stopping workers...")
-    if worker_task:
-        worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
-    
-    if growth_worker_task:
-        growth_worker_task.cancel()
-        try:
-            await growth_worker_task
-        except asyncio.CancelledError:
-            pass
-    logger.info("Workers stopped")
+    logger.info("Stopping runtime tasks for APP_ROLE=%s", APP_ROLE)
+    await stop_runtime_tasks(runtime_tasks)
+
+    # Shutdown: close database connections
+    logger.info("Closing database connections...")
+    from app.core.database import engine
+    await engine.dispose()
+    logger.info("Database connections closed")
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     openapi_url=f"{settings.API_V1_STR}/openapi.json",
     lifespan=lifespan
 )
+
+# In dev, return JSON + stack traces for unhandled 500s so the frontend can
+# actually see the root cause. This also ensures CORS headers are present
+# on 500s (CORS middleware wraps this middleware below).
+class DevExceptionMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        try:
+            return await call_next(request)
+        except HTTPException:
+            raise
+        except (CannotConnectNowError, DisconnectionError, OperationalError) as e:
+            logger.error(
+                "Database connection error while handling %s %s: %s",
+                request.method,
+                request.url.path,
+                str(e),
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "success": False,
+                    "error": {
+                        "code": "service_unavailable",
+                        "message": "Database temporarily unavailable, please retry",
+                    },
+                },
+            )
+        except Exception as e:
+            logger.error(
+                "Unhandled error while handling %s %s",
+                request.method,
+                request.url.path,
+                exc_info=True,
+            )
+
+            payload = {
+                "success": False,
+                "error": {
+                    "code": "internal_server_error",
+                    "message": str(e),
+                },
+            }
+            if settings.ENVIRONMENT == "development":
+                payload["error"]["trace"] = traceback.format_exc()
+
+            return JSONResponse(status_code=500, content=payload)
+
+app.add_middleware(DevExceptionMiddleware)
 
 # Set up CORS - allow all localhost ports for development + Chrome extension
 app.add_middleware(
@@ -79,9 +118,12 @@ app.add_middleware(
         "http://localhost:5175",
         "http://localhost:5176",
         "http://localhost:3000",
+        "https://console.stimulir.com",
+        "https://api.stimulir.com",
+        "https://downloads.stimulir.com",
         "chrome-extension://*",  # Allow Chrome extension
     ],
-    allow_origin_regex=r"(^https?://(localhost|127\.0\.0\.1)(:\d+)?$)|(^chrome-extension://.*$)",
+    allow_origin_regex=r"(^https?://(localhost|127\.0\.0\.1)(:\d+)?$)|(^chrome-extension://.*$)|(^https://([a-z0-9-]+\.)?stimulir\.com$)",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -91,9 +133,73 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # app.include_router(websocket.router)
 
+
 @app.get("/health")
-def health_check():
-    return {"status": "ok", "version": "0.1.0"}
+async def health_check():
+    """Health check endpoint with worker status and connection pool monitoring."""
+    from app.services.choreo_worker import (
+        CHOREO_WORKER_RUNNING,
+        CHOREO_WORKER_HEARTBEAT,
+        CHOREO_WORKER_LAST_ERROR,
+        CHOREO_WORKER_POLL_COUNT,
+        CHOREO_WORKER_LAST_POLL,
+    )
+    from app.core.database import get_pool_status
+
+    pool_status = None
+    db_healthy = False
+    try:
+        pool_status = get_pool_status()
+        db_healthy = True
+    except Exception as e:
+        logger.warning(f"Database health check failed: {e}")
+
+    worker_status = "disabled"
+    if settings.CHOREO_ENABLED:
+        if CHOREO_WORKER_RUNNING:
+            if CHOREO_WORKER_POLL_COUNT > 0:
+                worker_status = "running"
+            else:
+                worker_status = "starting"
+        else:
+            worker_status = "stopped"
+
+        # In split-role deployments APP_ROLE=api does not host the worker loop.
+        # Probe Choreo service health before declaring worker as stopped.
+        role = APP_ROLE.strip().lower()
+        hosts_research_worker = role in {"all", "worker-research"}
+        if not hosts_research_worker:
+            choreo_url = (settings.CHOREO_SERVER_URL or "").strip().rstrip("/")
+            if choreo_url:
+                try:
+                    async with httpx.AsyncClient(timeout=2.0) as client:
+                        response = await client.get(f"{choreo_url}/health")
+                    if response.status_code < 400:
+                        worker_status = "running"
+                    elif worker_status == "stopped":
+                        worker_status = "degraded"
+                except httpx.HTTPError:
+                    if worker_status == "stopped":
+                        worker_status = "degraded"
+
+    return {
+        "status": "ok",
+        "version": "0.1.0",
+        "app_role": APP_ROLE,
+        "database": {
+            "healthy": db_healthy,
+            "pool": pool_status,
+        },
+        "choreo_worker": {
+            "enabled": settings.CHOREO_ENABLED,
+            "status": worker_status,
+            "heartbeat": CHOREO_WORKER_HEARTBEAT.isoformat() if CHOREO_WORKER_HEARTBEAT else None,
+            "last_error": CHOREO_WORKER_LAST_ERROR,
+            "poll_count": CHOREO_WORKER_POLL_COUNT,
+            "last_poll": CHOREO_WORKER_LAST_POLL.isoformat() if CHOREO_WORKER_LAST_POLL else None,
+        },
+    }
+
 
 @app.get(f"{settings.API_V1_STR}/auth/me")
 async def read_users_me(current_user: dict = Depends(deps.get_current_user)):

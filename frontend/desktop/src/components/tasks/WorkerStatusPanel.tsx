@@ -1,8 +1,16 @@
 import { useState, useEffect, useRef } from 'react';
-import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play } from 'lucide-react';
+import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
+import { DemandRadar } from '@/components/growth/DemandRadar';
+import { ExperimentLab } from '@/components/growth/ExperimentLab';
+import { GrowthOverview } from '@/components/growth/GrowthOverview';
+import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
+import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
+import { growthOpsApi, workerApi, type GrowthOpsStatusResponse } from '@/lib/api/growth';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -12,8 +20,8 @@ interface ResearchedTask {
   id: string;
   task_type: string;
   summary: string;
-  confidence_score: number;
-  previous_confidence?: number;
+  confidence_score: number | null;
+  previous_confidence?: number | null;
   researched_at: string;
   status: string;
   execution_mode?: string;
@@ -36,6 +44,7 @@ interface WorkerStatus {
   tasks_researched: number;
   tasks_failed: number;
   tasks_runnable?: number;
+  orchestrator?: 'choreo' | 'legacy';
   worker_running?: boolean;
   worker_last_tick?: string | null;
   worker_last_error?: string | null;
@@ -48,7 +57,7 @@ interface WorkerStatus {
     task_type: string;
     summary: string;
     execution_mode: string;
-    confidence_score: number;
+    confidence_score: number | null;
     leased_at: string;
     lease_expires_at: string;
     leased_by: string;
@@ -58,7 +67,7 @@ interface WorkerStatus {
     id: string;
     task_type: string;
     summary: string;
-    confidence_score: number;
+    confidence_score: number | null;
     created_at: string;
   }>;
   recent_research: Array<ResearchedTask>;
@@ -69,11 +78,74 @@ interface WorkerStatus {
 interface WorkerStatusPopoverProps {
   isOpen: boolean;
   onClose: () => void;
+  opsDomain?: 'finance' | 'engineering' | 'growth';
+  onGrowthItemSelect?: (selection: GrowthContextSelection) => void;
+  engineeringSnapshot?: {
+    backlog: number;
+    executing: number;
+    blocked: number;
+    completed: number;
+    failed: number;
+    currentTask?: {
+      id: string;
+      summary: string;
+      status: string;
+      taskType?: string;
+    } | null;
+  };
 }
 
-export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProps) {
-  const { session } = useAuth();
+export interface GrowthContextSelection {
+  id: string;
+  entityType: 'signal' | 'lead' | 'experiment' | 'monitor_event' | string;
+  entityId?: string;
+  sourceWorker: string;
+  stage?: string;
+  title: string;
+  timestamp?: string;
+  metadata?: Record<string, any>;
+}
+
+interface BookkeeperStatus {
+  orchestrator?: 'choreo' | 'legacy';
+  worker_running?: boolean;
+  worker_last_heartbeat?: string | null;
+  worker_last_error?: string | null;
+  tasks_pending: number;
+  tasks_executing: number;
+  tasks_booked: number;
+  tasks_failed: number;
+  currently_executing: {
+    id: string;
+    leased_at: string;
+    attempt_count: number;
+  } | null;
+  queued_tasks: Array<{
+    id: string;
+    created_at: string;
+    extracted_data?: Record<string, unknown>;
+  }>;
+  recent_bookings: Array<{
+    id: string;
+    completed_at: string | null;
+  }>;
+}
+
+type WorkerTab = 'research' | 'bookkeeper';
+type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
+
+export function WorkerStatusPopover({
+  isOpen,
+  onClose,
+  opsDomain = 'finance',
+  onGrowthItemSelect: _onGrowthItemSelect,
+  engineeringSnapshot,
+}: WorkerStatusPopoverProps) {
+  const { session, user } = useAuth();
   const { activeProfile } = useBusiness();
+  const isEngineeringOps = opsDomain === 'engineering';
+  const isGrowthOps = opsDomain === 'growth';
+  const developerChatSessionId = `engineering-ops:${(user as any)?.id || 'anonymous'}:${activeProfile?.id || 'global'}`;
   const [status, setStatus] = useState<WorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -82,6 +154,16 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
   const [selectedTask, setSelectedTask] = useState<ResearchedTask | null>(null);
   const [resettingTask, setResettingTask] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<WorkerTab>('research');
+  const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
+  const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
+  const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
+  const [handoffNonce, setHandoffNonce] = useState(0);
+  const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
+  const [growthQueueStatus, setGrowthQueueStatus] = useState<Awaited<ReturnType<typeof workerApi.getStatus>> | null>(null);
+  const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const { alert } = useAppDialog();
+
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
     if (!session?.access_token) return;
@@ -114,7 +196,10 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
       setSelectedTask(null);
     } catch (err) {
       console.error('Failed to reset task:', err);
-      alert(err instanceof Error ? err.message : 'Failed to reset task');
+      void alert({
+        title: 'Reset task failed',
+        message: err instanceof Error ? err.message : 'Failed to reset task',
+      });
     } finally {
       setResettingTask(null);
     }
@@ -154,8 +239,63 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
     }
   };
 
+  const fetchBookkeeperStatus = async (isManualRefresh = false) => {
+    if (!session?.access_token || !activeProfile?.id) {
+      setBookkeeperLoading(false);
+      return;
+    }
+
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (!response.ok) {
+        if (response.status === 404) {
+          setBookkeeperStatus(null);
+          return;
+        }
+        throw new Error('Failed to fetch bookkeeper status');
+      }
+
+      const data = await response.json();
+      setBookkeeperStatus(data);
+      setBookkeeperError(null);
+    } catch (err) {
+      setBookkeeperError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setBookkeeperLoading(false);
+      if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
+  const fetchGrowthStatus = async (isManualRefresh = false) => {
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      const [opsStatus, queueStatus] = await Promise.all([
+        growthOpsApi.getOpsStatus(),
+        workerApi.getStatus(),
+      ]);
+      setGrowthStatus(opsStatus);
+      setGrowthQueueStatus(queueStatus);
+    } catch (_err) {
+      // Keep panel resilient; embedded modules have their own data/error surfaces.
+    } finally {
+      if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
   // Use SSE for real-time streaming when popover is open
   useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
     }
@@ -177,17 +317,28 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
         if (!data.error) {
           // Update counts and currently_executing from stream
           setStatus(prev => {
-            if (!prev) return null;
-            const mergedExecuting = data.currently_executing
-              ? { ...(prev.currently_executing ?? {}), ...data.currently_executing }
-              : data.currently_executing;
+            // Always apply SSE updates, even if prev is null
+            const base = prev ?? {
+              tasks_queued: 0,
+              tasks_executing: 0,
+              tasks_researched: 0,
+              tasks_failed: 0,
+              currently_executing: null,
+              queued_tasks: [],
+              recent_research: [],
+            };
+
+            // FIX: Don't merge with prev.currently_executing when new data is null
+            // This prevents stale executing task from persisting after completion
+            const newExecuting = data.currently_executing ?? null;
+
             return {
-              ...prev,
+              ...base,
               tasks_queued: data.tasks_queued,
               tasks_executing: data.tasks_executing,
               tasks_researched: data.tasks_researched,
               tasks_failed: data.tasks_failed,
-              currently_executing: mergedExecuting,
+              currently_executing: newExecuting,
             };
           });
           setLoading(false);
@@ -220,20 +371,65 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
         clearInterval(diagnosticsInterval);
       }
     };
-  }, [isOpen, session?.access_token, activeProfile?.id]);
+  }, [activeProfile?.id, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
+
+  // Fetch bookkeeper status when tab changes or popover opens
+  useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
+    if (!isOpen || !session?.access_token || !activeProfile?.id) {
+      return;
+    }
+
+    if (activeTab === 'bookkeeper') {
+      fetchBookkeeperStatus();
+      // Poll every 5 seconds for bookkeeper status
+      const interval = setInterval(fetchBookkeeperStatus, 5000);
+      return () => clearInterval(interval);
+    }
+  }, [activeProfile?.id, activeTab, isEngineeringOps, isGrowthOps, isOpen, session?.access_token]);
+
 
   useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen) {
       setShowLiveView(false);
     }
-  }, [isOpen]);
+  }, [isEngineeringOps, isGrowthOps, isOpen]);
 
-  // Auto-show noVNC when browser task starts executing
+  // If execution ends, always hide any previously-open live view so we don't keep a stale iframe around.
   useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
+    if (!status?.currently_executing && showLiveView) {
+      setShowLiveView(false);
+    }
+  }, [isEngineeringOps, isGrowthOps, showLiveView, status?.currently_executing]);
+
+  // Auto-show noVNC when a non-timeline browser task starts executing.
+  // Timeline-first tasks (research/bookkeeper flows) should use timeline/milestones instead.
+  useEffect(() => {
+    if (isEngineeringOps || isGrowthOps) return;
+    const currentTaskType = status?.currently_executing?.task_type;
+    const timelineFirst =
+      currentTaskType === 'bank_transaction' ||
+      currentTaskType === 'bookkeeping' ||
+      currentTaskType === 'reconciliation';
+
+    if (timelineFirst) {
+      if (showLiveView) setShowLiveView(false);
+      return;
+    }
+
     if (status?.currently_executing?.execution_mode === 'browser' && status?.novnc_url) {
       setShowLiveView(true);
     }
-  }, [status?.currently_executing?.execution_mode, status?.novnc_url]);
+  }, [isEngineeringOps, isGrowthOps, showLiveView, status?.currently_executing?.execution_mode, status?.currently_executing?.task_type, status?.novnc_url]);
+
+  useEffect(() => {
+    if (!isGrowthOps || !isOpen) return;
+    fetchGrowthStatus();
+    const interval = setInterval(() => fetchGrowthStatus(), 5000);
+    return () => clearInterval(interval);
+  }, [isGrowthOps, isOpen, session?.access_token]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -262,6 +458,225 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
 
   if (!isOpen) return null;
 
+  const unifiedPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
+  const developerPanelClassName = "fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]";
+  const growthPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
+
+  if (isEngineeringOps) {
+    const runStateLabel =
+      engineeringSnapshot?.executing && engineeringSnapshot.executing > 0
+        ? 'Running'
+        : 'Idle';
+    const handoffTask = engineeringSnapshot?.currentTask
+      ? {
+          task_id: engineeringSnapshot.currentTask.id,
+          task_type: engineeringSnapshot.currentTask.taskType || 'engineering_task',
+          summary: engineeringSnapshot.currentTask.summary,
+          status: engineeringSnapshot.currentTask.status,
+          lane: 'executing',
+          business_profile_id: activeProfile?.id,
+        }
+      : null;
+    return (
+      <>
+        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        <div className={developerPanelClassName}>
+          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <span className="text-sm font-semibold text-foreground">Developer Worker</span>
+            </div>
+            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              Worker {runStateLabel}
+            </div>
+            <button
+              onClick={onClose}
+              className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+              title="Close"
+            >
+              <X className="w-4 h-4 text-muted-foreground" />
+            </button>
+          </div>
+          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
+            <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+              <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
+                <div className="text-[10px] uppercase text-yellow-800/80">Backlog</div>
+              </div>
+              <div className="rounded-lg border border-indigo-200 bg-indigo-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-indigo-700">{engineeringSnapshot?.executing ?? 0}</div>
+                <div className="text-[10px] uppercase text-indigo-800/80">Executing</div>
+              </div>
+              <div className="rounded-lg border border-amber-200 bg-amber-100/40 p-2 text-center">
+                <div className="text-lg font-semibold text-amber-700">{engineeringSnapshot?.blocked ?? 0}</div>
+                <div className="text-[10px] uppercase text-amber-800/80">Blocked</div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-100/35 p-2 text-center">
+                <div className="text-lg font-semibold text-emerald-700">{engineeringSnapshot?.completed ?? 0}</div>
+                <div className="text-[10px] uppercase text-emerald-800/80">Completed</div>
+              </div>
+              <div className="rounded-lg border border-red-200 bg-red-100/35 p-2 text-center">
+                <div className="text-lg font-semibold text-red-700">{engineeringSnapshot?.failed ?? 0}</div>
+                <div className="text-[10px] uppercase text-red-800/80">Failed</div>
+              </div>
+            </div>
+
+            <div className="mb-3 flex items-center justify-between rounded-lg border border-border bg-secondary/20 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-foreground">
+                  {handoffTask
+                    ? `Active task: ${handoffTask.summary}`
+                    : 'No task is currently in executing lane'}
+                </p>
+                {handoffTask ? (
+                  <p className="text-[11px] text-muted-foreground">Task ID: {handoffTask.task_id}</p>
+                ) : null}
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Choreo updates lane state. Developer Worker auto-connects when a task moves to Executing.
+                </p>
+              </div>
+              <button
+                onClick={() => setHandoffNonce((value) => value + 1)}
+                disabled={!handoffTask}
+                className={cn(
+                  "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                  handoffTask
+                    ? "border-border bg-card text-foreground hover:bg-secondary/60"
+                    : "border-border/60 bg-secondary/40 text-muted-foreground cursor-not-allowed",
+                )}
+              >
+                Send to Worker
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1">
+              <DeveloperWorker
+                chatSessionId={developerChatSessionId}
+                embedded
+                autoStart={Boolean(handoffTask)}
+                handoffTask={handoffTask}
+                handoffNonce={handoffNonce}
+              />
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (isGrowthOps) {
+    const runStateLabel = growthStatus?.workers?.radar?.running || growthStatus?.workers?.experiment?.running ? 'Running' : 'Idle';
+    const queueByStatus = growthQueueStatus?.queue?.by_status || {};
+
+    return (
+      <>
+        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        <div className={growthPanelClassName}>
+          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <span className="text-sm font-semibold text-foreground">Growth Worker</span>
+            </div>
+            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+              Worker {runStateLabel}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => fetchGrowthStatus(true)}
+                disabled={refreshing}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+                title="Refresh growth worker"
+              >
+                <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && 'animate-spin')} />
+              </button>
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                title="Close"
+              >
+                <X className="w-4 h-4 text-muted-foreground" />
+              </button>
+            </div>
+          </div>
+          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
+            <div className="mb-3 flex justify-center">
+              <div className="max-w-full overflow-x-auto">
+                <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-secondary/30 p-1">
+                {([
+                  ['overview', 'Overview'],
+                  ['radar', 'Signal'],
+                  ['simulation', 'Market Sim'],
+                  ['leads', 'Leads'],
+                  ['playbook', 'Playbook'],
+                ] as Array<[GrowthWorkerTab, string]>).map(([tabId, label]) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    onClick={() => setGrowthWorkerTab(tabId)}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
+                      growthWorkerTab === tabId ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
+              {growthWorkerTab === 'overview' ? (
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="min-h-0 flex-1 overflow-auto p-3">
+                    <GrowthOverview compact />
+                  </div>
+                  <details className="border-t border-border bg-card">
+                    <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
+                      Diagnostics (raw queue states)
+                    </summary>
+                    <div className="grid grid-cols-2 gap-2 px-3 pb-3 text-[11px] text-muted-foreground sm:grid-cols-3">
+                      <div>pending: {queueByStatus.pending || 0}</div>
+                      <div>leased: {queueByStatus.leased || 0}</div>
+                      <div>running: {queueByStatus.running || 0}</div>
+                      <div>completed: {queueByStatus.completed || 0}</div>
+                      <div>failed: {queueByStatus.failed || 0}</div>
+                      <div>cancelled: {(queueByStatus.cancelled || queueByStatus.canceled || 0)}</div>
+                    </div>
+                  </details>
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'radar' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <DemandRadar compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'simulation' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <ExperimentLab compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'leads' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <LeadDiscovery compact />
+                </div>
+              ) : null}
+
+              {growthWorkerTab === 'playbook' ? (
+                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                  <PlaybookBuilder compact />
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
   const isExecuting = !!status?.currently_executing;
   const hasQueued = (status?.tasks_queued ?? 0) > 0;
   const leaseCountdown = formatTimeRemaining(status?.currently_executing?.lease_expires_at);
@@ -279,99 +694,141 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
   const workerRunning = status?.worker_running ?? false;
   const workerTone = workerRunning ? 'text-green-600' : 'text-red-600';
   const workerLastTick = status?.worker_last_tick ? formatTimeAgo(status.worker_last_tick) : 'unknown';
-  const hasLiveView = Boolean(status?.live_view_enabled && status?.novnc_url);
+  const orchestratorLabel =
+    status?.orchestrator === 'choreo'
+      ? 'Choreo Worker'
+      : status?.orchestrator === 'legacy'
+        ? 'Legacy Worker'
+        : 'Worker';
+  const hasLiveView = Boolean(
+    status?.live_view_enabled &&
+    status?.novnc_url &&
+    status?.currently_executing &&
+    status?.currently_executing?.execution_mode === 'browser'
+  );
+  
+  // Check if current task supports timeline view (timeline-first task types)
+  const currentTaskType = status?.currently_executing?.task_type;
+  const supportsTimeline =
+    currentTaskType === 'bank_transaction' ||
+    currentTaskType === 'bookkeeping' ||
+    currentTaskType === 'reconciliation';
 
-  return (
-    <>
-      {/* Backdrop */}
-      <div
-        className="fixed inset-0 bg-black/20 z-40"
-        onClick={onClose}
-      />
+	  return (
+	    <>
+	      {/* Backdrop */}
+	      <div
+	        className="fixed inset-0 bg-black/10 z-40"
+	        onClick={onClose}
+	      />
 
-      {/* Popover */}
-      <div className="fixed top-16 right-4 w-[420px] bg-card rounded-xl border border-border shadow-2xl z-50 overflow-hidden">
-        {/* Header */}
-        <div className="px-4 py-3 border-b border-border bg-secondary/30 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className={cn(
-              "w-2 h-2 rounded-full",
-              isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400"
-            )} />
-            <span className="text-sm font-semibold text-foreground">Research Worker</span>
-            {isExecuting && (
-              <span className="text-xs px-2 py-0.5 bg-green-100 text-green-700 rounded-full">
-                Executing
-              </span>
-            )}
-            {!isExecuting && hasQueued && (
-              <span className="text-xs px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full">
-                {status?.tasks_queued} Queued
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => fetchStatus(true)}
-              disabled={refreshing}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
-              title="Refresh status"
-            >
-              <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
-            </button>
-            <button
-              onClick={onClose}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors"
-            >
-              <X className="w-4 h-4 text-muted-foreground" />
-            </button>
-          </div>
-        </div>
+	      {/* Popover */}
+	      <div className={unifiedPanelClassName}>
+	        {/* Header with Tabs */}
+	        <div className="px-4 py-3 border-b border-border bg-card">
+	          <div className="flex items-center justify-between mb-2">
+	            <div className="flex items-center gap-2">
+	              <div className={cn(
+	                "w-2 h-2 rounded-full",
+	                activeTab === 'research'
+	                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
+	                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
+	              )} />
+		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
+	            </div>
+	            <div className="flex items-center gap-1">
+	              <button
+	                onClick={() => {
+	                  if (activeTab === 'research') fetchStatus(true);
+	                  else fetchBookkeeperStatus(true);
+	                }}
+	                disabled={refreshing}
+	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+	                title="Refresh status"
+	              >
+	                <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
+	              </button>
+	              <button
+	                onClick={onClose}
+	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+	              >
+	                <X className="w-4 h-4 text-muted-foreground" />
+	              </button>
+	            </div>
+	          </div>
+	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
+	            <button
+	              onClick={() => setActiveTab('research')}
+	              className={cn(
+	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+	                activeTab === 'research'
+	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+	              )}
+	            >
+	              Research
+	            </button>
+	            <button
+	              onClick={() => setActiveTab('bookkeeper')}
+	              className={cn(
+	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+	                activeTab === 'bookkeeper'
+	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+	              )}
+	            >
+	              Bookkeeper
+	            </button>
+	          </div>
+	        </div>
 
-        {loading && !status ? (
-          <div className="p-8 text-center text-muted-foreground">
-            <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
-            <span className="text-sm">Loading worker status...</span>
-          </div>
-        ) : error ? (
-          <div className="p-8 text-center text-red-500">
-            <span className="text-sm">{error}</span>
-          </div>
-        ) : status ? (
-          <div className="max-h-[70vh] overflow-y-auto">
-            {/* Stats Grid */}
-            <div className="p-4 grid grid-cols-4 gap-2">
-              <div className="text-center p-2 bg-yellow-50 dark:bg-yellow-950/30 rounded-lg border border-yellow-200 dark:border-yellow-800">
-                <div className="text-xl font-bold text-yellow-600">{status.tasks_queued}</div>
-                <div className="text-[10px] text-yellow-600/80 uppercase font-medium">Queued</div>
+        {/* Research Tab Content */}
+        {activeTab === 'research' && (
+          <>
+            {loading && !status ? (
+              <div className="p-8 text-center text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+                <span className="text-sm">Loading worker status...</span>
               </div>
-              <div className="text-center p-2 bg-blue-50 dark:bg-blue-950/30 rounded-lg border border-blue-200 dark:border-blue-800">
-                <div className="text-xl font-bold text-blue-600">{status.tasks_executing}</div>
-                <div className="text-[10px] text-blue-600/80 uppercase font-medium">Executing</div>
+            ) : error ? (
+              <div className="p-8 text-center text-red-500">
+                <span className="text-sm">{error}</span>
               </div>
-              <button
-                onClick={() => status.tasks_researched > 0 && setViewMode('researched')}
-                disabled={status.tasks_researched === 0}
-                className={cn(
-                  "text-center p-2 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800 transition-all",
-                  status.tasks_researched > 0 && "hover:bg-green-100 dark:hover:bg-green-900/40 hover:border-green-300 cursor-pointer"
-                )}
-              >
-                <div className="text-xl font-bold text-green-600">{status.tasks_researched}</div>
-                <div className="text-[10px] text-green-600/80 uppercase font-medium">Researched</div>
-              </button>
-              <button
-                onClick={() => status.tasks_failed > 0 && setViewMode('failed')}
-                disabled={status.tasks_failed === 0}
-                className={cn(
-                  "text-center p-2 bg-red-50 dark:bg-red-950/30 rounded-lg border border-red-200 dark:border-red-800 transition-all",
-                  status.tasks_failed > 0 && "hover:bg-red-100 dark:hover:bg-red-900/40 hover:border-red-300 cursor-pointer"
-                )}
-              >
-                <div className="text-xl font-bold text-red-600">{status.tasks_failed}</div>
-                <div className="text-[10px] text-red-600/80 uppercase font-medium">Failed</div>
-              </button>
-            </div>
+            ) : status ? (
+              <div className="max-h-[70vh] overflow-y-auto">
+                {/* Stats Grid */}
+	            <div className="p-4 grid grid-cols-4 gap-2">
+	              <div className="text-center p-2 rounded-lg border border-yellow-200 bg-yellow-100/40">
+	                <div className="text-xl font-bold text-yellow-700">{status.tasks_queued}</div>
+	                <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Queued</div>
+	              </div>
+	              <div className="text-center p-2 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                <div className="text-xl font-bold text-primary">{status.tasks_executing}</div>
+	                <div className="text-[10px] text-primary/70 uppercase font-medium">Executing</div>
+	              </div>
+	              <button
+	                onClick={() => status.tasks_researched > 0 && setViewMode('researched')}
+	                disabled={status.tasks_researched === 0}
+	                className={cn(
+	                  "text-center p-2 rounded-lg border border-emerald-200 bg-emerald-100/35 transition-colors",
+	                  status.tasks_researched > 0 && "hover:bg-emerald-100/55 hover:border-emerald-300 cursor-pointer"
+	                )}
+	              >
+	                <div className="text-xl font-bold text-emerald-700">{status.tasks_researched}</div>
+	                <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Researched</div>
+	              </button>
+	              <button
+	                onClick={() => status.tasks_failed > 0 && setViewMode('failed')}
+	                disabled={status.tasks_failed === 0}
+	                className={cn(
+	                  "text-center p-2 rounded-lg border border-red-200 bg-red-100/35 transition-colors",
+	                  status.tasks_failed > 0 && "hover:bg-red-100/55 hover:border-red-300 cursor-pointer"
+	                )}
+	              >
+	                <div className="text-xl font-bold text-red-700">{status.tasks_failed}</div>
+	                <div className="text-[10px] text-red-800/70 uppercase font-medium">Failed</div>
+	              </button>
+	            </div>
 
             {/* Diagnostics */}
             <div className="px-4 pb-3">
@@ -381,7 +838,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   <div className="flex items-center gap-2 min-w-0">
                     <RefreshCw className={cn("w-3.5 h-3.5", workerTone)} />
                     <div className="min-w-0">
-                      <div className="text-[10px] text-muted-foreground uppercase">Worker Loop</div>
+	                      <div className="text-[10px] text-muted-foreground uppercase">{orchestratorLabel}</div>
                       <div className="text-xs font-medium text-foreground truncate">
                         Last tick {workerLastTick}
                       </div>
@@ -427,9 +884,19 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           ? "text-muted-foreground hover:text-foreground hover:bg-secondary/60"
                           : "text-muted-foreground/40 cursor-not-allowed"
                       )}
-                      title={hasLiveView ? (showLiveView ? 'Hide live view' : 'Show live view') : 'Live view unavailable'}
+                      title={!isExecuting
+                        ? 'No active lease'
+                        : hasLiveView 
+                        ? (showLiveView 
+                          ? (supportsTimeline ? 'Hide timeline' : 'Hide live view')
+                          : (supportsTimeline ? 'Show timeline' : 'Show live view'))
+                        : (supportsTimeline ? 'Timeline unavailable' : 'Live view unavailable')}
                     >
-                      <Eye className="w-4 h-4" />
+                      {supportsTimeline ? (
+                        <Terminal className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
                     </button>
                     <div className="text-right">
                       <div className={cn("text-xs font-semibold", executionTone)}>{executionStatus}</div>
@@ -444,7 +911,8 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                   </div>
                 </div>
 
-                {showLiveView && hasLiveView && status?.novnc_url && (
+                {/* Never show a stale noVNC iframe when there's no active lease. */}
+                {isExecuting && showLiveView && hasLiveView && status?.novnc_url && !supportsTimeline && (
                   <div className="rounded-xl border border-border overflow-hidden bg-black">
                     <iframe
                       title="Live browser view"
@@ -477,12 +945,12 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                 {selectedTask ? (
                   /* Task Detail View */
                   <div className="space-y-3">
-                    <button
-                      onClick={() => setSelectedTask(null)}
-                      className="text-xs text-blue-500 hover:underline flex items-center gap-1"
-                    >
-                      <ArrowLeft className="w-3 h-3" /> Back to list
-                    </button>
+	                  <button
+	                    onClick={() => setSelectedTask(null)}
+	                    className="text-xs text-primary hover:underline flex items-center gap-1"
+	                  >
+	                    <ArrowLeft className="w-3 h-3" /> Back to list
+	                  </button>
                     <div className="bg-secondary/30 rounded-lg p-3 space-y-3">
                       <div>
                         <p className="text-sm font-medium text-foreground">{selectedTask.summary}</p>
@@ -513,17 +981,17 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                           </>
                         )}
                         <span className="text-xs font-bold text-green-600">
-                          {(selectedTask.confidence_score * 100).toFixed(0)}%
+                          {selectedTask.confidence_score !== null ? `${(selectedTask.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                         </span>
                       </div>
 
-                      {/* Context Gathered */}
-                      {selectedTask.context_gathered && (
-                        <div className="p-2 bg-blue-50 dark:bg-blue-950/30 rounded">
-                          <div className="text-xs font-medium text-blue-700 dark:text-blue-400 mb-1 flex items-center gap-1">
-                            <FileText className="w-3 h-3" /> Context Gathered
-                          </div>
-                          <div className="grid grid-cols-2 gap-1 text-xs text-muted-foreground">
+	                    {/* Context Gathered */}
+	                      {selectedTask.context_gathered && (
+	                        <div className="p-2 rounded border border-primary/15 bg-[hsl(var(--accent,28_30%_95%))]">
+	                          <div className="text-xs font-medium text-primary mb-1 flex items-center gap-1">
+	                            <FileText className="w-3 h-3" /> Context Gathered
+	                          </div>
+	                          <div className="grid grid-cols-2 gap-1 text-xs text-muted-foreground">
                             {selectedTask.context_gathered.cookies_count !== undefined && (
                               <div>Cookies: {selectedTask.context_gathered.cookies_count}</div>
                             )}
@@ -621,7 +1089,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                               </span>
                             )}
                             <span className="text-xs text-green-600 font-medium">
-                              {(task.confidence_score * 100).toFixed(0)}%
+                              {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                             </span>
                             <ChevronRight className="w-3 h-3 text-muted-foreground" />
                           </div>
@@ -711,7 +1179,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                         </p>
                       </div>
                       <span className="text-xs text-yellow-600 font-medium">
-                        {(task.confidence_score * 100).toFixed(0)}%
+                        {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                       </span>
                     </div>
                   ))}
@@ -740,7 +1208,7 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
                       </div>
                       <div className="flex items-center gap-1">
                         <span className="text-xs text-green-600 font-medium">
-                          {(task.confidence_score * 100).toFixed(0)}%
+                          {task.confidence_score !== null ? `${(task.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                         </span>
                         <ChevronRight className="w-3 h-3 text-muted-foreground" />
                         <span className={cn(
@@ -772,11 +1240,199 @@ export function WorkerStatusPopover({ isOpen, onClose }: WorkerStatusPopoverProp
             )}
           </div>
         ) : null}
+          </>
+        )}
+
+            {/* Bookkeeper Tab Content */}
+	        {activeTab === 'bookkeeper' && (
+	          <>
+            {bookkeeperLoading && !bookkeeperStatus ? (
+              <div className="p-8 text-center text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+                <span className="text-sm">Loading bookkeeper status...</span>
+              </div>
+            ) : bookkeeperError ? (
+              <div className="p-8 text-center text-red-500">
+                <span className="text-sm">{bookkeeperError}</span>
+              </div>
+            ) : bookkeeperStatus ? (
+	              <div className="max-h-[70vh] overflow-y-auto">
+	                {/* Stats Grid */}
+	                <div className="p-4 grid grid-cols-4 gap-2">
+	                  <div className="text-center p-2 rounded-lg border border-yellow-200 bg-yellow-100/40">
+	                    <div className="text-xl font-bold text-yellow-700">{bookkeeperStatus.tasks_pending}</div>
+	                    <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Pending</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+	                    <div className="text-xl font-bold text-primary">{bookkeeperStatus.tasks_executing}</div>
+	                    <div className="text-[10px] text-primary/70 uppercase font-medium">Executing</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-emerald-200 bg-emerald-100/35">
+	                    <div className="text-xl font-bold text-emerald-700">{bookkeeperStatus.tasks_booked}</div>
+	                    <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Booked</div>
+	                  </div>
+	                  <div className="text-center p-2 rounded-lg border border-red-200 bg-red-100/35">
+	                    <div className="text-xl font-bold text-red-700">{bookkeeperStatus.tasks_failed}</div>
+	                    <div className="text-[10px] text-red-800/70 uppercase font-medium">Failed</div>
+	                  </div>
+	                </div>
+
+                {/* Diagnostics */}
+                <div className="px-4 pb-3">
+                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Diagnostics</div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <RefreshCw className={cn("w-3.5 h-3.5", bookkeeperStatus.worker_running ? 'text-green-600' : 'text-red-600')} />
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-muted-foreground uppercase">
+                            {bookkeeperStatus.orchestrator === 'choreo'
+                              ? 'Choreo Worker'
+                              : bookkeeperStatus.orchestrator === 'legacy'
+                                ? 'Legacy Worker'
+                                : 'Worker'}
+                          </div>
+                          <div className="text-xs font-medium text-foreground truncate">
+                            Last heartbeat {bookkeeperStatus.worker_last_heartbeat ? formatTimeAgo(bookkeeperStatus.worker_last_heartbeat) : 'unknown'}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={cn("text-xs font-semibold", bookkeeperStatus.worker_running ? 'text-green-600' : 'text-red-600')}>
+                        {bookkeeperStatus.worker_running ? 'Running' : 'Stopped'}
+                      </span>
+                    </div>
+
+                    {bookkeeperStatus.worker_last_error && (
+                      <div className="flex items-center justify-between gap-3 p-2 bg-red-50/60 dark:bg-red-950/20 rounded-lg">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-red-500 uppercase">Last Worker Error</div>
+                            <div className="text-xs font-medium text-red-700 truncate">
+                              {bookkeeperStatus.worker_last_error}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-[10px] text-red-500">Check logs</span>
+                      </div>
+                    )}
+
+	                    {bookkeeperStatus.currently_executing && (
+	                      <div className="flex items-center justify-between gap-3 p-2 rounded-lg border border-primary/15 bg-[hsl(var(--accent,28_30%_95%))]">
+	                        <div className="flex items-center gap-2 min-w-0">
+	                          <Play className="w-3.5 h-3.5 text-primary" />
+	                          <div className="min-w-0">
+	                            <div className="text-[10px] text-primary/70 uppercase">Currently Executing</div>
+	                            <div className="text-xs font-medium text-foreground truncate">
+	                              Task {bookkeeperStatus.currently_executing.id.slice(0, 8)}...
+	                            </div>
+	                          </div>
+	                        </div>
+	                        <span className="text-xs text-primary">
+	                          Attempt #{bookkeeperStatus.currently_executing.attempt_count}
+	                        </span>
+	                      </div>
+	                    )}
+                  </div>
+                </div>
+
+                {/* Queued Tasks */}
+                {bookkeeperStatus.queued_tasks.length > 0 && (
+                  <div className="px-4 pb-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <div className="text-xs font-medium text-muted-foreground uppercase flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        Booking Queue
+                      </div>
+                      <span className="text-xs text-muted-foreground">{bookkeeperStatus.queued_tasks.length} tasks</span>
+                    </div>
+                    <div className="space-y-1">
+                      {bookkeeperStatus.queued_tasks.slice(0, 5).map((task, index) => (
+                        <div
+                          key={task.id}
+                          className="flex items-center gap-2 p-2 bg-secondary/30 rounded-lg"
+                        >
+                          <div className="flex items-center justify-center w-5 h-5 bg-yellow-100 text-yellow-600 rounded text-xs font-medium">
+                            {index + 1}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">
+                              Task {task.id.slice(0, 8)}...
+                            </p>
+                            <p className="text-[10px] text-muted-foreground">
+                              {formatTimeAgo(task.created_at)}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                      {bookkeeperStatus.queued_tasks.length > 5 && (
+                        <div className="text-center py-1">
+                          <span className="text-[10px] text-muted-foreground">
+                            +{bookkeeperStatus.queued_tasks.length - 5} more tasks
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Recent Bookings */}
+                {bookkeeperStatus.recent_bookings.length > 0 && (
+                  <div className="px-4 pb-4">
+                    <div className="text-xs font-medium text-muted-foreground uppercase mb-2 flex items-center gap-1">
+                      <CheckCircle className="w-3 h-3" />
+                      Recent Bookings
+                    </div>
+                    <div className="space-y-1">
+                      {bookkeeperStatus.recent_bookings.slice(0, 5).map((booking) => (
+                        <div
+                          key={booking.id}
+                          className="flex items-center gap-2 p-2 bg-secondary/20 rounded-lg"
+                        >
+                          <CheckCircle className={cn("w-4 h-4 flex-shrink-0", booking.completed_at ? "text-green-500" : "text-yellow-500")} />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-medium text-foreground truncate">
+                              Task {booking.id.slice(0, 8)}...
+                            </p>
+                          </div>
+                          <span className="text-[10px] text-muted-foreground">
+                            {booking.completed_at ? formatTimeAgo(booking.completed_at) : 'In Progress'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Empty State */}
+                {!bookkeeperStatus.currently_executing && bookkeeperStatus.queued_tasks.length === 0 && bookkeeperStatus.recent_bookings.length === 0 && (
+                  <div className="px-4 pb-4 text-center text-muted-foreground">
+                    <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-gray-100 flex items-center justify-center">
+                      <CheckCircle className="w-6 h-6 text-gray-400" />
+                    </div>
+                    <p className="text-sm font-medium">No bookkeeper activity</p>
+                    <p className="text-xs mt-1">Verified tasks will appear here for booking</p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="px-4 pb-4 text-center text-muted-foreground">
+                <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-gray-100 flex items-center justify-center">
+                  <AlertTriangle className="w-6 h-6 text-gray-400" />
+                </div>
+                <p className="text-sm font-medium">Bookkeeper not available</p>
+                <p className="text-xs mt-1">Bookkeeper worker may not be running</p>
+              </div>
+            )}
+          </>
+        )}
 
         {/* Footer */}
         <div className="px-4 py-2 border-t border-border bg-secondary/20 text-center">
           <span className="text-[10px] text-muted-foreground">
-            Research improves confidence | Human review required for approval
+            {activeTab === 'research'
+              ? 'Research improves confidence | Human review required for approval'
+              : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
         </div>
       </div>
@@ -797,19 +1453,42 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     const checkActivity = async () => {
       try {
         const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-        const response = await fetch(
-          `${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`,
-          {
-            headers: {
-              'Authorization': `Bearer ${session.access_token}`,
-              'Content-Type': 'application/json',
-            },
-          }
-        );
-        if (response.ok) {
-          const data = await response.json();
-          setHasActivity(data.tasks_executing > 0 || data.tasks_queued > 0);
+        const headers = {
+          'Authorization': `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        };
+
+        const [researchRes, bookkeeperRes] = await Promise.allSettled([
+          fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
+          fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
+        ]);
+
+        let researchActive = false;
+        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
+          const data = await researchRes.value.json();
+          // Be conservative: counts are primary, but fall back to presence signals so
+          // the Live indicator stays correct even if backend counters drift.
+          researchActive = Boolean(
+            (data?.tasks_executing ?? 0) > 0 ||
+            (data?.tasks_queued ?? 0) > 0 ||
+            Boolean(data?.currently_executing) ||
+            (data?.queued_tasks?.length ?? 0) > 0
+          );
         }
+
+        let bookkeeperActive = false;
+        if (bookkeeperRes.status === 'fulfilled' && bookkeeperRes.value.ok) {
+          const data = await bookkeeperRes.value.json();
+          // "pending" means queued for booking; "executing" means actively leased.
+          bookkeeperActive = Boolean(
+            (data?.tasks_executing ?? 0) > 0 ||
+            (data?.tasks_pending ?? 0) > 0 ||
+            Boolean(data?.currently_executing) ||
+            (data?.queued_tasks?.length ?? 0) > 0
+          );
+        }
+
+        setHasActivity(researchActive || bookkeeperActive);
       } catch (e) {
         // Ignore errors
       }
@@ -819,7 +1498,9 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
 
     const startPolling = () => {
       if (interval) return;
-      interval = setInterval(checkActivity, 10000);
+      // Bookkeeper tasks can complete quickly; use a slightly tighter poll so the Live
+      // indicator catches short-lived "pending/executing" windows.
+      interval = setInterval(checkActivity, 5000);
     };
 
     const stopPolling = () => {
@@ -854,17 +1535,14 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     <button
       onClick={onClick}
       className={cn(
-        "flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
-        isActive
-          ? "bg-green-500 text-white"
-          : hasActivity
-            ? "bg-green-100 text-green-700 hover:bg-green-200"
-            : "bg-secondary text-muted-foreground hover:bg-secondary/80"
+        "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-card text-sm font-medium transition-colors hover:bg-secondary/60",
+        isActive && "bg-accent ring-1 ring-primary/25",
+        (isActive || hasActivity) ? "text-foreground" : "text-muted-foreground"
       )}
     >
       <div className={cn(
         "w-2 h-2 rounded-full",
-        hasActivity ? "bg-green-500 animate-pulse" : "bg-gray-400"
+        hasActivity ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/60"
       )} />
       Live
     </button>
@@ -958,8 +1636,13 @@ export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProp
 
   if (!isOpen) return null;
 
-  const hasLiveView = status?.novnc_url && status?.live_view_enabled;
   const currentTask = status?.currently_executing;
+  const hasLiveView = Boolean(
+    status?.novnc_url &&
+    status?.live_view_enabled &&
+    currentTask &&
+    currentTask.execution_mode === 'browser'
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm bg-black/60">

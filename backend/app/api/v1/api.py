@@ -1,5 +1,26 @@
 from fastapi import APIRouter
-from app.api.v1 import tasks, sessions, business_profiles, users, admin, context, integrations, webhooks, business_settings, worker, browser_context, notifications, growth
+from app.api.v1 import (
+    admin,
+    agent_ping,
+    browser_context,
+    business_profiles,
+    business_settings,
+    context,
+    developer_worker,
+    engineering_chat,
+    engineering_integrations,
+    finance_chat,
+    growth,
+    integrations,
+    notification_endpoints,
+    notification_preferences,
+    notifications,
+    sessions,
+    tasks,
+    users,
+    webhooks,
+    worker,
+)
 
 api_router = APIRouter()
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
@@ -14,4 +35,11 @@ api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"]
 api_router.include_router(worker.router, prefix="/worker", tags=["worker"])
 api_router.include_router(browser_context.router, prefix="/browser-context", tags=["browser-context"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
+api_router.include_router(notification_endpoints.router, prefix="/notification-endpoints", tags=["notification-endpoints"])
+api_router.include_router(notification_preferences.router, prefix="/notification-preferences", tags=["notification-preferences"])
 api_router.include_router(growth.router, prefix="/growth", tags=["growth"])
+api_router.include_router(agent_ping.router, prefix="/agent-ping", tags=["agent-ping"])
+api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["finance-chat"])
+api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])
+api_router.include_router(engineering_integrations.router, prefix="/engineering-integrations", tags=["engineering-integrations"])
+api_router.include_router(engineering_chat.router, prefix="/engineering-chat", tags=["engineering-chat"])

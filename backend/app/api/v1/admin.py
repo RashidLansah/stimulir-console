@@ -165,47 +165,61 @@ async def list_all_businesses(
     """List all businesses globally with summaries"""
     result = await db.execute(select(BusinessProfile).order_by(BusinessProfile.created_at.desc()))
     profiles = result.scalars().all()
-    
+
+    if not profiles:
+        return []
+
+    profile_ids = [p.id for p in profiles]
+
+    member_counts_result = await db.execute(
+        select(ProfileMember.profile_id, func.count(ProfileMember.id))
+        .where(ProfileMember.profile_id.in_(profile_ids))
+        .group_by(ProfileMember.profile_id)
+    )
+    member_counts = {row[0]: row[1] for row in member_counts_result.all()}
+
+    task_counts_result = await db.execute(
+        select(Task.business_profile_id, func.count(Task.id))
+        .where(
+            Task.business_profile_id.in_(profile_ids),
+            Task.deleted_at.is_(None),
+            ~and_(
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.COMPLETED.value
+            )
+        )
+        .group_by(Task.business_profile_id)
+    )
+    task_counts = {row[0]: row[1] for row in task_counts_result.all()}
+
+    owners_result = await db.execute(
+        select(ProfileMember.profile_id, User.email)
+        .join(User, ProfileMember.user_id == User.id)
+        .where(
+            ProfileMember.profile_id.in_(profile_ids),
+            ProfileMember.role == UserRole.OWNER.value
+        )
+    )
+    owners_by_profile = {}
+    for profile_id, email in owners_result.all():
+        if profile_id not in owners_by_profile:
+            owners_by_profile[profile_id] = email
+
+    integrations_result = await db.execute(
+        select(NangoConnection)
+        .where(
+            NangoConnection.business_profile_id.in_(profile_ids),
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    integrations_by_profile = {}
+    for conn in integrations_result.scalars().all():
+        if conn.business_profile_id not in integrations_by_profile:
+            integrations_by_profile[conn.business_profile_id] = conn
+
     summaries = []
     for p in profiles:
-        # Get member count
-        m_count = (await db.execute(
-            select(func.count(ProfileMember.id)).where(ProfileMember.profile_id == p.id)
-        )).scalar()
-        
-        # Get task count - all verification tasks, excluding completed sources.
-        t_count = (await db.execute(
-            select(func.count(Task.id)).where(
-                Task.business_profile_id == p.id,
-                Task.deleted_at.is_(None),
-                ~and_(
-                    Task.task_type == TaskType.BANK_TRANSACTION.value,
-                    Task.status == TaskStatus.COMPLETED.value
-                )
-            )
-        )).scalar()
-        
-        # Get owner email
-        owner_result = await db.execute(
-            select(User.email)
-            .join(ProfileMember)
-            .where(ProfileMember.profile_id == p.id, ProfileMember.role == UserRole.OWNER.value)
-            .limit(1)
-        )
-        owner_email = owner_result.scalar_one_or_none()
-        
-        # Get active integration (only one per business)
-        integration_result = await db.execute(
-            select(NangoConnection)
-            .where(
-                NangoConnection.business_profile_id == p.id,
-                NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-            )
-            .order_by(NangoConnection.connected_at.desc())
-            .limit(1)
-        )
-        active_integration = integration_result.scalar_one_or_none()
-        
+        active_integration = integrations_by_profile.get(p.id)
         integration_data = None
         if active_integration:
             integration_data = {
@@ -214,17 +228,17 @@ async def list_all_businesses(
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
             }
-        
+
         summaries.append({
             "id": p.id,
             "name": p.name,
-            "owner_email": owner_email,
-            "member_count": m_count or 0,
-            "task_count": t_count or 0,
+            "owner_email": owners_by_profile.get(p.id),
+            "member_count": member_counts.get(p.id, 0),
+            "task_count": task_counts.get(p.id, 0),
             "created_at": p.created_at,
             "integration": integration_data
         })
-        
+
     return summaries
 
 @router.post("/impersonate/{user_id}")
@@ -810,6 +824,7 @@ async def _hard_delete_tasks_with_cleanup(
     task_ids: List[uuid.UUID]
 ) -> Dict[str, int]:
     from app.models.notification import Notification
+    from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
@@ -864,20 +879,34 @@ async def _hard_delete_tasks_with_cleanup(
             ContextResponse.__table__.delete()
             .where(ContextResponse.request_id.in_(context_req_ids))
         )
-        ctx_notif_result = await db.execute(
-            Notification.__table__.delete()
-            .where(Notification.context_request_id.in_(context_req_ids))
+
+    # Notifications may have delivery pipeline rows referencing them. Delete those
+    # first to avoid FK violations when purging tasks.
+    notif_conditions = [Notification.task_id.in_(task_ids)]
+    if context_req_ids:
+        notif_conditions.append(Notification.context_request_id.in_(context_req_ids))
+    notification_ids_result = await db.execute(
+        select(Notification.id).where(or_(*notif_conditions))
+    )
+    notification_ids = [row[0] for row in notification_ids_result.all()]
+    if notification_ids:
+        await db.execute(
+            NotificationDeliveryAttempt.__table__.delete()
+            .where(NotificationDeliveryAttempt.notification_id.in_(notification_ids))
         )
-        notifications_deleted += ctx_notif_result.rowcount or 0
+        await db.execute(
+            NotificationOutbox.__table__.delete()
+            .where(NotificationOutbox.notification_id.in_(notification_ids))
+        )
+        notif_result = await db.execute(
+            Notification.__table__.delete().where(Notification.id.in_(notification_ids))
+        )
+        notifications_deleted += notif_result.rowcount or 0
+
     await db.execute(
         ContextRequest.__table__.delete()
         .where(ContextRequest.task_id.in_(task_ids))
     )
-    task_notif_result = await db.execute(
-        Notification.__table__.delete()
-        .where(Notification.task_id.in_(task_ids))
-    )
-    notifications_deleted += task_notif_result.rowcount or 0
     if notifications_deleted > 0:
         logger.info(f"Deleted {notifications_deleted} task notifications")
 
@@ -1106,10 +1135,18 @@ class AdminTaskOut(BaseModel):
     task_type: str
     summary: str
     status: str
-    confidence_score: float
+    confidence_score: Optional[float] = None
     attempt_count: int
     created_at: datetime
     source_status: Optional[str] = None
+    last_error: Optional[str] = None
+    last_error_trace: Optional[str] = None
+    last_error_at: Optional[datetime] = None
+    last_error_step: Optional[str] = None
+    # Step executor fields (Lightpanda/Chrome)
+    executor_type: Optional[str] = None
+    execution_timeline: Optional[List[Dict[str, Any]]] = None
+    screenshot_urls: Optional[List[str]] = None
 
 
 @router.get("/businesses/{business_id}/tasks", response_model=List[AdminTaskOut])
@@ -1161,7 +1198,11 @@ async def admin_list_business_tasks(
             confidence_score=t.confidence_score,
             attempt_count=t.attempt_count,
             created_at=t.created_at,
-            source_status=t.source_status
+            source_status=t.source_status,
+            last_error=t.last_error,
+            last_error_trace=t.last_error_trace,
+            last_error_at=t.last_error_at,
+            last_error_step=t.last_error_step,
         )
         for t in tasks
     ]
@@ -1185,6 +1226,7 @@ async def admin_delete_single_task(
     bank_transaction, and deleting a bank_transaction also deletes its child reconciliation.
     """
     from app.models.notification import Notification
+    from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
@@ -1293,23 +1335,34 @@ async def admin_delete_single_task(
                     ContextResponse.__table__.delete()
                     .where(ContextResponse.request_id.in_(context_req_ids))
                 )
-                # 5. Delete notifications referencing context requests we're about to delete
-                ctx_notif_result = await db.execute(
-                    Notification.__table__.delete()
-                    .where(Notification.context_request_id.in_(context_req_ids))
+
+            # Notifications may have delivery pipeline rows referencing them. Delete those
+            # first to avoid FK violations when hard deleting tasks.
+            notif_conditions = [Notification.task_id == tid]
+            if context_req_ids:
+                notif_conditions.append(Notification.context_request_id.in_(context_req_ids))
+            notif_ids_result = await db.execute(
+                select(Notification.id).where(or_(*notif_conditions))
+            )
+            notif_ids = [row[0] for row in notif_ids_result.all()]
+            if notif_ids:
+                await db.execute(
+                    NotificationDeliveryAttempt.__table__.delete()
+                    .where(NotificationDeliveryAttempt.notification_id.in_(notif_ids))
                 )
-                notifications_deleted += ctx_notif_result.rowcount or 0
+                await db.execute(
+                    NotificationOutbox.__table__.delete()
+                    .where(NotificationOutbox.notification_id.in_(notif_ids))
+                )
+                notif_del_result = await db.execute(
+                    Notification.__table__.delete().where(Notification.id.in_(notif_ids))
+                )
+                notifications_deleted += notif_del_result.rowcount or 0
             # 6. Delete ContextRequest entries (nullable=False)
             await db.execute(
                 ContextRequest.__table__.delete()
                 .where(ContextRequest.task_id == tid)
             )
-            # 7. Delete notifications referencing this task (they're meaningless without the task)
-            task_notif_result = await db.execute(
-                Notification.__table__.delete()
-                .where(Notification.task_id == tid)
-            )
-            notifications_deleted += task_notif_result.rowcount or 0
             # 8. Nullify browser sessions referencing this task
             await db.execute(
                 BrowserSession.__table__.update()
@@ -1503,11 +1556,16 @@ async def get_worker_overview(
     admin: User = Depends(superadmin_only)
 ):
     """Get worker diagnostics and per-business execution status for superadmins."""
-    from app.services import worker_executor
-
-    worker_running = worker_executor.WORKER_RUNNING
-    worker_last_tick = worker_executor.WORKER_HEARTBEAT
-    worker_last_error = worker_executor.WORKER_LAST_ERROR
+    if settings.CHOREO_ENABLED:
+        from app.services import choreo_worker
+        worker_running = choreo_worker.CHOREO_WORKER_RUNNING
+        worker_last_tick = choreo_worker.CHOREO_WORKER_HEARTBEAT
+        worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+    else:
+        from app.services import worker_executor
+        worker_running = worker_executor.WORKER_RUNNING
+        worker_last_tick = worker_executor.WORKER_HEARTBEAT
+        worker_last_error = worker_executor.WORKER_LAST_ERROR
     worker_services = [
         WorkerServiceStatus(
             name="research",
@@ -1517,7 +1575,7 @@ async def get_worker_overview(
         )
     ]
 
-    browser_service_url = settings.BROWSER_SERVICE_URL.strip() if settings.BROWSER_SERVICE_URL else None
+    browser_service_url = settings.RESEARCH_BROWSER_SERVICE_URL.strip() if settings.RESEARCH_BROWSER_SERVICE_URL else None
     browser_service_ok = None
     if browser_service_url:
         health_url = f"{browser_service_url.rstrip('/')}/health"
@@ -1528,8 +1586,10 @@ async def get_worker_overview(
         except httpx.RequestError:
             browser_service_ok = False
 
-    live_view_enabled = bool(settings.LIVE_VIEW_ENABLED)
-    novnc_url = settings.NOVNC_URL or None
+    # Overlord worker popover live view is intentionally disabled for now.
+    # Task-level live/timeline views remain available in worker/task APIs.
+    live_view_enabled = False
+    novnc_url = None
 
     result = await db.execute(select(BusinessProfile).order_by(BusinessProfile.created_at.desc()))
     profiles = result.scalars().all()
@@ -1776,7 +1836,7 @@ async def inject_test_bank_transactions(
         await db.flush()  # Persist vendor_patterns update
 
     # Deterministic test transactions - 3 fixed entries that cycle
-    # 2 real vendors (low value) + 1 high-value placeholder
+    # 2 real vendors (low value) + 2 high-value placeholders
     test_transactions = [
         {
             "contact_name": "Supabase",
@@ -1789,14 +1849,24 @@ async def inject_test_bank_transactions(
             "date": "2025-12-28T10:00:00",  # 28 Dec - matches real invoice date
         },
         {
-            "contact_name": "Figma",
-            "contact_id": "FIGM001",
-            "amount": 21.60,
+            "contact_name": "Anthropic, PBC",
+            "contact_id": "ANTHROPIC001",
+            "amount": 90.00,
             "currency": "GBP",
-            "description": "Design tool subscription - monthly",
+            "description": "Claude.ai Max plan subscription",
             "txn_type": "SPEND",
             "category": "Software",
-            "date": "2026-01-11T10:00:00",  # 11 Jan - matches real invoice date
+            "date": "2025-12-25T10:00:00",  # 25 Dec - matches real invoice date
+        },
+        {
+            "contact_name": "Apple (LinkedIn Premium)",
+            "contact_id": "APPLE-LINKEDIN001",
+            "amount": 49.99,
+            "currency": "GBP",
+            "description": "LinkedIn Premium Business subscription",
+            "txn_type": "SPEND",
+            "category": "Software",
+            "date": "2025-12-25T10:00:00",  # 25 Dec - matches real invoice date
         },
         {
             "contact_name": "Enterprise Solutions Ltd",
@@ -1831,10 +1901,11 @@ async def inject_test_bank_transactions(
         if txn_type == "RECEIVE":
             summary = f"Review bank receipt: {currency} {amount:.2f} from {contact_name}"
 
+        # Create task as LEASED - Choreo worker picks up via event, leases atomically
         task = Task(
             task_type=TaskType.BANK_TRANSACTION.value,
             summary=summary,
-            status=TaskStatus.PENDING.value,
+            status=TaskStatus.LEASED.value,  # LEASED - Choreo worker leases on pickup
             confidence_score=0.1,  # LOW - needs browser agent context
             business_profile_id=business_id,
             source_connection_id=None,  # No real integration
@@ -1874,12 +1945,250 @@ async def inject_test_bank_transactions(
         await db.refresh(task)
         task_ids.append(str(task.id))
 
+    # Emit Choreo events for injected tasks (if Choreo is enabled)
+    from app.core.config import settings
+    if settings.CHOREO_ENABLED:
+        try:
+            from app.services.choreo_worker import emit_research_event
+            for task in created_tasks:
+                await emit_research_event(str(task.id), str(business_id))
+            logger.info(f"Sent Choreo events for {len(created_tasks)} injected test tasks")
+        except Exception as e:
+            logger.warning(f"Failed to send Choreo events for injected tasks: {e}")
+
     return InjectTestTasksResponse(
         success=True,
         tasks_created=len(created_tasks),
         task_ids=task_ids,
         message=f"Successfully injected {len(created_tasks)} test bank transaction(s) for {profile.name}"
     )
+
+
+# =============================================================================
+# INJECT CUSTOM TASK (Manual Task Creation)
+# =============================================================================
+
+class LineItem(BaseModel):
+    description: str
+    amount: float
+    account_code: str = "6001"
+    tax_type: str = "OUTPUT"
+
+class InjectCustomTaskRequest(BaseModel):
+    vendor_name: str = Field(..., description="Vendor/Payee name")
+    amount: float = Field(..., description="Transaction amount")
+    currency: str = Field(default="GBP", description="Currency code")
+    transaction_date: str = Field(..., description="Transaction date (ISO format)")
+    reference: str = Field(default="", description="Reference number")
+    category: str = Field(default="Software", description="Category")
+    description: str = Field(default="", description="Description")
+    account_code: str = Field(default="6001", description="Account code")
+    line_items: list[LineItem] = Field(default=[], description="Line items for the transaction")
+    tags: list[str] = Field(default=[], description="Tags for the task")
+
+class InjectCustomTaskResponse(BaseModel):
+    success: bool
+    task_id: str
+    task_summary: str
+    message: str
+
+@router.post("/workers/{business_id}/inject-custom-task", response_model=InjectCustomTaskResponse)
+async def inject_custom_bank_transaction(
+    business_id: uuid.UUID,
+    request: InjectCustomTaskRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Inject a custom bank transaction task for manual testing.
+
+    Creates a single invoice task with the provided details. Useful for
+    testing specific vendor reconciliation scenarios.
+
+    Line items are automatically created from the request, or can be
+    specified explicitly. If no line items are provided, a single line
+    item is created from the main transaction details.
+    """
+    # Verify business exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    # Generate transaction ID and contact ID
+    transaction_id = f"CUSTOM-{uuid.uuid4().hex[:8].upper()}"
+    contact_id = request.vendor_name.upper().replace(" ", "")[:10] + f"-{uuid.uuid4().hex[:4].upper()}"
+
+    # Build line items from request
+    line_items = []
+    if request.line_items:
+        for item in request.line_items:
+            line_items.append({
+                "description": item.description,
+                "amount": item.amount,
+                "account_code": item.account_code,
+                "tax_type": item.tax_type
+            })
+    elif request.amount > 0:
+        # Create single line item from main transaction
+        line_items.append({
+            "description": request.description or f"{request.vendor_name} transaction",
+            "amount": request.amount,
+            "account_code": request.account_code,
+            "tax_type": "OUTPUT"
+        })
+
+    # Build extracted_data
+    extracted_data = {
+        "xero_transaction_id": transaction_id,
+        "transaction_type": "SPEND",
+        "contact_name": request.vendor_name,
+        "contact_id": contact_id,
+        "amount": request.amount,
+        "currency": request.currency,
+        "category": request.category,
+        "date": request.transaction_date,
+        "reference": request.reference,
+        "bank_account": "Mettle",
+        "line_items": line_items,
+        "source": "admin_manual_injection",
+        "is_manual_test": True,
+        "tags": request.tags,
+        "research_results": {
+            "overall_confidence": 1.0,
+            "invoice_found": True,
+            "context_found": False,
+            "manual_injection": True,
+            "source": "manual_admin_injection"
+        }
+    }
+
+    # Create the task (bank transaction type for direct reconciliation testing)
+    task = Task(
+        task_type=TaskType.BANK_TRANSACTION.value,
+        status=TaskStatus.VERIFIED.value,  # Auto-verify for testing
+        summary=f"{request.vendor_name} - {request.amount} {request.currency}",
+        extracted_data=extracted_data,
+        business_profile_id=business_id,
+        source_task_id=None,
+        confidence_score=1.0,
+    )
+    db.add(task)
+    await db.commit()
+    await db.refresh(task)
+
+    # Emit Choreo event for the new task
+    from app.core.config import settings
+    if settings.CHOREO_ENABLED:
+        try:
+            from app.services.choreo_worker import emit_research_event
+            await emit_research_event(str(task.id), str(business_id))
+            logger.info(f"Sent Choreo event for manually injected task {task.id}")
+        except Exception as e:
+            logger.warning(f"Failed to send Choreo event for injected task: {e}")
+
+    return InjectCustomTaskResponse(
+        success=True,
+        task_id=str(task.id),
+        task_summary=task.summary,
+        message=f"Successfully created task for {request.vendor_name} ({request.amount} {request.currency})"
+    )
+
+
+# =============================================================================
+# REQUEUE PENDING TASKS (Choreo)
+# =============================================================================
+
+class RequeuePendingTasksResponse(BaseModel):
+    success: bool
+    tasks_requeued: int
+    task_ids: List[str]
+    message: str
+
+
+@router.post("/workers/{business_id}/requeue-pending-tasks", response_model=RequeuePendingTasksResponse)
+async def requeue_pending_bank_transactions(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Re-enqueue low-confidence pending bank transactions for Choreo.
+
+    This forces new runs to be created when previous runs failed due to
+    missing handlers or worker downtime.
+    """
+    # Verify business exists
+    profile_result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == business_id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
+
+    from sqlalchemy import or_
+
+    # Fetch low-confidence tasks that are queued for agent work.
+    # In Choreo mode, the queue is:
+    #   status='leased' AND lease_id IS NULL
+    # We also include legacy pending rows to support older data.
+    tasks_result = await db.execute(
+        select(Task).where(
+            and_(
+                Task.business_profile_id == business_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.confidence_score < 50,
+                Task.attempt_count < Task.max_attempts,
+                Task.deleted_at.is_(None),
+                or_(
+                    Task.status == TaskStatus.PENDING.value,
+                    and_(
+                        Task.status == TaskStatus.LEASED.value,
+                        Task.lease_id.is_(None),
+                    ),
+                ),
+            )
+        )
+    )
+    tasks = tasks_result.scalars().all()
+    if not tasks:
+        return RequeuePendingTasksResponse(
+            success=True,
+            tasks_requeued=0,
+            task_ids=[],
+            message=f"No pending bank transaction tasks to requeue for {profile.name}",
+        )
+
+    from app.services.choreo_runtime import choreo
+
+    task_ids: List[str] = []
+    for task in tasks:
+        task_ids.append(str(task.id))
+        # Use a fresh idempotency key to force a new run - send directly to Choreo
+        await choreo.send(
+            "bank_transaction.research_needed",
+            {
+                "task_id": str(task.id),
+                "business_profile_id": str(task.business_profile_id),
+                "triggered_at": datetime.utcnow().isoformat(),
+                "requeue": True,
+            },
+            idempotency_key=f"requeue:{task.id}:{uuid.uuid4().hex[:8]}",
+        )
+
+    await db.commit()
+
+    return RequeuePendingTasksResponse(
+        success=True,
+        tasks_requeued=len(task_ids),
+        task_ids=task_ids,
+        message=f"Requeued {len(task_ids)} pending bank transaction task(s) for {profile.name}",
+    )
+
+
+# =============================================================================
 
 
 # =============================================================================
@@ -2308,6 +2617,12 @@ async def admin_list_traces(
             task_map[str(task.id)] = task
 
     for t in agent_traces:
+        task_summary: Optional[str] = None
+        if t.task_id:
+            task_obj = task_map.get(str(t.task_id))
+            if task_obj is not None:
+                task_summary = (task_obj.summary or "").strip() or None
+
         combined_traces.append(ChatTraceOut(
             id=str(t.id),
             task_id=str(t.task_id) if t.task_id else None,
@@ -2323,9 +2638,10 @@ async def admin_list_traces(
             business_profile_id=str(t.business_profile_id) if t.business_profile_id else None,
             model_name=t.model_name,
             model_provider=t.model_provider,
-            title=t.title,
+            # Some durable/worker traces never call set_title(); fall back to task summary to avoid "Untitled".
+            title=t.title or task_summary or t.prompt_key or t.context_type,
             context_type=t.context_type,
-            prompt_key=t.prompt_key,
+            prompt_key=t.prompt_key or task_summary,
             prompt_version=t.prompt_version,
             status=t.status,
             error_message=t.error_message,
@@ -2339,26 +2655,32 @@ async def admin_list_traces(
         ))
 
     # 2. Query DurableSessionEvent traces - ONE TRACE PER TASK (grouped by session_id)
+    # Skip DurableSessionEvent traces when filtering by growth context types
+    # (growth traces are stored in AgentChat, not DurableSessionEvent)
     from sqlalchemy import func
 
-    # Get distinct session_ids with their event stats
-    session_stats_query = (
-        select(
-            DurableSessionEvent.session_id,
-            func.min(DurableSessionEvent.created_at).label("started_at"),
-            func.max(DurableSessionEvent.created_at).label("completed_at"),
-            func.count(DurableSessionEvent.id).label("event_count"),
+    session_stats = []
+    
+    # Only query DurableSessionEvent if NOT filtering by growth context types
+    if not context_type and not context_type_prefix:
+        # Get distinct session_ids with their event stats
+        session_stats_query = (
+            select(
+                DurableSessionEvent.session_id,
+                func.min(DurableSessionEvent.created_at).label("started_at"),
+                func.max(DurableSessionEvent.created_at).label("completed_at"),
+                func.count(DurableSessionEvent.id).label("event_count"),
+            )
+            .group_by(DurableSessionEvent.session_id)
+            .order_by(desc(func.max(DurableSessionEvent.created_at)))
         )
-        .group_by(DurableSessionEvent.session_id)
-        .order_by(desc(func.max(DurableSessionEvent.created_at)))
-    )
 
-    if task_id:
-        session_stats_query = session_stats_query.where(DurableSessionEvent.session_id == task_id)
+        if task_id:
+            session_stats_query = session_stats_query.where(DurableSessionEvent.session_id == task_id)
 
-    session_stats_query = session_stats_query.limit(limit)
-    session_stats_result = await db.execute(session_stats_query)
-    session_stats = session_stats_result.all()
+        session_stats_query = session_stats_query.limit(limit)
+        session_stats_result = await db.execute(session_stats_query)
+        session_stats = session_stats_result.all()
 
     if session_stats:
         session_ids = [s.session_id for s in session_stats]

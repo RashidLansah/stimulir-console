@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
+import { ManagedAuthPopover } from './ManagedAuthPopover';
 import {
   X,
   FileText,
@@ -10,30 +11,25 @@ import {
   TrendingUp,
   TrendingDown,
   Minus,
-  ExternalLink,
   Calendar,
-  Mail,
   Link2,
   User,
   Building2,
   Tag,
   ChevronRight,
+  ChevronDown,
   Check,
   RotateCcw,
-  MessageSquare,
-  Plus,
-  Image,
-  AlertCircle,
-  CheckCircle,
   Trash2,
   Unplug,
   Video
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ContextResponseForm } from '../context/ContextResponseForm';
-import { AgentInputForm } from '../context/AgentInputForm';
+import { useAuth } from '@/lib/auth/auth-context';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
-import apiClient from '@/lib/api/client';
+import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
+import { ExecutionTimeline } from './ExecutionTimeline';
+import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 
 const formatExtractedValue = (value: any) => {
   if (value === null || value === undefined) return '';
@@ -48,36 +44,6 @@ const formatExtractedValue = (value: any) => {
   }
 };
 
-interface ContextResponse {
-  id: string;
-  context_type: string;
-  title: string;
-  content?: string;
-  url?: string;
-  source: string;
-  created_at: string;
-}
-
-interface ContextRequest {
-  id: string;
-  task_id: string;
-  request_type: string;
-  message: string;
-  status: string;
-  created_at: string;
-  responses: ContextResponse[];
-  // Agent GUI Protocol fields
-  input_schema?: Record<string, any>;
-  requested_by_agent?: boolean;
-  agent_context?: {
-    reason?: string;
-    step?: string;
-    attempts?: number;
-    url?: string;
-    [key: string]: any;
-  };
-}
-
 interface TaskDetailPanelProps {
   task: Task | null;
   onClose: () => void;
@@ -87,7 +53,8 @@ interface TaskDetailPanelProps {
   onCancelContextRequest?: (taskId: string) => void;
 }
 
-const getConfidenceColor = (score: number) => {
+const getConfidenceColor = (score: number | null) => {
+  if (score === null) return { bg: "bg-gray-100", text: "text-gray-500", border: "border-gray-300" };
   if (score >= 90) return { bg: "bg-green-100", text: "text-green-700", border: "border-green-300" };
   if (score >= 70) return { bg: "bg-yellow-100", text: "text-yellow-700", border: "border-yellow-300" };
   if (score >= 50) return { bg: "bg-orange-100", text: "text-orange-700", border: "border-orange-300" };
@@ -108,76 +75,230 @@ const formatCurrency = (amount: number, currency: string = 'GBP') => {
   return `${symbols[currency] || currency} ${amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 };
 
-const CONTEXT_TYPE_ICONS: Record<string, React.ReactNode> = {
-  email: <Mail className="w-4 h-4" />,
-  calendar: <Calendar className="w-4 h-4" />,
-  document: <FileText className="w-4 h-4" />,
-  screenshot: <Image className="w-4 h-4" />,
-  note: <MessageSquare className="w-4 h-4" />,
-  link: <Link2 className="w-4 h-4" />,
-};
+interface ExecutionDetailResponse {
+  leased_by?: string | null;
+  timeline: Array<{
+    type: string;
+    timestamp?: string;
+    description: string;
+    url?: string;
+    element?: string;
+    result?: string;
+    worker_id?: string;
+  }>;
+  execution_timeline?: Array<{
+    step_number: number;
+    action: string;
+    success: boolean;
+    duration_ms: number;
+    url?: string;
+    error?: string;
+    data?: Record<string, unknown>;
+  }> | null;
+  executor_type?: string | null;
+  graduation_confidence?: number | null;
+  graduation_threshold?: number | null;
+  graduation_reason?: string | null;
+  timeline_state?: string;
+  timeline_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+  timeline_event_count?: number;
+  timeline_missing_reason?: string | null;
+  flow_steps?: Array<{
+    step_number: number;
+    task: string;
+    label: string;
+    outcome: string;
+    source: string;
+    timestamp?: string | null;
+    details?: Record<string, unknown>;
+  }>;
+  customer_flow_steps?: Array<{
+    step_number: number;
+    label: string;
+    outcome: string;
+    timestamp?: string | null;
+    details?: Record<string, unknown>;
+  }>;
+  customer_flow_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none';
+  auth_state?: 'authenticated' | 'unauthenticated' | 'unknown';
+  reauth_handoff_required?: boolean;
+  blocked_reason?: string | null;
+  context_freshness_seconds?: number | null;
+  context_quality_score?: number | null;
+  auth_policy?: string;
+  auth_probe_final_url?: string | null;
+  auth_probe_at?: string | null;
+  auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
+  reauth_requested_at?: string | null;
+  browser_context_request_id?: string | null;
+}
 
-const CONTEXT_TYPE_COLORS: Record<string, string> = {
-  email: "bg-purple-100 text-purple-600",
-  calendar: "bg-blue-100 text-blue-600",
-  document: "bg-orange-100 text-orange-600",
-  screenshot: "bg-green-100 text-green-600",
-  note: "bg-gray-100 text-gray-600",
-  link: "bg-cyan-100 text-cyan-600",
-};
-
-export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContext, onDelete, onCancelContextRequest }: TaskDetailPanelProps) {
-  const [contextRequests, setContextRequests] = useState<ContextRequest[]>([]);
-  const [loadingContext, setLoadingContext] = useState(false);
-  const [showAddContext, setShowAddContext] = useState<string | null>(null);
+export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
+  const { session } = useAuth();
   const [showVideoReplay, setShowVideoReplay] = useState(false);
-  const [cancellingRequest, setCancellingRequest] = useState(false);
+  const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
+  const [loadingExecution, setLoadingExecution] = useState(false);
+  const [executionFlowCollapsed, setExecutionFlowCollapsed] = useState(false);
+  const [takeoverLoading, setTakeoverLoading] = useState(false);
+  const [takeoverMessage, setTakeoverMessage] = useState<string | null>(null);
+  const [takeoverError, setTakeoverError] = useState<string | null>(null);
+  const [managedAuthOpen, setManagedAuthOpen] = useState(false);
+  const [managedAuthUrl, setManagedAuthUrl] = useState<string | null>(null);
 
-  // Fetch context requests when task changes
+  useEffect(() => {
+    // Reset managed-auth UI when switching tasks.
+    setManagedAuthOpen(false);
+    setManagedAuthUrl(null);
+  }, [task?.id]);
+  const confidenceValue = typeof task?.confidence === 'number' && Number.isFinite(task.confidence)
+    ? task.confidence
+    : null;
+  const confidenceColor = getConfidenceColor(confidenceValue);
+  const extracted = (task?.extractedData || {}) as Record<string, any>;
+  const isGrowthTask =
+    String(extracted.domain || '').toLowerCase() === 'growth_ops' ||
+    String(task?.type || '').startsWith('growth_');
+  const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
+  const growthPostContent = extracted.post_content || extracted.raw?.content || null;
+  const growthComments: Array<{ author?: string; text?: string; score?: number; posted_ago?: string }> = Array.isArray(extracted.post_comments)
+    ? extracted.post_comments
+    : Array.isArray(extracted.raw?.comments)
+    ? extracted.raw.comments
+    : [];
+  const growthImpressions =
+    extracted.impressions ??
+    extracted.raw?.engagement?.impressions ??
+    extracted.raw?.impressions ??
+    extracted.raw?.views ??
+    null;
+  const growthReactions =
+    extracted.reactions ??
+    extracted.raw?.engagement?.likes ??
+    extracted.raw?.score ??
+    null;
+  const growthCommentsCount =
+    extracted.comments_count ??
+    extracted.raw?.num_comments ??
+    (growthComments.length > 0 ? growthComments.length : null);
+
+  // Fetch execution details when task changes
   useEffect(() => {
     if (task) {
-      fetchContextRequests();
+      fetchExecutionDetail();
+      setExecutionFlowCollapsed(false);
+      setTakeoverMessage(null);
+      setTakeoverError(null);
     }
   }, [task?.id]);
 
-  const fetchContextRequests = async () => {
-    if (!task) return;
-    setLoadingContext(true);
+  const fetchExecutionDetail = async (): Promise<ExecutionDetailResponse | null> => {
+    if (!task || !session?.access_token) return;
+    setLoadingExecution(true);
     try {
-      const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
-      // Filter out cancelled requests
-      const activeRequests = (response.data || []).filter(
-        (r: ContextRequest) => r.status !== 'cancelled'
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/execution/${task.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
       );
-      setContextRequests(activeRequests);
-    } catch (error) {
-      console.log('No context requests found or error fetching:', error);
-      setContextRequests([]);
-    } finally {
-      setLoadingContext(false);
-    }
-  };
-
-  const handleContextAdded = () => {
-    fetchContextRequests();
-    setShowAddContext(null);
-  };
-
-  const handleCancelContextRequest = async (requestId: string) => {
-    if (!task) return;
-    setCancellingRequest(true);
-    try {
-      await apiClient.delete(`/api/v1/context/requests/${requestId}`);
-      // Immediately remove the cancelled request from local state for instant UI feedback
-      setContextRequests(prev => prev.filter(r => r.id !== requestId));
-      // Notify parent to update task status
-      if (onCancelContextRequest) {
-        onCancelContextRequest(task.id);
+      if (response.ok) {
+        const data = await response.json();
+        setExecutionDetail(data);
+        return data;
       }
     } catch (error) {
-      console.error('Failed to cancel context request:', error);
+      console.log('No execution detail found or error fetching:', error);
     } finally {
-      setCancellingRequest(false);
+      setLoadingExecution(false);
+    }
+    return null;
+  };
+
+  const hasExecutionTimeline =
+    !!(executionDetail?.timeline && executionDetail.timeline.length > 0) ||
+    !!(executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0) ||
+    !!(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) ||
+    !!(executionDetail?.flow_steps && executionDetail.flow_steps.length > 0) ||
+    !!((executionDetail?.timeline_event_count || 0) > 0);
+  const isWaitingForFirstStep = executionDetail?.timeline_state === 'waiting_for_first_step';
+  const showExecutionFlowSection =
+    loadingExecution ||
+    hasExecutionTimeline ||
+    isWaitingForFirstStep ||
+    executionDetail?.timeline_source === 'durable_events';
+  const executionFlowWorkerLabel =
+    task?.type === 'bookkeeping' || (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper')
+      ? 'Bookkeeper Worker'
+      : 'Research Worker';
+  const timelineSourceLabel =
+    executionDetail?.timeline_source === 'durable_events'
+      ? `Source: ${executionFlowWorkerLabel} (durable trace)`
+      : executionDetail?.timeline_source === 'execution_timeline'
+        ? `Source: ${executionFlowWorkerLabel} (execution timeline)`
+        : executionDetail?.timeline_source === 'browser_execution'
+          ? `Source: ${executionFlowWorkerLabel} (browser execution)`
+          : null;
+  const authState = executionDetail?.auth_state || 'unknown';
+  const reauthRequired = !!executionDetail?.reauth_handoff_required;
+  const authPolicy = executionDetail?.auth_policy || 'session_only';
+  const authProfileState = executionDetail?.auth_profile_state || 'unknown';
+  const authProbeFinalUrl = executionDetail?.auth_probe_final_url;
+  const reauthRequestedAt = executionDetail?.reauth_requested_at;
+  const isBookkeeperFinalized =
+    task?.status === 'approved' &&
+    Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
+
+  const runTakeoverAction = async (action: 'start' | 'complete') => {
+    // The worker may set reauth flags before the BrowserContextRequest row is created.
+    // Retry a couple times to avoid "no request id" dead-ends in the UI.
+    let current = executionDetail;
+    for (let i = 0; i < 3; i++) {
+      if (current?.browser_context_request_id) break;
+      current = await fetchExecutionDetail();
+      if (current?.browser_context_request_id) break;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    const requestId = current?.browser_context_request_id;
+    if (!requestId) {
+      setTakeoverError('No takeover request id available yet. Please wait a moment and retry.');
+      return;
+    }
+    setTakeoverLoading(true);
+    setTakeoverError(null);
+    setTakeoverMessage(action === 'start' ? 'Starting takeover…' : 'Resuming automation…');
+    try {
+      if (action === 'start') {
+        const resp = await startBrowserContextTakeover(requestId);
+        const viewerUrl: string | undefined =
+          (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
+        if (viewerUrl) {
+          // Prefer keeping the user in-app; open the managed auth popover.
+          setManagedAuthUrl(viewerUrl);
+          setManagedAuthOpen(true);
+          setTakeoverMessage('Takeover started. Complete login in the embedded session, then click Resume Automation.');
+        } else {
+          setTakeoverMessage('Takeover started. Open the managed auth session from the task timeline, then click Resume Automation.');
+        }
+      } else {
+        await completeBrowserContextTakeover(requestId, {});
+        setTakeoverMessage('Resume requested. If session is refreshed, automation will re-queue shortly.');
+        setManagedAuthOpen(false);
+      }
+      await fetchExecutionDetail();
+    } catch (error) {
+      console.error(error);
+      const message =
+        error && typeof error === 'object' && 'message' in error
+          ? String((error as any).message)
+          : 'Takeover request failed';
+      setTakeoverError(message);
+      setTakeoverMessage(null);
+    } finally {
+      setTakeoverLoading(false);
     }
   };
 
@@ -238,6 +359,11 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                 <span className={cn("px-2 py-1 rounded-full text-xs font-medium capitalize", getStatusColor(task.status))}>
                   {task.status.replace('_', ' ')}
                 </span>
+                {isBookkeeperFinalized && (
+                  <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
+                    Auto-booked by Bookkeeper Worker (finalized)
+                  </span>
+                )}
                 <span className="flex items-center gap-1">
                   <Clock className="w-4 h-4" />
                   {formatDate(task.createdAt)}
@@ -256,34 +382,201 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
             )}
 
             {/* Confidence Score */}
-            <div className={cn("rounded-xl p-4", getConfidenceColor(task.confidence).bg)}>
+            <div className={cn("rounded-xl p-4", confidenceColor.bg)}>
               <div className="flex items-center justify-between mb-2">
                 <p className="text-sm font-medium">AI Confidence</p>
                 <div className="flex items-center gap-2">
-                  {task.confidence >= 70 ? (
-                    <TrendingUp className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
-                  ) : task.confidence >= 50 ? (
-                    <Minus className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
+                  {confidenceValue === null ? (
+                    <Minus className={cn("w-5 h-5", confidenceColor.text)} />
+                  ) : confidenceValue >= 70 ? (
+                    <TrendingUp className={cn("w-5 h-5", confidenceColor.text)} />
+                  ) : confidenceValue >= 50 ? (
+                    <Minus className={cn("w-5 h-5", confidenceColor.text)} />
                   ) : (
-                    <TrendingDown className={cn("w-5 h-5", getConfidenceColor(task.confidence).text)} />
+                    <TrendingDown className={cn("w-5 h-5", confidenceColor.text)} />
                   )}
-                  <span className={cn("text-2xl font-bold", getConfidenceColor(task.confidence).text)}>
-                    {task.confidence}%
+                  <span className={cn("text-2xl font-bold", confidenceColor.text)}>
+                    {confidenceValue === null ? 'N/A' : `${parseFloat(confidenceValue.toFixed(2))}%`}
                   </span>
                 </div>
               </div>
-              <div className="h-3 bg-white/50 rounded-full overflow-hidden">
-                <div 
-                  className={cn(
-                    "h-full rounded-full transition-all",
-                    task.confidence >= 90 ? "bg-green-500" :
-                    task.confidence >= 70 ? "bg-yellow-500" :
-                    task.confidence >= 50 ? "bg-orange-500" : "bg-red-500"
-                  )}
-                  style={{ width: `${task.confidence}%` }}
-                />
-              </div>
+              {confidenceValue !== null && (
+                <div className="h-3 bg-white/50 rounded-full overflow-hidden">
+                  <div 
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      confidenceValue >= 90 ? "bg-green-500" :
+                      confidenceValue >= 70 ? "bg-yellow-500" :
+                      confidenceValue >= 50 ? "bg-orange-500" : "bg-red-500"
+                    )}
+                    style={{ width: `${confidenceValue}%` }}
+                  />
+                </div>
+              )}
             </div>
+
+            {task.status === 'needs_context' && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+                <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+                  Needs Context Reason
+                </p>
+                <p className="mt-1 text-sm text-amber-900">
+                  {reauthRequired
+                    ? 'Session refresh is required to continue automation. Start takeover to refresh your Xero session.'
+                    : executionDetail?.graduation_reason === 'below_threshold'
+                      ? 'Graduation score is below the configured threshold.'
+                      : executionDetail?.graduation_reason === 'invoice_found'
+                        ? 'Invoice evidence found but additional review is still required.'
+                        : executionDetail?.graduation_reason
+                          ? 'Graduation score policy requested human context.'
+                          : (String((task.extractedData as any)?.needs_context_reason || '') || 'Additional context is required to proceed.')}
+                </p>
+                {!reauthRequired && executionDetail?.graduation_reason && (
+                  <p className="mt-1 text-xs text-amber-800/90">
+                    Graduation score: {typeof executionDetail.graduation_confidence === 'number'
+                      ? `${(executionDetail.graduation_confidence * 100).toFixed(0)}%`
+                      : 'N/A'}
+                    {typeof executionDetail.graduation_threshold === 'number'
+                      ? `, threshold: ${(executionDetail.graduation_threshold * 100).toFixed(0)}%`
+                      : ''}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {executionDetail && (
+              <div className="rounded-xl border border-border bg-secondary/20 px-4 py-3 space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Auth State
+                </p>
+                <div className="flex items-center gap-2 text-sm">
+                  <span className={cn(
+                    "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
+                    authState === 'authenticated'
+                      ? 'bg-green-100 text-green-700'
+                      : authState === 'unauthenticated'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-gray-100 text-gray-700'
+                  )}>
+                    {authState}
+                  </span>
+                  {executionDetail.blocked_reason && (
+                    <span className="text-xs text-muted-foreground">
+                      blocked: {executionDetail.blocked_reason}
+                    </span>
+                  )}
+                  <span className="text-xs text-muted-foreground">
+                    profile: {authProfileState}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    policy: {authPolicy}
+                  </span>
+                  {typeof executionDetail.context_quality_score === 'number' && (
+                    <span className="text-xs text-muted-foreground">
+                      quality: {executionDetail.context_quality_score}
+                    </span>
+                  )}
+                </div>
+                {reauthRequired && (
+                  <div className="space-y-2">
+                    <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5">
+                      Session refresh required. Automation is paused until takeover is completed.
+                    </p>
+                    <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={takeoverLoading}
+                      onClick={() => runTakeoverAction('start')}
+                      title={executionDetail.browser_context_request_id ? 'Start manual takeover' : 'Will refresh execution details to resolve takeover request id'}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-100 text-amber-800 hover:bg-amber-200 disabled:opacity-60"
+                    >
+                      Start Takeover
+                    </button>
+                    <button
+                      type="button"
+                      disabled={takeoverLoading}
+                      onClick={() => runTakeoverAction('complete')}
+                      title={executionDetail.browser_context_request_id ? 'Resume automation after takeover' : 'Will refresh execution details to resolve takeover request id'}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
+                    >
+                      Resume Automation
+                    </button>
+                    </div>
+                    {(takeoverMessage || takeoverError) && (
+                      <p className={cn(
+                        "text-[11px] rounded-md px-2 py-1",
+                        takeoverError ? "bg-red-50 text-red-700 border border-red-200" : "bg-secondary/50 text-muted-foreground border border-border"
+                      )}>
+                        {takeoverError || takeoverMessage}
+                      </p>
+                    )}
+                    {(reauthRequestedAt || authProbeFinalUrl) && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {reauthRequestedAt ? `Requested: ${formatDate(reauthRequestedAt)}` : 'Requested: -'}
+                        {authProbeFinalUrl ? ` • Probe URL: ${authProbeFinalUrl}` : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isGrowthTask && (
+              <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-4">
+                <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+                  Growth Signal Context
+                </h4>
+                {growthPostUrl && (
+                  <a
+                    href={String(growthPostUrl)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+                  >
+                    <Link2 className="h-4 w-4" />
+                    Open Original Post
+                  </a>
+                )}
+                {growthPostContent && (
+                  <div className="rounded-lg border border-border bg-card p-3">
+                    <p className="text-xs font-medium text-muted-foreground">Post</p>
+                    <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">
+                      {String(growthPostContent)}
+                    </p>
+                  </div>
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Impressions</p>
+                    <p className="text-lg font-semibold">{growthImpressions ?? 'N/A'}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Reactions</p>
+                    <p className="text-lg font-semibold">{growthReactions ?? 'N/A'}</p>
+                  </div>
+                  <div className="rounded-lg border border-border bg-card p-2">
+                    <p className="text-[11px] text-muted-foreground">Comments</p>
+                    <p className="text-lg font-semibold">{growthCommentsCount ?? 'N/A'}</p>
+                  </div>
+                </div>
+                {growthComments.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Top Comments</p>
+                    <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+                      {growthComments.slice(0, 6).map((comment, index) => (
+                        <div key={`growth-comment-${index}`} className="rounded-lg border border-border bg-card p-2">
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <span>{comment.author || 'Unknown author'}</span>
+                            <span>{comment.posted_ago || ''}</span>
+                          </div>
+                          <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{comment.text || ''}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Extracted Data */}
             {task.extractedData && Object.keys(task.extractedData).length > 0 && (
@@ -325,161 +618,176 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               </div>
             )}
 
-            {/* Related Context - Now shows context requests and responses */}
-            <div>
-              <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                Related Context
-              </h4>
+            {/* Execution Timeline - For research and bookkeeping workers */}
+            {showExecutionFlowSection ? (
               <div className="space-y-3">
-                {/* Context Requests */}
-                {contextRequests.map(request => (
-                  <div key={request.id} className="space-y-2">
-                    {/* Request */}
-                    <div className={cn(
-                      "rounded-xl p-4 border",
-                      request.status === 'fulfilled' 
-                        ? "bg-green-50 border-green-200" 
-                        : "bg-blue-50 border-blue-200"
-                    )}>
-                      <div className="flex items-start gap-3">
-                        <div className={cn(
-                          "p-2 rounded-lg",
-                          request.status === 'fulfilled' ? "bg-green-100" : "bg-blue-100"
-                        )}>
-                          {request.status === 'fulfilled' ? (
-                            <CheckCircle className="w-4 h-4 text-green-600" />
-                          ) : (
-                            <AlertCircle className="w-4 h-4 text-blue-600" />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 mb-1">
-                            <span className={cn(
-                              "text-xs font-medium px-2 py-0.5 rounded-full",
-                              request.status === 'fulfilled' 
-                                ? "bg-green-100 text-green-700" 
-                                : "bg-blue-100 text-blue-700"
-                            )}>
-                              {request.status === 'fulfilled' ? 'Resolved' : 'Pending'}
-                            </span>
-                            <span className="text-xs text-muted-foreground">
-                              {new Date(request.created_at).toLocaleDateString()}
-                            </span>
-                          </div>
-                          <p className="text-sm font-medium text-foreground">{request.message}</p>
-                        </div>
-                      </div>
+                <button
+                  type="button"
+                  onClick={() => setExecutionFlowCollapsed(prev => !prev)}
+                  className="w-full flex items-center justify-between"
+                >
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                      Execution Flow
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-700 text-[11px] font-semibold">
+                      {executionFlowWorkerLabel}
+                    </span>
+                  </div>
+                  {executionFlowCollapsed ? (
+                    <ChevronRight className="w-4 h-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-muted-foreground" />
+                  )}
+                </button>
+                {timelineSourceLabel && (
+                  <div className="text-[11px] text-muted-foreground -mt-2">
+                    {timelineSourceLabel}
+                  </div>
+                )}
 
-                      {/* Responses */}
-                      {request.responses.length > 0 && (
-                        <div className="mt-3 pt-3 border-t border-green-200 space-y-2">
-                          {request.responses.map(response => (
-                            <div 
-                              key={response.id}
-                              className="flex items-center gap-3 px-3 py-2 bg-white/50 rounded-lg"
-                            >
-                              <div className={cn("p-1.5 rounded-lg", CONTEXT_TYPE_COLORS[response.context_type] || "bg-gray-100")}>
-                                {CONTEXT_TYPE_ICONS[response.context_type] || <FileText className="w-4 h-4" />}
-                              </div>
-                              <div className="flex-1 min-w-0">
-                                <p className="text-sm font-medium text-foreground truncate">{response.title}</p>
-                                {response.content && (
-                                  <p className="text-xs text-muted-foreground truncate">{response.content}</p>
+                {!executionFlowCollapsed && (
+                  <>
+                    {loadingExecution ? (
+                      <div className="flex items-center justify-center py-8">
+                        <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary"></div>
+                      </div>
+                    ) : (
+                      <>
+                        {isWaitingForFirstStep && (
+                          <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-700">
+                            Research started. First execution step will appear once browser actions are persisted.
+                          </div>
+                        )}
+
+                        {/* Concise normalized flow steps (preferred UI abstraction) */}
+                        {executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0 && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.customer_flow_steps.map((step, index) => (
+                              <div
+                                key={`${step.step_number}-${index}-customer`}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs border",
+                                  step.outcome === 'error'
+                                    ? "bg-red-50 border-red-200"
+                                    : step.outcome === 'start'
+                                      ? "bg-blue-50 border-blue-200"
+                                      : "bg-secondary/30 border-border"
+                                )}
+                              >
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {step.step_number}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{step.label}</p>
+                                  {step.details && typeof step.details.summary === 'string' && (
+                                    <p className="text-[10px] text-muted-foreground truncate">{step.details.summary}</p>
+                                  )}
+                                </div>
+                                {step.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(step.timestamp).toLocaleTimeString()}
+                                  </span>
                                 )}
                               </div>
-                              {response.url && (
-                                <a 
-                                  href={response.url} 
-                                  target="_blank" 
-                                  rel="noopener noreferrer"
-                                  className="p-1 hover:bg-secondary rounded"
-                                >
-                                  <ExternalLink className="w-4 h-4 text-muted-foreground" />
-                                </a>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                            ))}
+                          </div>
+                        )}
 
-                      {/* Add context button for pending requests */}
-                      {request.status !== 'fulfilled' && (
-                        <>
-                          {/* Agent Input Form - for structured agent requests */}
-                          {request.request_type === 'agent_input' && request.input_schema ? (
-                            <div className="mt-3">
-                              <AgentInputForm
-                                request={request}
-                                onResponseAdded={handleContextAdded}
-                                onCancel={() => handleCancelContextRequest(request.id)}
-                              />
-                            </div>
-                          ) : showAddContext === request.id ? (
-                            <div className="mt-3">
-                              <ContextResponseForm
-                                request={request}
-                                onResponseAdded={handleContextAdded}
-                                onCancel={() => setShowAddContext(null)}
-                              />
-                            </div>
-                          ) : (
-                            <div className="mt-3 flex gap-2">
-                              <button
-                                onClick={() => setShowAddContext(request.id)}
-                                className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-white/80 text-blue-700 rounded-lg text-sm font-medium transition-colors"
+                        {/* Legacy normalized flow steps fallback */}
+                        {executionDetail?.flow_steps && executionDetail.flow_steps.length > 0 && !(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.flow_steps.map((step, index) => (
+                              <div
+                                key={`${step.step_number}-${index}`}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs border",
+                                  step.outcome === 'error'
+                                    ? "bg-red-50 border-red-200"
+                                    : step.outcome === 'start'
+                                      ? "bg-blue-50 border-blue-200"
+                                      : "bg-secondary/30 border-border"
+                                )}
                               >
-                                <Plus className="w-4 h-4" />
-                                Add Context
-                              </button>
-                              <button
-                                onClick={() => handleCancelContextRequest(request.id)}
-                                disabled={cancellingRequest}
-                                className="flex items-center justify-center gap-2 px-3 py-2 bg-white/50 hover:bg-red-50 text-gray-600 hover:text-red-600 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
-                                title="Cancel this context request"
-                              >
-                                <X className="w-4 h-4" />
-                                Cancel
-                              </button>
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {step.step_number}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{step.label}</p>
+                                  <p className="text-[10px] text-muted-foreground">{step.task}</p>
+                                </div>
+                                {step.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(step.timestamp).toLocaleTimeString()}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
-                {/* Default context from extracted data (if no requests) */}
-                {contextRequests.length === 0 && (
-                  <>
-                    {task.extractedData?.vendor && (
-                      <ContextItem 
-                        icon={<Mail className="w-4 h-4" />}
-                        title={`Email from ${task.extractedData.vendor}`}
-                        subtitle={task.extractedData.description || `Confirmation for ${task.extractedData.category || 'purchase'}`}
-                        type="email"
-                      />
-                    )}
-                    {task.extractedData?.date && (
-                      <ContextItem 
-                        icon={<Calendar className="w-4 h-4" />}
-                        title="Related Calendar Event"
-                        subtitle={`${task.extractedData.date}${task.extractedData.category === 'Travel' ? ' - Business Trip' : ''}`}
-                        type="calendar"
-                      />
-                    )}
-                    {!task.extractedData?.vendor && !task.extractedData?.date && (
-                      <div className="text-center py-6 text-muted-foreground">
-                        <Link2 className="w-8 h-8 mx-auto mb-2 opacity-50" />
-                        <p className="text-sm">No related context found</p>
-                        <p className="text-xs mt-1">Request context or wait for HybrIE-Memory enrichment</p>
-                      </div>
+                        {/* Visual Flow Diagram for Bookkeeping - uses execution_timeline (bookkeeper steps) */}
+                        {task.type === 'bookkeeping' && executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0 && (
+                          <BookkeeperFlowDiagram
+                            phase={task.status === 'booked' || isBookkeeperFinalized ? 'complete' : executionDetail.execution_timeline.length > 7 ? 'reconciliation' : 'login'}
+                            stepResults={executionDetail.execution_timeline.reduce((acc: any, step: any) => ({
+                              ...acc,
+                              [step.step_number]: { success: step.success, duration_ms: step.duration_ms, error: step.error }
+                            }), {})}
+                          />
+                        )}
+
+                        {/* Detailed Timeline List - uses execution_timeline (bookkeeper steps) */}
+                        {executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0 && (
+                          <ExecutionTimeline
+                            timeline={executionDetail.execution_timeline as any}
+                            className="mt-4"
+                          />
+                        )}
+
+                        {/* Browser Events Timeline - for browser execution history */}
+                        {executionDetail?.timeline && executionDetail.timeline.length > 0 && !executionDetail?.execution_timeline?.length && !(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) && !(executionDetail?.flow_steps && executionDetail.flow_steps.length > 0) && (
+                          <div className="space-y-2 max-h-80 overflow-y-auto">
+                            {executionDetail.timeline.map((event, index) => (
+                              <div
+                                key={index}
+                                className={cn(
+                                  "flex gap-3 p-2 rounded-lg text-xs",
+                                  event.type === 'complete'
+                                    ? "bg-green-50 border border-green-200"
+                                    : event.type === 'error'
+                                      ? "bg-red-50 border border-red-200"
+                                      : event.type === 'start'
+                                        ? "bg-blue-50 border border-blue-200"
+                                        : "bg-secondary/30 border border-border"
+                                )}
+                              >
+                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                  {event.type === 'navigate' ? '🧭' : event.type === 'click' ? '👆' : event.type === 'fill' ? '⌨️' : event.type === 'get_dom' ? '📄' : event.type === 'done' ? '✅' : '•'}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <p className="font-medium text-foreground truncate">{event.description}</p>
+                                  {event.url && (
+                                    <p className="text-[10px] text-blue-500 truncate">{event.url}</p>
+                                  )}
+                                </div>
+                                {event.timestamp && (
+                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                    {new Date(event.timestamp).toLocaleTimeString()}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}
               </div>
-            </div>
+            ) : null}
 
-            {/* Session Replay Button - Only show if recording exists */}
+            {/* Session Replay Button - Legacy video recording */}
             {task.sessionRecordingUrl && (
               <button
                 onClick={() => setShowVideoReplay(true)}
@@ -502,7 +810,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
               </button>
             )}
 
-            {/* Video Replay Modal */}
+            {/* Video Replay Modal - Legacy */}
             {showVideoReplay && task.sessionRecordingUrl && (
               <VideoReplayViewer
                 videoUrl={task.sessionRecordingUrl}
@@ -513,7 +821,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
             )}
 
             {/* Action Buttons - for changing task status */}
-            {onStatusChange && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
+            {onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Actions
@@ -549,7 +857,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
             )}
 
             {/* Pending task actions */}
-            {onStatusChange && task.status === 'pending' && (
+            {onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Quick Actions
@@ -570,39 +878,19 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onRequestContex
                     Reject
                   </button>
                 </div>
-                <button
-                  onClick={() => onRequestContext?.(task)}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-blue-100 hover:bg-blue-200 text-blue-700 rounded-lg text-sm font-medium transition-colors"
-                >
-                  <MessageSquare className="w-4 h-4" />
-                  Request Context
-                </button>
-
               </div>
             )}
           </div>
+
+          <ManagedAuthPopover
+            isOpen={managedAuthOpen}
+            viewerUrl={managedAuthUrl}
+            onClose={() => setManagedAuthOpen(false)}
+            title="Stimulir Managed Auth"
+          />
         </motion.div>
       )}
     </AnimatePresence>
-  );
-}
-
-function ContextItem({ icon, title, subtitle, type }: { icon: React.ReactNode; title: string; subtitle: string; type: string }) {
-  return (
-    <div className="flex items-center gap-3 px-4 py-3 bg-secondary/50 rounded-lg hover:bg-secondary transition-colors cursor-pointer group">
-      <div className={cn(
-        "p-2 rounded-lg",
-        type === 'email' ? "bg-purple-100 text-purple-600" :
-        type === 'calendar' ? "bg-blue-100 text-blue-600" : "bg-gray-100 text-gray-600"
-      )}>
-        {icon}
-      </div>
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-foreground truncate">{title}</p>
-        <p className="text-xs text-muted-foreground truncate">{subtitle}</p>
-      </div>
-      <ExternalLink className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
-    </div>
   );
 }
 
@@ -621,7 +909,6 @@ function getStatusColor(status: string) {
     case 'approved': return 'bg-green-100 text-green-800';
     case 'rejected': return 'bg-red-100 text-red-800';
     case 'needs_context': return 'bg-blue-100 text-blue-800';
-    case 'needs_human': return 'bg-orange-100 text-orange-800';
     case 'leased': return 'bg-indigo-100 text-indigo-700';
     case 'failed': return 'bg-rose-100 text-rose-700';
     case 'completed': return 'bg-emerald-100 text-emerald-700';

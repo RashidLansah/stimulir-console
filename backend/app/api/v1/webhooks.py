@@ -143,11 +143,11 @@ async def create_tasks_from_bank_transactions(
             else:
                 summary = f"Review bank transaction: {currency} {total_amount:.2f} - {contact_name}"
 
-            # Create task with LOW confidence (0.1) - needs browser agent context
+            # Create task as LEASED for direct Choreo pickup (skip PENDING state)
             task = Task(
                 task_type=TaskType.BANK_TRANSACTION.value,
                 summary=summary,
-                status=TaskStatus.PENDING.value,
+                status=TaskStatus.LEASED.value,  # Direct to LEASED - Choreo polls immediately
                 confidence_score=0.1,  # LOW - needs context from browser agent
                 business_profile_id=connection.business_profile_id,
                 source_connection_id=connection.id,  # Track which integration created this
@@ -188,6 +188,16 @@ async def create_tasks_from_bank_transactions(
             for task in created_tasks:
                 await db.refresh(task)  # Ensure we have the generated ID and timestamp
                 await broadcast_task_created(profile_id, task_to_broadcast_dict(task))
+
+                # Emit Choreo event for low-confidence tasks that need research
+                # Confidence is stored on a 0–100 scale across the app.
+                if settings.CHOREO_ENABLED and task.confidence_score < 50:
+                    try:
+                        from app.services.choreo_worker import emit_research_event
+                        await emit_research_event(str(task.id), profile_id, db=db)
+                        logger.debug(f"Enqueued Choreo research event for task {task.id}")
+                    except Exception as e:
+                        logger.warning(f"Failed to enqueue Choreo event for task {task.id}: {e}")
 
         logger.info(f"Created {tasks_created} tasks from bank transactions for business {connection.business_profile_id}")
         return tasks_created
@@ -484,4 +494,3 @@ async def handle_connection_event(
         # New connection created - this would typically be handled by our callback endpoint
         # but we log it here for completeness
         logger.info(f"New connection created via Nango: {connection_id} for {provider}")
-

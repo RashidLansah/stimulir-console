@@ -77,6 +77,9 @@ async def get_stored_browser_context(
         'hackernews': ['.ycombinator.com', '.news.ycombinator.com'],
         'instagram': ['.instagram.com'],
         'producthunt': ['.producthunt.com'],
+        'gmail': ['.google.com', '.gmail.com', 'mail.google.com', 'accounts.google.com'],
+        'google': ['.google.com', 'accounts.google.com'],
+        'calendar': ['.google.com', 'calendar.google.com', 'accounts.google.com'],
     }
     
     domains = PLATFORM_DOMAINS.get(platform, [])
@@ -109,7 +112,35 @@ async def get_stored_browser_context(
                 logger.info(f"No cookies found for {platform} domains: {domains}")
                 return {}
             
-            logger.info(f"Found {len(filtered_cookies)} cookies for {platform}")
+            # For LinkedIn, only keep essential auth cookies to avoid redirect loops
+            # Many tracking/analytics cookies can cause ERR_TOO_MANY_REDIRECTS
+            if platform == 'linkedin':
+                ESSENTIAL_COOKIES = {'li_at', 'JSESSIONID', 'liap', 'li_mc', 'li_rm', 'li_gc'}
+                original_count = len(filtered_cookies)
+                filtered_cookies = [c for c in filtered_cookies if c.get('name') in ESSENTIAL_COOKIES]
+                logger.info(f"LinkedIn: kept {len(filtered_cookies)} essential cookies from {original_count}")
+            elif platform in ('gmail', 'google', 'calendar'):
+                # Google auth cookies - keep essential ones for session maintenance
+                GOOGLE_ESSENTIAL = {
+                    'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LSID',  # Core Google auth
+                    '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PAPISID', '__Secure-3PAPISID',  # Secure auth
+                    'NID', 'SIDCC', '__Secure-1PSIDCC', '__Secure-3PSIDCC',  # Session/security
+                    'GMAIL_AT', 'COMPASS',  # Gmail-specific
+                }
+                original_count = len(filtered_cookies)
+                # Keep essential cookies, but also keep any cookies we haven't explicitly excluded
+                GOOGLE_EXCLUDE = {'CONSENT', 'SOCS', '1P_JAR', 'AEC', 'OTZ', 'SEARCH_SAMESITE'}
+                filtered_cookies = [
+                    c for c in filtered_cookies
+                    if c.get('name') in GOOGLE_ESSENTIAL or c.get('name') not in GOOGLE_EXCLUDE
+                ]
+                logger.info(f"Google: kept {len(filtered_cookies)} cookies from {original_count}")
+            else:
+                # For other platforms, just exclude known problematic cookies
+                EXCLUDE_COOKIES = {'lang', 'bcookie', 'bscookie', 'lidc', 'UserMatchHistory', 'AnalyticsSyncHistory'}
+                original_count = len(filtered_cookies)
+                filtered_cookies = [c for c in filtered_cookies if c.get('name') not in EXCLUDE_COOKIES]
+                logger.info(f"Found {len(filtered_cookies)} cookies for {platform} (filtered {original_count - len(filtered_cookies)} redirect-prone cookies)")
             
             # Convert to Playwright storage_state format
             storage_state = convert_to_storage_state(filtered_cookies, [])
@@ -121,37 +152,57 @@ async def get_stored_browser_context(
 
 
 async def execute_growth_browser_task(
-    prompt: str, 
+    prompt: str,
     task_name: str,
     platform: Optional[str] = None,
     use_auth: bool = False,
     business_profile_id: Optional[UUID] = None,
+    record_session: bool = False,  # Disabled for headless growth workers
+    service_url: Optional[str] = None,
+    model: Optional[str] = None,  # Model key: minimax-m2.1, kimi-k2, glm-4.7
 ) -> Dict[str, Any]:
     """
     Execute a browser task using the growth-browser-service container.
-    
+
     Uses the dedicated growth browser service to avoid conflicts with
-    verification tasks.
-    
+    verification tasks. Supports parallel headless workers.
+
     Args:
         prompt: The browser-use prompt/instructions
         task_name: Identifier for the task (for logging/recordings)
         platform: Target platform for auth context ('linkedin', 'twitter', 'reddit')
         use_auth: Whether to use stored browser context for authentication
         business_profile_id: Business profile to get auth context for
-    
+        record_session: Whether to record the session (default False for headless)
+        service_url: Override for browser service URL
+        model: Model key for LLM (minimax-m2.1, kimi-k2, glm-4.7)
+
     The browser-service API expects:
     - task_description: The prompt/instructions
     - storage_state: Playwright storage_state dict (cookies + localStorage)
-    - task_id: Optional identifier for recordings
-    - record_session: Whether to record (default True)
+    - task_id: Optional identifier
+    - record_session: Whether to record (default False)
     - include_branding: Whether to show browser-use branding
+    - platform: Platform hint for worker routing
+    - model: Model key for multi-model support
+    
+    Returns:
+        Dict with keys:
+        - success: bool
+        - output: task output
+        - history: execution history
+        - worker_id: which worker executed the task (multi-worker mode)
     """
-    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+    from app.services.supabase_storage import supabase_storage_service
+    
+    browser_service_url = service_url or settings.GROWTH_BROWSER_SERVICE_URL
     
     if not browser_service_url:
         logger.warning("No browser service URL configured for growth tasks")
-        return {"error": "browser_service_not_configured", "message": "Set GROWTH_BROWSER_SERVICE_URL or BROWSER_SERVICE_URL"}
+        return {
+            "error": "browser_service_not_configured",
+            "message": "Set GROWTH_BROWSER_SERVICE_URL in .env",
+        }
     
     execute_url = f"{browser_service_url.rstrip('/')}/execute"
     
@@ -165,8 +216,8 @@ async def execute_growth_browser_task(
             logger.info(f"No auth context available for {platform}, proceeding without auth")
     
     try:
-        logger.info(f"Sending task to browser service: {execute_url}")
-        async with httpx.AsyncClient(timeout=300.0) as client:
+        logger.info(f"Sending task to browser service: {execute_url}, model={model}")
+        async with httpx.AsyncClient(timeout=600.0) as client:  # 10 min timeout for complex tasks
             response = await client.post(
                 execute_url,
                 json={
@@ -174,14 +225,16 @@ async def execute_growth_browser_task(
                     "task_id": task_name,
                     "storage_state": storage_state,  # Playwright-compatible storage state
                     "extension_context": {},
-                    "record_session": False,  # Disable recording for growth tasks to save resources
+                    "record_session": record_session,  # Enable recording for all growth tasks
                     "include_branding": False,  # No branding overlays
+                    "platform": platform,  # Platform hint for worker
+                    "model": model,  # Model key for multi-model support
                 }
             )
             
             if response.status_code == 200:
                 result = response.json()
-                logger.info(f"Browser task completed: success={result.get('success')}")
+                logger.info(f"Browser task completed: success={result.get('success')}, worker={result.get('worker_id')}")
                 return result
             else:
                 logger.error(f"Browser service error: {response.status_code} - {response.text}")
@@ -197,6 +250,56 @@ async def execute_growth_browser_task(
     except httpx.RequestError as e:
         logger.error(f"Failed to connect to growth browser service: {e}")
         return {"error": "browser_service_request_error", "message": str(e)}
+
+
+async def _upload_growth_recordings(
+    task_id: str,
+    browser_service_url: str,
+) -> Dict[str, Optional[str]]:
+    """
+    Download recordings from browser-service and upload to Supabase Storage.
+    
+    Args:
+        task_id: Task ID for the recording
+        browser_service_url: Base URL of browser-service
+        
+    Returns:
+        {"video_url": str | None, "trace_url": str | None}
+    """
+    from app.services.supabase_storage import supabase_storage_service
+    
+    try:
+        # Download video and trace from browser-service
+        recordings = await supabase_storage_service.download_growth_recording(
+            task_id=task_id,
+            browser_service_url=browser_service_url,
+        )
+        
+        video_data = recordings.get("video")
+        trace_data = recordings.get("trace")
+        
+        if not video_data and not trace_data:
+            logger.warning(f"No recordings to upload for task {task_id}")
+            return {"video_url": None, "trace_url": None}
+        
+        # Upload to Supabase
+        urls = await supabase_storage_service.upload_growth_recording(
+            task_id=task_id,
+            video_data=video_data,
+            trace_data=trace_data,
+        )
+        
+        # Cleanup from browser-service container
+        await supabase_storage_service.delete_growth_recording_from_browser_service(
+            task_id=task_id,
+            browser_service_url=browser_service_url,
+        )
+        
+        return urls
+        
+    except Exception as e:
+        logger.error(f"Failed to upload growth recordings for task {task_id}: {e}")
+        return {"video_url": None, "trace_url": None}
 
 
 def parse_browser_result(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -337,7 +440,8 @@ async def process_topic(
         })
     
     # Platforms that require authentication for best results
-    AUTH_PLATFORMS = {'linkedin', 'twitter', 'instagram'}
+    # Reddit added to bypass Cloudflare detection
+    AUTH_PLATFORMS = {'linkedin', 'twitter', 'instagram', 'reddit'}
     
     # Execute each prompt
     for prompt in prompts:
@@ -406,7 +510,12 @@ def _build_source_url(source: str, source_id: str) -> Optional[str]:
     elif source == "twitter":
         return f"https://twitter.com/i/status/{clean_id}"
     elif source == "linkedin":
-        return f"https://www.linkedin.com/feed/update/{clean_id}"
+        # LinkedIn activity URLs need the urn:li:activity: format
+        # Example: https://www.linkedin.com/feed/update/urn:li:activity:7418998298314776577
+        if clean_id.startswith("urn:"):
+            return f"https://www.linkedin.com/feed/update/{clean_id}"
+        else:
+            return f"https://www.linkedin.com/feed/update/urn:li:activity:{clean_id}"
     
     return None
 
@@ -532,6 +641,21 @@ async def parse_and_store_signals(
                 except:
                     num_comments = None
             
+            # Generate title from content if not provided (LinkedIn posts don't have titles)
+            title = signal_data.get("title")
+            if not title and post_content:
+                # Use first 80 chars of content as title, truncate at word boundary
+                title = post_content[:80].rsplit(' ', 1)[0] + ('...' if len(post_content) > 80 else '')
+            
+            # Build author_data with extra metadata
+            author_data = {}
+            if signal_data.get("author_followers"):
+                author_data["followers"] = signal_data.get("author_followers")
+            if signal_data.get("author_connections"):
+                author_data["connections"] = signal_data.get("author_connections")
+            if signal_data.get("author_location"):
+                author_data["location"] = signal_data.get("author_location")
+            
             # Create signal with structured data
             signal = DemandSignal(
                 project_id=topic.project_id,  # Inherit project from topic
@@ -539,10 +663,14 @@ async def parse_and_store_signals(
                 source=source,
                 source_url=source_url,
                 source_id=source_id,
-                title=signal_data.get("title"),
+                title=title,
                 content=post_content,
                 author=signal_data.get("author"),
                 author_profile_url=signal_data.get("author_profile_url"),
+                author_title=signal_data.get("author_title"),
+                author_company=signal_data.get("author_company"),
+                author_bio=signal_data.get("author_bio"),
+                author_data=author_data if author_data else None,
                 comments=structured_comments,
                 score=score,
                 num_comments=num_comments,
@@ -562,7 +690,39 @@ async def parse_and_store_signals(
             continue
     
     await session.commit()
+    
+    # Trigger real-time analysis for new signals
+    if signals:
+        await _trigger_analysis_for_signals(session, signals)
+    
     return signals
+
+
+async def _trigger_analysis_for_signals(
+    session: AsyncSession,
+    signals: List[DemandSignal],
+) -> None:
+    """
+    Trigger analysis worker for newly captured signals.
+    
+    Runs analysis in background for each signal that passes config rules.
+    """
+    from app.services.growth_analysis_worker import trigger_realtime_analysis
+    
+    logger.info(f"Triggering analysis for {len(signals)} new signals")
+    
+    analyzed_count = 0
+    for signal in signals:
+        try:
+            insight = await trigger_realtime_analysis(signal, session)
+            if insight:
+                analyzed_count += 1
+                logger.info(f"Created insight {insight.id} for signal {signal.id} (intent: {insight.intent_score})")
+        except Exception as e:
+            logger.error(f"Failed to analyze signal {signal.id}: {e}")
+            continue
+    
+    logger.info(f"Analysis complete: {analyzed_count}/{len(signals)} signals analyzed")
 
 
 # =============================================================================
@@ -731,31 +891,71 @@ async def _update_lead_from_enrichment(lead: GrowthLead, enrichment_data: Dict[s
 # =============================================================================
 
 async def generate_artifact_content(
-    playbook: GrowthPlaybook,
+    playbook: Optional[GrowthPlaybook],
     artifact_type: str,
     context: Optional[str] = None,
+    lead_context: Optional[Dict[str, Any]] = None,
     session: Optional[AsyncSession] = None,
 ) -> Dict[str, Any]:
     """
-    Generate artifact content using LLM based on playbook.
+    Generate artifact content using LLM based on playbook and/or lead context.
     
-    Uses Nebius AI Studio (Kimi K2 Thinking model) for content generation.
+    Uses Nebius AI Studio for content generation.
     Falls back to template-based generation if LLM is unavailable.
+    
+    Args:
+        playbook: Optional GrowthPlaybook for messaging context
+        artifact_type: Type of artifact to generate
+        context: Additional text context for generation
+        lead_context: Dict with lead personalization data (name, company, title, etc.)
+        session: Optional DB session for tracing
     """
-    # Build playbook context for LLM
-    playbook_context = {
-        "name": playbook.name,
-        "positioning_statement": playbook.positioning_statement,
-        "tagline": playbook.tagline,
-        "value_props": playbook.value_props or [],
-        "proof_points": playbook.proof_points or [],
-        "pain_points": [],  # Extract from ICP if available
-        "objection_handlers": playbook.objection_handlers or {},
-        "discovery_questions": playbook.discovery_questions or [],
+    # Normalize frontend artifact types to backend enum values
+    frontend_to_backend = {
+        "cold_email": ArtifactType.EMAIL_SEQUENCE.value,
+        "linkedin_message": ArtifactType.LINKEDIN_SEQUENCE.value,
+        "linkedin_outreach": ArtifactType.LINKEDIN_SEQUENCE.value,
+        "battlecard": ArtifactType.OBJECTION_HANDLER.value,
+        "case_study": ArtifactType.CASE_STUDY.value,
+        "one_pager": ArtifactType.ONE_PAGER.value,
     }
+    if artifact_type in frontend_to_backend:
+        artifact_type = frontend_to_backend[artifact_type]
+    
+    # Build playbook context for LLM
+    playbook_context = {}
+    if playbook:
+        playbook_context = {
+            "name": playbook.name,
+            "positioning_statement": playbook.positioning_statement,
+            "tagline": playbook.tagline,
+            "value_props": playbook.value_props or [],
+            "proof_points": playbook.proof_points or [],
+            "pain_points": [],  # Extract from ICP if available
+            "objection_handlers": playbook.objection_handlers or {},
+            "discovery_questions": playbook.discovery_questions or [],
+        }
+    else:
+        # Minimal context if no playbook
+        playbook_context = {
+            "name": "Generic",
+            "positioning_statement": "",
+            "tagline": "",
+            "value_props": [],
+            "proof_points": [],
+            "pain_points": [],
+            "objection_handlers": {},
+            "discovery_questions": [],
+        }
     
     # Create trace for LLM generation if session provided
     trace = None
+    trace_title = f"Generate {artifact_type}"
+    if playbook:
+        trace_title += f": {playbook.name}"
+    if lead_context:
+        trace_title += f" for {lead_context.get('name', 'Lead')}"
+        
     if session:
         trace = ChatTraceLogger(
             session,
@@ -763,11 +963,12 @@ async def generate_artifact_content(
             prompt_key=f"generate_{artifact_type}",
         )
         await trace.start()
-        trace.set_title(f"Generate {artifact_type}: {playbook.name}")
+        trace.set_title(trace_title)
         await trace.log_info(f"Starting artifact generation", {
-            "playbook_id": str(playbook.id),
-            "playbook_name": playbook.name,
+            "playbook_id": str(playbook.id) if playbook else None,
+            "playbook_name": playbook.name if playbook else None,
             "artifact_type": artifact_type,
+            "lead_name": lead_context.get("name") if lead_context else None,
         })
     
     # Check if LLM is available
@@ -797,13 +998,15 @@ async def generate_artifact_content(
         if trace:
             await trace.log_info(f"Calling LLM for {llm_artifact_type}", {
                 "llm_artifact_type": llm_artifact_type,
-                "model": "moonshotai/Kimi-K2-Instruct",
+                "model": "moonshotai/Kimi-K2.5",
+                "has_lead_context": lead_context is not None,
             })
         
         result = await generate_artifact_with_llm(
             artifact_type=llm_artifact_type,
             playbook_context=playbook_context,
             user_context=context,
+            lead_context=lead_context,
             llm_client=llm_client,
         )
         

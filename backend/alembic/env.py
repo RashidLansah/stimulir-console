@@ -1,4 +1,5 @@
 import asyncio
+import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -7,6 +8,10 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context as alembic_context
 
+# Load runtime settings early so Secrets Manager preload can populate DATABASE_URL
+# before Alembic constructs its engine.
+from app.core.config import settings
+
 # Import your models here
 from app.core.database import Base
 from app.models import *  # Import all models to register them
@@ -14,6 +19,14 @@ from app.models import *  # Import all models to register them
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = alembic_context.config
+
+# Prefer runtime DATABASE_URL (env or Secrets Manager preload) over the placeholder
+# value in alembic.ini. This fixes migrations in ECS where secrets are injected at
+# runtime instead of being hardcoded in the config file.
+database_url = (getattr(settings, "DATABASE_URL", "") or "").strip() or (os.getenv("DATABASE_URL", "") or "").strip()
+if database_url:
+    # Alembic uses ConfigParser interpolation, so `%` must be escaped as `%%`.
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -67,10 +80,13 @@ async def run_async_migrations() -> None:
 
     """
 
+    # Supabase pooler uses pgbouncer; prepared statements can break in transaction pooling mode.
+    # Disable statement cache for Alembic connections to avoid DuplicatePreparedStatementError.
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args={"statement_cache_size": 0},
     )
 
     async with connectable.connect() as connection:

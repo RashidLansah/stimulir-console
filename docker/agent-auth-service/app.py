@@ -1,0 +1,1296 @@
+import asyncio
+import json
+import os
+import re
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
+
+import orjson
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Playwright
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _is_xero_authenticated(final_url: str | None) -> bool:
+    if not final_url:
+        return False
+    url = final_url.lower()
+    if "login.xero.com" in url:
+        return False
+    if "/identity/user/login" in url:
+        return False
+    if "go.xero.com" in url or "app.xero.com" in url:
+        return True
+    return False
+
+
+def _detect_blocked_reason(final_url: str | None, page_html: str | None) -> Optional[str]:
+    url = (final_url or "").lower()
+    html = (page_html or "").lower()
+
+    # MFA/verification flows are typically on login.xero.com but not the plain login page.
+    if (
+        "/identity/user/challenge" in url
+        or "/identity/user/verification" in url
+        or "verification code" in html
+        or "security code" in html
+        or "two-factor" in html
+        or "two factor" in html
+        or "authenticator" in html
+        or "enter the code" in html
+    ):
+        return "mfa_required"
+
+    # Explicit invalid-credentials errors.
+    if "your email or password is incorrect" in html or "email or password is incorrect" in html:
+        return "invalid_credentials"
+
+    if "login.xero.com" in url or "/identity/user/login" in url:
+        return "login_wall"
+    if (
+        "access denied" in html
+        or "akamai" in html
+        or "edgesuite" in html
+        or "captcha" in html
+        or "bot detection" in html
+        or "challenge" in html
+    ):
+        return "waf_block"
+    return None
+
+
+@dataclass
+class AuthSession:
+    session_id: str
+    provider: str
+    business_profile_id: str
+    created_at: datetime
+    expires_at: datetime
+    browser: Browser
+    context: BrowserContext
+    page: Page
+
+
+class SessionCreateRequest(BaseModel):
+    provider: str = Field(default="xero")
+    business_profile_id: str
+    # Seed cookies to try and reuse an existing session (session-only).
+    cookies: Optional[list[dict[str, Any]]] = None
+
+
+class SessionCreateResponse(BaseModel):
+    session_id: str
+    provider: str
+    viewer_url: str
+    expires_at: datetime
+
+
+class SessionStatusResponse(BaseModel):
+    session_id: str
+    provider: str
+    final_url: Optional[str] = None
+    authenticated: bool
+    blocked_reason: Optional[str] = None
+    expires_at: datetime
+
+
+class SessionCompleteResponse(BaseModel):
+    session_id: str
+    provider: str
+    authenticated: bool
+    final_url: Optional[str] = None
+    blocked_reason: Optional[str] = None
+    cookies: list[dict[str, Any]] = []
+    completed_at: datetime
+
+
+app = FastAPI(title="Agent Auth Service", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8893").rstrip("/")
+NOVNC_PUBLIC_PORT = int(os.getenv("NOVNC_PUBLIC_PORT", "6083"))
+SESSION_TTL_SECONDS = int(os.getenv("AUTH_SESSION_TTL_SECONDS", "1800"))  # 30 minutes
+
+_playwright: Optional[Playwright] = None
+_sessions: Dict[str, AuthSession] = {}
+_lock = asyncio.Lock()
+
+# Best-effort parsing for where an MFA code was sent (masked email/phone).
+_MASKED_EMAIL_RE = re.compile(r"([a-z0-9._%+-])[a-z0-9._%+-]*(@[a-z0-9.-]+\\.[a-z]{2,})", re.IGNORECASE)
+_MASKED_PHONE_RE = re.compile(r"(?:ending\\s+in\\s+|\\*\\*\\*\\s*)(\\d{2,4})", re.IGNORECASE)
+
+
+async def _get_playwright() -> Playwright:
+    global _playwright
+    if _playwright is None:
+        _playwright = await async_playwright().start()
+    return _playwright
+
+
+async def _cleanup_session(session_id: str) -> None:
+    sess = _sessions.pop(session_id, None)
+    if not sess:
+        return
+    try:
+        await sess.context.close()
+    except Exception:
+        pass
+    try:
+        await sess.browser.close()
+    except Exception:
+        pass
+
+
+async def _ensure_not_expired(sess: AuthSession) -> None:
+    if sess.expires_at <= _utcnow():
+        await _cleanup_session(sess.session_id)
+        raise HTTPException(status_code=410, detail="session expired")
+
+
+async def _create_xero_session(business_profile_id: str, cookies: Optional[list[dict[str, Any]]]) -> AuthSession:
+    pw = await _get_playwright()
+    browser = await pw.chromium.launch(
+        headless=False,
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--window-size=1280,800",
+        ],
+    )
+    context = await browser.new_context(viewport={"width": 1280, "height": 800})
+    if cookies:
+        try:
+            await context.add_cookies(cookies)
+        except Exception:
+            # Cookie formats can drift; treat as best-effort seed.
+            pass
+    page = await context.new_page()
+    try:
+        await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+    except TypeError:
+        await page.goto("https://go.xero.com/")
+    await asyncio.sleep(1.0)
+
+    now = _utcnow()
+    session_id = str(uuid.uuid4())
+    return AuthSession(
+        session_id=session_id,
+        provider="xero",
+        business_profile_id=business_profile_id,
+        created_at=now,
+        expires_at=now + timedelta(seconds=SESSION_TTL_SECONDS),
+        browser=browser,
+        context=context,
+        page=page,
+    )
+
+
+def _viewer_url_for_session(session_id: str) -> str:
+    return f"{PUBLIC_BASE_URL}/sessions/{session_id}"
+
+
+async def _xero_auth_snapshot(sess: AuthSession) -> tuple[Optional[str], Optional[str], Optional[str], bool]:
+    """Return (final_url, page_html, blocked_reason, authenticated) best-effort."""
+    final_url: Optional[str]
+    try:
+        final_url = sess.page.url
+    except Exception:
+        final_url = None
+
+    page_html: Optional[str]
+    try:
+        page_html = await sess.page.content()
+    except Exception:
+        page_html = None
+
+    blocked = _detect_blocked_reason(final_url, page_html)
+    authenticated = _is_xero_authenticated(final_url) and blocked is None
+    return final_url, page_html, blocked, authenticated
+
+
+async def _xero_extract_mfa_hint(sess: AuthSession) -> Optional[str]:
+    """Best-effort extraction of where MFA was sent (masked email/phone)."""
+    try:
+        text = await sess.page.inner_text("body")
+    except Exception:
+        return None
+    if not text:
+        return None
+    lower = text.lower()
+
+    m = _MASKED_EMAIL_RE.search(lower)
+    if m:
+        return f"Check your email: {m.group(1)}***{m.group(2)}"
+
+    p = _MASKED_PHONE_RE.search(lower)
+    if p:
+        return f"Check your phone (ending in {p.group(1)})"
+
+    if "authenticator" in lower:
+        return "Check your authenticator app"
+    if "push notification" in lower or "approve sign-in" in lower:
+        return "Approve the sign-in request on your device"
+    return None
+
+
+@app.get("/health")
+async def health() -> dict:
+    return {"status": "ok", "service": "agent-auth-service", "version": "0.1.0"}
+
+
+@app.post("/sessions", response_model=SessionCreateResponse)
+async def create_session(req: SessionCreateRequest) -> SessionCreateResponse:
+    provider = (req.provider or "").lower()
+    if provider != "xero":
+        raise HTTPException(status_code=400, detail="unsupported provider")
+
+    async with _lock:
+        sess = await _create_xero_session(req.business_profile_id, req.cookies)
+        _sessions[sess.session_id] = sess
+        return SessionCreateResponse(
+            session_id=sess.session_id,
+            provider=sess.provider,
+            viewer_url=_viewer_url_for_session(sess.session_id),
+            expires_at=sess.expires_at,
+        )
+
+
+@app.get("/sessions/{session_id}/status", response_model=SessionStatusResponse)
+async def session_status(session_id: str) -> SessionStatusResponse:
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+    return SessionStatusResponse(
+        session_id=session_id,
+        provider=sess.provider,
+        final_url=final_url,
+        authenticated=authenticated,
+        blocked_reason=blocked,
+        expires_at=sess.expires_at,
+    )
+
+
+@app.post("/sessions/{session_id}/complete", response_model=SessionCompleteResponse)
+async def complete_session(session_id: str) -> SessionCompleteResponse:
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+
+    cookies: list[dict[str, Any]] = []
+    try:
+        cookies = await sess.context.cookies()
+    except Exception:
+        cookies = []
+
+    # Close immediately on complete; backend will persist cookies and re-run automation.
+    await _cleanup_session(session_id)
+
+    return SessionCompleteResponse(
+        session_id=session_id,
+        provider="xero",
+        authenticated=authenticated,
+        final_url=final_url,
+        blocked_reason=blocked,
+        cookies=cookies,
+        completed_at=_utcnow(),
+    )
+
+
+@app.post("/sessions/{session_id}/cancel")
+async def cancel_session(session_id: str) -> dict:
+    if session_id not in _sessions:
+        return {"status": "missing"}
+    await _cleanup_session(session_id)
+    return {"status": "cancelled"}
+
+
+def _render_takeover_page(session_id: str) -> str:
+    # Stimulir theme tokens (keep in sync with app branding).
+    return f"""<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>Stimulir Managed Auth</title>
+    <style>
+      :root {{
+        --st-primary: #c9a07a;
+        --st-accent: #FFB700;
+        --st-ink: #0b1220;
+        --st-muted: #6b7280;
+        --st-border: rgba(15, 23, 42, 0.10);
+        --st-bg: #ffffff;
+        --st-soft: rgba(201, 160, 122, 0.10);
+      }}
+      html, body {{ height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, \"Apple Color Emoji\", \"Segoe UI Emoji\"; }}
+      .wrap {{ height: 100%; display: flex; flex-direction: column; }}
+      .top {{ display:flex; align-items:center; justify-content:space-between; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }}
+      .brand {{ display:flex; gap: 10px; align-items:center; }}
+      .mark {{ width: 12px; height: 12px; border-radius: 999px; background: var(--st-accent); box-shadow: 0 0 0 4px rgba(255,183,0,0.15); }}
+      .title {{ font-weight: 700; letter-spacing: -0.01em; }}
+      .sub {{ font-size: 12px; color: var(--st-muted); }}
+      .btn {{ appearance:none; border:1px solid var(--st-border); background: white; padding: 8px 10px; border-radius: 10px; font-weight: 600; cursor: pointer; }}
+      .btn.primary {{ border-color: rgba(201,160,122,0.35); background: linear-gradient(180deg, rgba(201,160,122,0.22), rgba(201,160,122,0.10)); }}
+      .btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+      .main {{ flex: 1; display: grid; grid-template-columns: 390px 1fr; gap: 14px; padding: 14px; }}
+      .card {{ border: 1px solid var(--st-border); border-radius: 14px; background: rgba(255,255,255,0.9); overflow: hidden; }}
+      .card .hd {{ padding: 12px 12px; border-bottom: 1px solid var(--st-border); }}
+      .card .bd {{ padding: 12px 12px; }}
+      .steps {{ display:flex; flex-direction: column; gap: 10px; font-size: 13px; color: var(--st-ink); }}
+      .step {{ display:flex; gap: 10px; align-items:flex-start; }}
+      .n {{ width: 22px; height: 22px; border-radius: 999px; background: rgba(201,160,122,0.18); display:flex; align-items:center; justify-content:center; font-weight: 700; }}
+      .muted {{ color: var(--st-muted); font-size: 12px; }}
+      iframe {{ width: 100%; height: calc(100vh - 120px); border: 0; background: #0b1220; }}
+      .status {{ font-size: 12px; color: var(--st-muted); }}
+      .field {{ display:flex; flex-direction: column; gap: 6px; margin-top: 10px; }}
+      label {{ font-size: 12px; color: var(--st-muted); }}
+      input {{ border: 1px solid var(--st-border); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; }}
+      input:focus {{ box-shadow: 0 0 0 4px rgba(201,160,122,0.18); border-color: rgba(201,160,122,0.45); }}
+      .row {{ display:flex; gap: 10px; align-items:center; flex-wrap: wrap; margin-top: 10px; }}
+      .pill {{ display:inline-flex; align-items:center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--st-border); font-size: 12px; color: var(--st-muted); background: rgba(255,255,255,0.75); }}
+      .warn {{ border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.10); color: rgba(146,64,14,1); }}
+      .ok {{ border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.10); color: rgba(21,128,61,1); }}
+      .hide {{ display:none; }}
+      @media (max-width: 980px) {{
+        .main {{ grid-template-columns: 1fr; }}
+        iframe {{ height: 65vh; }}
+      }}
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+        <div class="top">
+        <div class="brand">
+          <div class="mark"></div>
+          <div>
+            <div class="title">Stimulir Managed Auth</div>
+            <div class="sub">Credentials are entered by you.</div>
+          </div>
+        </div>
+	        <div style="display:flex; gap: 10px; align-items:center;">
+	          <button class="btn" id="btnRefresh">Reload status</button>
+	          <button class="btn" id="btnOpenRemote">Open remote</button>
+	          <button class="btn primary" id="btnDone">I'm logged in</button>
+	        </div>
+      </div>
+        <div class="main">
+      <div class="card">
+          <div class="hd">
+            <div style="font-weight:700;">Takeover steps</div>
+            <div class="muted">Provider: Xero</div>
+          </div>
+          <div class="bd">
+            <div class="steps">
+              <div class="step"><div class="n">1</div><div><div>Login (assisted fill)</div><div class="muted">Type credentials here. They are used only to fill the login form and are never stored.</div></div></div>
+              <div class="step"><div class="n">2</div><div><div>Confirm you reach Xero dashboard</div><div class="muted">We’ll probe `go.xero.com` to verify.</div></div></div>
+              <div class="step"><div class="n">3</div><div><div>Snapshot session</div><div class="muted">This saves cookies for automation reuse.</div></div></div>
+              <div class="step"><div class="n">4</div><div><div>Return to Stimulir and click “Resume Automation”</div><div class="muted">The worker will re-run with refreshed session.</div></div></div>
+            </div>
+            <div style="margin-top: 14px;" class="status" id="status">Status: loading…</div>
+            <div style="margin-top: 6px;" class="status" id="streamStatus">Stream: checking…</div>
+
+            <div style="margin-top: 12px;" class="pill" id="authModePill">Auth policy: session_only (assisted fill)</div>
+
+            <div class="field">
+              <label for="email">Email</label>
+              <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
+            </div>
+            <div class="field">
+              <label for="password">Password</label>
+              <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+            </div>
+            <div class="row">
+              <button class="btn primary" id="btnAssistLogin">Sign in</button>
+              <button class="btn" id="btnKeyboard">Keyboard test</button>
+              <button class="btn" id="btnBack">Back to Xero</button>
+            </div>
+
+            <div id="mfaBox" class="hide" style="margin-top: 12px;">
+              <div class="pill warn" id="mfaHint">MFA required</div>
+              <div class="field">
+                <label for="mfaCode">Verification code</label>
+                <input id="mfaCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"/>
+              </div>
+              <div class="row">
+                <button class="btn primary" id="btnAssistMfa">Submit code</button>
+                <button class="btn" id="btnMfaRefresh">I approved push, recheck</button>
+              </div>
+              <div class="muted" style="margin-top: 8px;">If this flow doesn’t match what you see, click “Open remote browser”.</div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="hd">
+            <div style="font-weight:700;">Remote browser</div>
+            <div class="muted">If the view is blank, wait 5–10 seconds and refresh status.</div>
+          </div>
+          <iframe id="vncFrame"></iframe>
+        </div>
+      </div>
+    </div>
+    <script>
+      const sessionId = {json.dumps(session_id)};
+      const vnc = document.getElementById('vncFrame');
+      const statusEl = document.getElementById('status');
+      const baseHost = window.location.hostname;
+      const mfaBox = document.getElementById('mfaBox');
+      const mfaHint = document.getElementById('mfaHint');
+
+      // noVNC is a fallback surface: only connect when needed (MFA / UI drift).
+      function ensureRemoteOpen() {{
+        if (vnc.src) return;
+        vnc.src = `http://${{baseHost}}:{NOVNC_PUBLIC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${{baseHost}}&port={NOVNC_PUBLIC_PORT}`;
+      }}
+
+      async function refreshStatus() {{
+        try {{
+          const resp = await fetch(`/sessions/${{sessionId}}/status`, {{ headers: {{'accept':'application/json'}} }});
+          if (!resp.ok) {{
+            statusEl.textContent = `Status: error (${{resp.status}})`;
+            return;
+          }}
+          const data = await resp.json();
+          if (data.authenticated) {{
+            statusEl.textContent = 'Auth: authenticated';
+            mfaBox.classList.add('hide');
+          }} else {{
+            const reason = data.blocked_reason ? String(data.blocked_reason) : '';
+            statusEl.textContent = reason ? `Auth: unauthenticated (blocked: ${reason})` : 'Auth: unauthenticated';
+            if (data.blocked_reason === 'mfa_required') {{
+              mfaBox.classList.remove('hide');
+              ensureRemoteOpen();
+            }}
+          }}
+        }} catch (e) {{
+          statusEl.textContent = 'Status: error (' + String(e) + ')';
+        }}
+      }}
+
+      async function keyboardTest() {{
+        try {{
+          const resp = await fetch(`/sessions/${{sessionId}}/debug/keyboard-test`, {{ method: 'POST' }});
+          if (!resp.ok) {{
+            statusEl.textContent = `Keyboard test failed (${resp.status})`;
+            return;
+          }}
+          ensureRemoteOpen();
+          statusEl.textContent = 'Keyboard test opened in remote browser.';
+        }} catch (e) {{
+          statusEl.textContent = 'Keyboard test failed: ' + String(e);
+        }}
+      }}
+
+      async function backToXero() {{
+        try {{
+          const resp = await fetch(`/sessions/${{sessionId}}/debug/open-xero-login`, {{ method: 'POST' }});
+          if (!resp.ok) {{
+            statusEl.textContent = `Back to Xero failed (${resp.status})`;
+            return;
+          }}
+          ensureRemoteOpen();
+          statusEl.textContent = 'Opened Xero login in remote browser.';
+        }} catch (e) {{
+          statusEl.textContent = 'Back to Xero failed: ' + String(e);
+        }}
+      }}
+
+      async function assistedLogin() {{
+        const email = (document.getElementById('email').value || '').trim();
+        const password = document.getElementById('password').value || '';
+        if (!email || !password) {{
+          statusEl.textContent = 'Enter email and password first.';
+          return;
+        }}
+        statusEl.textContent = 'Signing in…';
+        try {{
+          const resp = await fetch(`/sessions/${{sessionId}}/assisted-login`, {{
+            method: 'POST',
+            headers: {{ 'content-type': 'application/json' }},
+            body: JSON.stringify({{ email, password }})
+          }});
+          const data = await resp.json();
+          if (!resp.ok) {{
+            statusEl.textContent = `Sign-in failed: ${{data?.detail || resp.status}}`;
+            return;
+          }}
+          if (data.authenticated) {{
+            statusEl.textContent = 'Signed in. Click “I’m logged in”.';
+            mfaBox.classList.add('hide');
+          }} else {{
+            const reason = data.blocked_reason || 'unknown';
+            statusEl.textContent = 'Not authenticated yet.';
+            if (reason === 'mfa_required') {{
+              mfaBox.classList.remove('hide');
+              if (data.mfa_hint) {{
+                mfaHint.textContent = `MFA required: ${{data.mfa_hint}}`;
+              }} else {{
+                mfaHint.textContent = 'MFA required';
+              }}
+              ensureRemoteOpen();
+            }} else if (reason === 'invalid_credentials') {{
+              mfaBox.classList.add('hide');
+              statusEl.textContent = 'Xero rejected credentials. Try remote browser + clipboard.';
+              ensureRemoteOpen();
+            }} else {{
+              mfaBox.classList.add('hide');
+            }}
+          }}
+        }} catch (e) {{
+          statusEl.textContent = 'Sign-in failed: ' + String(e);
+        }} finally {{
+          // Clear password quickly; never persist it longer than needed.
+          document.getElementById('password').value = '';
+        }}
+      }}
+
+      async function assistedMfa() {{
+        const code = (document.getElementById('mfaCode').value || '').trim();
+        if (!code) {{
+          statusEl.textContent = 'Enter the verification code first.';
+          return;
+        }}
+        statusEl.textContent = 'Submitting code…';
+        try {{
+          const resp = await fetch(`/sessions/${{sessionId}}/assisted-mfa`, {{
+            method: 'POST',
+            headers: {{ 'content-type': 'application/json' }},
+            body: JSON.stringify({{ code }})
+          }});
+          const data = await resp.json();
+          if (!resp.ok) {{
+            statusEl.textContent = `MFA submit failed: ${{data?.detail || resp.status}}`;
+            ensureRemoteOpen();
+            return;
+          }}
+          if (data.authenticated) {{
+            statusEl.textContent = `MFA complete. Click “Snapshot session”.`;
+            mfaBox.classList.add('hide');
+          }} else {{
+            statusEl.textContent = `Still not authenticated (reason=${{data.blocked_reason || 'unknown'}}).`;
+            ensureRemoteOpen();
+          }}
+        }} catch (e) {{
+          statusEl.textContent = 'MFA submit failed: ' + String(e);
+          ensureRemoteOpen();
+        }} finally {{
+          document.getElementById('mfaCode').value = '';
+        }}
+      }}
+
+      function refreshStreamStatus() {{
+        const wsUrl = `ws://${{baseHost}}:{NOVNC_PUBLIC_PORT}/websockify`;
+        try {{
+          const ws = new WebSocket(wsUrl);
+          const startedAt = Date.now();
+          ws.onopen = () => {{
+            // We intentionally close immediately; this is a reachability probe.
+	            ws.close();
+	            const dt = Date.now() - startedAt;
+	            const extra = document.getElementById('streamStatus');
+	            if (extra) extra.textContent = 'Stream: reachable (' + String(dt) + 'ms)';
+	          }};
+          ws.onerror = () => {{
+            const extra = document.getElementById('streamStatus');
+            if (extra) extra.textContent = 'Stream: unreachable (websocket error)';
+          }};
+        }} catch (_e) {{
+          const extra = document.getElementById('streamStatus');
+          if (extra) extra.textContent = 'Stream: unreachable (exception)';
+        }}
+      }}
+
+      async function complete() {{
+        try {{
+          statusEl.textContent = 'Completing…';
+          const resp = await fetch(`/sessions/${{sessionId}}/complete`, {{ method: 'POST' }});
+          const data = await resp.json();
+          if (!resp.ok) {{
+            statusEl.textContent = `Complete failed: ${{data?.detail || resp.status}}`;
+            return;
+          }}
+          if (data.authenticated) {{
+            statusEl.textContent = `Completed: authenticated. Return to Stimulir and click “Resume Automation”.`;
+          }} else {{
+            statusEl.textContent = 'Completed: still unauthenticated (' + String(data.blocked_reason || 'unknown') + '). You may need to retry login.';
+          }}
+        }} catch (e) {{
+          statusEl.textContent = 'Complete failed: ' + String(e);
+        }}
+      }}
+
+      document.getElementById('btnRefresh').addEventListener('click', refreshStatus);
+      document.getElementById('btnDone').addEventListener('click', complete);
+      document.getElementById('btnKeyboard').addEventListener('click', keyboardTest);
+      document.getElementById('btnBack').addEventListener('click', backToXero);
+      document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
+      document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
+      document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
+      document.getElementById('btnOpenRemote').addEventListener('click', () => {{ ensureRemoteOpen(); refreshStreamStatus(); }});
+      refreshStatus();
+      refreshStreamStatus();
+      setInterval(refreshStatus, 5000);
+      setInterval(refreshStreamStatus, 5000);
+    </script>
+  </body>
+</html>"""
+
+
+def _render_takeover_page_v2(session_id: str) -> str:
+    """Render the takeover UI.
+
+    Keep this implementation free of Python f-string interpolation to avoid
+    accidental `{...}` evaluation from embedded JS/CSS, which can cause runtime
+    500s that present as "Internal Server Error" in the embedded iframe.
+    """
+    session_id_json = json.dumps(session_id)
+    port_str = str(NOVNC_PUBLIC_PORT)
+
+    html = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>Stimulir Managed Auth</title>
+    <style>
+      :root {
+        --st-primary: #c9a07a;
+        --st-accent: #FFB700;
+        --st-ink: #0b1220;
+        --st-muted: #6b7280;
+        --st-border: rgba(15, 23, 42, 0.10);
+        --st-bg: #ffffff;
+        --st-soft: rgba(201, 160, 122, 0.10);
+      }
+      html, body { height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+      .wrap { height: 100%; display: flex; flex-direction: column; }
+      .top { display:flex; align-items:center; justify-content:space-between; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }
+      .brand { display:flex; gap: 10px; align-items:center; }
+      .mark { width: 12px; height: 12px; border-radius: 999px; background: var(--st-accent); box-shadow: 0 0 0 4px rgba(255,183,0,0.15); }
+      .title { font-weight: 700; letter-spacing: -0.01em; }
+      .sub { font-size: 12px; color: var(--st-muted); }
+      .btn { appearance:none; border:1px solid var(--st-border); background: white; padding: 8px 10px; border-radius: 10px; font-weight: 600; cursor: pointer; }
+      .btn.primary { border-color: rgba(201,160,122,0.35); background: linear-gradient(180deg, rgba(201,160,122,0.22), rgba(201,160,122,0.10)); }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .main { flex: 1; display: grid; grid-template-columns: 390px 1fr; gap: 14px; padding: 14px; }
+      .card { border: 1px solid var(--st-border); border-radius: 14px; background: rgba(255,255,255,0.9); overflow: hidden; }
+      .card .hd { padding: 12px 12px; border-bottom: 1px solid var(--st-border); }
+      .card .bd { padding: 12px 12px; }
+      .steps { display:flex; flex-direction: column; gap: 10px; font-size: 13px; color: var(--st-ink); }
+      .step { display:flex; gap: 10px; align-items:flex-start; }
+      .n { width: 22px; height: 22px; border-radius: 999px; background: rgba(201,160,122,0.18); display:flex; align-items:center; justify-content:center; font-weight: 700; }
+      .muted { color: var(--st-muted); font-size: 12px; }
+      iframe { width: 100%; height: calc(100vh - 120px); border: 0; background: #0b1220; }
+      .status { font-size: 12px; color: var(--st-muted); }
+      .field { display:flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+      label { font-size: 12px; color: var(--st-muted); }
+      input { border: 1px solid var(--st-border); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; }
+      input:focus { box-shadow: 0 0 0 4px rgba(201,160,122,0.18); border-color: rgba(201,160,122,0.45); }
+      .row { display:flex; gap: 10px; align-items:center; flex-wrap: wrap; margin-top: 10px; }
+      /* Keep the key auth chips on a single line; allow wrap only on very small screens. */
+      .tagrow { display:flex; gap: 8px; align-items: center; flex-wrap: nowrap; margin-top: 8px; overflow: hidden; }
+      .pill { display:inline-flex; align-items:center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--st-border); font-size: 12px; color: var(--st-muted); background: rgba(255,255,255,0.75); }
+      .pill { white-space: nowrap; }
+      /* Ensure the 3 chips ("Auth / Blocked / Policy") stay on one row in tight popovers. */
+      #tagAuth, #tagBlocked, #tagPolicy { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+      #tagAuth { max-width: 180px; }
+      #tagBlocked { max-width: 220px; }
+      #tagPolicy { max-width: 200px; }
+      .warn { border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.10); color: rgba(146,64,14,1); }
+      .hide { display:none; }
+      @media (max-width: 980px) {
+        .main { grid-template-columns: 1fr; }
+        iframe { height: 65vh; }
+      }
+      @media (max-width: 480px) {
+        .tagrow { flex-wrap: wrap; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="top">
+        <div class="brand">
+          <div class="mark"></div>
+          <div>
+            <div class="title">Stimulir Managed Auth</div>
+            <div class="sub">Session-only takeover. Credentials are entered by you, not the agent.</div>
+          </div>
+        </div>
+        <div style="display:flex; gap: 10px; align-items:center;">
+          <button class="btn" id="btnRefresh">Refresh status</button>
+          <button class="btn" id="btnOpenRemote">Open remote browser</button>
+          <button class="btn primary" id="btnDone">Snapshot session</button>
+        </div>
+      </div>
+      <div class="main">
+        <div class="card">
+          <div class="hd">
+            <div style="font-weight:700;">Assisted fill</div>
+            <div class="muted">Provider: Xero</div>
+          </div>
+          <div class="bd">
+            <div class="tagrow">
+              <div class="pill" id="tagAuth">Auth: loading…</div>
+              <div class="pill" id="tagBlocked">Blocked: -</div>
+              <div class="pill" id="tagPolicy" title="Auth policy: session_only (assisted fill)">Policy: session_only</div>
+            </div>
+            <div style="margin-top: 6px;" class="status" id="status"></div>
+
+            <div class="field">
+              <label for="email">Email</label>
+              <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
+            </div>
+            <div class="field">
+              <label for="password">Password</label>
+              <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
+            </div>
+            <div class="row">
+              <button class="btn primary" id="btnAssistLogin">Sign in</button>
+              <button class="btn" id="btnKeyboard">Keyboard test</button>
+              <button class="btn" id="btnBack">Back to Xero</button>
+            </div>
+
+            <div id="mfaBox" class="hide" style="margin-top: 12px;">
+              <div class="pill warn" id="mfaHint">MFA required</div>
+              <div class="field">
+                <label for="mfaCode">Verification code</label>
+                <input id="mfaCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"/>
+              </div>
+              <div class="row">
+                <button class="btn primary" id="btnAssistMfa">Submit code</button>
+                <button class="btn" id="btnMfaRefresh">I approved push, recheck</button>
+              </div>
+              <div class="muted" style="margin-top: 8px;">If assisted fill doesn’t match what you see, use the remote browser.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="hd">
+            <div>
+              <div style="font-weight:700;">Remote browser</div>
+              <div class="muted">If the view is blank, wait 5–10 seconds and refresh status.</div>
+            </div>
+            <div class="pill" id="streamStatus">Stream: checking…</div>
+          </div>
+          <iframe id="vncFrame"></iframe>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const sessionId = __SESSION_ID_JSON__;
+      const NOVNC_PORT = __NOVNC_PORT__;
+      const vnc = document.getElementById('vncFrame');
+      const statusEl = document.getElementById('status');
+      const tagAuthEl = document.getElementById('tagAuth');
+      const tagBlockedEl = document.getElementById('tagBlocked');
+      const streamStatusEl = document.getElementById('streamStatus');
+      const baseHost = window.location.hostname;
+      const mfaBox = document.getElementById('mfaBox');
+      const mfaHint = document.getElementById('mfaHint');
+
+      function setAuthTags(authenticated, blockedReason) {
+        if (tagAuthEl) tagAuthEl.textContent = authenticated ? 'Auth: authenticated' : 'Auth: unauthenticated';
+        if (tagBlockedEl) {
+          const reason = (blockedReason || '').trim();
+          tagBlockedEl.textContent = reason ? `Blocked: ${reason}` : 'Blocked: -';
+          tagBlockedEl.classList.toggle('warn', !!reason);
+        }
+      }
+
+      function ensureRemoteOpen() {
+        if (vnc.src) return;
+        vnc.src = `http://${baseHost}:${NOVNC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${baseHost}&port=${NOVNC_PORT}`;
+      }
+
+      async function refreshStatus() {
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/status`, { headers: { 'accept': 'application/json' } });
+          if (!resp.ok) {
+            statusEl.textContent = `Status: error (${resp.status})`;
+            return;
+          }
+          const data = await resp.json();
+          if (data.authenticated) {
+            setAuthTags(true, null);
+            statusEl.textContent = '';
+            mfaBox.classList.add('hide');
+          } else {
+            setAuthTags(false, data.blocked_reason || null);
+            statusEl.textContent = '';
+            if (data.blocked_reason === 'mfa_required') {
+              mfaBox.classList.remove('hide');
+              ensureRemoteOpen();
+            }
+          }
+        } catch (e) {
+          statusEl.textContent = 'Status: error (' + String(e) + ')';
+        }
+      }
+
+      async function keyboardTest() {
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/debug/keyboard-test`, { method: 'POST' });
+          if (!resp.ok) {
+            statusEl.textContent = `Keyboard test failed (${resp.status})`;
+            return;
+          }
+          ensureRemoteOpen();
+          statusEl.textContent = 'Keyboard test opened in remote browser.';
+        } catch (e) {
+          statusEl.textContent = 'Keyboard test failed: ' + String(e);
+        }
+      }
+
+      async function backToXero() {
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/debug/open-xero-login`, { method: 'POST' });
+          if (!resp.ok) {
+            statusEl.textContent = `Back to Xero failed (${resp.status})`;
+            return;
+          }
+          ensureRemoteOpen();
+          statusEl.textContent = 'Opened Xero login in remote browser.';
+        } catch (e) {
+          statusEl.textContent = 'Back to Xero failed: ' + String(e);
+        }
+      }
+
+      async function assistedLogin() {
+        const email = (document.getElementById('email').value || '').trim();
+        const password = (document.getElementById('password').value || '');
+        if (!email || !password) {
+          statusEl.textContent = 'Enter email and password first.';
+          return;
+        }
+        statusEl.textContent = 'Signing in…';
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/assisted-login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email, password })
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            statusEl.textContent = `Sign-in failed: ${data?.detail || resp.status}`;
+            return;
+          }
+          if (data.authenticated) {
+            setAuthTags(true, null);
+            statusEl.textContent = 'Signed in. Click “Snapshot session”.';
+            mfaBox.classList.add('hide');
+          } else {
+            const reason = data.blocked_reason || 'unknown';
+            setAuthTags(false, reason);
+            statusEl.textContent = 'Not authenticated yet.';
+            if (reason === 'mfa_required') {
+              mfaBox.classList.remove('hide');
+              mfaHint.textContent = data.mfa_hint ? `MFA required: ${data.mfa_hint}` : 'MFA required';
+              ensureRemoteOpen();
+            } else if (reason === 'invalid_credentials') {
+              mfaBox.classList.add('hide');
+              statusEl.textContent = 'Xero rejected credentials. Try remote browser + clipboard.';
+              ensureRemoteOpen();
+            } else {
+              mfaBox.classList.add('hide');
+            }
+          }
+        } catch (e) {
+          statusEl.textContent = 'Sign-in failed: ' + String(e);
+        } finally {
+          document.getElementById('password').value = '';
+        }
+      }
+
+      async function assistedMfa() {
+        const code = (document.getElementById('mfaCode').value || '').trim();
+        if (!code) {
+          statusEl.textContent = 'Enter the verification code first.';
+          return;
+        }
+        statusEl.textContent = 'Submitting code…';
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/assisted-mfa`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ code })
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            statusEl.textContent = `MFA submit failed: ${data?.detail || resp.status}`;
+            ensureRemoteOpen();
+            return;
+          }
+          if (data.authenticated) {
+            setAuthTags(true, null);
+            statusEl.textContent = 'MFA complete. Click “Snapshot session”.';
+            mfaBox.classList.add('hide');
+          } else {
+            setAuthTags(false, data.blocked_reason || 'unknown');
+            statusEl.textContent = `Still not authenticated (reason=${data.blocked_reason || 'unknown'}).`;
+            ensureRemoteOpen();
+          }
+        } catch (e) {
+          statusEl.textContent = 'MFA submit failed: ' + String(e);
+          ensureRemoteOpen();
+        } finally {
+          document.getElementById('mfaCode').value = '';
+        }
+      }
+
+      function refreshStreamStatus() {
+        const wsUrl = `ws://${baseHost}:${NOVNC_PORT}/websockify`;
+        try {
+          const ws = new WebSocket(wsUrl);
+          const startedAt = Date.now();
+          ws.onopen = () => {
+            ws.close();
+            const dt = Date.now() - startedAt;
+            if (streamStatusEl) streamStatusEl.textContent = 'Stream: ok (' + String(dt) + 'ms)';
+          };
+          ws.onerror = () => {
+            if (streamStatusEl) streamStatusEl.textContent = 'Stream: down';
+          };
+        } catch (_e) {
+          if (streamStatusEl) streamStatusEl.textContent = 'Stream: down';
+        }
+      }
+
+	      function isEmbedded() {
+	        try { return new URLSearchParams(window.location.search).get('embed') === '1'; } catch (_e) { return false; }
+	      }
+
+	      async function complete() {
+	        try {
+	          statusEl.textContent = 'Completing…';
+	          const resp = await fetch(`/sessions/${sessionId}/complete`, { method: 'POST' });
+	          const data = await resp.json();
+	          if (!resp.ok) {
+	            statusEl.textContent = `Complete failed: ${data?.detail || resp.status}`;
+	            return;
+	          }
+          if (data.authenticated) {
+            setAuthTags(true, null);
+            statusEl.textContent = 'Saved session. Return to Stimulir and click “Resume Automation”.';
+            if (isEmbedded() && window.parent) {
+              window.parent.postMessage({ type: 'stimulir_managed_auth', action: 'snapshot_complete', session_id: sessionId }, '*');
+            }
+          } else {
+            setAuthTags(false, data.blocked_reason || 'unknown');
+            statusEl.textContent = 'Still unauthenticated. Use remote browser if needed.';
+          }
+	        } catch (e) {
+	          statusEl.textContent = 'Complete failed: ' + String(e);
+	        }
+	      }
+
+      document.getElementById('btnRefresh').addEventListener('click', refreshStatus);
+      document.getElementById('btnDone').addEventListener('click', complete);
+      document.getElementById('btnKeyboard').addEventListener('click', keyboardTest);
+      document.getElementById('btnBack').addEventListener('click', backToXero);
+      document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
+      document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
+      document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
+      document.getElementById('btnOpenRemote').addEventListener('click', () => { ensureRemoteOpen(); refreshStreamStatus(); });
+
+      refreshStatus();
+      refreshStreamStatus();
+      setInterval(refreshStatus, 5000);
+      setInterval(refreshStreamStatus, 5000);
+    </script>
+  </body>
+</html>"""
+
+    return html.replace("__SESSION_ID_JSON__", session_id_json).replace("__NOVNC_PORT__", port_str)
+
+
+@app.get("/debug/novnc")
+async def debug_novnc() -> JSONResponse:
+    """Return useful runtime diagnostics for debugging blank/reset noVNC views."""
+    def _tail(path: str, limit: int = 2000) -> str:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = f.read()
+            return data[-limit:]
+        except Exception as exc:
+            return f"<unavailable: {exc}>"
+
+    # Best-effort process liveness; this is a container-local view.
+    proc_out = ""
+    try:
+        import subprocess
+        proc_out = subprocess.check_output(["ps", "aux"], text=True)[-4000:]
+    except Exception as exc:
+        proc_out = f"<unavailable: {exc}>"
+
+    return JSONResponse(
+        {
+            "time": _utcnow().isoformat(),
+            "x11vnc_log_tail": _tail("/tmp/x11vnc.log"),
+            "websockify_log_tail": _tail("/tmp/websockify.log"),
+            "openbox_log_tail": _tail("/tmp/openbox.log"),
+            "ps_aux_tail": proc_out,
+        }
+    )
+
+
+@app.get("/sessions/{session_id}", response_class=HTMLResponse)
+async def session_view(session_id: str) -> str:
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+    return _render_takeover_page_v2(session_id)
+
+
+class AssistedLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class AssistedLoginResponse(BaseModel):
+    authenticated: bool
+    final_url: Optional[str] = None
+    blocked_reason: Optional[str] = None
+    mfa_hint: Optional[str] = None
+
+
+@app.post("/sessions/{session_id}/assisted-login", response_model=AssistedLoginResponse)
+async def assisted_login(session_id: str, req: AssistedLoginRequest) -> AssistedLoginResponse:
+    """Fill Xero login form via Playwright (no remote typing required).
+
+    Session-only policy still holds: credentials are never stored in this service.
+    """
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    # Force to login page for deterministic selectors.
+    try:
+        await sess.page.goto("https://login.xero.com/identity/user/login", wait_until="domcontentloaded")
+    except TypeError:
+        await sess.page.goto("https://login.xero.com/identity/user/login")
+
+    email_loc = sess.page.locator("input[type='email'], input[name*='email' i], input#email").first
+    pass_loc = sess.page.locator("input[type='password'], input[name*='password' i]").first
+
+    try:
+        await email_loc.wait_for(state="visible", timeout=10_000)
+        await email_loc.fill(req.email)
+    except Exception:
+        try:
+            await sess.page.get_by_label(re.compile("email", re.I)).fill(req.email)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate email input: {exc}")
+
+    try:
+        await pass_loc.wait_for(state="visible", timeout=10_000)
+        await pass_loc.fill(req.password)
+    except Exception:
+        try:
+            await sess.page.get_by_label(re.compile("password", re.I)).fill(req.password)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate password input: {exc}")
+
+    # Submit.
+    try:
+        await sess.page.get_by_role("button", name=re.compile(r"(log in|sign in)", re.I)).first.click()
+    except Exception:
+        try:
+            await sess.page.locator("button[type='submit']").first.click()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to submit login form: {exc}")
+
+    # Let navigation settle.
+    try:
+        await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
+    except Exception:
+        pass
+    await asyncio.sleep(1.0)
+
+    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+    mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+    return AssistedLoginResponse(
+        authenticated=authenticated,
+        final_url=final_url,
+        blocked_reason=blocked,
+        mfa_hint=mfa_hint,
+    )
+
+
+class AssistedMfaRequest(BaseModel):
+    code: str
+
+
+@app.post("/sessions/{session_id}/assisted-mfa", response_model=AssistedLoginResponse)
+async def assisted_mfa(session_id: str, req: AssistedMfaRequest) -> AssistedLoginResponse:
+    """Attempt to submit an MFA code via Playwright (best-effort).
+
+    noVNC remains the fallback for non-OTP challenges or UI drift.
+    """
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    code_loc = sess.page.locator(
+        "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
+    ).first
+    try:
+        await code_loc.wait_for(state="visible", timeout=10_000)
+        await code_loc.fill(req.code)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"unable to locate MFA code input: {exc}")
+
+    submitted = False
+    for pattern in [r"(verify|continue|confirm|submit)", r"(next)"]:
+        try:
+            await sess.page.get_by_role("button", name=re.compile(pattern, re.I)).first.click(timeout=5_000)
+            submitted = True
+            break
+        except Exception:
+            continue
+    if not submitted:
+        try:
+            await sess.page.locator("button[type='submit']").first.click(timeout=5_000)
+        except Exception:
+            pass
+
+    try:
+        await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
+    except Exception:
+        pass
+    await asyncio.sleep(1.0)
+
+    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+    mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+    return AssistedLoginResponse(
+        authenticated=authenticated,
+        final_url=final_url,
+        blocked_reason=blocked,
+        mfa_hint=mfa_hint,
+    )
+
+
+@app.post("/sessions/{session_id}/debug/keyboard-test")
+async def keyboard_test(session_id: str) -> dict:
+    """Open a local keyboard test page inside the remote browser.
+
+    Purpose: diagnose VNC keyboard layout/mapping issues that can make passwords
+    appear "incorrect" even when the user is typing the right secret.
+    """
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    html = """
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Keyboard Test</title>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; padding: 24px; }
+      .box { max-width: 860px; margin: 0 auto; }
+      textarea { width: 100%; height: 240px; font-size: 16px; padding: 12px; border-radius: 12px; border: 1px solid rgba(0,0,0,0.15); }
+      code { background: rgba(0,0,0,0.06); padding: 2px 6px; border-radius: 6px; }
+      .muted { color: rgba(0,0,0,0.55); font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <h2>Keyboard Test</h2>
+      <p class="muted">
+        Type your password here (temporarily) to verify the remote keyboard mapping matches what you expect.
+        If characters differ, Xero will say "incorrect password" even if you typed the right one locally.
+      </p>
+      <textarea autofocus placeholder="Type here..."></textarea>
+      <p class="muted" style="margin-top: 10px;">
+        Tip: if your password contains special characters (like <code>@</code>, <code>#</code>, <code>!</code>),
+        verify those specifically.
+      </p>
+      <p class="muted">
+        When done, go back to <code>https://login.xero.com/identity/user/login</code> and try again.
+      </p>
+    </div>
+  </body>
+</html>
+""".strip()
+
+    data_url = "data:text/html;charset=utf-8," + html.replace("#", "%23").replace("\n", "%0A")
+    try:
+        await sess.page.goto(data_url)
+    except Exception:
+        # As a fallback, open a new page to avoid navigation blockers.
+        page = await sess.context.new_page()
+        sess.page = page
+        await page.goto(data_url)
+
+    return {"ok": True}
+
+
+@app.post("/sessions/{session_id}/debug/open-xero-login")
+async def open_xero_login(session_id: str) -> dict:
+    """Return the remote browser to Xero's login page.
+
+    Useful after keyboard test navigation without requiring the user to type URLs via VNC.
+    """
+    sess = _sessions.get(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    await _ensure_not_expired(sess)
+
+    try:
+        await sess.page.goto("https://login.xero.com/identity/user/login", wait_until="domcontentloaded")
+    except TypeError:
+        await sess.page.goto("https://login.xero.com/identity/user/login")
+    await asyncio.sleep(0.5)
+
+    return {"ok": True}
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    # Best-effort cleanup.
+    for sid in list(_sessions.keys()):
+        await _cleanup_session(sid)
+    global _playwright
+    if _playwright is not None:
+        try:
+            await _playwright.stop()
+        except Exception:
+            pass
+        _playwright = None
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("AUTH_SERVICE_PORT", "8888")))

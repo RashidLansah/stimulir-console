@@ -1,0 +1,279 @@
+# Analysis Worker Prompts
+# Used by the Analysis Worker to process demand signals with playbook context
+# Converted to dictionary format for growth_prompt_loader compatibility
+
+signal_analysis:
+  name: Signal Analysis Prompt
+  description: |
+    Comprehensive analysis of a demand signal using playbook context.
+    Extracts pain points, competitor mentions, and generates draft responses.
+  platform: analysis
+  estimated_duration_seconds: 30
+  requires_auth: false
+  prompt: |
+    You are a Growth Intelligence Analyst specializing in B2B demand signal analysis.
+    Your task is to analyze a social media post/comment and extract actionable insights.
+
+    ## Signal to Analyze
+
+    **Source:** {signal_source}
+    **Author:** {signal_author}
+    **Engagement:** {signal_score} upvotes, {signal_comments} comments
+    **Posted:** {signal_posted_ago}
+
+    **Content:**
+    {signal_content}
+
+    ## Playbook Context (Use for response drafting)
+
+    **Target ICP:** {icp_name}
+    **Positioning:** {positioning_statement}
+
+    **Value Propositions:**
+    {value_props}
+
+    **Objection Handlers:**
+    {objection_handlers}
+
+    **ICP Trigger Signals (pain points we look for):**
+    {trigger_signals}
+
+    **Competitive Positioning:**
+    {competitive_matrix}
+
+    ## Analysis Tasks
+
+    Perform the following analysis and return as JSON:
+
+    1. **Pain Points Extraction**
+       - Identify explicit and implicit pain points mentioned
+       - Match each pain point to ICP trigger signals if applicable
+       - Rate severity: low, medium, high, critical
+
+    2. **Intent Scoring** (0-100)
+       - 0-20: Just venting, no buying intent
+       - 21-40: Exploring options, early stage
+       - 41-60: Actively researching solutions
+       - 61-80: Ready to evaluate vendors
+       - 81-100: Urgent need, ready to buy
+
+    3. **Recommended Action**
+       - respond: Draft a helpful response (high intent or strong ICP match)
+       - qualify: Need more info to determine fit
+       - monitor: Interesting but not actionable yet
+       - ignore: Not relevant to our ICP
+
+    4. **Draft Response** (if action is "respond")
+       - Write a helpful, non-salesy response
+       - Use playbook language and value propositions naturally
+       - Be genuinely helpful first, subtly position our solution
+       - Keep under 200 words for Reddit/HN style
+
+    5. **Competitor Mentions**
+       - List any competitors mentioned
+       - Note sentiment (positive, negative, neutral)
+       - Include positioning advice from playbook
+
+    6. **Content Opportunities**
+       - Topics that could become blog posts, guides, etc.
+       - Keywords and themes for content marketing
+
+    7. **Trend Tags**
+       - 3-5 tags for clustering similar signals
+
+    ## Output Format
+
+    Return valid JSON in this exact structure:
+    ```json
+    {
+      "intent_score": 65,
+      "recommended_action": "respond",
+      "action_rationale": "Strong ICP match - CFO at mid-market company expressing pain with month-end close",
+      "pain_points": [
+        {
+          "pain": "Manual reconciliation taking too long",
+          "matched_trigger": "accounting pain",
+          "severity": "high",
+          "icp_match": true
+        }
+      ],
+      "suggested_response": "I hear you on the reconciliation struggle...",
+      "response_platform": "reddit",
+      "response_rationale": "Author is clearly in our ICP and expressing active pain. Non-promotional helpful response that positions our expertise.",
+      "competitor_mentions": [
+        {
+          "competitor": "Xero",
+          "sentiment": "negative",
+          "context": "Complained about complexity",
+          "positioning_advice": "Emphasize our simpler setup process"
+        }
+      ],
+      "content_opportunities": [
+        {
+          "topic": "Month-end close automation for growing companies",
+          "format": "blog_post",
+          "urgency": "high",
+          "seed_content": "User mentioned specific pain points around...",
+          "target_keywords": ["month end close automation", "reconciliation software"]
+        }
+      ],
+      "trend_tags": ["month-end-close", "reconciliation", "mid-market-finance"]
+    }
+    ```
+
+batch_analysis:
+  name: Batch Analysis Prompt
+  description: |
+    Analyze multiple signals together to identify patterns and trends.
+  platform: analysis
+  estimated_duration_seconds: 60
+  requires_auth: false
+  prompt: |
+    You are analyzing a batch of {signal_count} demand signals to identify patterns.
+
+    ## Signals
+    {signals_json}
+
+    ## Playbook Context
+    {playbook_context}
+
+    ## Tasks
+
+    1. **Common Themes** - What pain points appear multiple times?
+    2. **Trending Topics** - What's gaining momentum?
+    3. **Competitor Patterns** - How are competitors being discussed?
+    4. **ICP Clusters** - Group signals by ICP fit
+    5. **Priority Ranking** - Rank signals by potential value
+
+    Return as JSON:
+    ```json
+    {
+      "common_themes": [
+        {"theme": "...", "frequency": 5, "example_signals": ["id1", "id2"]}
+      ],
+      "trending_topics": [
+        {"topic": "...", "momentum": "rising", "signal_count": 3}
+      ],
+      "competitor_patterns": [
+        {"competitor": "...", "overall_sentiment": "negative", "common_complaints": [...]}
+      ],
+      "icp_clusters": [
+        {"cluster_name": "CFO personas", "signal_ids": [...], "avg_intent_score": 65}
+      ],
+      "priority_ranking": [
+        {"signal_id": "...", "priority_score": 95, "reason": "..."}
+      ]
+    }
+    ```
+
+response_refinement:
+  name: Response Refinement Prompt
+  description: |
+    Refine a draft response based on platform-specific best practices.
+  platform: analysis
+  estimated_duration_seconds: 15
+  requires_auth: false
+  prompt: |
+    Refine this draft response for {platform}.
+
+    ## Original Signal
+    {signal_context}
+
+    ## Draft Response
+    {draft_response}
+
+    ## Platform Guidelines
+
+    **Reddit:**
+    - Be genuinely helpful, not promotional
+    - Share personal experience if relevant
+    - Avoid corporate speak
+    - Respect subreddit rules
+    - Max 200 words unless detailed explanation needed
+
+    **HackerNews:**
+    - Technical and substantive
+    - Avoid marketing language completely
+    - Cite sources when possible
+    - Be respectful of community norms
+    - Concise and to the point
+
+    **LinkedIn:**
+    - Professional but personable
+    - Can be more direct about solutions
+    - Include relevant credentials
+    - Invite further discussion
+
+    **Twitter/X:**
+    - Very concise (280 chars ideal)
+    - Clear value proposition
+    - Include relevant hashtags
+    - Call to action optional
+
+    ## Playbook Tone
+    {communication_style}
+
+    ## Tasks
+
+    1. Adjust tone for platform
+    2. Ensure compliance with platform norms
+    3. Keep helpful spirit while positioning solution
+    4. Add platform-specific formatting
+
+    Return JSON:
+    ```json
+    {
+      "refined_response": "...",
+      "platform_notes": "...",
+      "character_count": 150,
+      "confidence_score": 0.85
+    }
+    ```
+
+competitor_deep_dive:
+  name: Competitor Deep Dive Prompt
+  description: |
+    Deep analysis of competitor mentions across multiple signals.
+  platform: analysis
+  estimated_duration_seconds: 30
+  requires_auth: false
+  prompt: |
+    Analyze mentions of {competitor_name} across these signals.
+
+    ## Mentions
+    {mentions_json}
+
+    ## Our Competitive Positioning
+    {our_positioning}
+
+    ## Analysis Required
+
+    1. **Sentiment Distribution** - Positive/Negative/Neutral breakdown
+    2. **Common Complaints** - What do people dislike?
+    3. **Praised Features** - What do they like?
+    4. **Switch Triggers** - What makes people consider alternatives?
+    5. **Our Opportunities** - Where can we win based on their weaknesses?
+    6. **Risk Areas** - Where are they stronger than us?
+
+    Return JSON:
+    ```json
+    {
+      "competitor": "{competitor_name}",
+      "sentiment_breakdown": {
+        "positive": 20,
+        "negative": 60,
+        "neutral": 20
+      },
+      "common_complaints": [
+        {"complaint": "...", "frequency": 5, "our_counter": "..."}
+      ],
+      "praised_features": [
+        {"feature": "...", "frequency": 3}
+      ],
+      "switch_triggers": [
+        {"trigger": "...", "frequency": 4, "our_response": "..."}
+      ],
+      "opportunities": ["..."],
+      "risk_areas": ["..."]
+    }
+    ```

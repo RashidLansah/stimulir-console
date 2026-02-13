@@ -59,6 +59,7 @@ class AgentChat(Base):
     # Context
     task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True, index=True)
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=True, index=True)
+    business_operation_id = Column(UUID(as_uuid=True), ForeignKey("business_operations.id", ondelete="SET NULL"), nullable=True, index=True)
 
     # Model info
     model_name = Column(String(255), nullable=True)  # e.g., "gpt-4o", "kimi-k2-thinking"
@@ -92,6 +93,7 @@ class AgentChat(Base):
     # Relationships
     messages = relationship("AgentMessage", back_populates="chat", cascade="all, delete-orphan")
     debug_logs = relationship("AgentDebugLog", back_populates="chat", cascade="all, delete-orphan")
+    business_operation = relationship("BusinessOperation", back_populates="agent_chats")
 
     def __repr__(self):
         return f"<AgentChat id={self.id} task={self.task_id} status={self.status}>"

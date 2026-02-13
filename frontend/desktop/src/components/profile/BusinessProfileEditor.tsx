@@ -3,6 +3,8 @@ import { cn } from '@/lib/utils';
 import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
+import { useAuth } from '@/lib/auth/auth-context';
 import { 
   X, 
   Save, 
@@ -32,6 +34,19 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 
+type EngineeringMcpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+
+interface EngineeringMcpConfig {
+  provider: EngineeringMcpProvider;
+  enabled: boolean;
+  has_token: boolean;
+  auth_type: string;
+  config: Record<string, any>;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  updated_at?: string | null;
+}
+
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
   onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
@@ -56,6 +71,9 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('staff');
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
+  const { user } = useAuth();
+  const isOverlord = Boolean((user as any)?.is_superadmin);
   
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -63,6 +81,16 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [loadingIntegration, setLoadingIntegration] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [connecting, setConnecting] = useState(false);
+
+  // EngineeringOps MCP integrations (business-scoped, secure tokens stored server-side)
+  const [engineeringMcp, setEngineeringMcp] = useState<Record<EngineeringMcpProvider, EngineeringMcpConfig> | null>(null);
+  const [loadingEngineeringMcp, setLoadingEngineeringMcp] = useState(false);
+  const [engineeringModal, setEngineeringModal] = useState<{
+    open: boolean;
+    provider: EngineeringMcpProvider | null;
+    token: string;
+    configJson: string;
+  }>({ open: false, provider: null, token: '', configJson: '{}' });
   
   const [formData, setFormData] = useState({
     name: profile?.name || '',
@@ -81,8 +109,123 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
     if (activeTab === 'integrations' && profile && !isCreating) {
       fetchIntegrationData();
+      if (isOverlord) {
+        fetchEngineeringMcp();
+      }
     }
-  }, [activeTab, profile, isCreating]);
+  }, [activeTab, profile, isCreating, isOverlord]);
+
+  const fetchEngineeringMcp = async () => {
+    if (!profile) return;
+    setLoadingEngineeringMcp(true);
+    try {
+      const res = await apiClient.get(`/api/v1/engineering-integrations/${profile.id}`);
+      const rows = (res.data || []) as EngineeringMcpConfig[];
+      const next: Record<EngineeringMcpProvider, EngineeringMcpConfig> = {
+        github_mcp: rows.find((r) => r.provider === 'github_mcp') || {
+          provider: 'github_mcp',
+          enabled: false,
+          has_token: false,
+          auth_type: 'token',
+          config: {},
+        },
+        linear_mcp: rows.find((r) => r.provider === 'linear_mcp') || {
+          provider: 'linear_mcp',
+          enabled: false,
+          has_token: false,
+          auth_type: 'token',
+          config: {},
+        },
+        notion_mcp: rows.find((r) => r.provider === 'notion_mcp') || {
+          provider: 'notion_mcp',
+          enabled: false,
+          has_token: false,
+          auth_type: 'token',
+          config: {},
+        },
+      };
+      setEngineeringMcp(next);
+    } catch (error) {
+      console.error('Failed to fetch Engineering MCP configs:', error);
+    } finally {
+      setLoadingEngineeringMcp(false);
+    }
+  };
+
+  const setEngineeringEnabled = async (provider: EngineeringMcpProvider, enabled: boolean) => {
+    if (!profile) return;
+    try {
+      const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, { enabled });
+      const row = res.data as EngineeringMcpConfig;
+      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to update integration';
+      addToast(String(detail), 'error');
+    }
+  };
+
+  const validateEngineering = async (provider: EngineeringMcpProvider) => {
+    if (!profile) return;
+    try {
+      await apiClient.post(`/api/v1/engineering-integrations/${profile.id}/${provider}/validate`);
+      await fetchEngineeringMcp();
+      addToast('Validation complete', 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Validation failed';
+      addToast(String(detail), 'error');
+      await fetchEngineeringMcp();
+    }
+  };
+
+  const disconnectEngineering = async (provider: EngineeringMcpProvider) => {
+    if (!profile) return;
+    try {
+      const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, { enabled: false, token: '' });
+      const row = res.data as EngineeringMcpConfig;
+      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
+      addToast('Disconnected', 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to disconnect integration';
+      addToast(String(detail), 'error');
+    }
+  };
+
+  const openEngineeringModal = (provider: EngineeringMcpProvider) => {
+    const existing = engineeringMcp?.[provider];
+    setEngineeringModal({
+      open: true,
+      provider,
+      token: '',
+      configJson: JSON.stringify(existing?.config || {}, null, 2) || '{}',
+    });
+  };
+
+  const saveEngineeringModal = async () => {
+    if (!profile) return;
+    const provider = engineeringModal.provider;
+    if (!provider) return;
+    let config: Record<string, any> | undefined = undefined;
+    try {
+      config = engineeringModal.configJson?.trim() ? JSON.parse(engineeringModal.configJson) : {};
+    } catch {
+      addToast('Config must be valid JSON', 'error');
+      return;
+    }
+    try {
+      const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, {
+        enabled: true,
+        token: engineeringModal.token?.trim() ? engineeringModal.token.trim() : undefined,
+        config,
+      });
+      const row = res.data as EngineeringMcpConfig;
+      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
+      setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' });
+      addToast('Saved', 'success');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to save integration';
+      addToast(String(detail), 'error');
+    }
+  };
 
   const fetchIntegrationData = async () => {
     if (!profile) return;
@@ -234,7 +377,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
   const handleDisconnect = async () => {
     if (!integration) return;
-    if (!confirm('Are you sure you want to disconnect? This will stop syncing data.')) return;
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Integration',
+      message: 'Are you sure you want to disconnect? This will stop syncing data.',
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!shouldDisconnect) return;
     
     try {
       await apiClient.delete(`/api/v1/integrations/${integration.id}`);
@@ -312,7 +461,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
   const handleRemoveMember = async (userId: string) => {
     if (!profile) return;
-    if (!confirm('Are you sure you want to remove this member?')) return;
+    const shouldRemove = await confirm({
+      title: 'Remove Team Member',
+      message: 'Are you sure you want to remove this member?',
+      confirmText: 'Remove',
+      destructive: true,
+    });
+    if (!shouldRemove) return;
     
     try {
       await apiClient.delete(`/api/v1/business-profiles/${profile.id}/members/${userId}`);
@@ -354,6 +509,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       delete newPatterns[vendorName];
       return { ...prev, vendor_patterns: newPatterns };
     });
+  };
+
+  const engineeringStatusLabel = (row: EngineeringMcpConfig | undefined | null) => {
+    if (!row) return 'Not configured';
+    if (!row.has_token) return 'Not configured';
+    if (row.last_error) return 'Invalid';
+    return 'Configured';
   };
 
   const tabs = [
@@ -784,6 +946,117 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     </p>
                   </div>
                 )}
+
+                {isOverlord ? (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                    <div className="mb-3 flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-foreground">EngineeringOps Integrations (MCP)</h3>
+                        <p className="text-xs text-muted-foreground">
+                          Per-business MCP toggles for EngineeringOps. Visible to Overlord users only.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {(
+                        [
+                          { key: 'github_mcp' as const, label: 'GitHub MCP', docs: 'https://github.com/github/github-mcp-server' },
+                          { key: 'linear_mcp' as const, label: 'Linear MCP', docs: 'https://linear.app/docs/mcp' },
+                          { key: 'notion_mcp' as const, label: 'Notion MCP', docs: 'https://mcp.notion.com' },
+                        ] as const
+                      ).map((item) => {
+                        const row = engineeringMcp?.[item.key];
+                        const statusLabel = engineeringStatusLabel(row);
+                        const statusTone =
+                          statusLabel === 'Configured'
+                            ? 'border-emerald-300 bg-emerald-100 text-emerald-700'
+                            : statusLabel === 'Invalid'
+                              ? 'border-red-300 bg-red-100 text-red-700'
+                              : 'border-border bg-card text-muted-foreground';
+
+                        return (
+                          <div
+                            key={item.key}
+                            className="flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2"
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-foreground">{item.label}</p>
+                                <a
+                                  href={item.docs}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                                >
+                                  Docs <ExternalLink className="h-3 w-3" />
+                                </a>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <span className={cn("rounded-lg border px-2.5 py-1 text-[11px] font-semibold", statusTone)}>
+                                  {loadingEngineeringMcp ? 'Loading…' : statusLabel}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setEngineeringEnabled(item.key, !(row?.enabled ?? false))}
+                                  disabled={loadingEngineeringMcp || !profile || isCreating}
+                                  className={cn(
+                                    "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                                    row?.enabled
+                                      ? "border-emerald-300 bg-emerald-100 text-emerald-700"
+                                      : "border-border bg-card text-muted-foreground hover:bg-secondary"
+                                  )}
+                                >
+                                  {row?.enabled ? 'Enabled' : 'Disabled'}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openEngineeringModal(item.key)}
+                                disabled={loadingEngineeringMcp || !profile || isCreating}
+                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
+                              >
+                                Configure
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => validateEngineering(item.key)}
+                                disabled={loadingEngineeringMcp || !row?.has_token}
+                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors disabled:opacity-50"
+                              >
+                                Test
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => disconnectEngineering(item.key)}
+                                disabled={loadingEngineeringMcp || !row?.has_token}
+                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary transition-colors disabled:opacity-50"
+                              >
+                                Disconnect
+                              </button>
+                              {row?.last_validated_at ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                  <Clock className="h-3 w-3" />
+                                  Validated {new Date(row.last_validated_at).toLocaleString()}
+                                </span>
+                              ) : null}
+                              {row?.last_error ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
+                                  <AlertCircle className="h-3 w-3" />
+                                  {row.last_error}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
               </motion.div>
             )}
 
@@ -936,6 +1209,86 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
             )}
           </AnimatePresence>
         </div>
+
+        <AnimatePresence>
+          {engineeringModal.open ? (
+            <motion.div
+              key="engineering-mcp-modal"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+              onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+            >
+              <motion.div
+                initial={{ scale: 0.98, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.98, opacity: 0 }}
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-2xl rounded-2xl border border-border bg-card shadow-2xl overflow-hidden"
+              >
+                <div className="px-6 py-4 border-b border-border flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">Configure MCP Integration</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Provider: <span className="font-mono">{engineeringModal.provider}</span>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                    aria-label="Close"
+                  >
+                    <X className="w-4 h-4 text-muted-foreground" />
+                  </button>
+                </div>
+
+                <div className="px-6 py-4 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-foreground mb-1">Token</label>
+                    <p className="text-[11px] text-muted-foreground mb-2">
+                      Leave blank to keep existing token. Tokens are stored server-side (encrypted) per business.
+                    </p>
+                    <input
+                      value={engineeringModal.token}
+                      onChange={(e) => setEngineeringModal((prev) => ({ ...prev, token: e.target.value }))}
+                      placeholder="Paste token (PAT / API key / integration token)"
+                      className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-foreground mb-1">Config (JSON)</label>
+                    <textarea
+                      value={engineeringModal.configJson}
+                      onChange={(e) => setEngineeringModal((prev) => ({ ...prev, configJson: e.target.value }))}
+                      rows={8}
+                      className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+                    className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveEngineeringModal}
+                    className="px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90"
+                  >
+                    Save
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
 
         {/* Footer */}
         <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">

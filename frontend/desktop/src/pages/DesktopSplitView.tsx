@@ -2,17 +2,19 @@ import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
+import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
-import { ContextRequestModal } from '@/components/context/ContextRequestModal';
-import { LiveButton, WorkerStatusPopover } from '@/components/tasks/WorkerStatusPanel';
+import { LiveButton, WorkerStatusPopover, type GrowthContextSelection } from '@/components/tasks/WorkerStatusPanel';
 import { UserProfile } from '@/components/auth/UserProfile';
-import { NotificationBell } from '@/components/notifications/NotificationBell';
 import { BusinessSwitcher } from '@/components/profile/BusinessSwitcher';
+import { MonthYearSelector } from '@/components/layout/MonthYearSelector';
+import { InboxPopover } from '@/components/inbox/InboxPopover';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
+import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import {
   Check,
@@ -25,10 +27,23 @@ import {
   LayoutGrid,
   Layers,
   Building2,
-  Filter
+  Filter,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
+import { filterTasksByMonth } from '@/lib/tasks/month-filter';
+import { computeNextSelection } from '@/lib/tasks/selection';
+import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
+import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { leadsApi, signalsApi } from '@/lib/api/growth';
+import {
+  buildGrowthBoardCards,
+  mapGrowthBoardCardToTask,
+  normalizeLeadStageToGrowthLane,
+  type GrowthPipelineLane,
+} from '@/lib/growth/board-mapper';
+
 
 // Mock session data for demo
 const MOCK_SESSION: BrowserSession = {
@@ -67,15 +82,26 @@ const MOCK_SESSION: BrowserSession = {
 
 type ViewMode = 'swipe' | 'list' | 'kanban';
 type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'leased' | 'failed';
+type BoardLane = KanbanStatus | GrowthPipelineLane;
+type OpsDomain = 'finance' | 'engineering' | 'growth';
+type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops';
 
-const KANBAN_LANES: Array<{
-  id: KanbanStatus;
+interface KanbanLaneConfig {
+  id: BoardLane;
   label: string;
   description: string;
   empty: string;
   dot: string;
   dropHint: string;
-}> = [
+}
+
+interface QuickFilterConfig {
+  id: BoardLane;
+  label: string;
+  hideWhenZero?: boolean;
+}
+
+const FINANCE_KANBAN_LANES: KanbanLaneConfig[] = [
   {
     id: 'leased',
     label: 'Leased',
@@ -97,7 +123,7 @@ const KANBAN_LANES: Array<{
     label: 'Needs Context',
     description: 'Waiting on missing info',
     empty: 'No context requests right now',
-    dot: 'bg-blue-500',
+    dot: 'bg-primary',
     dropHint: 'Drop to flag missing context',
   },
   {
@@ -126,6 +152,141 @@ const KANBAN_LANES: Array<{
   },
 ];
 
+const GROWTH_KANBAN_LANES: KanbanLaneConfig[] = [
+  {
+    id: 'signals',
+    label: 'Signals',
+    description: 'Drag to Qualified to convert',
+    empty: 'No signals captured',
+    dot: 'bg-blue-500',
+    dropHint: 'Drop to qualify',
+  },
+  {
+    id: 'qualified',
+    label: 'Qualified',
+    description: 'Ready for outreach',
+    empty: 'No leads in qualified',
+    dot: 'bg-cyan-500',
+    dropHint: 'Drop to move to qualified',
+  },
+  {
+    id: 'contacted',
+    label: 'Contacted',
+    description: 'Outreach sent',
+    empty: 'No leads in contacted',
+    dot: 'bg-indigo-500',
+    dropHint: 'Drop to move to contacted',
+  },
+  {
+    id: 'engaged',
+    label: 'Engaged',
+    description: 'Two-way conversation started',
+    empty: 'No leads in engaged',
+    dot: 'bg-green-500',
+    dropHint: 'Drop to move to engaged',
+  },
+  {
+    id: 'demo',
+    label: 'Demo',
+    description: 'Demo in progress',
+    empty: 'No leads in demo',
+    dot: 'bg-yellow-500',
+    dropHint: 'Drop to move to demo',
+  },
+  {
+    id: 'converted',
+    label: 'Converted',
+    description: 'Won opportunities',
+    empty: 'No leads in converted',
+    dot: 'bg-emerald-500',
+    dropHint: 'Drop to mark converted',
+  },
+  {
+    id: 'lost',
+    label: 'Lost',
+    description: 'Closed lost',
+    empty: 'No leads in lost',
+    dot: 'bg-red-500',
+    dropHint: 'Drop to mark lost',
+  },
+];
+
+const ENGINEERING_KANBAN_LANES: KanbanLaneConfig[] = [
+  {
+    id: 'pending',
+    label: 'Backlog',
+    description: 'Queued tasks awaiting execution',
+    empty: 'No tasks queued in backlog',
+    dot: 'bg-yellow-500',
+    dropHint: 'Drop to queue task',
+  },
+  {
+    id: 'leased',
+    label: 'Executing',
+    description: 'Developer worker is actively running',
+    empty: 'No tasks currently executing',
+    dot: 'bg-indigo-500',
+    dropHint: 'Drop to assign to developer worker',
+  },
+  {
+    id: 'needs_context',
+    label: 'Blocked',
+    description: 'Waiting on missing technical context',
+    empty: 'No blocked tasks',
+    dot: 'bg-primary',
+    dropHint: 'Drop to mark blocked',
+  },
+  {
+    id: 'approved',
+    label: 'Completed',
+    description: 'Work finished and validated',
+    empty: 'No completed tasks yet',
+    dot: 'bg-green-500',
+    dropHint: 'Drop to mark complete',
+  },
+  {
+    id: 'failed',
+    label: 'Failed',
+    description: 'Execution failed or errored',
+    empty: 'No failed tasks',
+    dot: 'bg-rose-500',
+    dropHint: 'Execution-only status',
+  },
+  {
+    id: 'rejected',
+    label: 'Cancelled',
+    description: 'Stopped or rejected by reviewer',
+    empty: 'No cancelled tasks',
+    dot: 'bg-red-500',
+    dropHint: 'Drop to cancel task',
+  },
+];
+
+const FINANCE_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'pending', label: 'pending' },
+  { id: 'approved', label: 'approved' },
+  { id: 'rejected', label: 'rejected' },
+  { id: 'needs_context', label: 'context', hideWhenZero: true },
+];
+
+const GROWTH_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'signals', label: 'signals' },
+  { id: 'qualified', label: 'qualified' },
+  { id: 'contacted', label: 'contacted', hideWhenZero: true },
+  { id: 'engaged', label: 'engaged', hideWhenZero: true },
+  { id: 'demo', label: 'demo', hideWhenZero: true },
+  { id: 'converted', label: 'converted', hideWhenZero: true },
+  { id: 'lost', label: 'lost', hideWhenZero: true },
+];
+
+const ENGINEERING_QUICK_FILTERS: QuickFilterConfig[] = [
+  { id: 'pending', label: 'backlog' },
+  { id: 'leased', label: 'executing' },
+  { id: 'needs_context', label: 'blocked' },
+  { id: 'approved', label: 'completed' },
+  { id: 'failed', label: 'failed' },
+];
+
 const mapTask = (task: any): Task => {
   const tags = Array.isArray(task.tags) ? [...task.tags] : [];
   return ({
@@ -144,29 +305,143 @@ const mapTask = (task: any): Task => {
   sessionRecordingDuration: task.session_recording_duration,
   sourceTaskId: task.source_task_id,
   tags,
+  leaseExpiresAt: task.lease_expires_at,
   });
 };
+
+function isEngineeringTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'engineering_ops' || rawDomain === 'engineering') return true;
+  if (tagSet.has('engineering_ops') || tagSet.has('engineering')) return true;
+  if (taskType === 'developer_task' || taskType.startsWith('engineering_')) return true;
+  return false;
+}
+
+function isGrowthTask(task: Task): boolean {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = (
+    extracted.ops_domain ??
+    extracted.operation_domain ??
+    extracted.domain ??
+    ''
+  )
+    .toString()
+    .toLowerCase()
+    .trim();
+
+  const tagSet = new Set((task.tags || []).map((tag) => String(tag).toLowerCase().trim()));
+  const taskType = String(task.type || '').toLowerCase().trim();
+
+  if (rawDomain === 'growth_ops' || rawDomain === 'growth') return true;
+  if (tagSet.has('growth_ops') || tagSet.has('growth')) return true;
+  if (taskType === 'growth_task' || taskType.startsWith('growth_')) return true;
+  return false;
+}
+
+function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
+  if (opsDomain === 'engineering') {
+    return isEngineeringTask(task);
+  }
+  if (opsDomain === 'growth') {
+    return isGrowthTask(task);
+  }
+  return !isEngineeringTask(task) && !isGrowthTask(task);
+}
+
+// Check if a leased task's lease has expired
+function isLeaseExpired(task: Task): boolean {
+  if (task.status !== 'leased' || !task.leaseExpiresAt) return false;
+  return new Date(task.leaseExpiresAt) < new Date();
+}
+
+// Fetch a single task by ID (for stale lease detection)
+async function fetchTaskById(taskId: string, accessToken: string, activeProfileId?: string): Promise<Task | null> {
+  try {
+    const url = activeProfileId
+      ? `/api/v1/tasks/${taskId}?business_profile_id=${activeProfileId}`
+      : `/api/v1/tasks/${taskId}`;
+    const response = await apiClient.get(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return mapTask(response.data);
+  } catch (error) {
+    console.error(`Failed to refetch task ${taskId}:`, error);
+    return null;
+  }
+}
 
 const getKanbanStatus = (task: Task): KanbanStatus | null => {
   if (task.status === 'failed') return 'failed';
   if (task.status === 'leased') return 'leased';
 
   const needsContextTag = task.tags?.includes('needs_context');
-  if (task.status === 'needs_context' || needsContextTag) return 'needs_context';
+  const needsReauthTag = task.tags?.includes('needs_reauth');
+  // For board semantics and notifications, keep all human intervention under Needs Context.
+  if (task.status === 'needs_context' || needsContextTag || needsReauthTag) {
+    return 'needs_context';
+  }
 
   if (task.status === 'approved') return 'approved';
   if (task.status === 'rejected') return 'rejected';
 
-  // Map needs_human to pending (requires human review)
-  if (task.status === 'pending' || task.status === 'needs_human') {
-    if (task.type === 'bank_transaction' && task.confidence < 50) return 'leased';
+  if (task.status === 'pending') {
     return 'pending';
   }
 
   return null;
 };
 
-const getFilterStatus = (task: Task): string => {
+const GROWTH_STAGE_TAG_PREFIX = 'growth_stage:';
+
+const getGrowthPipelineLane = (task: Task): GrowthPipelineLane => {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const tagMatch = (task.tags || []).find((tag) => String(tag).toLowerCase().startsWith(GROWTH_STAGE_TAG_PREFIX));
+  if (tagMatch) {
+    const tagStage = String(tagMatch).slice(GROWTH_STAGE_TAG_PREFIX.length).trim();
+    if (tagStage) return normalizeLeadStageToGrowthLane(tagStage);
+  }
+
+  const rawExtractedStage =
+    extracted.growth_stage ??
+      extracted.pipeline_stage ??
+      extracted.stage ??
+      extracted.funnel_stage ??
+      extracted.lead_stage;
+  if (rawExtractedStage) return normalizeLeadStageToGrowthLane(rawExtractedStage);
+
+  const taskType = String(task.type || '').toLowerCase();
+  if (taskType.includes('radar') || taskType.includes('signal')) return 'signals';
+  if (taskType.includes('lead')) return 'qualified';
+  if (taskType.includes('playbook')) return 'engaged';
+  if (taskType.includes('experiment')) return 'demo';
+  if (task.status === 'approved') return 'converted';
+  if (task.status === 'failed' || task.status === 'rejected') return 'lost';
+  if (task.status === 'leased') return 'contacted';
+  return 'signals';
+};
+
+const getBoardLane = (task: Task, opsDomain: OpsDomain): BoardLane | null => {
+  if (opsDomain === 'growth') return getGrowthPipelineLane(task);
+  return getKanbanStatus(task);
+};
+
+const getFilterStatus = (task: Task, opsDomain: OpsDomain): string => {
+  if (opsDomain === 'growth') {
+    return getGrowthPipelineLane(task);
+  }
   const lane = getKanbanStatus(task);
   if (lane === 'pending' || lane === 'needs_context' || lane === 'approved' || lane === 'rejected') {
     return lane;
@@ -182,21 +457,27 @@ const KanbanIcon = ({ className }: { className?: string }) => (
   </span>
 );
 
-export function DesktopSplitView() {
+interface DesktopSplitViewProps {
+  opsDomain?: OpsDomain;
+}
+
+export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProps) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [showReplay, setShowReplay] = useState(false);
-  const [showContextModal, setShowContextModal] = useState(false);
-  const [contextRequestTask, setContextRequestTask] = useState<Task | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>('swipe');
+  const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
-  const [dragOverLane, setDragOverLane] = useState<KanbanStatus | null>(null);
+  const [dragOverLane, setDragOverLane] = useState<BoardLane | null>(null);
   const [isKanbanPanning, setIsKanbanPanning] = useState(false);
   const [filters, setFilters] = useState<TaskFiltersState>({
     status: [],
@@ -211,6 +492,63 @@ export function DesktopSplitView() {
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+  const navigate = useNavigate();
+  const monthScope = useScopeStore((state) => state.monthScope);
+  const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+  const contextDomain: ContextDomain =
+    opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
+  const contextPathBase =
+    opsDomain === 'engineering' ? '/ops/engineering/context' : opsDomain === 'growth' ? '/ops/growth/context' : '/ops/finance/context';
+  const kanbanLanes =
+    opsDomain === 'engineering'
+      ? ENGINEERING_KANBAN_LANES
+      : opsDomain === 'growth'
+      ? GROWTH_KANBAN_LANES
+      : FINANCE_KANBAN_LANES;
+  const quickFilters =
+    opsDomain === 'engineering'
+      ? ENGINEERING_QUICK_FILTERS
+      : opsDomain === 'growth'
+      ? GROWTH_QUICK_FILTERS
+      : FINANCE_QUICK_FILTERS;
+
+  useEffect(() => {
+    // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
+
+  useEffect(() => {
+    setViewMode(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
+  }, [opsDomain]);
+
+  useEffect(() => {
+    const update = () => {
+      try {
+        setIsNarrowViewport(window.matchMedia('(max-width: 1023px)').matches);
+      } catch {
+        setIsNarrowViewport(false);
+      }
+    };
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  useEffect(() => {
+    // Prevent cross-ops visual bleed while the next scoped fetch is loading.
+    setLoading(true);
+    setTasks([]);
+    setAllTasks([]);
+    setSelectedTask(null);
+    setSelectedTaskIds(new Set());
+    setLastSelectedTaskId(null);
+    setFocusedTaskId(null);
+  }, [opsDomain, activeProfile?.id]);
 
   const laneCounts = useMemo(() => {
     const counts: Record<KanbanStatus, number> = {
@@ -228,16 +566,173 @@ export function DesktopSplitView() {
     return counts;
   }, [allTasks]);
 
+  const boardLaneCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const lane of kanbanLanes) counts[lane.id] = 0;
+    for (const task of allTasks) {
+      const lane = getBoardLane(task, opsDomain);
+      if (lane && lane in counts) counts[lane] += 1;
+    }
+    return counts;
+  }, [allTasks, kanbanLanes, opsDomain]);
+
+  const engineeringSnapshot = useMemo(() => {
+    if (opsDomain !== 'engineering') {
+      return undefined;
+    }
+    const activeTask = allTasks.find((task) => getKanbanStatus(task) === 'leased') || null;
+    return {
+      backlog: laneCounts.pending,
+      executing: laneCounts.leased,
+      blocked: laneCounts.needs_context,
+      completed: laneCounts.approved,
+      failed: laneCounts.failed,
+      currentTask: activeTask
+        ? {
+            id: activeTask.id,
+            summary: activeTask.summary,
+            status: activeTask.status,
+            taskType: activeTask.type,
+          }
+        : null,
+    };
+  }, [allTasks, laneCounts, opsDomain]);
+
+  const toggleTaskSelection = useCallback((taskId: string) => {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+    setLastSelectedTaskId(taskId);
+  }, []);
+
+  const handleListTaskSelect = useCallback(
+    (task: Task, modifiers: { shiftKey: boolean; ctrlOrMetaKey: boolean }) => {
+      const result = computeNextSelection({
+        orderedIds: tasks.map((t) => t.id),
+        selectedIds: selectedTaskIds,
+        lastSelectedId: lastSelectedTaskId,
+        clickedId: task.id,
+        shiftKey: modifiers.shiftKey,
+        ctrlOrMetaKey: modifiers.ctrlOrMetaKey,
+      });
+
+      setSelectedTaskIds(result.selectedIds);
+      setLastSelectedTaskId(result.lastSelectedId);
+      setSelectedTask(result.selectedIds.size === 0 ? null : task);
+    },
+    [tasks, selectedTaskIds, lastSelectedTaskId]
+  );
+
+  useEffect(() => {
+    setSelectedTaskIds((prev) => {
+      if (prev.size === 0) return prev;
+      const idSet = new Set(allTasks.map((t) => t.id));
+      const next = new Set(Array.from(prev).filter((id) => idSet.has(id)));
+      return next;
+    });
+  }, [allTasks]);
+
+  useEffect(() => {
+    if (viewMode !== 'list' && selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+      setLastSelectedTaskId(null);
+    }
+  }, [viewMode, selectedTaskIds.size]);
+
+  const openContextStudio = useCallback(
+    (taskId: string, seed?: string, prompt?: string, contextTasks: Task[] = []) => {
+      const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+      const params = new URLSearchParams();
+      params.set('month', monthKey);
+      if (seed) params.set('seed', seed);
+      if (prompt) params.set('prompt', prompt);
+      const contextPack = buildContextPack({
+        mode: viewMode,
+        monthKey,
+        taskId,
+        tasks: contextTasks,
+        seed,
+        domain: contextDomain,
+      });
+      const ctxRef = saveContextPack(contextPack);
+      params.set('ctxRef', ctxRef);
+      navigate(`${contextPathBase}/${taskId}?${params.toString()}`);
+    },
+    [monthScope.month, monthScope.year, navigate, viewMode, contextDomain, contextPathBase]
+  );
+
+  const handleGrowthWorkerSelect = useCallback(
+    (selection: GrowthContextSelection) => {
+      // No right dock in GrowthOps. Select the matching card and open the bottom Context bar.
+      if (opsDomain !== 'growth') return;
+      const entityId = String(selection.entityId || selection.id || '');
+      const entityType = String(selection.entityType || '');
+      const match =
+        allTasks.find((t) => {
+          const extracted = (t.extractedData || {}) as Record<string, any>;
+          return String(extracted.growth_entity_type || '') === entityType && String(extracted.growth_entity_id || '') === entityId;
+        }) || null;
+      if (match) {
+        setSelectedTask(match);
+        setIsPanelOpen(true);
+      }
+      setIsValidationChatOpen(true);
+      addToast(match ? `Focused: ${selection.title}` : 'Open Context to discuss worker item', 'info', 2000);
+    },
+    [addToast, allTasks, opsDomain]
+  );
+
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
     try {
+      if (opsDomain === 'growth') {
+        // Growth API enforces limit <= 200; fetch in pages to avoid 422.
+        const pageSize = 200;
+        const fetchAllSignals = async () => {
+          const collected: Awaited<ReturnType<typeof signalsApi.list>> = [];
+          let offset = 0;
+          while (true) {
+            const page = await signalsApi.list({ stage: 'signal', limit: pageSize, offset });
+            collected.push(...(page || []));
+            if (!page || page.length < pageSize) break;
+            offset += pageSize;
+          }
+          return collected;
+        };
+        const fetchAllLeads = async () => {
+          const collected: Awaited<ReturnType<typeof leadsApi.list>> = [];
+          let offset = 0;
+          while (true) {
+            const page = await leadsApi.list({ limit: pageSize, offset });
+            collected.push(...(page || []));
+            if (!page || page.length < pageSize) break;
+            offset += pageSize;
+          }
+          return collected;
+        };
+
+        const [signals, leads] = await Promise.all([fetchAllSignals(), fetchAllLeads()]);
+        const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
+        const mappedGrowthTasks = filterTasksByMonth(growthTasks, monthScope);
+        setAllTasks(mappedGrowthTasks);
+        return;
+      }
+
       const url = activeProfile
         ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
         : '/api/v1/tasks/';
       const response = await apiClient.get(url);
-      const mappedTasks = response.data
+      const sortedTasks = response.data
         .map(mapTask)
-        .sort((a: Task, b: Task) => b.confidence - a.confidence); // Sort high to low confidence
+        .filter((task: Task) => matchesOpsDomain(task, opsDomain))
+        .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
+      const mappedTasks =
+        opsDomain === 'finance'
+          ? filterTasksByMonth(sortedTasks, monthScope)
+          : sortedTasks;
       setAllTasks(mappedTasks);
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
@@ -246,7 +741,7 @@ export function DesktopSplitView() {
       setLoading(false);
       setIsRefreshing(false);
     }
-  }, [activeProfile, addToast]);
+  }, [activeProfile, addToast, monthScope, opsDomain]);
 
 
 
@@ -255,7 +750,7 @@ export function DesktopSplitView() {
     let filtered = [...allTasks];
 
     if (filters.status.length > 0) {
-      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t, opsDomain)));
     } else if (viewMode === 'swipe') {
       // Default: only show pending tasks when no filter is active (swipe mode)
       filtered = filtered.filter(t => t.status === 'pending');
@@ -266,50 +761,46 @@ export function DesktopSplitView() {
       filtered = filtered.filter(t => filters.type.includes(t.type));
     }
 
-    filtered = filtered.filter(t => 
-      t.confidence >= filters.confidenceRange[0] && 
-      t.confidence <= filters.confidenceRange[1]
-    );
+    filtered = filtered.filter(t => {
+      const confidence = t.confidence ?? 0;
+      return confidence >= filters.confidenceRange[0] && 
+             confidence <= filters.confidenceRange[1];
+    });
 
     setTasks(filtered);
-  }, [filters, allTasks, viewMode]);
+  }, [filters, allTasks, viewMode, opsDomain]);
 
   const kanbanTasks = useMemo(() => {
     let filtered = [...allTasks];
 
     if (filters.status.length > 0) {
-      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t)));
+      filtered = filtered.filter(t => filters.status.includes(getFilterStatus(t, opsDomain)));
     }
 
     if (filters.type.length > 0) {
       filtered = filtered.filter(t => filters.type.includes(t.type));
     }
 
-    filtered = filtered.filter(t => 
-      t.confidence >= filters.confidenceRange[0] && 
-      t.confidence <= filters.confidenceRange[1]
-    );
+    filtered = filtered.filter(t => {
+      const confidence = t.confidence ?? 0;
+      return confidence >= filters.confidenceRange[0] && 
+             confidence <= filters.confidenceRange[1];
+    });
 
     return filtered;
-  }, [allTasks, filters]);
+  }, [allTasks, filters, opsDomain]);
 
   const kanbanGroups = useMemo(() => {
-    const groups: Record<KanbanStatus, Task[]> = {
-      pending: [],
-      needs_context: [],
-      approved: [],
-      rejected: [],
-      leased: [],
-      failed: [],
-    };
+    const groups: Record<string, Task[]> = {};
+    for (const lane of kanbanLanes) groups[lane.id] = [];
 
     for (const task of kanbanTasks) {
-      const lane = getKanbanStatus(task);
-      if (lane) groups[lane].push(task);
+      const lane = getBoardLane(task, opsDomain);
+      if (lane && groups[lane]) groups[lane].push(task);
     }
 
     return groups;
-  }, [kanbanTasks]);
+  }, [kanbanLanes, kanbanTasks, opsDomain]);
 
   // Quick filter function for clicking stat badges
   const setQuickFilter = (status: string) => {
@@ -322,9 +813,104 @@ export function DesktopSplitView() {
     }
   };
 
+  const quickFilterStyles: Record<string, { active: string; idle: string }> = {
+    pending: {
+      active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
+      idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
+    },
+    approved: {
+      active: 'bg-green-200/70 text-green-900 border-green-300',
+      idle: 'bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100',
+    },
+    rejected: {
+      active: 'bg-red-200/70 text-red-900 border-red-300',
+      idle: 'bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100',
+    },
+    needs_context: {
+      active: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary border-primary/30',
+      idle: 'bg-[hsl(var(--accent,28_30%_95%)/0.70)] text-primary border-primary/20 hover:bg-[hsl(var(--accent,28_30%_95%))]',
+    },
+    leased: {
+      active: 'bg-indigo-200/70 text-indigo-900 border-indigo-300',
+      idle: 'bg-indigo-100/60 text-indigo-900 border-indigo-200 hover:bg-indigo-100',
+    },
+    failed: {
+      active: 'bg-rose-200/70 text-rose-900 border-rose-300',
+      idle: 'bg-rose-100/60 text-rose-900 border-rose-200 hover:bg-rose-100',
+    },
+    signals: {
+      active: 'bg-blue-200/70 text-blue-900 border-blue-300',
+      idle: 'bg-blue-100/60 text-blue-900 border-blue-200 hover:bg-blue-100',
+    },
+    qualified: {
+      active: 'bg-cyan-200/70 text-cyan-900 border-cyan-300',
+      idle: 'bg-cyan-100/60 text-cyan-900 border-cyan-200 hover:bg-cyan-100',
+    },
+    contacted: {
+      active: 'bg-indigo-200/70 text-indigo-900 border-indigo-300',
+      idle: 'bg-indigo-100/60 text-indigo-900 border-indigo-200 hover:bg-indigo-100',
+    },
+    engaged: {
+      active: 'bg-green-200/70 text-green-900 border-green-300',
+      idle: 'bg-green-100/60 text-green-900 border-green-200 hover:bg-green-100',
+    },
+    demo: {
+      active: 'bg-yellow-200/70 text-yellow-900 border-yellow-300',
+      idle: 'bg-yellow-100/60 text-yellow-900 border-yellow-200 hover:bg-yellow-100',
+    },
+    converted: {
+      active: 'bg-emerald-200/70 text-emerald-900 border-emerald-300',
+      idle: 'bg-emerald-100/60 text-emerald-900 border-emerald-200 hover:bg-emerald-100',
+    },
+    lost: {
+      active: 'bg-red-200/70 text-red-900 border-red-300',
+      idle: 'bg-red-100/60 text-red-900 border-red-200 hover:bg-red-100',
+    },
+  };
+
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTypingTarget = !!target && (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      );
+
+      const isEscape = e.key === 'Escape' || e.key === 'Esc';
+
+      if (isValidationChatOpen && isEscape) {
+        e.preventDefault();
+        setIsValidationChatOpen(false);
+        return;
+      }
+
+      // If we're typing in an input/textarea, do not trigger global shortcuts.
+      // Escape is handled above so users can always exit the chat bar.
+      if (isTypingTarget) return;
+
+      if (viewMode === 'list' && isSelectAllShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey })) {
+        e.preventDefault();
+        const allIds = tasks.map((task) => task.id);
+        setSelectedTaskIds(new Set(allIds));
+        setLastSelectedTaskId(allIds[allIds.length - 1] || null);
+        setSelectedTask(tasks[0] || null);
+        return;
+      }
+
+      if ((e.key === 'c' || e.key === 'C') && allTasks.length > 0) {
+        e.preventDefault();
+        if (!selectedTask && tasks[0]) {
+          setSelectedTask(tasks[0]);
+        }
+        // "Context" should behave consistently across ops domains:
+        // open the bottom validation chat bar, and only transition to full Context Studio on send.
+        setIsValidationChatOpen(true);
+        return;
+      }
+
       if (viewMode !== 'swipe' || tasks.length === 0) return;
       const currentTask = tasks[0];
       
@@ -345,8 +931,6 @@ export function DesktopSplitView() {
           handleSwipe(currentTask.id, 'up');
           break;
         case 'ArrowDown':
-        case 'c':
-        case 'C':
           e.preventDefault();
           handleSwipe(currentTask.id, 'down');
           break;
@@ -361,7 +945,7 @@ export function DesktopSplitView() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [tasks, viewMode]);
+  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, opsDomain]);
 
   useEffect(() => {
     if (!session) return;
@@ -404,6 +988,58 @@ export function DesktopSplitView() {
     };
   }, [session, activeProfile?.id, fetchTasks]);
 
+  useEffect(() => {
+    fetchTasks(true);
+  }, [monthScope.month, monthScope.year, fetchTasks]);
+
+  // Stale lease detection: check for expired leases and refetch individually
+  useEffect(() => {
+    if (!session?.access_token) return;
+
+    const checkStaleLeases = async () => {
+      const staleTaskIds: string[] = [];
+
+      // Identify stale leased tasks
+      for (const task of allTasks) {
+        if (isLeaseExpired(task)) {
+          staleTaskIds.push(task.id);
+        }
+      }
+
+      if (staleTaskIds.length === 0) return;
+
+      // Refetch each stale task
+      const updates: Task[] = [];
+      for (const taskId of staleTaskIds) {
+        const refetched = await fetchTaskById(taskId, session.access_token, activeProfile?.id);
+        if (refetched) {
+          updates.push(refetched);
+        }
+      }
+
+      // Batch update state if any tasks changed
+      if (updates.length > 0) {
+        setAllTasks(prev => {
+          const next = [...prev];
+          for (const updated of updates) {
+            const idx = next.findIndex(t => t.id === updated.id);
+            if (idx >= 0) {
+              next[idx] = updated;
+            } else {
+              next.push(updated);
+            }
+          }
+          return next.sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
+        });
+      }
+    };
+
+    // Check for stale leases every 2 seconds (faster than full poll)
+    const staleCheckInterval = setInterval(checkStaleLeases, 2000);
+
+    return () => clearInterval(staleCheckInterval);
+  }, [session?.access_token, allTasks, activeProfile?.id]);
+
   const focusTaskInFeed = useCallback((task: Task) => {
     const lane = getKanbanStatus(task);
     if (lane === 'pending') {
@@ -434,7 +1070,7 @@ export function DesktopSplitView() {
       const fetchedTask = mapTask(response.data);
       setAllTasks(prev => {
         const next = [...prev.filter(t => t.id !== fetchedTask.id), fetchedTask];
-        return next.sort((a, b) => b.confidence - a.confidence);
+        return next.sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0));
       });
       setSelectedTask(fetchedTask);
       setIsPanelOpen(true);
@@ -449,10 +1085,15 @@ export function DesktopSplitView() {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
 
-    // For "down" (Context), open the context request modal instead of directly setting status
+    if (opsDomain === 'growth' && direction !== 'down') {
+      addToast('Use board drag-and-drop to move Growth pipeline stages', 'info', 2000);
+      return;
+    }
+
+    // For "down" (Context), open inline validation chat in this workspace (or Growth dock).
     if (direction === "down") {
-      setContextRequestTask(task);
-      setShowContextModal(true);
+      setSelectedTask(task);
+      setIsValidationChatOpen(true);
       return;
     }
 
@@ -518,7 +1159,7 @@ export function DesktopSplitView() {
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [tasks, addToast]);
+  }, [tasks, addToast, opsDomain]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
@@ -527,6 +1168,10 @@ export function DesktopSplitView() {
 
   // Handle status change from detail panel
   const handleStatusChange = useCallback(async (taskId: string, newStatus: string) => {
+    if (opsDomain === 'growth') {
+      addToast('Use board drag-and-drop to move Growth pipeline stages', 'info', 2000);
+      return;
+    }
     const task = allTasks.find(t => t.id === taskId);
     if (!task) return;
 
@@ -547,11 +1192,11 @@ export function DesktopSplitView() {
 
     // Show toast
     const statusLabels: Record<string, string> = {
-      approved: 'Approved',
-      rejected: 'Rejected',
+      approved: opsDomain === 'engineering' ? 'Completed' : 'Approved',
+      rejected: opsDomain === 'engineering' ? 'Failed' : 'Rejected',
       pending: 'Re-queued',
-      needs_context: 'Marked for context',
-      leased: 'Assigned to agent',
+      needs_context: opsDomain === 'engineering' ? 'Marked blocked' : 'Marked for context',
+      leased: opsDomain === 'engineering' ? 'Assigned to worker' : 'Assigned to agent',
       failed: 'Marked failed'
     };
     addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
@@ -585,33 +1230,70 @@ export function DesktopSplitView() {
         setSelectedTask(prev => prev ? { ...prev, status: oldStatus as Task['status'] } : null);
       }
     }
-  }, [allTasks, selectedTask, addToast]);
+  }, [allTasks, selectedTask, addToast, opsDomain]);
 
-  const canDropInLane = useCallback((task: Task, targetLane: KanbanStatus) => {
+  const canDropInLane = useCallback((task: Task, targetLane: BoardLane) => {
+    if (opsDomain === 'growth') {
+      const currentLane = getGrowthPipelineLane(task);
+      if (currentLane === targetLane) return false;
+      const extracted = (task.extractedData || {}) as Record<string, any>;
+      const entityType = String(extracted.growth_entity_type || '');
+      if (entityType === 'signal') {
+        // Signal cards are only draggable to Qualified (conversion path).
+        return targetLane === 'qualified';
+      }
+      if (entityType === 'lead') {
+        return ['signals', 'qualified', 'contacted', 'engaged', 'demo', 'converted', 'lost'].includes(String(targetLane));
+      }
+      return false;
+    }
+
     const currentLane = getKanbanStatus(task);
     if (!currentLane || currentLane === targetLane) return false;
     if (currentLane === 'failed') return false;
-    if (targetLane === 'failed') return false;
-    if (targetLane === 'pending') return false;
+    if (targetLane === 'failed' || targetLane === 'pending') return false;
 
-    if (targetLane === 'leased') {
-      // Allow dragging from needs_context back to leased (cancels context request)
-      return currentLane === 'pending' || currentLane === 'needs_context';
-    }
-
-    if (targetLane === 'needs_context') {
-      return currentLane === 'pending';
-    }
-
+    if (targetLane === 'leased') return currentLane === 'pending' || currentLane === 'needs_context';
+    if (targetLane === 'needs_context') return currentLane === 'pending';
     if (targetLane === 'approved' || targetLane === 'rejected') {
       return currentLane === 'pending' || currentLane === 'needs_context';
     }
-
     return false;
-  }, []);
+  }, [opsDomain]);
 
-  const handleLaneDrop = useCallback(async (task: Task, targetLane: KanbanStatus) => {
+  const handleLaneDrop = useCallback(async (task: Task, targetLane: BoardLane) => {
     if (!canDropInLane(task, targetLane)) return;
+
+    if (opsDomain === 'growth') {
+      const nextLane = targetLane as GrowthPipelineLane;
+      const extracted = (task.extractedData || {}) as Record<string, any>;
+      const entityType = String(extracted.growth_entity_type || '');
+      const entityId = String(extracted.growth_entity_id || '');
+
+      try {
+        if (entityType === 'signal') {
+          if (nextLane !== 'qualified') {
+            addToast('Signals can only be moved to Qualified', 'info', 2000);
+            return;
+          }
+          await signalsApi.qualify(entityId);
+          addToast('Signal qualified and lead created', 'success', 2000);
+        } else if (entityType === 'lead') {
+          if (nextLane === 'signals') {
+            await leadsApi.unqualify(entityId);
+            addToast('Lead unqualified and moved back to Signals', 'success', 2000);
+          } else {
+            await leadsApi.updateStage(entityId, { stage: nextLane as any });
+            addToast(`Moved to ${nextLane}`, 'success', 2000);
+          }
+        }
+        await fetchTasks(true);
+      } catch (error) {
+        console.error('Failed to move growth pipeline lane:', error);
+        addToast('Failed to update lane', 'error');
+      }
+      return;
+    }
     
     const currentLane = getKanbanStatus(task);
     
@@ -655,10 +1337,10 @@ export function DesktopSplitView() {
       }
     }
     
-    handleStatusChange(task.id, targetLane);
-  }, [canDropInLane, handleStatusChange, selectedTask, addToast]);
+    handleStatusChange(task.id, targetLane as KanbanStatus);
+  }, [canDropInLane, handleStatusChange, selectedTask, addToast, opsDomain, fetchTasks]);
 
-  const handleKanbanWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+  const handleKanbanWheel = useCallback((event: WheelEvent) => {
     const container = kanbanScrollRef.current;
     if (!container) return;
 
@@ -677,9 +1359,24 @@ export function DesktopSplitView() {
       return;
     }
 
-    event.preventDefault();
+    if (event.cancelable) {
+      event.preventDefault();
+    }
     container.scrollLeft += event.deltaY;
   }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'kanban') {
+      return;
+    }
+    const container = kanbanScrollRef.current;
+    if (!container) return;
+
+    container.addEventListener('wheel', handleKanbanWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleKanbanWheel);
+    };
+  }, [handleKanbanWheel, viewMode]);
 
   const handleKanbanPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -715,6 +1412,10 @@ export function DesktopSplitView() {
     const task = allTasks.find(t => t.id === taskId);
     if (!task) return;
 
+    const extracted = (task.extractedData || {}) as Record<string, any>;
+    const entityType = String(extracted.growth_entity_type || '');
+    const entityId = String(extracted.growth_entity_id || '');
+
     // Optimistic UI update - remove from lists
     setAllTasks(prev => prev.filter(t => t.id !== taskId));
     setTasks(prev => prev.filter(t => t.id !== taskId));
@@ -728,7 +1429,15 @@ export function DesktopSplitView() {
 
     // API call
     try {
-      await apiClient.delete(`/api/v1/tasks/${taskId}`);
+      if (opsDomain === 'growth' && entityType && entityId) {
+        if (entityType === 'lead') {
+          await leadsApi.delete(entityId);
+        } else if (entityType === 'signal') {
+          await signalsApi.delete(entityId);
+        }
+      } else {
+        await apiClient.delete(`/api/v1/tasks/${taskId}`);
+      }
     } catch (error) {
       console.error("Failed to delete task:", error);
       addToast("Failed to delete task", "error");
@@ -736,7 +1445,7 @@ export function DesktopSplitView() {
       setAllTasks(prev => [...prev, task]);
       setTasks(prev => [...prev, task]);
     }
-  }, [allTasks, selectedTask, addToast]);
+  }, [allTasks, selectedTask, addToast, opsDomain]);
 
   if (loading) {
     return (
@@ -758,22 +1467,129 @@ export function DesktopSplitView() {
       ]
     : pendingTasks;
   const currentTask = orderedPendingTasks[0];
+  const selectedTasksForBulk = allTasks.filter((task) => selectedTaskIds.has(task.id));
+  const actionTasks =
+    viewMode === 'swipe'
+      ? currentTask
+        ? [currentTask]
+        : []
+      : selectedTasksForBulk.length > 0
+      ? selectedTasksForBulk
+      : selectedTask
+      ? [selectedTask]
+      : tasks[0]
+      ? [tasks[0]]
+      : [];
+  const actionTaskCount = actionTasks.length;
+  const canAct = actionTaskCount > 0;
+  const canModerate = canAct;
+
+  const handleApproveFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'right');
+      return;
+    }
+    if (opsDomain === 'growth') {
+      for (const task of actionTasks) {
+        const extracted = (task.extractedData || {}) as Record<string, any>;
+        const entityType = String(extracted.growth_entity_type || '');
+        if (entityType === 'signal') {
+          await handleLaneDrop(task, 'qualified');
+        } else if (entityType === 'lead') {
+          await handleLaneDrop(task, 'converted');
+        }
+      }
+      if (selectedTaskIds.size > 0) setSelectedTaskIds(new Set());
+      return;
+    }
+    for (const task of actionTasks) {
+      await handleStatusChange(task.id, 'approved');
+    }
+    if (selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+    }
+  };
+
+  const handleRejectFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'left');
+      return;
+    }
+    if (opsDomain === 'growth') {
+      for (const task of actionTasks) {
+        const extracted = (task.extractedData || {}) as Record<string, any>;
+        const entityType = String(extracted.growth_entity_type || '');
+        const entityId = String(extracted.growth_entity_id || '');
+        if (entityType === 'signal') {
+          try {
+            await signalsApi.dismiss(entityId);
+            addToast('Signal dismissed', 'success', 2000);
+          } catch (error) {
+            console.error('Failed to dismiss signal:', error);
+            addToast('Failed to dismiss signal', 'error');
+          }
+        } else if (entityType === 'lead') {
+          await handleLaneDrop(task, 'lost');
+        }
+      }
+      await fetchTasks(true);
+      if (selectedTaskIds.size > 0) setSelectedTaskIds(new Set());
+      return;
+    }
+    for (const task of actionTasks) {
+      await handleStatusChange(task.id, 'rejected');
+    }
+    if (selectedTaskIds.size > 0) {
+      setSelectedTaskIds(new Set());
+    }
+  };
+
+  const handleSkipFromBar = async () => {
+    if (!canAct) return;
+    if (viewMode === 'swipe' && currentTask) {
+      await handleSwipe(currentTask.id, 'up');
+      return;
+    }
+    const cleared = selectedTaskIds.size;
+    setSelectedTaskIds(new Set());
+    if (cleared > 0) {
+      addToast(`Skipped ${cleared} selected tasks`, 'skip', 2000);
+    }
+  };
+
+  const handleContextFromBar = () => {
+    if (!canAct) return;
+    if (!selectedTask && actionTasks[0]) {
+      setSelectedTask(actionTasks[0]);
+    }
+    setIsValidationChatOpen(true);
+  };
   
   // Auto-switch to list view if filtering non-pending tasks
-  const isFilteringNonPending = filters.status.length > 0 && !filters.status.includes('pending');
-  const shouldShowSwipe = viewMode === 'swipe' && !isFilteringNonPending;
+  const swipeFilterCompatible =
+    filters.status.length === 0 ||
+    (filters.status.length === 1 && filters.status[0] === 'pending');
+  const shouldShowSwipe = viewMode === 'swipe' && swipeFilterCompatible;
 
   if (!activeProfile && !loading) {
     return (
-      <div className="h-screen flex flex-col bg-background">
-        <header className="bg-card border-b border-border px-6 py-4 flex-shrink-0">
+      <div className="finance-ops-theme h-screen flex flex-col bg-background">
+        <header className="bg-card border-b border-border px-3 sm:px-6 py-3 sm:py-4 flex-shrink-0">
           <div className="flex justify-between items-center">
-            <div className="flex items-center gap-3">
-              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
-              <h1 className="text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
+            <div className="flex items-center gap-2 sm:gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+                <StimulirLogo size={22} />
+              </div>
+              <h1 className="text-lg sm:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
             </div>
-            <div className="flex items-center gap-2">
-              <NotificationBell onOpenTask={openTaskFromNotification} />
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <InboxPopover
+                fallbackTaskId={null}
+                currentMonthKey={monthKey}
+                onOpenTask={openTaskFromNotification}
+              />
               <UserProfile />
             </div>
           </div>
@@ -797,58 +1613,64 @@ export function DesktopSplitView() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-background overflow-hidden">
+    <div className="finance-ops-theme h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
-      <header className="bg-card border-b border-border px-4 lg:px-6 py-3 lg:py-4 flex-shrink-0">
+      <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
         <div className="flex justify-between items-center gap-2">
-          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0">
-            <img
-              src="/icon-48.png"
-              alt="Stimulir"
-              className="w-8 h-8 lg:w-10 lg:h-10"
-            />
-            <h1 className="text-lg lg:text-xl font-bold text-foreground whitespace-nowrap">Stimulir Console</h1>
+          <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+              <StimulirLogo size={22} />
+            </div>
+            <BusinessSwitcher variant="header" subtitle={monthKey} />
           </div>
 
-          <div className="flex items-center gap-2 lg:gap-3 min-w-0">
-            <BusinessSwitcher />
+          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
+            <div className="hidden sm:block">
+              <MonthYearSelector />
+            </div>
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
             {/* View Mode Toggle */}
-            <div className="flex items-center bg-secondary rounded-lg p-1">
+            <div className="flex items-center rounded-xl border border-border bg-card p-0.5 sm:p-1 flex-shrink-0">
               <button
                 onClick={() => setViewMode('swipe')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-                  viewMode === 'swipe' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'swipe'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title="Swipe view"
+                title={opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue view' : 'Swipe view'}
               >
-                <Layers className="w-4 h-4" />
-                <span className="hidden xl:inline">Swipe</span>
+                <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <span className="hidden xl:inline">{opsDomain === 'engineering' || opsDomain === 'growth' ? 'Queue' : 'Swipe'}</span>
               </button>
               <button
                 onClick={() => setViewMode('list')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-                  viewMode === 'list' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'list'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
                 title="List view"
               >
-                <LayoutGrid className="w-4 h-4" />
+                <LayoutGrid className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span className="hidden xl:inline">List</span>
               </button>
               <button
                 onClick={() => setViewMode('kanban')}
                 className={cn(
-                  "flex items-center gap-1 lg:gap-2 px-2 lg:px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-                  viewMode === 'kanban' ? "bg-card shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground"
+                  "flex items-center gap-1 lg:gap-2 px-1.5 sm:px-2 lg:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors",
+                  viewMode === 'kanban'
+                    ? "bg-accent text-foreground ring-1 ring-primary/25"
+                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
                 )}
-                title="Kanban view"
+                title="Board view"
               >
-                <KanbanIcon className="h-4 w-4" />
-                <span className="hidden xl:inline">Kanban</span>
+                <KanbanIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <span className="hidden xl:inline">Board</span>
               </button>
             </div>
 
@@ -858,55 +1680,26 @@ export function DesktopSplitView() {
               isActive={showLivePopover}
             />
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
-            <div className="hidden lg:flex items-center gap-2 text-sm">
-              <button
-                onClick={() => setQuickFilter('pending')}
-                className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('pending')
-                    ? "bg-yellow-500 text-white ring-2 ring-yellow-300"
-                    : "bg-yellow-100 text-yellow-800 hover:bg-yellow-200"
-                )}
-              >
-                {laneCounts.pending} <span className="hidden xl:inline">pending</span>
-              </button>
-              <button
-                onClick={() => setQuickFilter('approved')}
-                className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('approved')
-                    ? "bg-green-500 text-white ring-2 ring-green-300"
-                    : "bg-green-100 text-green-800 hover:bg-green-200"
-                )}
-              >
-                {laneCounts.approved} <span className="hidden xl:inline">approved</span>
-              </button>
-              <button
-                onClick={() => setQuickFilter('rejected')}
-                className={cn(
-                  "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
-                  filters.status.includes('rejected')
-                    ? "bg-red-500 text-white ring-2 ring-red-300"
-                    : "bg-red-100 text-red-800 hover:bg-red-200"
-                )}
-              >
-                {laneCounts.rejected} <span className="hidden xl:inline">rejected</span>
-              </button>
-              {laneCounts.needs_context > 0 && (
-                <button
-                  onClick={() => setQuickFilter('needs_context')}
-                  className={cn(
-                    "px-2 xl:px-3 py-1 rounded-full font-medium transition-all",
-                    filters.status.includes('needs_context')
-                      ? "bg-blue-500 text-white ring-2 ring-blue-300"
-                      : "bg-blue-100 text-blue-800 hover:bg-blue-200"
-                  )}
-                >
-                  {laneCounts.needs_context} <span className="hidden xl:inline">needs context</span>
-                </button>
-              )}
+            <div className="hidden xl:flex items-center gap-1 text-xs min-w-0 shrink">
+              {quickFilters
+                .filter((item) => !item.hideWhenZero || (boardLaneCounts[item.id] || 0) > 0)
+                .map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => setQuickFilter(item.id)}
+                    title={`Filter: ${item.label}`}
+                    className={cn(
+                      "rounded-full border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap",
+                      filters.status.includes(item.id)
+                        ? (quickFilterStyles[item.id]?.active || quickFilterStyles.pending.active)
+                        : (quickFilterStyles[item.id]?.idle || quickFilterStyles.pending.idle)
+                    )}
+                  >
+                    {boardLaneCounts[item.id] || 0} <span className="hidden 2xl:inline ml-0.5">{item.label}</span>
+                  </button>
+                ))}
             </div>
 
             <TaskFilters
@@ -919,30 +1712,34 @@ export function DesktopSplitView() {
             <button
               onClick={() => fetchTasks(true)}
               disabled={isRefreshing}
-              className="p-2 hover:bg-secondary rounded-lg transition-colors disabled:opacity-50"
+              className="p-1.5 sm:p-2 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50 flex-shrink-0"
               title="Refresh tasks"
             >
-              <RefreshCw className={cn("w-5 h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
+              <RefreshCw className={cn("w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground", isRefreshing && "animate-spin")} />
             </button>
 
             <button
               onClick={() => setIsPanelOpen(!isPanelOpen)}
               className={cn(
-                "p-2 rounded-lg transition-colors hidden lg:block",
-                isPanelOpen ? "bg-primary text-primary-foreground" : "hover:bg-secondary"
+                "p-1.5 sm:p-2 rounded-xl border border-border bg-card transition-colors hidden lg:block flex-shrink-0",
+                isPanelOpen ? "bg-accent text-foreground ring-1 ring-primary/25" : "hover:bg-secondary/60"
               )}
               title="Toggle detail panel"
             >
               {isPanelOpen ? (
-                <PanelRightClose className="w-5 h-5" />
+                <PanelRightClose className="w-4 h-4 sm:w-5 sm:h-5" />
               ) : (
-                <PanelRightOpen className="w-5 h-5 text-muted-foreground" />
+                <PanelRightOpen className="w-4 h-4 sm:w-5 sm:h-5 text-muted-foreground" />
               )}
             </button>
 
-            <div className="h-6 w-px bg-border hidden lg:block" />
+            <div className="h-6 w-px bg-border hidden xl:block" />
 
-            <NotificationBell onOpenTask={openTaskFromNotification} />
+            <InboxPopover
+              fallbackTaskId={selectedTask?.id || tasks[0]?.id || null}
+              currentMonthKey={monthKey}
+              onOpenTask={openTaskFromNotification}
+            />
 
             <UserProfile />
           </div>
@@ -965,7 +1762,11 @@ export function DesktopSplitView() {
                     <Check className="w-12 h-12 text-green-600" />
                   </div>
                   <p className="text-2xl font-semibold text-foreground">All caught up!</p>
-                  <p className="text-sm mt-2">No pending tasks to verify.</p>
+                  <p className="text-sm mt-2">
+                    {opsDomain === 'engineering' || opsDomain === 'growth'
+                      ? 'No queued tasks to execute.'
+                      : 'No pending tasks to verify.'}
+                  </p>
                   <button
                     onClick={() => fetchTasks(true)}
                     disabled={isRefreshing}
@@ -999,7 +1800,6 @@ export function DesktopSplitView() {
             <div className="flex-1 overflow-hidden">
               <div
                 ref={kanbanScrollRef}
-                onWheel={handleKanbanWheel}
                 onPointerDown={handleKanbanPointerDown}
                 onPointerMove={handleKanbanPointerMove}
                 onPointerUp={handleKanbanPointerUp}
@@ -1010,8 +1810,8 @@ export function DesktopSplitView() {
                 )}
               >
                 <div className="inline-flex h-full w-max gap-4 px-4 py-6">
-                  {KANBAN_LANES.map((lane) => {
-                    const laneTasks = kanbanGroups[lane.id];
+                  {kanbanLanes.map((lane) => {
+                    const laneTasks = kanbanGroups[lane.id] || [];
                     const isDragTarget = dragOverLane === lane.id;
                     const draggedTask = draggedTaskId
                       ? allTasks.find(task => task.id === draggedTaskId) || null
@@ -1072,8 +1872,10 @@ export function DesktopSplitView() {
                             </div>
                           ) : (
                             laneTasks.map((task) => {
-                              const taskLane = getKanbanStatus(task);
-                              const isLocked = taskLane === 'leased' || taskLane === 'failed';
+                              const taskLane = getBoardLane(task, opsDomain);
+                              const isLocked = opsDomain === 'growth'
+                                ? false
+                                : taskLane === 'leased' || taskLane === 'failed';
                               return (
                                 <div
                                   key={task.id}
@@ -1124,7 +1926,7 @@ export function DesktopSplitView() {
                   </button>
                 </div>
               ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 max-w-6xl mx-auto">
+              <div className="mx-auto grid w-full max-w-[1400px] grid-cols-[repeat(auto-fit,minmax(320px,1fr))] gap-4">
                 <AnimatePresence mode="popLayout">
                   {tasks.map((task, index) => (
                     <motion.div
@@ -1136,40 +1938,45 @@ export function DesktopSplitView() {
                       transition={{ delay: index * 0.05 }}
                     >
                       <div 
-                        onClick={() => handleTaskSelect(task)}
+                        onClick={(event) =>
+                          (() => {
+                            handleListTaskSelect(task, {
+                            shiftKey: event.shiftKey,
+                            ctrlOrMetaKey: event.ctrlKey || event.metaKey,
+                            });
+                            // On narrow viewports we treat list taps as "open details" because
+                            // the split panel toggle is hidden and there is no keyboard.
+                            if (isNarrowViewport) {
+                              handleTaskSelect(task);
+                            }
+                          })()
+                        }
                         className={cn(
-                          "cursor-pointer transition-all hover:scale-[1.02]",
-                          selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2"
+                          "relative cursor-pointer transition-all hover:scale-[1.02]",
+                          selectedTask?.id === task.id && "ring-2 ring-primary ring-offset-2",
+                          selectedTaskIds.has(task.id) && "ring-2 ring-primary ring-offset-2"
                         )}
                       >
-                        <TaskCard task={task} showDeleteButton={false} />
-                        
-                        {/* Quick action buttons */}
-                        {task.status === 'pending' && (
-                          <div className="flex justify-center gap-2 mt-2">
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'left'); }}
-                              className="p-2 bg-red-100 hover:bg-red-200 text-red-600 rounded-lg transition-colors"
-                              title="Reject"
-                            >
-                              <X className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'down'); }}
-                              className="p-2 bg-blue-100 hover:bg-blue-200 text-blue-600 rounded-lg transition-colors"
-                              title="Request Context"
-                            >
-                              <MessageSquare className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={(e) => { e.stopPropagation(); handleSwipe(task.id, 'right'); }}
-                              className="p-2 bg-green-100 hover:bg-green-200 text-green-600 rounded-lg transition-colors"
-                              title="Approve"
-                            >
-                              <Check className="w-4 h-4" />
-                            </button>
-                          </div>
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleListTaskSelect(task, {
+                              shiftKey: e.shiftKey,
+                              ctrlOrMetaKey: e.ctrlKey || e.metaKey,
+                            });
+                          }}
+                          className={cn(
+                            "absolute -right-2 -top-2 z-10 inline-flex h-6 w-6 items-center justify-center rounded-full border text-xs shadow-sm",
+                            selectedTaskIds.has(task.id)
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-card text-muted-foreground"
+                          )}
+                          aria-label={selectedTaskIds.has(task.id) ? 'Deselect task' : 'Select task'}
+                        >
+                          {selectedTaskIds.has(task.id) ? '✓' : ''}
+                        </button>
+                        <TaskCard task={task} showDeleteButton={false} className="max-w-none h-full" />
                       </div>
                     </motion.div>
                   ))}
@@ -1179,46 +1986,105 @@ export function DesktopSplitView() {
             </div>
           )}
 
-          {/* Bottom Action Bar (Swipe mode only) */}
-          {shouldShowSwipe && orderedPendingTasks.length > 0 && (
+          {/* Global Action Bar (all modes) */}
+          {!isValidationChatOpen && (
             <div className="bg-card border-t border-border px-6 py-4 flex-shrink-0">
+              <div className="mb-2 text-center text-xs text-muted-foreground">
+                {viewMode === 'swipe'
+                  ? (currentTask ? `Active task: ${currentTask.summary}` : 'No active task')
+                  : selectedTaskIds.size > 0
+                  ? `${selectedTaskIds.size} selected`
+                  : selectedTask
+                  ? `Focused: ${selectedTask.summary}`
+                  : tasks[0]
+                  ? 'No selection, using first visible task'
+                  : 'No tasks in current scope'}
+              </div>
               <div className="flex justify-center gap-4 max-w-md mx-auto">
                 <ActionButton 
                   icon={<X className="w-6 h-6" />} 
-                  label="Reject" 
+                  label={opsDomain === 'engineering' ? 'Fail' : 'Reject'} 
                   color="red"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'left')}
+                  onClick={handleRejectFromBar}
                   shortcut="← or X"
+                  disabled={!canModerate}
                 />
                 <ActionButton 
                   icon={<SkipForward className="w-6 h-6" />} 
                   label="Skip" 
                   color="gray"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'up')}
+                  onClick={handleSkipFromBar}
                   shortcut="↑"
+                  disabled={!canModerate}
                 />
                 <ActionButton 
                   icon={<MessageSquare className="w-6 h-6" />} 
                   label="Context" 
                   color="blue"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'down')}
-                  shortcut="↓ or C"
+                  onClick={handleContextFromBar}
+                  shortcut="C"
+                  disabled={!canAct}
                 />
                 <ActionButton 
                   icon={<Check className="w-6 h-6" />} 
-                  label="Approve" 
+                  label={opsDomain === 'engineering' ? 'Complete' : 'Approve'} 
                   color="green"
-                  onClick={() => currentTask && handleSwipe(currentTask.id, 'right')}
+                  onClick={handleApproveFromBar}
                   shortcut="→ or Space"
+                  disabled={!canModerate}
                 />
               </div>
             </div>
+          )}
+
+          {/* Validation Chat Bar (replaces swipe actions after Context click) */}
+          {isValidationChatOpen && (
+            <TaskValidationChatBar
+              opsDomain={opsDomain}
+              viewMode={viewMode}
+              currentTask={currentTask || null}
+              selectedTask={selectedTask}
+              visibleTasks={tasks}
+              laneCounts={laneCounts}
+              onApprove={async (taskId) => {
+                await handleSwipe(taskId, 'right');
+              }}
+              onReject={async (taskId) => {
+                await handleSwipe(taskId, 'left');
+              }}
+              onSkip={async (taskId) => {
+                await handleSwipe(taskId, 'up');
+              }}
+              onContext={async (taskId) => {
+                if (opsDomain === 'growth') {
+                  const contextTasks = actionTasks.filter((t) => t.id === taskId);
+                  openContextStudio(taskId, undefined, undefined, contextTasks);
+                  setIsValidationChatOpen(false);
+                  return;
+                }
+                const contextTasks = actionTasks.filter((t) => t.id === taskId);
+                openContextStudio(taskId, undefined, undefined, contextTasks);
+              }}
+              onAsk={async (seed, query, taskId) => {
+                if (!taskId) {
+                  addToast('Select a task first to start agent conversation', 'info');
+                  return;
+                }
+                if (opsDomain === 'growth') {
+                  openContextStudio(taskId, seed, query, actionTasks);
+                  setIsValidationChatOpen(false);
+                  return;
+                }
+                openContextStudio(taskId, seed, query, actionTasks);
+              }}
+              onError={(message) => addToast(message, 'error')}
+            />
           )}
         </div>
 
         {/* Right Panel - Details */}
         <AnimatePresence>
-          {isPanelOpen && (
+          {isPanelOpen && !isNarrowViewport && (
             <motion.div
               initial={{ width: 0, opacity: 0 }}
               animate={{ width: 400, opacity: 1 }}
@@ -1231,8 +2097,8 @@ export function DesktopSplitView() {
                 onClose={() => setIsPanelOpen(false)}
                 onStatusChange={handleStatusChange}
                 onRequestContext={(task) => {
-                  setContextRequestTask(task);
-                  setShowContextModal(true);
+                  setSelectedTask(task);
+                  setIsValidationChatOpen(true);
                 }}
                 onDelete={handleDeleteTask}
                 onCancelContextRequest={async (taskId) => {
@@ -1266,13 +2132,81 @@ export function DesktopSplitView() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* Mobile Drawer - Details */}
+        <AnimatePresence>
+          {isPanelOpen && isNarrowViewport && (
+            <>
+              <motion.div
+                key="task-detail-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40 bg-black/20"
+                onClick={() => setIsPanelOpen(false)}
+              />
+              <motion.div
+                key="task-detail-drawer"
+                initial={{ x: '100%', opacity: 0 }}
+                animate={{ x: 0, opacity: 1 }}
+                exit={{ x: '100%', opacity: 0 }}
+                transition={{ type: 'spring', stiffness: 340, damping: 34 }}
+                className="fixed inset-y-0 right-0 z-50 w-full max-w-[520px] overflow-hidden shadow-2xl"
+              >
+                <TaskDetailPanel
+                  task={selectedTask || currentTask || null}
+                  onClose={() => setIsPanelOpen(false)}
+                  onStatusChange={handleStatusChange}
+                  onRequestContext={(task) => {
+                    setSelectedTask(task);
+                    setIsValidationChatOpen(true);
+                    setIsPanelOpen(false);
+                  }}
+                  onDelete={handleDeleteTask}
+                  onCancelContextRequest={async (taskId) => {
+                    const task = allTasks.find(t => t.id === taskId);
+                    if (task) {
+                      const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
+                      try {
+                        await apiClient.put(`/api/v1/tasks/${taskId}`, {
+                          status: 'leased',
+                          tags: updatedTags,
+                        });
+                        setAllTasks(prev => prev.map(t =>
+                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                        ));
+                        setTasks(prev => prev.map(t =>
+                          t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
+                        ));
+                        if (selectedTask?.id === taskId) {
+                          setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
+                        }
+                        addToast('Context request cancelled, task returned to agent', 'info', 3000);
+                      } catch (error) {
+                        console.error('Failed to update task status:', error);
+                        addToast('Failed to update task status', 'error');
+                      }
+                    }
+                  }}
+                />
+              </motion.div>
+            </>
+          )}
+        </AnimatePresence>
+
       </div>
 
       {/* Bottom Stats Bar */}
       <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">{laneCounts.approved}</span> approved today · 
-        <span className="text-red-600 font-medium ml-1">{laneCounts.rejected}</span> rejected · 
-        <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails)</span>
+        <span className="text-green-600 font-medium">
+          {opsDomain === 'growth' ? (boardLaneCounts.converted || 0) : laneCounts.approved}
+        </span>{' '}
+        {opsDomain === 'growth' ? 'converted' : opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
+        <span className="text-red-600 font-medium ml-1">
+          {opsDomain === 'growth' ? (boardLaneCounts.lost || 0) : opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}
+        </span>{' '}
+        {opsDomain === 'growth' ? 'lost' : opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
+        <span className="hidden sm:inline text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
       </div>
 
       {/* Session Replay Modal */}
@@ -1285,41 +2219,13 @@ export function DesktopSplitView() {
         )}
       </AnimatePresence>
 
-      {/* Context Request Modal */}
-      {contextRequestTask && (
-        <ContextRequestModal
-          isOpen={showContextModal}
-          onClose={() => {
-            setShowContextModal(false);
-            setContextRequestTask(null);
-          }}
-          task={contextRequestTask}
-          onRequestCreated={() => {
-            const taskId = contextRequestTask.id;
-            const taskSummary = contextRequestTask.summary;
-            
-            // Remove task from pending swipe view
-            setTasks(prev => prev.filter(t => t.id !== taskId));
-            
-            // Update task status locally (backend already updates via context endpoint)
-            setAllTasks(prev => prev.map(t => 
-              t.id === taskId ? { ...t, status: 'needs_context' as const } : t
-            ));
-            
-            // Show toast
-            addToast(`Context requested: ${taskSummary.slice(0, 40)}...`, "context", 3000);
-            
-            // Close modal
-            setShowContextModal(false);
-            setContextRequestTask(null);
-          }}
-        />
-      )}
-
       {/* Worker Status Popover */}
       <WorkerStatusPopover
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
+        opsDomain={opsDomain}
+        onGrowthItemSelect={handleGrowthWorkerSelect}
+        engineeringSnapshot={engineeringSnapshot}
       />
 
 
@@ -1332,25 +2238,28 @@ function ActionButton({
   label, 
   color, 
   onClick,
-  shortcut 
+  shortcut,
+  disabled = false,
 }: { 
   icon: React.ReactNode; 
   label: string; 
   color: 'red' | 'green' | 'blue' | 'gray';
-  onClick: () => void;
+  onClick: () => void | Promise<void>;
   shortcut: string;
+  disabled?: boolean;
 }) {
   const colors = {
     red: 'bg-red-100 text-red-600 hover:bg-red-200 border-red-200',
     green: 'bg-green-100 text-green-600 hover:bg-green-200 border-green-200',
-    blue: 'bg-blue-100 text-blue-600 hover:bg-blue-200 border-blue-200',
-    gray: 'bg-gray-100 text-gray-600 hover:bg-gray-200 border-gray-200',
+    blue: 'bg-[hsl(var(--accent,28_30%_95%))] text-primary hover:bg-[hsl(var(--accent,28_30%_95%)/0.80)] border-primary/25',
+    gray: 'bg-secondary/60 text-muted-foreground hover:bg-secondary border-border',
   };
 
   return (
     <button 
       onClick={onClick}
-      className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all hover:scale-105 ${colors[color]}`}
+      disabled={disabled}
+      className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:scale-105'} ${colors[color]}`}
       title={`${label} (${shortcut})`}
     >
       {icon}

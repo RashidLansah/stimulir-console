@@ -105,6 +105,34 @@ class SocialPlatform(str, enum.Enum):
     PRODUCTHUNT = "producthunt"
 
 
+class AnalysisAction(str, enum.Enum):
+    """Recommended actions from signal analysis."""
+    RESPOND = "respond"       # High intent - draft response ready
+    QUALIFY = "qualify"       # Needs enrichment to determine fit
+    MONITOR = "monitor"       # Interesting but not actionable yet
+    IGNORE = "ignore"         # Not relevant to ICP
+
+
+class AnalysisStep(str, enum.Enum):
+    """Steps in the analysis agent pipeline."""
+    QUEUED = "queued"
+    LOADING_CONTEXT = "loading_context"
+    LOADING_PLAYBOOK = "loading_playbook"
+    ANALYZING = "analyzing"
+    GENERATING_RESPONSE = "generating_response"
+    STORING = "storing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class QueueStatus(str, enum.Enum):
+    """Status for queue-based job processing."""
+    PENDING = "pending"       # Waiting to be picked up
+    PROCESSING = "processing" # Currently being processed by worker
+    COMPLETED = "completed"   # Successfully completed
+    FAILED = "failed"         # Failed after retries
+
+
 # =============================================================================
 # DEMAND RADAR MODELS
 # =============================================================================
@@ -147,12 +175,16 @@ class GrowthTopic(Base):
     name = Column(String, nullable=False)  # e.g., "month-end close pain"
     description = Column(Text, nullable=True)
     
+    # Platform this topic targets (required)
+    platform = Column(String, nullable=True)  # reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
+    
     # Search configuration
     keywords = Column(JSONB, default=[])  # ["month-end close", "reconciliation nightmare"]
     subreddits = Column(JSONB, default=[])  # ["accounting", "bookkeeping", "smallbusiness"]
     hn_tags = Column(JSONB, default=[])  # ["Ask HN", "Show HN"]
     twitter_hashtags = Column(JSONB, default=[])  # ["#fintech", "#accounting"]
     linkedin_keywords = Column(JSONB, default=[])
+    linkedin_groups = Column(JSONB, default=[])  # [{"name": "Accounting Professionals", "url": "..."}]
     substack_publications = Column(JSONB, default=[])  # ["fintech-weekly", "cfo-insights"]
     
     # Status
@@ -189,6 +221,12 @@ class DemandSignal(Base):
     content = Column(Text, nullable=True)  # Full post body text
     author = Column(String, nullable=True)
     author_profile_url = Column(String, nullable=True)
+    
+    # Extended author info (captured from LinkedIn, Twitter, etc.)
+    author_title = Column(String, nullable=True)  # Job title e.g. "CFO at Acme Corp"
+    author_company = Column(String, nullable=True)  # Company name
+    author_bio = Column(String, nullable=True)  # Profile bio/summary
+    author_data = Column(JSONB, default={})  # Additional author metadata
     
     # Structured comments - stored as JSON array
     # [{"author": "user1", "text": "comment text", "score": 10, "posted_ago": "2h ago"}, ...]
@@ -260,6 +298,7 @@ class GrowthICP(Base):
     # Relationships
     leads = relationship("GrowthLead", back_populates="icp")
     playbooks = relationship("GrowthPlaybook", back_populates="icp")
+    artifacts = relationship("GrowthArtifact", back_populates="icp")
 
 
 class GrowthLead(Base):
@@ -331,6 +370,7 @@ class GrowthLead(Base):
     # Relationships
     icp = relationship("GrowthICP", back_populates="leads")
     signals = relationship("DemandSignal", back_populates="lead")
+    artifacts = relationship("GrowthArtifact", back_populates="lead")
 
 
 # =============================================================================
@@ -388,6 +428,9 @@ class GrowthPlaybook(Base):
     notion_page_id = Column(String, nullable=True)
     notion_synced_at = Column(DateTime, nullable=True)
     
+    # Status: draft, active, archived
+    status = Column(String, default="active")
+    
     # Metadata
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -401,11 +444,14 @@ class GrowthArtifact(Base):
     """
     Generated GTM artifacts (sequences, pages, scripts).
     Versioned and publishable to Notion.
+    Can be linked to a specific lead for personalized outreach.
     """
     __tablename__ = "growth_artifacts"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)
+    lead_id = Column(UUID(as_uuid=True), ForeignKey("growth_leads.id"), nullable=True)
+    icp_id = Column(UUID(as_uuid=True), ForeignKey("growth_icps.id"), nullable=True)
     
     # Basic info
     name = Column(String, nullable=False)
@@ -419,6 +465,10 @@ class GrowthArtifact(Base):
     # landing_page: {"hero": {...}, "features": [...], "testimonials": [...], "cta": {...}}
     # demo_script: {"intro": "...", "discovery": [...], "demo_flow": [...], "close": "..."}
     # linkedin_sequence: {"connection_request": "...", "followups": [...]}
+    
+    # Lead context snapshot (captured at generation time for reference)
+    lead_context = Column(JSONB, default={})
+    # Example: {"name": "John", "title": "VP Sales", "company": "Acme", "signal": "..."}
     
     # Status
     status = Column(String, default=ArtifactStatus.DRAFT.value)
@@ -443,6 +493,8 @@ class GrowthArtifact(Base):
     
     # Relationships
     playbook = relationship("GrowthPlaybook", back_populates="artifacts")
+    lead = relationship("GrowthLead", back_populates="artifacts")
+    icp = relationship("GrowthICP", back_populates="artifacts")
 
 
 # =============================================================================
@@ -746,6 +798,173 @@ class GrowthWorkerTask(Base):
     signal = relationship("DemandSignal", foreign_keys=[signal_id])
     artifact = relationship("GrowthArtifact", foreign_keys=[artifact_id])
     experiment = relationship("GrowthExperiment", foreign_keys=[experiment_id])
+
+
+# =============================================================================
+# ANALYSIS WORKER MODELS
+# =============================================================================
+
+class GrowthAnalysisConfig(Base):
+    """
+    Per-project configuration for the Analysis Worker.
+    Controls when and how signals are analyzed.
+    """
+    __tablename__ = "growth_analysis_configs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), unique=True, nullable=False)
+    
+    # Analysis toggle
+    enabled = Column(Boolean, default=True)
+    
+    # Filtering rules - which signals to analyze
+    min_engagement_score = Column(Integer, default=0)  # 0 = analyze all signals
+    required_keywords = Column(JSONB, default=[])      # Must contain at least one
+    excluded_keywords = Column(JSONB, default=[])      # Skip if contains any
+    
+    # Analysis features
+    analyze_pain_points = Column(Boolean, default=True)
+    analyze_competitors = Column(Boolean, default=True)
+    analyze_trends = Column(Boolean, default=True)
+    generate_responses = Column(Boolean, default=True)  # Draft responses using playbook
+    
+    # Playbook integration
+    use_playbook = Column(Boolean, default=True)       # Feed playbook context to agent
+    playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)  # Override default ICP playbook
+    
+    # Model configuration
+    model_name = Column(String, default="moonshotai/Kimi-K2.5")
+    temperature = Column(Float, default=0.7)
+    max_tokens = Column(Integer, default=4096)
+    
+    # Metadata
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    # Relationships
+    project = relationship("GrowthProject", backref="analysis_config")
+    playbook = relationship("GrowthPlaybook")
+
+
+class GrowthInsight(Base):
+    """
+    Analysis results for a demand signal.
+    Generated by the Analysis Worker using OpenCode + Playbook context.
+    """
+    __tablename__ = "growth_insights"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    signal_id = Column(UUID(as_uuid=True), ForeignKey("demand_signals.id"), nullable=False, index=True)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True, index=True)
+    
+    # Core analysis results
+    intent_score = Column(Integer, default=0)  # 0-100, how likely to convert
+    recommended_action = Column(String, default=AnalysisAction.MONITOR.value)
+    action_rationale = Column(Text, nullable=True)  # Why this action
+    
+    # Pain points analysis (matched to ICP trigger signals)
+    pain_points = Column(JSONB, default=[])
+    # Example: [
+    #   {"pain": "manual reconciliation", "matched_trigger": "accounting pain", "severity": "high", "icp_match": true},
+    #   {"pain": "audit trail missing", "matched_trigger": null, "severity": "medium", "icp_match": false}
+    # ]
+    
+    # Draft response (generated using playbook language)
+    suggested_response = Column(Text, nullable=True)
+    response_platform = Column(String, nullable=True)  # reddit, hackernews, etc.
+    response_rationale = Column(Text, nullable=True)   # Why this response approach
+    
+    # Competitor intelligence
+    competitor_mentions = Column(JSONB, default=[])
+    # Example: [
+    #   {"competitor": "Xero", "sentiment": "negative", "context": "too complex", 
+    #    "positioning_advice": "Emphasize ease of use - from playbook battlecard"}
+    # ]
+    
+    # Content opportunities (for marketing team)
+    content_opportunities = Column(JSONB, default=[])
+    # Example: [
+    #   {"topic": "month-end close automation", "format": "blog_post", "urgency": "high",
+    #    "seed_content": "User mentioned struggling with...", "target_keywords": ["close automation"]}
+    # ]
+    
+    # Trend analysis tags (for clustering signals)
+    trend_tags = Column(JSONB, default=[])
+    # Example: ["month-end-close", "audit-compliance", "startup-finance"]
+    
+    # Analysis metadata
+    playbook_used = Column(Boolean, default=False)
+    playbook_id = Column(UUID(as_uuid=True), ForeignKey("growth_playbooks.id"), nullable=True)
+    model_used = Column(String, nullable=True)
+    tokens_used = Column(Integer, nullable=True)
+    analysis_duration_ms = Column(Integer, nullable=True)
+    
+    # Raw LLM response (for debugging)
+    raw_analysis = Column(JSONB, default={})
+    
+    # Status tracking
+    status = Column(String, default=AnalysisStep.COMPLETED.value)
+    error_message = Column(Text, nullable=True)
+    
+    # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    
+    # Relationships
+    signal = relationship("DemandSignal", backref="insights")
+    project = relationship("GrowthProject")
+    playbook = relationship("GrowthPlaybook")
+
+
+class GrowthAnalysisTask(Base):
+    """
+    Task queue for analysis worker operations.
+    
+    Uses DB polling pattern for reliable background processing:
+    - API endpoint inserts task with status='pending'
+    - Worker polls for pending tasks, claims with status='processing'
+    - Worker updates to 'completed' or 'failed' when done
+    
+    Tracks analysis progress with step-by-step status for UI streaming.
+    """
+    __tablename__ = "growth_analysis_tasks"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    signal_id = Column(UUID(as_uuid=True), ForeignKey("demand_signals.id"), nullable=False, index=True)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("growth_projects.id"), nullable=True)
+    
+    # Queue status (for worker polling)
+    status = Column(String, default=QueueStatus.PENDING.value, index=True)
+    priority = Column(Integer, default=0)  # Higher = processed first
+    worker_id = Column(String, nullable=True)  # Which worker claimed this task
+    
+    # Current step (for UI streaming)
+    current_step = Column(String, default=AnalysisStep.QUEUED.value)
+    step_progress = Column(Integer, default=0)  # 0-100 within current step
+    step_message = Column(String, nullable=True)  # Human-readable status
+    
+    # Steps completed (for progress tracking)
+    # Example: ["loading_context", "loading_playbook", "analyzing"]
+    completed_steps = Column(JSONB, default=[])
+    total_steps = Column(Integer, default=6)  # Total steps in pipeline
+    
+    # Result
+    insight_id = Column(UUID(as_uuid=True), ForeignKey("growth_insights.id"), nullable=True)
+    
+    # Error handling
+    error_message = Column(Text, nullable=True)
+    retry_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
+    
+    # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    claimed_at = Column(DateTime, nullable=True)  # When worker claimed task
+    
+    # Relationships
+    signal = relationship("DemandSignal")
+    project = relationship("GrowthProject")
+    insight = relationship("GrowthInsight")
 
 
 # =============================================================================

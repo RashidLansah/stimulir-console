@@ -1,0 +1,93 @@
+name: Deploy Web
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-west-2
+      TARGET_ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/desktop/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend/desktop
+        run: npm ci
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+
+      - name: Resolve web build environment
+        env:
+          VITE_API_URL_INPUT: ${{ secrets.VITE_API_URL }}
+          VITE_WS_URL_INPUT: ${{ secrets.VITE_WS_URL }}
+          VITE_SUPABASE_URL_INPUT: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY_INPUT: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
+          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text)"
+          SECRET_SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
+          SECRET_SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
+
+          VITE_API_URL="${VITE_API_URL_INPUT:-https://api.stimulir.com}"
+          VITE_WS_URL="${VITE_WS_URL_INPUT:-wss://api.stimulir.com/ws}"
+          VITE_SUPABASE_URL="${VITE_SUPABASE_URL_INPUT:-$SECRET_SUPABASE_URL}"
+          VITE_SUPABASE_ANON_KEY="${VITE_SUPABASE_ANON_KEY_INPUT:-$SECRET_SUPABASE_ANON_KEY}"
+
+          if [ -z "$VITE_SUPABASE_URL" ] || [ -z "$VITE_SUPABASE_ANON_KEY" ]; then
+            echo "Missing required Supabase build variables" >&2
+            exit 1
+          fi
+
+          {
+            echo "VITE_API_URL=$VITE_API_URL"
+            echo "VITE_WS_URL=$VITE_WS_URL"
+            echo "VITE_SUPABASE_URL=$VITE_SUPABASE_URL"
+            echo "VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY"
+          } >> "$GITHUB_ENV"
+
+      - name: Build web app
+        working-directory: frontend/desktop
+        run: npm run build
+
+      - name: Resolve S3 web bucket
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          echo "WEB_BUCKET=stimulir-${TARGET_ENV}-${ACCOUNT_ID}-web" >> "$GITHUB_ENV"
+
+      - name: Sync web assets to S3
+        run: |
+          set -euo pipefail
+          aws s3 sync frontend/desktop/dist "s3://$WEB_BUCKET" --delete --exclude "index.html" --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp frontend/desktop/dist/index.html "s3://$WEB_BUCKET/index.html" --cache-control "no-cache,no-store,must-revalidate" --content-type "text/html; charset=utf-8"
+
+      - name: Invalidate CloudFront cache
+        env:
+          DISTRIBUTION_ID: ${{ secrets.WEB_CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"

@@ -34,7 +34,11 @@ interface DashboardMetrics {
   experiments_running: number;
 }
 
-export function GrowthOverview() {
+interface GrowthOverviewProps {
+  compact?: boolean;
+}
+
+export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [bottlenecks, setBottlenecks] = useState<GrowthBottleneck[]>([]);
   const [recommendations, setRecommendations] = useState<GrowthRecommendation[]>([]);
@@ -99,10 +103,10 @@ export function GrowthOverview() {
 
   if (error && !metrics) {
     return (
-      <div className="flex flex-col items-center justify-center py-20 text-center">
+      <div className={cn("flex flex-col items-center justify-center text-center", compact ? "py-10" : "py-20")}>
         <Database className="w-16 h-16 text-muted-foreground/30 mb-4" />
-        <h3 className="text-lg font-semibold mb-2">No Data Available</h3>
-        <p className="text-muted-foreground mb-4 max-w-md">
+        <h3 className={cn("font-semibold mb-2", compact ? "text-base" : "text-lg")}>No Data Available</h3>
+        <p className={cn("text-muted-foreground mb-4", compact ? "max-w-xs text-sm" : "max-w-md")}>
           Growth Engine data will appear here once you start capturing signals and creating leads.
         </p>
         <button
@@ -117,16 +121,16 @@ export function GrowthOverview() {
   }
 
   return (
-    <div className="space-y-8">
+    <div className={cn("space-y-8", compact && "space-y-5")}>
       {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-2xl font-bold">Growth Scorecard</h2>
+      <div className={cn("flex items-center justify-between gap-3", compact && "flex-wrap items-start")}>
+        <div className="min-w-0">
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Growth Scorecard</h2>
           <p className="text-muted-foreground mt-1">
             Real-time health metrics for your growth engine
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <CurrencySelector compact />
           <button
             onClick={fetchData}
@@ -139,33 +143,37 @@ export function GrowthOverview() {
       </div>
 
       {/* Primary Metrics */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={cn("grid gap-3", compact ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4")}>
         <MetricCard
           label="Pipeline Value"
           value={formatCurrencyCompact(metrics?.pipeline_value || 0, currency)}
           change={12}
           icon={<TrendingUp className="w-5 h-5 text-green-600" />}
-          size="lg"
+          size={compact ? "sm" : "lg"}
+          className="min-w-0"
         />
         <MetricCard
           label="Total Leads"
           value={metrics?.leads_total || 0}
           change={8}
           icon={<Users className="w-5 h-5 text-blue-600" />}
-          size="lg"
+          size={compact ? "sm" : "lg"}
+          className="min-w-0"
         />
         <MetricCard
           label="Conversion Rate"
           value={`${metrics?.conversion_rate || 0}%`}
           change={-2}
           icon={<Target className="w-5 h-5 text-purple-600" />}
-          size="lg"
+          size={compact ? "sm" : "lg"}
+          className="min-w-0"
         />
         <MetricCard
           label="Active Experiments"
           value={metrics?.experiments_running || 0}
           icon={<Activity className="w-5 h-5 text-orange-600" />}
-          size="lg"
+          size={compact ? "sm" : "lg"}
+          className="min-w-0"
         />
       </div>
 
@@ -206,48 +214,55 @@ export function GrowthOverview() {
 
       {/* Secondary Metrics Grid */}
       <div>
-        <h3 className="text-lg font-semibold mb-4">Activity Metrics</h3>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+        <h3 className={cn("font-semibold mb-4", compact ? "text-base" : "text-lg")}>Activity Metrics</h3>
+        <div className={cn("grid gap-3", compact ? "grid-cols-3" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4")}>
           <MetricCard
             label="Signals Captured"
             value={metrics?.signals_captured || 0}
             icon={<Zap className="w-4 h-4 text-yellow-500" />}
             size="sm"
+            className="min-w-0"
           />
           <MetricCard
             label="Qualified Signals"
             value={metrics?.signals_qualified || 0}
             icon={<Target className="w-4 h-4 text-green-500" />}
             size="sm"
+            className="min-w-0"
           />
           <MetricCard
             label="In Discovery"
             value={metrics?.leads_by_stage?.discovery || 0}
             size="sm"
+            className="min-w-0"
           />
           <MetricCard
             label="In Demo"
             value={metrics?.leads_by_stage?.demo || 0}
             size="sm"
+            className="min-w-0"
           />
           <MetricCard
             label="Artifacts Created"
             value={metrics?.artifacts_generated || 0}
             icon={<Package className="w-4 h-4 text-purple-500" />}
             size="sm"
+            className="min-w-0"
           />
           <MetricCard
             label="In Proposal"
             value={metrics?.leads_by_stage?.proposal || 0}
             size="sm"
+            className="min-w-0"
           />
         </div>
       </div>
 
       {/* Pipeline Funnel Visualization */}
-      <div className="bg-card border border-border rounded-xl p-6">
-        <h3 className="text-lg font-semibold mb-4">Pipeline Funnel</h3>
-        <div className="flex items-end justify-between gap-4 h-48">
+      <div className={cn("bg-card border border-border rounded-xl", compact ? "p-4" : "p-6")}>
+        <h3 className={cn("font-semibold mb-4", compact ? "text-base" : "text-lg")}>Pipeline Funnel</h3>
+        <div className={cn(compact ? "overflow-x-auto" : "")}>
+          <div className={cn("flex items-end justify-between gap-4", compact ? "h-40 min-w-[420px]" : "h-48")}>
           {[
             { label: 'Discovery', count: metrics?.leads_by_stage?.discovery || 0, color: 'bg-blue-500' },
             { label: 'Qualified', count: metrics?.leads_by_stage?.qualified || 0, color: 'bg-cyan-500' },
@@ -269,6 +284,7 @@ export function GrowthOverview() {
               </div>
             );
           })}
+          </div>
         </div>
       </div>
 

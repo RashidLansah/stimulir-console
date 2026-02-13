@@ -102,11 +102,13 @@ export interface GrowthTopic {
   project_id?: string;
   name: string;
   description?: string;
+  platform?: string;  // reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
   keywords: string[];
   subreddits: string[];
   hn_tags: string[];
   twitter_hashtags: string[];
   linkedin_keywords: string[];
+  linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   is_active: boolean;
   signal_count?: number;
@@ -118,12 +120,14 @@ export interface GrowthTopic {
 export interface TopicCreate {
   project_id?: string;
   name: string;
+  platform: string;  // Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
   description?: string;
   keywords?: string[];
   subreddits?: string[];
   hn_tags?: string[];
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
+  linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   is_active?: boolean;
 }
@@ -157,6 +161,15 @@ export interface DemandSignal {
   source_url?: string;
   author?: string;  // Backend uses 'author', not 'author_handle'
   author_profile_url?: string;
+  author_title?: string;  // Job title extracted from profile (LinkedIn/Twitter)
+  author_company?: string;  // Company extracted from profile
+  author_bio?: string;  // Bio/headline from profile
+  author_data?: {  // Additional profile metadata
+    followers?: number;
+    connections?: number;
+    location?: string;
+    [key: string]: any;
+  };
   title?: string;
   content?: string;
   comments?: SignalComment[];  // Structured comments array
@@ -178,6 +191,9 @@ export interface DemandSignal {
   lead_id?: string;  // Backend uses 'lead_id', not 'converted_lead_id'
   captured_at?: string;
   created_at: string;
+  // Analysis insight
+  has_insight?: boolean;  // True if AI analysis exists for this signal
+  insight_id?: string;    // ID of the insight if exists
 }
 
 export interface SignalCreate {
@@ -257,12 +273,19 @@ export interface GrowthLead {
   assigned_to: string[];
   assignees?: LeadAssignee[];
   enrichment_data?: Record<string, any>;
+  enrichment_status?: 'pending' | 'in_progress' | 'completed' | 'failed';
   activity_log?: Array<{
     action: string;
     timestamp: string;
     user_id?: string;
     details?: any;
+    notes?: string;
   }>;
+  notes?: string;
+  tags?: string[];
+  last_contacted_at?: string;
+  next_action?: string;
+  next_action_at?: string;
   last_activity_at?: string;
   created_at: string;
   updated_at: string;
@@ -281,6 +304,9 @@ export interface LeadCreate {
   icp_id?: string;
   stage?: PipelineStage;
   deal_value?: number;
+  notes?: string;
+  tags?: string[];
+  assigned_to?: string[];
 }
 
 export interface LeadUpdate extends Partial<LeadCreate> {}
@@ -292,6 +318,7 @@ export interface LeadStageUpdate {
 
 export interface LeadAssignUpdate {
   assigned_to: string[];
+  assigned_by: string;
 }
 
 // =============================================================================
@@ -304,11 +331,11 @@ export interface GrowthPlaybook {
   description?: string;
   icp_id?: string;
   icp_name?: string;
-  stages: string[];
-  value_props: string[];
-  objection_handlers: Record<string, string>;
-  proof_points: string[];
-  discovery_questions: string[];
+  stages?: string[];
+  value_props?: any[];
+  objection_handlers?: Record<string, string>;
+  proof_points?: any[];
+  discovery_questions?: string[];
   status: 'draft' | 'active' | 'archived';
   conversion_rate?: number;
   artifacts_count?: number;
@@ -333,14 +360,30 @@ export interface PlaybookUpdate extends Partial<PlaybookCreate> {
 
 export interface GrowthArtifact {
   id: string;
-  title: string;
+  name: string;  // Backend uses 'name', not 'title'
   artifact_type: ArtifactType;
+  description?: string;
   content?: string | Record<string, any>;
   playbook_id?: string;
   playbook_name?: string;
   icp_id?: string;
   icp_name?: string;
+  lead_id?: string;
+  lead_name?: string;
+  lead_context?: {
+    name?: string;
+    company?: string;
+    title?: string;
+    email?: string;
+    linkedin_url?: string;
+    industry?: string;
+    company_size?: string;
+    location?: string;
+    signals?: any[];
+    notes?: string;
+  };
   status: ArtifactStatus;
+  version?: number;
   metrics?: {
     views?: number;
     clicks?: number;
@@ -354,11 +397,14 @@ export interface GrowthArtifact {
 }
 
 export interface ArtifactCreate {
-  title: string;
+  name: string;  // Backend uses 'name', not 'title'
   artifact_type: ArtifactType;
+  description?: string;
   content?: string | Record<string, any>;
   playbook_id?: string;
   icp_id?: string;
+  lead_id?: string;
+  status?: ArtifactStatus;
 }
 
 export interface ArtifactUpdate extends Partial<ArtifactCreate> {
@@ -369,9 +415,22 @@ export interface ArtifactGenerateRequest {
   artifact_type: ArtifactType;
   icp_id?: string;
   playbook_id?: string;
-  context?: string;
-  tone?: string;
-  length?: 'short' | 'medium' | 'long';
+  lead_id?: string;
+  name?: string;  // Optional name for the artifact
+  context?: string;  // Additional text context for LLM
+  // Lead context snapshot for personalization (auto-populated from lead or provided)
+  lead_context?: {
+    name?: string;
+    company?: string;
+    title?: string;
+    email?: string;
+    linkedin_url?: string;
+    industry?: string;
+    company_size?: string;
+    location?: string;
+    signals?: any[];
+    notes?: string;
+  };
 }
 
 // =============================================================================
@@ -504,6 +563,21 @@ export interface ExperimentConfig {
   personas_per_round?: number;
   platforms: SocialPlatform[];
   regions: NetworkRegion[];
+  simulation_mode?: 'manual' | 'scheduled';
+  schedule?: {
+    cron?: string;
+    interval_minutes?: number;
+  } | null;
+  platform_weights?: Partial<Record<SocialPlatform, number>>;
+  persona_distribution?: Record<string, number>;
+  scenario_templates?: string[];
+  lead_outcomes?: Record<string, number>;
+  playbook_variants?: string[];
+  artifact_variants?: string[];
+  platform_scan_enabled?: boolean;
+  platform_scan_mode?: 'signals_db' | 'browser';
+  platform_scan_lookback_days?: number;
+  society_node_count?: number;
 }
 
 export interface ExperimentResults {
@@ -640,4 +714,74 @@ export interface PaginatedResponse<T> {
   page: number;
   page_size: number;
   has_more: boolean;
+}
+
+// =============================================================================
+// BROWSER WORKER POOL TYPES (Multi-worker mode)
+// =============================================================================
+
+export type WorkerStatus = 'starting' | 'idle' | 'busy' | 'streaming' | 'error' | 'stopping' | 'stopped';
+
+export interface WorkerInfo {
+  id: string;
+  status: WorkerStatus;
+  task_id: string | null;
+  task_name: string | null;
+  platform: string | null;
+  started_at: string | null;
+  last_active_at: string;
+  recording: boolean;
+  stream_clients: number;
+}
+
+export interface WorkerThumbnail {
+  id: string;
+  status: WorkerStatus;
+  task_id: string | null;
+  thumbnail: string; // base64 JPEG
+}
+
+export interface ThumbnailsMessage {
+  workers: WorkerThumbnail[];
+}
+
+export interface WorkerPoolStats {
+  total_workers: number;
+  min_workers: number;
+  max_workers: number;
+  idle_timeout: number;
+  by_status: Record<string, number>;
+  thumbnail_subscribers: number;
+}
+
+export interface WorkerListResponse {
+  workers: WorkerInfo[];
+  pool_stats: WorkerPoolStats;
+  error?: string;
+}
+
+// =============================================================================
+// GROWTH RECORDINGS TYPES
+// =============================================================================
+
+export interface GrowthRecording {
+  task_id: string;
+  video_url: string | null;
+  trace_url: string | null;
+  video_size_bytes: number;
+  trace_size_bytes: number;
+  created_at: string;
+}
+
+export interface ActiveGrowthTask {
+  task_id: string;
+  worker_id?: string;
+  platform?: string;
+  topic_name?: string;
+  started_at: string | null;
+}
+
+export interface ActiveTasksResponse {
+  active_tasks: ActiveGrowthTask[];
+  count: number;
 }

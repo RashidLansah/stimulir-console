@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db
+from app.core.config import settings
 from app.api import deps
 from app.models.context import ContextRequest, ContextResponse, ContextRequestStatus, ContextType
 from app.models.task import Task, TaskStatus, TaskType
@@ -195,6 +196,8 @@ async def create_context_response(
     context_request.fulfilled_at = datetime.utcnow()
 
     # Agent input handling: store response + trigger resume or context fetch
+    resume_task_id: Optional[str] = None
+    resume_business_profile_id: Optional[str] = None
     if context_request.request_type == ContextType.AGENT_INPUT.value:
         input_response = _parse_agent_input_response(response_data)
         if input_response is not None:
@@ -217,9 +220,23 @@ async def create_context_response(
                 _reset_task_pause(task)
             else:
                 _reset_task_resume(task)
+                # After commit, requeue the agent pipeline (Choreo) if enabled.
+                resume_task_id = str(task.id)
+                resume_business_profile_id = str(task.business_profile_id) if task.business_profile_id else None
     
     await db.commit()
     await db.refresh(context_response)
+
+    if settings.CHOREO_ENABLED and resume_task_id and resume_business_profile_id:
+        try:
+            from app.services.choreo_worker import emit_research_event
+            await emit_research_event(resume_task_id, resume_business_profile_id)
+        except Exception as e:
+            # Best-effort: task is still queued-for-agent; requeue helps pick it up quickly.
+            import logging
+            logging.getLogger(__name__).warning(
+                f"Failed to requeue Choreo research after agent input for task {resume_task_id}: {e}"
+            )
     
     return context_response
 
@@ -260,7 +277,10 @@ def _reset_task_pause(task: Task) -> None:
 
 
 def _reset_task_resume(task: Task) -> None:
-    task.status = TaskStatus.PENDING.value
+    # Resume the agent pipeline. In Choreo mode, queued-for-agent tasks are:
+    #   status='leased' AND lease_id IS NULL
+    # In legacy mode, 'pending' is the worker queue.
+    task.status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
     task.lease_id = None
     task.leased_by = None
     task.leased_at = None

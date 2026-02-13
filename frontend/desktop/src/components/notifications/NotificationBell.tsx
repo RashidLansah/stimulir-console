@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Bell, Check, X, MessageSquare, AlertCircle, CheckCircle, RefreshCw, Zap, Link2, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
 import { AgentInputForm } from '../context/AgentInputForm';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -90,6 +92,7 @@ interface NotificationBellProps {
 }
 
 export function NotificationBell({ onOpenTask }: NotificationBellProps) {
+  const navigate = useNavigate();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -102,6 +105,7 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const [showAgentInputModal, setShowAgentInputModal] = useState(false);
   const [selectedContextRequest, setSelectedContextRequest] = useState<ContextRequest | null>(null);
   const [loadingContextRequest, setLoadingContextRequest] = useState(false);
+  const { alert } = useAppDialog();
 
   // Close on click outside
   useEffect(() => {
@@ -191,6 +195,23 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
     }
   };
 
+  const openNotification = async (notification: Notification) => {
+    try {
+      const resp = await apiClient.post(`/api/v1/notifications/${notification.id}/open`);
+      const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+
+      const wasUnread = !notification.is_read;
+      setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, is_read: true } : n));
+      if (wasUnread) {
+        setUnreadCount(prev => Math.max(0, prev - 1));
+      }
+      return deepLinkPath;
+    } catch (error) {
+      console.error('Failed to open notification:', error);
+      return undefined;
+    }
+  };
+
   const markAllAsRead = async () => {
     try {
       const params: Record<string, string> = {};
@@ -235,9 +256,7 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   };
 
   const handleNotificationClick = async (notification: Notification) => {
-    if (!notification.is_read) {
-      markAsRead(notification.id);
-    }
+    const deepLinkPath = await openNotification(notification);
 
     // Handle agent_needs_input notifications - open the Agent Input Form
     if (notification.type === 'agent_needs_input') {
@@ -269,18 +288,26 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
         } else {
           console.warn('No context request found for notification:', notification.id);
           // Show a message to the user
-          alert('This notification is from an older version. Please check the task directly.');
+          void alert({
+            title: 'Context request unavailable',
+            message: 'This notification is from an older version. Please check the task directly.',
+          });
         }
       } catch (error) {
         console.error('Failed to fetch context request:', error);
-        alert('Failed to load context request. Please try again.');
+        void alert({
+          title: 'Context request unavailable',
+          message: 'Failed to load context request. Please try again.',
+        });
       } finally {
         setLoadingContextRequest(false);
       }
       return;
     }
 
-    if (notification.task_id && onOpenTask) {
+    if (deepLinkPath && deepLinkPath !== '/') {
+      navigate(deepLinkPath);
+    } else if (notification.task_id && onOpenTask) {
       onOpenTask(notification.task_id);
     }
 

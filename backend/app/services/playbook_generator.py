@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Nebius AI Studio configuration
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2-Instruct"
+NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
 
 # Trace context type
 GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"
@@ -550,7 +550,7 @@ async def create_or_update_playbook(
         playbook = GrowthPlaybook(
             icp_id=icp_id,
             name=name or f"{icp.name} Playbook v{new_version}",
-            description=f"AI-generated playbook for {icp.name} using Kimi K2",
+            description=f"AI-generated playbook for {icp.name}",
             value_props=content.get("value_props", []),
             objection_handlers=content.get("objection_handlers", {}),
             discovery_questions=content.get("discovery_questions", {}).get("initial", []),

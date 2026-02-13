@@ -1,0 +1,86 @@
+name: Deploy Backend
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-west-2
+      TARGET_ENV: ${{ inputs.environment || 'dev' }}
+      TF_IN_AUTOMATION: "true"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve release image tag
+        run: echo "IMAGE_TAG=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - name: Build and push backend images
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          REPO_PREFIX="stimulir-${TARGET_ENV}"
+          CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
+
+          build_and_push() {
+            local service_name="$1"
+            local context_path="$2"
+            local dockerfile_path="$3"
+            local image_uri="$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG"
+
+            echo "Building $image_uri from $dockerfile_path"
+            docker build --platform linux/amd64 -f "$dockerfile_path" -t "$image_uri" "$context_path"
+            docker push "$image_uri"
+          }
+
+          build_and_push "stimulir-api" backend backend/Dockerfile
+          build_and_push "stimulir-worker-research" backend backend/Dockerfile
+          build_and_push "stimulir-worker-bookkeeper" backend backend/Dockerfile
+          build_and_push "stimulir-worker-growth" backend backend/Dockerfile
+          build_and_push "stimulir-scheduler" backend backend/Dockerfile
+          build_and_push "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
+
+          # Choreo is a separate upstream image; mirror it into ECR so ECS can pull without GHCR dependencies.
+          # We tag it with the same release tag so Terraform's `image_tag` stays consistent across services.
+          docker pull "$CHOREO_SOURCE_IMAGE"
+          docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+
+          build_and_push "stimulir-growth-browser-service" docker/browser-service docker/browser-service/Dockerfile
+          build_and_push "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
+          build_and_push "stimulir-bookkeeper-browser-service" docker/browser-service docker/browser-service/Dockerfile
+          build_and_push "stimulir-research-browser-service" docker/research-browser-service docker/research-browser-service/Dockerfile
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Roll ECS services to immutable image tag
+        run: |
+          terraform -chdir="infra/terraform/env/${TARGET_ENV}" init
+          terraform -chdir="infra/terraform/env/${TARGET_ENV}" apply -auto-approve -var "image_tag=${IMAGE_TAG}"

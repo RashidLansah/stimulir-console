@@ -1,0 +1,61 @@
+{
+  "success": true,
+  "duration_ms": 7321,
+  "timeline": [
+    {
+      "step": 1,
+      "action": "connect",
+      "url": "ws://localhost:9222",
+      "timestamp": "2026-02-08T15:39:48.394Z",
+      "success": true,
+      "browser_connected": true
+    },
+    {
+      "step": 2,
+      "action": "navigate",
+      "url": "https://login.xero.com/",
+      "timestamp": "2026-02-08T15:39:48.753Z",
+      "success": true,
+      "final_url": "https://login.xero.com/identity/user/login",
+      "page_loaded": true
+    },
+    {
+      "step": 3,
+      "action": "wait_for_render",
+      "wait_time_ms": 5000,
+      "timestamp": "2026-02-08T15:39:50.670Z",
+      "success": true
+    },
+    {
+      "step": 4,
+      "action": "analyze_page",
+      "timestamp": "2026-02-08T15:39:55.677Z",
+      "success": true,
+      "page_title": "Login | Xero Accounting Software",
+      "html_size": 42805,
+      "contains_xero": true,
+      "contains_login": true,
+      "contains_email": true,
+      "contains_password": true
+    },
+    {
+      "step": 5,
+      "action": "check_form_elements",
+      "timestamp": "2026-02-08T15:39:55.694Z",
+      "success": true,
+      "email_field_found": true,
+      "email_selector": "input[type=\"email\"]",
+      "password_field_found": true
+    },
+    {
+      "step": 6,
+      "action": "assessment",
+      "timestamp": "2026-02-08T15:39:55.715Z",
+      "success": true,
+      "xero_compatible": true,
+      "can_render_login_form": true
+    }
+  ],
+  "error": null,
+  "timestamp": "2026-02-08T15:39:55.715Z"
+}

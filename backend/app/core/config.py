@@ -1,15 +1,34 @@
 from pydantic_settings import BaseSettings
 from typing import Optional
+from app.core.secrets_loader import preload_secrets_into_env
+
+# Populate process environment from AWS Secrets Manager before Settings resolves fields.
+preload_secrets_into_env()
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Stimulir Console"
     API_V1_STR: str = "/api/v1"
+    # Runtime role controls which process responsibilities are enabled.
+    # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
+    APP_ROLE: str = "all"
     
     # Database
     DATABASE_URL: str
+    # Conservative pool settings for Supabase pooler compatibility.
+    # IMPORTANT: Uvicorn --reload spawns multiple worker processes.
+    # With multiple workers, EACH has its own pool. Keep these VERY small.
+    # Formula: max_connections = pool_size + abs(max_overflow) * workers
+    # For Supabase free tier: max 20 connections total
+    # Using ultra-conservative settings to prevent "Max client connections reached"
+    DB_POOL_SIZE: int = 1
+    DB_MAX_OVERFLOW: int = 2  # Was 5, reduced to prevent exhaustion
+    DB_POOL_TIMEOUT: int = 3  # Was 5, faster failure on contention
+    DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
+    DB_POOL_PRE_PING: bool = True  # Verify connections before use
+    DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds (aggressive for Supabase)
     
     # Redis
-    REDIS_URL: str
+    REDIS_URL: str = "redis://localhost:6379"
     
     # HybrIE
     HYBRIE_ENDPOINT: str = "localhost:9090"
@@ -41,19 +60,45 @@ class Settings(BaseSettings):
     # Browser-Use / noVNC Configuration
     # ============================================
     # noVNC URL for live browser view (set via env)
-    NOVNC_URL: str = ""
+    # noVNC URL for legacy browser-service (DEPRECATED - no longer used)
+    # Modern tasks use dedicated services with their own VNC URLs:
+    # - AGENT_NOVNC_URL (6082): agent chat
+    # - GROWTH_NOVNC_URL (6081): growth engine
+    NOVNC_URL: str = "http://localhost:6080/vnc_lite.html?autoconnect=true"
     # Enable live view feature (requires Docker container with Xvfb + noVNC)
-    LIVE_VIEW_ENABLED: bool = False
-    # Optional browser-service URL for remote browser-use execution (e.g., http://browser-service:8001)
-    BROWSER_SERVICE_URL: str = ""
+    LIVE_VIEW_ENABLED: bool = True
+    # Legacy browser service URL - REMOVED
+    # Research worker now uses choreo_worker with RESEARCH_BROWSER_SERVICE_URL
+    # Other services have their own dedicated URLs:
+    # - GROWTH_BROWSER_SERVICE_URL: growth engine
+    # - AGENT_BROWSER_SERVICE_URL: agent chat
+    # - BOOKKEEPER_BROWSER_SERVICE_URL: Xero automation
+    # - RESEARCH_BROWSER_SERVICE_URL: bank transaction research
     
     # ============================================
     # Growth Engine Configuration
     # ============================================
+    # Growth workers can be very DB-chatty; keep them opt-in for local dev stability.
+    GROWTH_WORKER_ENABLED: bool = False
+    EXPERIMENT_SCHEDULER_ENABLED: bool = False
+    GROWTH_WORKER_POLL_INTERVAL_SECONDS: int = 15
+    GROWTH_WORKER_MAX_PARALLEL_TASKS: int = 1
     # Separate browser service for Growth Engine (demand radar, enrichment, experiments)
     GROWTH_BROWSER_SERVICE_URL: str = ""
-    # noVNC URL for Growth Engine browser view
-    GROWTH_NOVNC_URL: str = ""
+    # Dedicated browser service for Auto mode agent workers
+    AGENT_BROWSER_SERVICE_URL: str = ""
+    # Dedicated headless browser service for Bookkeeper worker (Xero automation)
+    BOOKKEEPER_BROWSER_SERVICE_URL: str = ""
+    # Dedicated headless browser service for Research worker (bank transaction research)
+    RESEARCH_BROWSER_SERVICE_URL: str = ""
+    # Managed auth overlay service (headed browser + noVNC) used for session refresh takeovers.
+    AGENT_AUTH_SERVICE_URL: str = "http://agent-auth-service:8888"
+    # noVNC URL for Agent Browser (headed mode with live view)
+    AGENT_NOVNC_URL: str = "http://localhost:6082/vnc_lite.html?autoconnect=true"
+    # noVNC URL for Growth Engine browser view (headless - not typically used)
+    GROWTH_NOVNC_URL: str = "http://localhost:6081/vnc_lite.html?autoconnect=true"
+    # Public URL for the managed auth overlay (host-reachable).
+    AGENT_AUTH_PUBLIC_URL: str = "http://localhost:8893"
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
     # Notion MCP server URL (if using self-hosted)
@@ -72,12 +117,150 @@ class Settings(BaseSettings):
     # OASIS uses Nebius AI Studio with Kimi K2 Thinking model
     # Enable OASIS simulation (if False, uses deterministic fallback)
     OASIS_ENABLED: bool = True
+    # Dedicated OASIS simulation service URL
+    OASIS_SIMULATION_SERVICE_URL: str = ""
 
     # ============================================
-    # Worker Concurrency
+    # Choreo Orchestration
+    # ============================================
+    # Choreo server URL for durable workflow orchestration
+    CHOREO_SERVER_URL: str = "http://localhost:8080"
+    # Enable Choreo-based worker (replaces legacy WorkerExecutor)
+    CHOREO_ENABLED: bool = False  # Set to True to use Choreo instead of legacy worker
+    # Choreo SDK worker polling/execution (keep conservative for local + Supabase)
+    CHOREO_BATCH_SIZE: int = 1
+    CHOREO_MAX_CONCURRENT: int = 1
+    # Worker recovery configuration
+    CHOREO_WORKER_MAX_RESTARTS: int = 5  # Max restart attempts before giving up
+    CHOREO_WORKER_RESTART_DELAY_SECONDS: int = 5  # Seconds to wait between restarts
+    CHOREO_WORKER_RECOVERY_ENABLED: bool = True  # Enable auto-recovery on crashes
+    # Advisory lock for sequential task leasing (prevents race conditions)
+    CHOREO_LEASE_LOCK_KEY: int = 438723  # Distinct from WORKER_LEASE_LOCK_KEY (438721)
+    # Outbox dispatcher configuration (reliable event delivery)
+    CHOREO_OUTBOX_POLL_INTERVAL_SECONDS: int = 2
+    CHOREO_OUTBOX_BATCH_SIZE: int = 50
+    CHOREO_OUTBOX_MAX_RETRIES: int = 10
+    CHOREO_OUTBOX_RETRY_BASE_SECONDS: int = 5
+    CHOREO_OUTBOX_SENDING_TIMEOUT_SECONDS: int = 60
+    # Research function runtime controls
+    CHOREO_RESEARCH_RETRIES: int = 3
+    # Allow parallel research runs across business profiles.
+    # Per-profile single-flight is enforced in choreo_worker via a Postgres advisory lock.
+    CHOREO_RESEARCH_CONCURRENCY: int = 5
+    # Reconciliation status gating threshold (0-1 scale)
+    GRADUATION_CONFIDENCE_THRESHOLD: float = 0.6
+    # Worker runtime kit feature flags
+    WORKER_RUNTIME_DURABLE_ENABLED: bool = False
+    WORKER_RUNTIME_SESSION_ENABLED: bool = False
+
+    # ============================================
+    # AgentPing Gateway (Two-Way Messaging)
+    # ============================================
+    AGENT_PING_ENABLED: bool = False
+    AGENT_PING_SERVER_URL: str = "http://localhost:8091"
+    AGENT_PING_TOKEN: str = ""
+
+    # ============================================
+    # Notification Delivery (APNs + Email fallback)
+    # ============================================
+    AWS_REGION: str = "eu-west-2"
+    AWS_SNS_APNS_PLATFORM_ARN: str = ""
+    AWS_SES_FROM_EMAIL: str = "hello@stimulir.com"
+    USE_AWS_SECRETS_MANAGER: bool = False
+    AWS_SECRETS_MANAGER_SECRET_IDS: str = ""
+    NOTIFICATION_DISPATCHER_ENABLED: bool = False
+    NOTIFICATION_DISPATCHER_POLL_INTERVAL_SECONDS: int = 5
+    NOTIFICATION_DISPATCHER_BATCH_SIZE: int = 25
+    NOTIFICATION_DISPATCHER_MAX_ATTEMPTS: int = 6
+    NOTIFICATION_DISPATCHER_RETRY_BASE_SECONDS: int = 10
+    NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK: bool = True
+
+    # ============================================
+    # Worker Concurrency (legacy - use Choreo instead)
     # ============================================
     WORKER_MAX_CONCURRENT: int = 1
     WORKER_LEASE_LOCK_KEY: int = 438721
+
+    # ============================================
+    # Bookkeeper Worker Configuration
+    # ============================================
+    BOOKKEEPER_ENABLED: bool = False  # Enable bookkeeper worker for Xero automation
+    BOOKKEEPER_LEASE_LOCK_KEY: int = 438722  # Different from research worker (438721)
+    BOOKKEEPER_LEASE_DURATION_SECONDS: int = 600  # 10 minutes
+    BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
+    # Xero credentials are optional in session-first mode and only used by legacy login flows.
+    XERO_LOGIN_EMAIL: str = ""
+    XERO_LOGIN_PASSWORD: str = ""
+    # Kernel-inspired managed auth policy:
+    # - session_only: never automate credential entry, require takeover on unauthenticated probe
+    # - controlled_login: allow one controlled automated login attempt
+    BOOKKEEPER_AUTH_MODE: str = "session_only"
+    BOOKKEEPER_AUTH_PROBE_TTL_SECONDS: int = 300
+    BOOKKEEPER_REAUTH_COOLDOWN_SECONDS: int = 600
+    # Comma-separated domain list used for context quality checks.
+    BOOKKEEPER_AUTH_REQUIRED_DOMAINS: str = ".xero.com,login.xero.com,go.xero.com"
+    # Reauth/context reliability: request fresh extension context before each bookkeeper run.
+    # If fresh context times out, worker may fall back to recent stored cookies.
+    BOOKKEEPER_REQUIRE_FRESH_CONTEXT: bool = True
+    BOOKKEEPER_CONTEXT_WAIT_TIMEOUT_SECONDS: int = 60
+    # Session quality gates for Xero browser context
+    BOOKKEEPER_CONTEXT_MIN_COOKIE_COUNT: int = 40
+    BOOKKEEPER_CONTEXT_MAX_AGE_SECONDS: int = 1800
+    # Auth-wall handling: avoid retry loops, hand off to human quickly
+    BOOKKEEPER_AUTH_WALL_MAX_RETRIES: int = 0
+    BOOKKEEPER_SESSION_WARMUP_ENABLED: bool = True
+    
+    # ============================================
+    # OpenCode Execution Configuration
+    # ============================================
+    # Execution mode: "subprocess" (default) or "docker" for containerized execution
+    OPENCODE_EXECUTION_MODE: str = "subprocess"
+    # Docker image for containerized execution (when mode=docker)
+    OPENCODE_DOCKER_IMAGE: str = "node:22-slim"
+
+    # ============================================
+    # Engineering Ops / Developer Worker
+    # ============================================
+    ENGINEERING_OPS_ENABLED: bool = True
+    ENGINEERING_OPS_FILES_ENABLED: bool = False
+    ENGINEERING_OPS_WORKSPACE_ROOT: str = ""
+    SANDBOX_AGENT_BASE_URL: str = ""
+    SANDBOX_AGENT_API_KEY: str = ""
+    SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
+    SANDBOX_AGENT_DEFAULT_MODEL: str = "nebius-token-factory/moonshotai/Kimi-K2.5"
+    SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
+    SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
+    SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
+
+    # ============================================
+    # Engineering Ops Integrations (MCP) + Ingestion
+    # ============================================
+    # Base64-encoded 32-byte key used to encrypt per-business integration tokens at rest.
+    # Generate: python -c "import os,base64; print(base64.b64encode(os.urandom(32)).decode())"
+    INTEGRATION_ENCRYPTION_KEY: str = ""
+    # Linear GraphQL API endpoint (background ingestion + token validation).
+    LINEAR_GRAPHQL_URL: str = "https://api.linear.app/graphql"
+    # Enable/disable the Linear ingestion worker loop (scheduler role).
+    LINEAR_INGESTION_ENABLED: bool = False
+    LINEAR_INGESTION_POLL_INTERVAL_SECONDS: int = 300
+
+    # ============================================
+    # Unified Agent Container Configuration
+    # ============================================
+    # Default model for agent tasks (browser + code modes)
+    # Available: kimi-k2.5 (default), minimax-m2.1 (fallback), glm-4.7
+    DEFAULT_AGENT_MODEL: str = "kimi-k2.5"
+    # All models accessed via Nebius AI Studio
+    AGENT_MODEL_BASE_URL: str = "https://api.studio.nebius.com/v1"
+    
+    # ============================================
+    # Lightpanda Browser Service (for bookkeeper worker)
+    # Fast headless browser for Xero automation (9x faster than Chrome)
+    # ============================================
+    USE_LIGHTPANDA: bool = True
+    LIGHTPANDA_URL: str = "ws://lightpanda:9222"
+    # Fallback to Chrome headless if Lightpanda fails
+    CHROME_URL: str = "ws://browser-service:9222"
     
     # Environment
     ENVIRONMENT: str = "development"

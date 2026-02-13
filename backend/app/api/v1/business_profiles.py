@@ -16,6 +16,41 @@ from app.api import deps, rbac
 
 router = APIRouter()
 
+
+async def _get_member_role_or_403(
+    profile_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+) -> str:
+    role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+    return role
+
+
+async def _get_member_profile_or_403(
+    profile_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+) -> tuple[BusinessProfile, str]:
+    result = await db.execute(
+        select(BusinessProfile).where(BusinessProfile.id == profile_id)
+    )
+    profile = result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    role = await _get_member_role_or_403(profile_id, current_user, db)
+    return profile, role
+
+
+def _require_role(role: str, allowed_roles: List[str]) -> None:
+    if role not in allowed_roles:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Insufficient role. Required one of: {allowed_roles}",
+        )
+
 # Pydantic models
 class MemberOut(BaseModel):
     id: uuid.UUID
@@ -180,49 +215,46 @@ async def list_business_profiles(
 ):
     """List all business profiles the user belongs to"""
     user_id = uuid.UUID(current_user["id"])
-    
-    # Check if user is superadmin
-    user_result = await db.execute(select(User).where(User.id == user_id))
-    db_user = user_result.scalar_one_or_none()
-    
-    if db_user and db_user.is_superadmin:
-        # Superadmins see everything
-        result = await db.execute(
-            select(BusinessProfile).offset(skip).limit(limit).order_by(BusinessProfile.created_at.desc())
-        )
-    else:
-        # Regular users only see profiles they are members of
-        result = await db.execute(
-            select(BusinessProfile)
-            .join(ProfileMember)
-            .where(ProfileMember.user_id == user_id)
-            .offset(skip)
-            .limit(limit)
-            .order_by(BusinessProfile.created_at.desc())
-        )
-    
+    result = await db.execute(
+        select(BusinessProfile)
+        .join(ProfileMember)
+        .where(ProfileMember.user_id == user_id)
+        .offset(skip)
+        .limit(limit)
+        .order_by(BusinessProfile.created_at.desc())
+    )
+
     profiles = result.scalars().all()
-    
-    # Add task counts and integration info
+
+    if not profiles:
+        return []
+
+    profile_ids = [p.id for p in profiles]
+
+    # Batch fetch task counts for all profiles
+    task_counts_result = await db.execute(
+        select(Task.business_profile_id, func.count(Task.id))
+        .where(Task.business_profile_id.in_(profile_ids))
+        .group_by(Task.business_profile_id)
+    )
+    task_counts = {row[0]: row[1] for row in task_counts_result.all()}
+
+    # Batch fetch active integrations for all profiles
+    integrations_result = await db.execute(
+        select(NangoConnection)
+        .where(
+            NangoConnection.business_profile_id.in_(profile_ids),
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+        )
+    )
+    integrations_by_profile = {}
+    for conn in integrations_result.scalars().all():
+        if conn.business_profile_id not in integrations_by_profile:
+            integrations_by_profile[conn.business_profile_id] = conn
+
     profile_list = []
     for profile in profiles:
-        task_count_result = await db.execute(
-            select(func.count(Task.id)).where(Task.business_profile_id == profile.id)
-        )
-        task_count = task_count_result.scalar()
-        
-        # Get active integration for this profile (only one allowed per business)
-        integration_result = await db.execute(
-            select(NangoConnection)
-            .where(
-                NangoConnection.business_profile_id == profile.id,
-                NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-            )
-            .order_by(NangoConnection.connected_at.desc())
-            .limit(1)
-        )
-        active_integration = integration_result.scalar_one_or_none()
-        
+        active_integration = integrations_by_profile.get(profile.id)
         integration_data = None
         if active_integration:
             integration_data = {
@@ -231,7 +263,7 @@ async def list_business_profiles(
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
             }
-        
+
         profile_dict = {
             "id": str(profile.id),
             "name": profile.name,
@@ -244,11 +276,11 @@ async def list_business_profiles(
             "created_at": profile.created_at,
             "updated_at": profile.updated_at,
             "version": profile.version,
-            "task_count": task_count,
+            "task_count": task_counts.get(profile.id, 0),
             "integration": integration_data,
         }
         profile_list.append(profile_dict)
-    
+
     return profile_list
 
 @router.get("/{profile_id}", response_model=BusinessProfileOut)
@@ -258,12 +290,8 @@ async def get_business_profile(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Get a specific business profile by ID"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    profile = result.scalar_one_or_none()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    profile, _ = await _get_member_profile_or_403(profile_uuid, current_user, db)
     return profile
 
 @router.put("/{profile_id}", response_model=BusinessProfileOut)
@@ -274,12 +302,9 @@ async def update_business_profile(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Update a business profile"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
     
     update_data = profile_update.model_dump(exclude_unset=True, by_alias=False)
     for key, value in update_data.items():
@@ -300,12 +325,9 @@ async def delete_business_profile(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Delete a business profile"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value])
     
     await db.delete(db_profile)
     await db.commit()
@@ -318,16 +340,19 @@ async def get_profile_stats(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Get statistics for a business profile"""
+    profile_uuid = uuid.UUID(profile_id)
+    await _get_member_role_or_403(profile_uuid, current_user, db)
+
     # Verify profile exists
     profile_result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
+        select(BusinessProfile).where(BusinessProfile.id == profile_uuid)
     )
     if not profile_result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Business profile not found")
     
     # Get task counts by status
     tasks_result = await db.execute(
-        select(Task).where(Task.business_profile_id == uuid.UUID(profile_id))
+        select(Task).where(Task.business_profile_id == profile_uuid)
     )
     tasks = tasks_result.scalars().all()
     
@@ -391,12 +416,9 @@ async def learn_from_verification(
     This allows the profile to evolve and improve over time.
     """
     # Get the profile
-    profile_result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = profile_result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value, UserRole.STAFF.value])
     
     # Get the task
     task_result = await db.execute(
@@ -469,12 +491,9 @@ async def add_vendor_pattern(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Add or update a vendor pattern"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
     
     vendor_patterns = dict(db_profile.vendor_patterns) if db_profile.vendor_patterns else {}
     vendor_patterns[pattern.vendor_name] = {
@@ -495,12 +514,9 @@ async def add_entity_mapping(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Add or update an entity mapping"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
     
     entity_mappings = dict(db_profile.entity_mappings) if db_profile.entity_mappings else {}
     mapping_key = f"{mapping.entity_type}_{mapping.external_name}"
@@ -522,12 +538,9 @@ async def update_approval_workflow(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Update the approval workflow configuration"""
-    result = await db.execute(
-        select(BusinessProfile).where(BusinessProfile.id == uuid.UUID(profile_id))
-    )
-    db_profile = result.scalar_one_or_none()
-    if not db_profile:
-        raise HTTPException(status_code=404, detail="Business profile not found")
+    profile_uuid = uuid.UUID(profile_id)
+    db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
+    _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
     
     db_profile.approval_workflows = {
         "threshold": workflow.threshold,
@@ -579,7 +592,7 @@ async def add_profile_member(
     """Add a member to a business profile by email"""
     # Only Owners and Accountants can add members
     role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
-    if role not in [UserRole.OWNER.value, UserRole.ACCOUNTANT.value, "superadmin"]:
+    if role not in [UserRole.OWNER.value, UserRole.ACCOUNTANT.value]:
         raise HTTPException(status_code=403, detail="Only owners and accountants can add members")
 
     # Find user by email
@@ -620,7 +633,7 @@ async def remove_profile_member(
     role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
     current_user_id = uuid.UUID(current_user["id"])
     
-    if role != UserRole.OWNER.value and current_user_id != user_id and role != "superadmin":
+    if role != UserRole.OWNER.value and current_user_id != user_id:
         raise HTTPException(status_code=403, detail="Only owners can remove members")
 
     result = await db.execute(
@@ -636,5 +649,4 @@ async def remove_profile_member(
     await db.delete(membership)
     await db.commit()
     return {"message": "Member removed"}
-
 

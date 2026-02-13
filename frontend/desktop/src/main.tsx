@@ -1,12 +1,13 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { createBrowserRouter, RouterProvider, Navigate } from 'react-router-dom'
+import { createBrowserRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
 import App from './App'
 import { TaskFeed } from './pages/TaskFeed'
 import { DesktopSplitView } from './pages/DesktopSplitView'
 import { SessionReplay } from './pages/SessionReplay'
 import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
+import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
 import { IntegrationsCallback } from './pages/IntegrationsCallback'
@@ -14,7 +15,28 @@ import { AuthProvider } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
 import { RequireAuth } from './components/auth/RequireAuth'
+import { RequireOverlord } from './components/auth/RequireOverlord'
+import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import './index.css'
+import { AppDialogProvider } from './components/ui/app-dialog'
+
+function LegacyContextRedirect() {
+  const { taskId = '' } = useParams();
+  const location = useLocation();
+  return <Navigate to={`/ops/finance/context/${taskId}${location.search || ''}`} replace />;
+}
+
+function GrowthOpsRoute() {
+  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  if (!enabled) return <Navigate to="/admin/growth" replace />;
+  return <DesktopSplitView opsDomain="growth" />;
+}
+
+function GrowthOpsContextRoute() {
+  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  if (!enabled) return <Navigate to="/admin/growth" replace />;
+  return <ContextStudio opsDomain="growth" />;
+}
 
 const router = createBrowserRouter([
   {
@@ -36,7 +58,65 @@ const router = createBrowserRouter([
     children: [
       {
         index: true,
-        element: <RequireAuth><DesktopSplitView /></RequireAuth>,
+        element: <Navigate to="/ops/finance" replace />,
+      },
+      {
+        path: "ops/finance",
+        element: <RequireAuth><DesktopSplitView opsDomain="finance" /></RequireAuth>,
+      },
+      {
+        path: "ops/finance/context/:taskId",
+        element: (
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudio opsDomain="finance" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <DesktopSplitView opsDomain="engineering" />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/engineering/context/:taskId",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <ErrorBoundary name="Context Studio">
+                <ContextStudio opsDomain="engineering" />
+              </ErrorBoundary>
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/growth",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <GrowthOpsRoute />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "ops/growth/context/:taskId",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <ErrorBoundary name="Context Studio">
+                <GrowthOpsContextRoute />
+              </ErrorBoundary>
+            </RequireOverlord>
+          </RequireAuth>
+        ),
       },
       {
         path: "feed",
@@ -55,6 +135,10 @@ const router = createBrowserRouter([
         element: <RequireAuth><AdminDashboard /></RequireAuth>,
       },
       {
+        path: "context/:taskId",
+        element: <LegacyContextRedirect />,
+      },
+      {
         // Redirect old /integrations route to /profiles (integrations are now in profile editor)
         path: "integrations",
         element: <Navigate to="/profiles" replace />,
@@ -65,12 +149,14 @@ const router = createBrowserRouter([
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <AuthProvider>
-      <BusinessProvider>
-        <ToastProvider>
-          <RouterProvider router={router} />
-        </ToastProvider>
-      </BusinessProvider>
-    </AuthProvider>
+        <AuthProvider>
+          <BusinessProvider>
+            <ToastProvider>
+              <AppDialogProvider>
+                <RouterProvider router={router} />
+              </AppDialogProvider>
+            </ToastProvider>
+          </BusinessProvider>
+        </AuthProvider>
   </React.StrictMode>,
 )

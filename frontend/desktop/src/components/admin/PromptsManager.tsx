@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import {
@@ -114,6 +115,7 @@ export function PromptsManager() {
   const [previewing, setPreviewing] = useState(false);
   
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   useEffect(() => {
     fetchPrompts();
@@ -356,7 +358,13 @@ export function PromptsManager() {
   };
 
   const handleDeactivate = async (key: string, version: number) => {
-    if (!confirm(`Deactivate ${key} v${version}? This will soft-delete this version.`)) return;
+    const shouldDeactivate = await confirm({
+      title: 'Deactivate Prompt Version',
+      message: `Deactivate ${key} v${version}? This will soft-delete this version.`,
+      confirmText: 'Deactivate',
+      destructive: true,
+    });
+    if (!shouldDeactivate) return;
 
     try {
       await apiClient.delete(`/api/v1/admin/prompts/${key}/${version}`);

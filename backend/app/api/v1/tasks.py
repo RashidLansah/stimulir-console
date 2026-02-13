@@ -6,13 +6,14 @@ from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
 from app.models.task import Task, TaskStatus, TaskType, BusinessProfile
-from app.models.user import ProfileMember, User
+from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
 from datetime import datetime
 from uuid import UUID
 
 from app.services import durable_sessions as ds
+from app.services.continuation import build_continuation_context
 
 router = APIRouter()
 
@@ -40,7 +41,7 @@ class TaskBase(BaseModel):
     task_type: str
     summary: str
     status: str
-    confidence_score: float
+    confidence_score: Optional[float] = None
     extracted_data: dict
     business_profile_id: Optional[UUID] = None
 
@@ -52,7 +53,7 @@ class BrowserExecution(BaseModel):
     sessionId: Optional[str] = None
     startedAt: Optional[str] = None
     completedAt: Optional[str] = None
-    result: Optional[str] = None  # success, partial, failed, needs_human
+    result: Optional[str] = None  # success, partial, failed, needs_context
     contextGathered: Optional[dict] = None
     error: Optional[str] = None
 
@@ -99,11 +100,20 @@ class TaskOut(TaskBase):
     execution_mode: Optional[str] = None  # 'api' or 'browser'
     session_recording_url: Optional[str] = None  # URL to Supabase recording
     session_recording_duration: Optional[float] = None  # Duration in seconds
+    leased_by: Optional[str] = None  # Which worker has the lease (e.g., 'bookkeeper-worker', 'research-worker')
 
     class Config:
         from_attributes = True
 
-# GET tasks is public for now (for testing UI without auth)
+class TaskContinuationOut(BaseModel):
+    task_id: str
+    business_profile_id: Optional[str] = None
+    ops_domain: str
+    latest_status: str
+    last_actor: Optional[str] = None
+    next_recommended_action: str
+    deep_link_path: str
+
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
     skip: int = 0, 
@@ -114,7 +124,7 @@ async def read_tasks(
 ):
     """
     Read tasks. If business_profile_id is provided, checks membership.
-    Otherwise, returns tasks from all profiles the user belongs to.
+    Otherwise, returns tasks from profiles the user belongs to.
     """
     user_id = UUID(current_user["id"])
     
@@ -125,32 +135,43 @@ async def read_tasks(
 
     if business_profile_id:
         if business_profile_id not in user_profile_ids:
-            # Check if user is superadmin
-            user_result = await db.execute(select(User).where(User.id == user_id))
-            db_user = user_result.scalar_one_or_none()
-            if not db_user or not db_user.is_superadmin:
-                raise HTTPException(status_code=403, detail="Not a member of this business profile")
-        
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
         query = select(Task).where(
             Task.business_profile_id == business_profile_id,
             Task.deleted_at.is_(None)  # Exclude soft-deleted tasks
         )
     else:
-        # Check if user is superadmin
-        user_result = await db.execute(select(User).where(User.id == user_id))
-        db_user = user_result.scalar_one_or_none()
-
-        if db_user and db_user.is_superadmin:
-            query = select(Task).where(Task.deleted_at.is_(None))
-        else:
-            query = select(Task).where(
-                Task.business_profile_id.in_(user_profile_ids),
-                Task.deleted_at.is_(None)
-            )
+        query = select(Task).where(
+            Task.business_profile_id.in_(user_profile_ids),
+            Task.deleted_at.is_(None)
+        )
 
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))
     tasks = result.scalars().all()
     return tasks
+
+@router.get("/{task_id}/continuation", response_model=TaskContinuationOut)
+async def get_task_continuation(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Return a normalized continuation payload for cross-device continuation.
+    """
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    task = result.scalars().first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    ctx = build_continuation_context(task)
+    return TaskContinuationOut(**ctx.to_dict())
 
 @router.post("/", response_model=TaskOut)
 async def create_task(
@@ -179,6 +200,10 @@ async def read_task(
     task = result.scalars().first()
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Not a member of this business profile")
     return task
 
 @router.put("/{task_id}", response_model=TaskOut)
@@ -279,6 +304,50 @@ async def update_task(
     except Exception:
         pass
 
+    # Trigger bookkeeper worker on high-confidence approval
+    if (db_task.status == TaskStatus.APPROVED.value and
+        db_task.confidence_score is not None and
+        db_task.confidence_score >= 50 and
+        db_task.task_type in (TaskType.INVOICE.value, TaskType.EXPENSE.value, TaskType.RECONCILIATION.value)):
+        try:
+            # Store original state for recovery on permanent failure
+            db_task.extracted_data = db_task.extracted_data or {}
+            if isinstance(db_task.extracted_data, dict):
+                # setdefault won't overwrite existing nulls; treat null/empty as unset
+                if not db_task.extracted_data.get("original_task_type"):
+                    db_task.extracted_data["original_task_type"] = db_task.task_type
+                if not db_task.extracted_data.get("original_status"):
+                    db_task.extracted_data["original_status"] = db_task.status
+
+                raw_seq = db_task.extracted_data.get("bookkeeping_enqueue_seq")
+                seq = 0
+                if isinstance(raw_seq, int):
+                    seq = raw_seq
+                elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                    seq = int(raw_seq)
+                seq += 1
+                db_task.extracted_data["bookkeeping_enqueue_seq"] = seq
+            # Transition task to bookkeeping
+            db_task.task_type = TaskType.BOOKKEEPING.value
+            db_task.status = TaskStatus.BOOKKEEPING.value
+            await db.commit()
+            await db.refresh(db_task)
+            
+            # Emit Choreo event to trigger bookkeeper worker
+            from app.services.bookkeeper_worker import emit_bookkeeping_event
+            await emit_bookkeeping_event(
+                task_id=str(db_task.id),
+                business_profile_id=str(db_task.business_profile_id) if db_task.business_profile_id else None,
+                enqueue_seq=int(db_task.extracted_data.get("bookkeeping_enqueue_seq") or 0) if isinstance(db_task.extracted_data, dict) else 0,
+                db=db,
+            )
+            # Commit outbox row so the dispatcher can deliver the event.
+            await db.commit()
+        except Exception as e:
+            # Log error but don't fail the request
+            import logging
+            logging.getLogger(__name__).warning(f"Failed to trigger bookkeeper for task {db_task.id}: {e}")
+
     # WebSocket deprecated - clients poll via worker loop instead
     # if db_task.business_profile_id:
     #     await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))
@@ -323,12 +392,7 @@ async def delete_task(
     if db_task.business_profile_id:
         role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
         if not role or role not in ["owner", "accountant"]:
-            # Check if user is superadmin
-            user_id = UUID(current_user["id"])
-            user_result = await db.execute(select(User).where(User.id == user_id))
-            db_user = user_result.scalar_one_or_none()
-            if not db_user or not db_user.is_superadmin:
-                raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
+            raise HTTPException(status_code=403, detail="Only owners and accountants can delete tasks")
 
     # Collect all tasks to delete (for cascade)
     tasks_to_delete = [db_task]

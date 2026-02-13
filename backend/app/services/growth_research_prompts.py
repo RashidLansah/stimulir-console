@@ -46,7 +46,7 @@ You are researching Reddit to find demand signals for browser automation and fin
 </search_parameters>
 
 <instructions>
-1. Navigate to https://www.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
+1. Navigate to https://old.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
 
 2. Wait for the page to load completely.
 
@@ -107,7 +107,7 @@ You are analyzing a subreddit to understand the community and find engagement op
 <target_subreddit>{subreddit}</target_subreddit>
 
 <instructions>
-1. Navigate to https://www.reddit.com/r/{subreddit}
+1. Navigate to https://old.reddit.com/r/{subreddit}
 
 2. Analyze the subreddit:
    a. Read the sidebar/about section for rules and culture

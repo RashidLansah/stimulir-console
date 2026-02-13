@@ -20,9 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.models.task import Task, TaskStatus
-from app.models.notification import Notification, NotificationType, NotificationPriority
-from app.models.user import ProfileMember
+from app.models.notification import NotificationPriority, NotificationType
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
+from app.core.config import settings
 from app.services.research_prompts import aggregate_research_results
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,8 @@ class TaskTags:
     HIGH_VALUE = "high_value"  # Amount exceeds threshold
     TRAVEL = "travel"  # Travel-related expense
     RECURRING = "recurring"  # Appears to be recurring expense
+    NEAR_MATCH = "near_match"  # Related candidate invoice found, but not exact
+    CURRENCY_ADJUSTED_MATCH = "currency_adjusted_match"  # Candidate likely differs by FX
 
 
 # Amount threshold for high_value tag (matches context search threshold)
@@ -82,14 +84,12 @@ def calculate_confidence_and_tags(
     invoice_found = research_results.get('invoice_found', False)
     context_found = research_results.get('context_found', False)
     calendar_event_found = research_results.get('calendar_event_found', False)
+    match_quality = str(research_results.get('match_quality') or "no_match")
 
-    # Simple binary tagging: invoice found = auto_matched, else = needs_context
-    # This provides a clear, reliable decision without subjective confidence scoring
+    # Informational tags from research findings.
     if invoice_found:
         tags.append(TaskTags.INVOICE_FOUND)
         tags.append(TaskTags.AUTO_MATCHED)
-    else:
-        tags.append(TaskTags.NEEDS_CONTEXT)
 
     # Additional context tags (informational only, don't affect primary decision)
     if context_found:
@@ -97,6 +97,11 @@ def calculate_confidence_and_tags(
 
     if calendar_event_found:
         tags.append(TaskTags.CALENDAR_MATCHED)
+
+    if match_quality == "near":
+        tags.append(TaskTags.NEAR_MATCH)
+    elif match_quality == "currency_adjusted":
+        tags.append(TaskTags.CURRENCY_ADJUSTED_MATCH)
 
     # High value check
     try:
@@ -114,13 +119,61 @@ def calculate_confidence_and_tags(
     # Combine with research-suggested tags
     suggested_tags = research_results.get('suggested_tags', [])
     for tag in suggested_tags:
+        if tag == TaskTags.NEEDS_CONTEXT:
+            # needs_context is controlled by threshold policy, not raw suggestion.
+            continue
         if tag not in tags:
             tags.append(tag)
 
     # Clamp confidence to [0, 1]
     confidence = max(0.0, min(1.0, confidence))
 
+    # Status-driving tag now follows confidence threshold policy.
+    threshold = max(0.0, min(1.0, float(settings.GRADUATION_CONFIDENCE_THRESHOLD)))
+    if confidence < threshold:
+        tags.append(TaskTags.NEEDS_CONTEXT)
+    elif not invoice_found:
+        tags.append(TaskTags.RESEARCH_COMPLETE)
+
     return confidence, tags
+
+
+def compute_graduation_reason(
+    confidence: float,
+    research_results: Dict[str, Any],
+) -> str:
+    """Explain why reconciliation status was chosen."""
+    invoice_found = bool(research_results.get("invoice_found"))
+    match_quality = str(research_results.get("match_quality") or "no_match")
+    threshold = max(0.0, min(1.0, float(settings.GRADUATION_CONFIDENCE_THRESHOLD)))
+    if invoice_found:
+        return "invoice_found"
+    if match_quality == "currency_adjusted" and confidence >= threshold:
+        return "threshold_met_currency_adjusted"
+    if match_quality == "near" and confidence < threshold:
+        return "near_match_below_threshold"
+    if confidence >= threshold:
+        return "threshold_met"
+    return "below_threshold"
+
+
+def build_research_results_meta(
+    confidence: float,
+    research_results: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Metadata used by UI to explain status decision and confidence policy."""
+    threshold = max(0.0, min(1.0, float(settings.GRADUATION_CONFIDENCE_THRESHOLD)))
+    reason = compute_graduation_reason(confidence, research_results)
+    return {
+        "graduation_confidence": confidence,
+        "graduation_threshold": threshold,
+        "graduation_reason": reason,
+        "invoice_found": bool(research_results.get("invoice_found")),
+        "match_quality": research_results.get("match_quality", "no_match"),
+        "match_reason": research_results.get("match_reason"),
+        "candidate_amounts": research_results.get("candidate_amounts") or [],
+        "evaluated_at": datetime.utcnow().isoformat(),
+    }
 
 
 def _coerce_confidence(value: Any) -> float:
@@ -333,6 +386,22 @@ async def graduate_to_reconciliation(
         )
     )
     existing_reconciliation = existing_result.scalar_one_or_none()
+
+    # Defensive guard: auth-blocked tasks should not graduate or generate needs_context.
+    task_data_for_guard = bank_transaction_task.extracted_data if isinstance(bank_transaction_task.extracted_data, dict) else {}
+    auth_blocked = bool(task_data_for_guard.get("auth_blocked") or task_data_for_guard.get("reauth_required"))
+    if auth_blocked:
+        logger.warning(
+            "Skipping graduation for auth-blocked task source_task=%s auth_blocked=%s reauth_required=%s existing_reconciliation=%s",
+            bank_transaction_task.id,
+            bool(task_data_for_guard.get("auth_blocked")),
+            bool(task_data_for_guard.get("reauth_required")),
+            str(existing_reconciliation.id) if existing_reconciliation else None,
+        )
+        # No reconciliation creation/update for auth-blocked sources.
+        # Return existing reconciliation if already present; otherwise return source task.
+        return existing_reconciliation or bank_transaction_task
+
     if existing_reconciliation:
         logger.warning(
             f"Reconciliation task {existing_reconciliation.id} already exists for "
@@ -345,11 +414,14 @@ async def graduate_to_reconciliation(
 
         task_data = bank_transaction_task.extracted_data or {}
         confidence, tags = calculate_confidence_and_tags(research_results, task_data)
+        graduation_meta = build_research_results_meta(confidence, research_results)
+        needs_context = TaskTags.NEEDS_CONTEXT in tags
 
         merged_data = {
             **(existing_reconciliation.extracted_data or {}),
             **task_data,
             'research_results': research_results,
+            'research_results_meta': graduation_meta,
             'research_completed_at': datetime.utcnow().isoformat(),
         }
 
@@ -390,13 +462,23 @@ async def graduate_to_reconciliation(
             summary = f"[Needs Context] {summary}"
 
         existing_reconciliation.summary = summary
-        existing_reconciliation.confidence_score = confidence * 100  # Stored as percentage
+        existing_reconciliation.confidence_score = round(confidence * 100, 2)  # Stored as percentage, 2dp
         existing_reconciliation.tags = tags
         existing_reconciliation.extracted_data = merged_data
-        if TaskTags.NEEDS_CONTEXT in tags:
+        if needs_context:
             existing_reconciliation.status = TaskStatus.NEEDS_CONTEXT.value
         else:
             existing_reconciliation.status = TaskStatus.PENDING.value
+
+        logger.info(
+            "Reconciliation status decision source_task=%s reconciliation_task=%s confidence=%.2f threshold=%.2f reason=%s status=%s",
+            bank_transaction_task.id,
+            existing_reconciliation.id,
+            confidence,
+            graduation_meta["graduation_threshold"],
+            graduation_meta["graduation_reason"],
+            existing_reconciliation.status,
+        )
 
         # Inherit latest recording/execution metadata from source task
         existing_reconciliation.execution_mode = bank_transaction_task.execution_mode
@@ -415,7 +497,7 @@ async def graduate_to_reconciliation(
 
         # Create Agent GUI Protocol context request if task needs context (re-research scenario)
         context_request = None
-        if TaskTags.NEEDS_CONTEXT in tags:
+        if needs_context:
             try:
                 context_request = await create_needs_context_request(
                     db=db,
@@ -453,11 +535,14 @@ async def graduate_to_reconciliation(
     # Calculate confidence and tags
     task_data = bank_transaction_task.extracted_data or {}
     confidence, tags = calculate_confidence_and_tags(research_results, task_data)
+    graduation_meta = build_research_results_meta(confidence, research_results)
+    needs_context = TaskTags.NEEDS_CONTEXT in tags
 
     # Merge extracted data with research results
     merged_data = {
         **task_data,
         'research_results': research_results,
+        'research_results_meta': graduation_meta,
         'research_completed_at': datetime.utcnow().isoformat(),
     }
 
@@ -505,7 +590,7 @@ async def graduate_to_reconciliation(
         summary=summary,
         status=(
             TaskStatus.NEEDS_CONTEXT.value
-            if TaskTags.NEEDS_CONTEXT in tags
+            if needs_context
             else TaskStatus.PENDING.value
         ),
         confidence_score=confidence * 100,  # Store as percentage
@@ -533,10 +618,19 @@ async def graduate_to_reconciliation(
         f"Graduated task {bank_transaction_task.id} -> {reconciliation_task.id} "
         f"(confidence: {confidence:.2f}, tags: {tags})"
     )
+    logger.info(
+        "Reconciliation status decision source_task=%s reconciliation_task=%s confidence=%.2f threshold=%.2f reason=%s status=%s",
+        bank_transaction_task.id,
+        reconciliation_task.id,
+        confidence,
+        graduation_meta["graduation_threshold"],
+        graduation_meta["graduation_reason"],
+        reconciliation_task.status,
+    )
 
     # Create Agent GUI Protocol context request if task needs context
     context_request = None
-    if TaskTags.NEEDS_CONTEXT in tags:
+    if needs_context:
         try:
             context_request = await create_needs_context_request(
                 db=db,
@@ -600,14 +694,7 @@ async def notify_task_ready_for_review(
         title = "High-value transaction needs review"
 
     # Get profile members
-    result = await db.execute(
-        select(ProfileMember.user_id).where(
-            ProfileMember.profile_id == task.business_profile_id
-        )
-    )
-    member_ids = result.scalars().all()
-
-    # Build notification data
+    # Build notification payload
     notification_data = {
         'tags': tags,
         'confidence': task.confidence_score,
@@ -615,23 +702,20 @@ async def notify_task_ready_for_review(
     if context_request_id:
         notification_data['context_request_id'] = str(context_request_id)
 
-    # Create notifications for each member
-    for user_id in member_ids:
-        notification = Notification(
-            user_id=user_id,
-            business_profile_id=task.business_profile_id,
-            type=notification_type,
-            title=title,
-            message=task.summary,
-            priority=priority,
-            task_id=task.id,
-            context_request_id=context_request_id,
-            data=notification_data,
-        )
-        db.add(notification)
+    from app.api.v1.notifications import notify_profile_members
 
-    await db.commit()
-    logger.info(f"Created {len(member_ids)} notifications for task {task.id}")
+    notifications = await notify_profile_members(
+        db=db,
+        business_profile_id=task.business_profile_id,
+        notification_type=notification_type,
+        title=title,
+        message=task.summary,
+        priority=priority,
+        task_id=task.id,
+        context_request_id=context_request_id,
+        data=notification_data,
+    )
+    logger.info("Created %s notifications for task %s", len(notifications), task.id)
 
 
 async def get_source_transaction(

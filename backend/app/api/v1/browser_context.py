@@ -12,23 +12,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_
 from app.core.database import get_db
+from app.core.config import settings
 from app.api import deps, rbac
 from app.models.browser_context import (
     BrowserContextRequest,
     BrowserContextRequestStatus,
     BrowserContextAuditLog,
-    PreAuthorizedDomain
+    PreAuthorizedDomain,
+    StoredBrowserContext,
 )
 from fastapi import Request
-from app.models.task import Task, BusinessProfile, TaskStatus
+from app.models.task import Task, BusinessProfile, TaskStatus, TaskType
 from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
+from app.services.research_prompts import get_research_prompts_async, get_all_required_domains
+from app.services.worker_executor import TASK_DOMAIN_MAP
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timedelta
 from uuid import UUID
 import uuid
 import logging
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +102,161 @@ class BrowserContextAuditCreate(BaseModel):
     history_count: int = 0
     tab_count: int = 0
     decline_reason: Optional[str] = None
+
+
+class TakeoverStartResponse(BaseModel):
+    request_id: UUID
+    takeover_session_id: str
+    status: str
+    expires_at: datetime
+    viewer_url: Optional[str] = None
+    agent_auth_session_id: Optional[str] = None
+
+
+class TakeoverCompleteRequest(BaseModel):
+    context_metadata: dict = {}
+
+
+class TakeoverCompleteResponse(BaseModel):
+    request_id: UUID
+    status: str
+    resumed: bool
+
+
+async def _emit_task_durable_event(
+    *,
+    db: AsyncSession,
+    task_id: UUID,
+    event_type: str,
+    payload: Optional[dict] = None,
+    key_suffix: Optional[str] = None,
+) -> None:
+    """Best-effort durable event append for takeover lifecycle observability."""
+    try:
+        from app.services import durable_sessions as ds
+
+        fork = await ds.get_latest_fork(db, session_id=task_id)
+        if not fork:
+            fork = await ds.create_fork(
+                db,
+                session_id=task_id,
+                created_by="browser-context-api",
+                reason="takeover_lifecycle",
+            )
+        await ds.append_event(
+            db,
+            session_id=task_id,
+            fork_id=fork.id,
+            event_type=event_type,
+            actor_type="system",
+            actor_id="browser-context-api",
+            idempotency_key=f"takeover:{task_id}:{event_type}:{key_suffix or 'default'}",
+            payload=payload or {},
+        )
+    except Exception as exc:
+        logger.warning("Failed to append durable takeover event %s for task %s: %s", event_type, task_id, exc)
+
+
+async def _has_fresh_stored_context(db: AsyncSession, business_profile_id: UUID) -> bool:
+    result = await db.execute(
+        select(StoredBrowserContext).where(
+            StoredBrowserContext.business_profile_id == business_profile_id
+        )
+    )
+    stored = result.scalar_one_or_none()
+    if not stored or not stored.cookies:
+        return False
+
+    updated_at = getattr(stored, "updated_at", None)
+    if not updated_at:
+        return False
+    ttl_seconds = int(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TTL_SECONDS", 300))
+    return (datetime.utcnow() - updated_at).total_seconds() <= ttl_seconds
+
+
+async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> Optional[dict]:
+    """Resume a task after manual takeover has completed.
+
+    IMPORTANT: This function must not emit Choreo events directly.
+    Takeover completion also refreshes StoredBrowserContext in the same DB transaction.
+    If we emit before commit, Choreo can start a run that reads stale context and immediately
+    re-enters the auth-wall handoff loop.
+    """
+    now_iso = datetime.utcnow().isoformat()
+    existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+
+    # Auth-wall takeover should not consume a bookkeeping attempt. We currently bump attempt_count
+    # during leasing inside the bookkeeper worker; when that run terminates into takeover, the
+    # task can hit max_attempts and become "not loadable" even after a successful session refresh.
+    #
+    # We treat takeover completion as providing fresh context and credit back one attempt *only*
+    # for tasks that were explicitly waiting on reauth.
+    was_reauth_handoff = bool(existing.get("reauth_handoff_required"))
+    already_credited = bool(existing.get("bookkeeper_takeover_attempt_credit_applied_at"))
+    if task.task_type == TaskType.BOOKKEEPING.value and not already_credited:
+        # Primary case: this task was explicitly waiting on reauth.
+        should_credit = was_reauth_handoff
+        # Recovery case: takeover was completed previously but the task is still stuck at max_attempts.
+        # This can happen if older code consumed an attempt on auth-wall and later resume presses
+        # didn't requeue (or the worker skipped as "not loadable").
+        if not should_credit:
+            if (
+                isinstance(task.attempt_count, int)
+                and isinstance(task.max_attempts, int)
+                and task.attempt_count >= task.max_attempts
+                and existing.get("takeover_completed_at")
+            ):
+                should_credit = True
+
+        if should_credit and isinstance(task.attempt_count, int) and task.attempt_count > 0:
+            task.attempt_count = max(0, task.attempt_count - 1)
+            existing["bookkeeper_takeover_attempt_credit_applied_at"] = now_iso
+
+    existing["reauth_handoff_required"] = False
+    existing["auth_state"] = "authenticated"
+    existing["takeover_completed_at"] = now_iso
+    existing["auth_profile_state"] = "healthy"
+    existing["auth_probe_at"] = now_iso
+    existing.pop("blocked_reason", None)
+    task.extracted_data = existing
+
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    event: Optional[dict] = None
+    if settings.CHOREO_ENABLED:
+        task.status = TaskStatus.LEASED.value
+        if task.task_type == TaskType.BOOKKEEPING.value:
+            # IMPORTANT: resuming after takeover must create a *new* Choreo run.
+            # If we reuse the same enqueue_seq, Choreo dedupes the event and the task
+            # will sit forever in the queued leased lane (status='leased' AND lease_id IS NULL).
+            raw = existing.get("bookkeeping_enqueue_seq")
+            seq = 0
+            if isinstance(raw, int):
+                seq = raw
+            elif isinstance(raw, str) and raw.isdigit():
+                seq = int(raw)
+            seq += 1
+            existing["bookkeeping_enqueue_seq"] = seq
+            task.extracted_data = existing
+
+            event = {
+                "kind": "bookkeeping",
+                "task_id": str(task.id),
+                "business_profile_id": str(task.business_profile_id),
+                "enqueue_seq": int(seq),
+            }
+        else:
+            event = {
+                "kind": "research",
+                "task_id": str(task.id),
+                "business_profile_id": str(task.business_profile_id),
+            }
+    else:
+        task.status = TaskStatus.PENDING.value
+    return event
 
 
 @router.post("/", response_model=CreateBrowserContextResponse)
@@ -288,7 +448,18 @@ async def provide_context(
             existing_data = task.extracted_data or {}
             existing_data["resume_context_request_id"] = str(context_request.id)
             task.extracted_data = existing_data
-            task.status = TaskStatus.PENDING.value
+            # Resume the agent pipeline. In Choreo mode, "leased + no lease_id"
+            # represents the queued-for-agent lane; in legacy mode, "pending"
+            # represents the worker queue.
+            if settings.CHOREO_ENABLED:
+                task.status = TaskStatus.LEASED.value
+                try:
+                    from app.services.choreo_worker import emit_research_event
+                    await emit_research_event(str(task.id), str(context_request.business_profile_id), db=db)
+                except Exception as e:
+                    logger.warning(f"Failed to requeue Choreo research after context provision for task {task.id}: {e}")
+            else:
+                task.status = TaskStatus.PENDING.value
             task.lease_id = None
             task.leased_by = None
             task.leased_at = None
@@ -406,6 +577,320 @@ async def mark_needs_reauth(
     await db.commit()
 
     return {"status": "needs_reauth", "request_id": str(request_id)}
+
+
+@router.post("/{request_id}/takeover/start", response_model=TakeoverStartResponse)
+async def start_takeover(
+    request_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Start manual takeover for a context request."""
+    result = await db.execute(
+        select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+    )
+    context_request = result.scalar_one_or_none()
+    if not context_request:
+        raise HTTPException(status_code=404, detail="Context request not found")
+
+    role = await rbac.get_user_role_in_profile(context_request.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    now = datetime.utcnow()
+    metadata = context_request.context_metadata or {}
+    existing_takeover_session = str(metadata.get("takeover_session_id") or "").strip()
+    takeover_completed_at = metadata.get("takeover_completed_at")
+
+    # Idempotent start: if takeover already in progress and not completed/expired, return existing session.
+    if (
+        context_request.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
+        and existing_takeover_session
+        and not takeover_completed_at
+        and context_request.expires_at
+        and context_request.expires_at >= now
+    ):
+        return TakeoverStartResponse(
+            request_id=request_id,
+            takeover_session_id=existing_takeover_session,
+            status=context_request.status,
+            expires_at=context_request.expires_at,
+        )
+
+    # If the request expired, re-activate it instead of hard-failing.
+    # This keeps the flow robust when the UI user returns after the TTL.
+    if context_request.expires_at and context_request.expires_at < now:
+        context_request.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
+        context_request.expires_at = now + timedelta(seconds=CONTEXT_REQUEST_TTL_SECONDS)
+
+    takeover_session_id = str(uuid.uuid4())
+    expires_at = now + timedelta(seconds=CONTEXT_REQUEST_TTL_SECONDS)
+    context_request.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
+    context_request.expires_at = expires_at
+    context_request.decline_reason = "manual_takeover_in_progress"
+    metadata["takeover_session_id"] = takeover_session_id
+    metadata["takeover_started_at"] = now.isoformat()
+
+    # Start a managed auth session (hosted interactive browser) when configured.
+    agent_auth_session_id: Optional[str] = None
+    viewer_url: Optional[str] = None
+    try:
+        service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+        if service_url:
+            seed_cookies: list[dict] = []
+            stored = None
+            try:
+                stored_res = await db.execute(
+                    select(StoredBrowserContext).where(
+                        StoredBrowserContext.business_profile_id == context_request.business_profile_id
+                    )
+                )
+                stored = stored_res.scalar_one_or_none()
+                if stored and stored.cookies:
+                    seed_cookies = stored.cookies
+            except Exception:
+                # Best-effort seed only; takeover still works without it.
+                seed_cookies = []
+
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    f"{service_url.rstrip('/')}/sessions",
+                    json={
+                        "provider": "xero",
+                        "business_profile_id": str(context_request.business_profile_id),
+                        "cookies": seed_cookies,
+                    },
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                agent_auth_session_id = str(payload.get("session_id") or "").strip() or None
+                viewer_url = str(payload.get("viewer_url") or "").strip() or None
+                if agent_auth_session_id:
+                    metadata["agent_auth_session_id"] = agent_auth_session_id
+                if viewer_url:
+                    metadata["agent_auth_viewer_url"] = viewer_url
+    except Exception as exc:
+        logger.warning("Managed auth session start failed for request %s: %s", request_id, exc)
+
+    context_request.context_metadata = metadata
+
+    task = await db.get(Task, context_request.task_id)
+    if task:
+        existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        existing["reauth_handoff_required"] = True
+        existing["auth_state"] = "unauthenticated"
+        existing["blocked_reason"] = existing.get("blocked_reason") or "login_wall"
+        existing["needs_context_reason"] = (
+            "Session refresh required to access Xero. Start takeover to refresh your session."
+        )
+        existing["takeover_session_id"] = takeover_session_id
+        existing["reauth_requested_at"] = now.isoformat()
+        existing["auth_profile_state"] = "blocked"
+        if agent_auth_session_id:
+            existing["agent_auth_session_id"] = agent_auth_session_id
+        if viewer_url:
+            existing["agent_auth_viewer_url"] = viewer_url
+        task.extracted_data = existing
+        # Unify all human intervention under NEEDS_CONTEXT (auth takeover is a context request).
+        task.status = TaskStatus.NEEDS_CONTEXT.value
+        task.lease_id = None
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="TAKEOVER_REQUIRED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+                "blocked_reason": existing.get("blocked_reason") or "login_wall",
+            },
+        )
+
+    await db.commit()
+
+    return TakeoverStartResponse(
+        request_id=request_id,
+        takeover_session_id=takeover_session_id,
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=expires_at,
+        viewer_url=viewer_url,
+        agent_auth_session_id=agent_auth_session_id,
+    )
+
+
+@router.post("/{request_id}/takeover/complete", response_model=TakeoverCompleteResponse)
+async def complete_takeover(
+    request_id: UUID,
+    payload: TakeoverCompleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Complete manual takeover and resume automation."""
+    result = await db.execute(
+        select(BrowserContextRequest).where(BrowserContextRequest.id == request_id)
+    )
+    context_request = result.scalar_one_or_none()
+    if not context_request:
+        raise HTTPException(status_code=404, detail="Context request not found")
+
+    role = await rbac.get_user_role_in_profile(context_request.business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    now = datetime.utcnow()
+    metadata = context_request.context_metadata or {}
+    already_completed = bool(
+        context_request.status == BrowserContextRequestStatus.PROVIDED.value
+        and metadata.get("takeover_completed_at")
+    )
+
+    # If a managed auth session exists, pull cookies from it and upsert into StoredBrowserContext.
+    # This makes takeover mobile/desktop friendly without relying on the extension.
+    metadata = context_request.context_metadata or {}
+    agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
+    # If takeover is already marked complete, allow "Resume automation" to be pressed again
+    # without re-calling the managed auth service; the goal is to requeue Choreo deterministically.
+    if agent_auth_session_id and not already_completed:
+        try:
+            service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+            if service_url:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.post(
+                        f"{service_url.rstrip('/')}/sessions/{agent_auth_session_id}/complete"
+                    )
+                    resp.raise_for_status()
+                    auth_payload = resp.json()
+
+                authenticated = bool(auth_payload.get("authenticated"))
+                blocked_reason = auth_payload.get("blocked_reason")
+                cookies = auth_payload.get("cookies") or []
+
+                if not authenticated:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Auth session still unauthenticated ({blocked_reason or 'unknown'}). Complete login then retry.",
+                    )
+
+                # Upsert stored cookies for this profile.
+                now = datetime.utcnow()
+                stored_res = await db.execute(
+                    select(StoredBrowserContext).where(
+                        StoredBrowserContext.business_profile_id == context_request.business_profile_id
+                    )
+                )
+                stored = stored_res.scalar_one_or_none()
+                if stored:
+                    stored.cookies = cookies
+                    stored.domains = list({*(stored.domains or []), ".xero.com"})
+                    stored.updated_at = now
+                    stored.refresh_requested = False
+                    stored.refresh_requested_at = None
+                    stored.refresh_reason = None
+                    stored.refresh_domains = []
+                else:
+                    stored = StoredBrowserContext(
+                        business_profile_id=context_request.business_profile_id,
+                        cookies=cookies,
+                        domains=[".xero.com"],
+                        created_by=UUID(current_user["id"]) if current_user and current_user.get("id") else None,
+                        updated_by=UUID(current_user["id"]) if current_user and current_user.get("id") else None,
+                    )
+                    db.add(stored)
+
+                # Mark metadata so resume path is allowed even if extension did nothing.
+                payload.context_metadata = dict(payload.context_metadata or {})
+                payload.context_metadata["context_refreshed"] = True
+                payload.context_metadata["auth_probe_final_url"] = auth_payload.get("final_url")
+                payload.context_metadata["auth_probe_at"] = now.isoformat()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Managed auth session complete failed for request %s: %s", request_id, exc)
+
+    has_fresh_context = await _has_fresh_stored_context(db, context_request.business_profile_id)
+    provided_context_refreshed = bool((payload.context_metadata or {}).get("context_refreshed"))
+    has_request_context = bool(context_request.encrypted_context)
+    # Strict freshness gate only on first completion. Subsequent "Resume automation" presses
+    # should still requeue Choreo even if the stored cookies are older than the short probe TTL;
+    # the bookkeeper worker will probe deterministically and re-request takeover if needed.
+    if not already_completed:
+        if not (has_fresh_context or provided_context_refreshed or has_request_context):
+            raise HTTPException(
+                status_code=400,
+                detail="Fresh browser context not detected. Refresh session context before resuming automation.",
+            )
+
+    if not already_completed:
+        metadata.update(payload.context_metadata or {})
+        metadata["takeover_completed_at"] = now.isoformat()
+        context_request.context_metadata = metadata
+        context_request.status = BrowserContextRequestStatus.PROVIDED.value
+        context_request.provided_at = now
+        context_request.decline_reason = None
+
+    resumed = False
+    pending_choreo_event: Optional[dict] = None
+    task = await db.get(Task, context_request.task_id)
+    if task:
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="TAKEOVER_COMPLETED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+            },
+        )
+        pending_choreo_event = await _resume_task_from_takeover(task, db)
+        await _emit_task_durable_event(
+            db=db,
+            task_id=task.id,
+            event_type="AUTOMATION_RESUMED",
+            key_suffix=str(request_id),
+            payload={
+                "task_id": str(task.id),
+                "request_id": str(request_id),
+            },
+        )
+        resumed = True
+
+    await db.commit()
+
+    # Emit Choreo event only after the updated StoredBrowserContext + task extracted_data
+    # are committed, so the bookkeeper worker doesn't race and read stale cookies.
+    if resumed and settings.CHOREO_ENABLED and pending_choreo_event:
+        try:
+            if pending_choreo_event.get("kind") == "bookkeeping":
+                from app.services.bookkeeper_worker import emit_bookkeeping_event
+
+                await emit_bookkeeping_event(
+                    pending_choreo_event["task_id"],
+                    pending_choreo_event["business_profile_id"],
+                    enqueue_seq=int(pending_choreo_event.get("enqueue_seq") or 0),
+                )
+            elif pending_choreo_event.get("kind") == "research":
+                from app.services.choreo_worker import emit_research_event
+
+                await emit_research_event(
+                    pending_choreo_event["task_id"],
+                    pending_choreo_event["business_profile_id"],
+                )
+        except Exception as exc:
+            logger.warning(
+                "Failed to emit choreo event after takeover commit for task %s: %s",
+                str(context_request.task_id),
+                exc,
+            )
+
+    return TakeoverCompleteResponse(
+        request_id=request_id,
+        status=context_request.status,
+        resumed=resumed,
+    )
 
 
 @router.post("/audit")

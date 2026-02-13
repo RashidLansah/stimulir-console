@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+from uuid import UUID
+
+from sqlalchemy import and_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.database import get_async_session
+from app.models.engineering_ops import (
+    EngineeringIntegrationConfig,
+    EngineeringOpsLink,
+    LinearIssue,
+    LinearSyncState,
+)
+from app.models.task import Task, TaskStatus
+from app.services.integration_crypto import decrypt_secret, has_configured_key
+from app.services.linear_api import linear_graphql
+
+logger = logging.getLogger(__name__)
+
+
+ISSUES_QUERY = """
+query Issues($updatedAfter: DateTime, $after: String) {
+  issues(first: 50, after: $after, filter: { updatedAt: { gt: $updatedAfter } }, orderBy: updatedAt) {
+    nodes {
+      id
+      identifier
+      title
+      description
+      url
+      priority
+      createdAt
+      updatedAt
+      state { id name type }
+      team { id name }
+      project { id name lead { id name } owner { id name } leadUser { id name } }
+      assignee { id name }
+      creator { id name }
+      labels { nodes { id name } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
+
+def _norm_state_type(value: Optional[str]) -> str:
+    return (value or "").strip().lower().replace(" ", "_")
+
+
+def _task_status_for_linear_state(state_type: str) -> str:
+    st = _norm_state_type(state_type)
+    if st in {"completed", "done"}:
+        return TaskStatus.APPROVED.value
+    if st in {"canceled", "cancelled"}:
+        return TaskStatus.FAILED.value
+    if st in {"blocked"}:
+        return TaskStatus.NEEDS_CONTEXT.value
+    # We intentionally keep "started" as pending to avoid overloading "leased"
+    # which the UI already uses as "assigned to developer worker".
+    return TaskStatus.PENDING.value
+
+
+def _choose_pm(issue: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    project = issue.get("project") or {}
+    lead = project.get("lead") or project.get("leadUser") or project.get("owner") or {}
+    if isinstance(lead, dict) and lead.get("id"):
+        return {"pm_id": str(lead.get("id")), "pm_name": str(lead.get("name") or "") or None}
+    creator = issue.get("creator") or {}
+    if isinstance(creator, dict) and creator.get("id"):
+        return {"pm_id": str(creator.get("id")), "pm_name": str(creator.get("name") or "") or None}
+    return {"pm_id": None, "pm_name": None}
+
+
+async def _get_or_create_sync_state(db: AsyncSession, business_profile_id: UUID) -> LinearSyncState:
+    result = await db.execute(
+        select(LinearSyncState).where(
+            LinearSyncState.business_profile_id == business_profile_id,
+            LinearSyncState.provider == "linear_mcp",
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row:
+        return row
+    row = LinearSyncState(
+        business_profile_id=business_profile_id,
+        provider="linear_mcp",
+        watermark_updated_at=None,
+        cursor=None,
+        last_run_at=None,
+        last_error=None,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+async def _upsert_issue(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    issue: Dict[str, Any],
+) -> LinearIssue:
+    issue_id = str(issue.get("id") or "").strip()
+    identifier = str(issue.get("identifier") or "").strip()
+    title = str(issue.get("title") or "").strip()
+    url = str(issue.get("url") or "").strip()
+    if not issue_id or not identifier or not title or not url:
+        raise ValueError("Invalid Linear issue payload")
+
+    result = await db.execute(
+        select(LinearIssue).where(
+            LinearIssue.business_profile_id == business_profile_id,
+            LinearIssue.linear_issue_id == issue_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    now = datetime.utcnow()
+
+    labels_nodes = (((issue.get("labels") or {}).get("nodes")) if isinstance(issue.get("labels"), dict) else None) or []
+    labels = [{"id": str(x.get("id")), "name": str(x.get("name"))} for x in labels_nodes if isinstance(x, dict)]
+
+    state = issue.get("state") or {}
+    team = issue.get("team") or {}
+    project = issue.get("project") or {}
+    assignee = issue.get("assignee") or {}
+    pm = _choose_pm(issue)
+
+    def _parse_dt(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            # Linear returns ISO timestamps.
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            return None
+
+    created_remote = _parse_dt(issue.get("createdAt"))
+    updated_remote = _parse_dt(issue.get("updatedAt"))
+
+    if not row:
+        row = LinearIssue(
+            business_profile_id=business_profile_id,
+            linear_issue_id=issue_id,
+            identifier=identifier,
+            title=title,
+            description=issue.get("description"),
+            url=url,
+            state=(state.get("name") if isinstance(state, dict) else None),
+            state_type=(state.get("type") if isinstance(state, dict) else None),
+            priority=issue.get("priority"),
+            team_id=(team.get("id") if isinstance(team, dict) else None),
+            team_name=(team.get("name") if isinstance(team, dict) else None),
+            project_id=(project.get("id") if isinstance(project, dict) else None),
+            project_name=(project.get("name") if isinstance(project, dict) else None),
+            assignee_id=(assignee.get("id") if isinstance(assignee, dict) else None),
+            assignee_name=(assignee.get("name") if isinstance(assignee, dict) else None),
+            pm_id=pm["pm_id"],
+            pm_name=pm["pm_name"],
+            labels=labels,
+            created_at_remote=created_remote,
+            updated_at_remote=updated_remote,
+            last_synced_at=now,
+        )
+        db.add(row)
+        await db.flush()
+        return row
+
+    row.identifier = identifier
+    row.title = title
+    row.description = issue.get("description")
+    row.url = url
+    row.state = (state.get("name") if isinstance(state, dict) else None)
+    row.state_type = (state.get("type") if isinstance(state, dict) else None)
+    row.priority = issue.get("priority")
+    row.team_id = (team.get("id") if isinstance(team, dict) else None)
+    row.team_name = (team.get("name") if isinstance(team, dict) else None)
+    row.project_id = (project.get("id") if isinstance(project, dict) else None)
+    row.project_name = (project.get("name") if isinstance(project, dict) else None)
+    row.assignee_id = (assignee.get("id") if isinstance(assignee, dict) else None)
+    row.assignee_name = (assignee.get("name") if isinstance(assignee, dict) else None)
+    row.pm_id = pm["pm_id"]
+    row.pm_name = pm["pm_name"]
+    row.labels = labels
+    row.created_at_remote = created_remote
+    row.updated_at_remote = updated_remote
+    row.last_synced_at = now
+    await db.flush()
+    return row
+
+
+async def _ensure_task_for_issue(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    issue: LinearIssue,
+) -> None:
+    # Default filter: ignore completed/canceled states (mirrors plan).
+    st = _norm_state_type(issue.state_type)
+    if st in {"completed", "done", "canceled", "cancelled"}:
+        return
+
+    # Find existing link
+    link_result = await db.execute(
+        select(EngineeringOpsLink).where(
+            EngineeringOpsLink.business_profile_id == business_profile_id,
+            EngineeringOpsLink.provider == "linear",
+            EngineeringOpsLink.external_id == issue.linear_issue_id,
+        )
+    )
+    link = link_result.scalar_one_or_none()
+
+    extracted = {
+        "domain": "engineering_ops",
+        "linear": {
+            "issue_id": issue.linear_issue_id,
+            "identifier": issue.identifier,
+            "url": issue.url,
+            "state": issue.state,
+            "state_type": issue.state_type,
+            "priority": issue.priority,
+            "team": {"id": issue.team_id, "name": issue.team_name},
+            "project": {"id": issue.project_id, "name": issue.project_name},
+            "assignee": {"id": issue.assignee_id, "name": issue.assignee_name},
+            "pm": {"id": issue.pm_id, "name": issue.pm_name},
+            "labels": issue.labels or [],
+        },
+    }
+
+    status = _task_status_for_linear_state(issue.state_type or "")
+    tags = ["engineering_ops"]
+    if status == TaskStatus.NEEDS_CONTEXT.value:
+        tags.append("needs_context")
+
+    if not link:
+        task = Task(
+            task_type="engineering_linear_issue",
+            summary=f"[LINEAR] {issue.identifier} {issue.title}",
+            status=status,
+            confidence_score=None,
+            business_profile_id=business_profile_id,
+            extracted_data=extracted,
+            tags=tags,
+        )
+        db.add(task)
+        await db.flush()
+        link = EngineeringOpsLink(
+            business_profile_id=business_profile_id,
+            task_id=task.id,
+            provider="linear",
+            external_id=issue.linear_issue_id,
+            external_url=issue.url,
+            external_updated_at=issue.updated_at_remote,
+        )
+        db.add(link)
+        await db.flush()
+        return
+
+    task_result = await db.execute(select(Task).where(Task.id == link.task_id))
+    task = task_result.scalar_one_or_none()
+    if not task:
+        # Link is stale; recreate task.
+        task = Task(
+            task_type="engineering_linear_issue",
+            summary=f"[LINEAR] {issue.identifier} {issue.title}",
+            status=status,
+            confidence_score=None,
+            business_profile_id=business_profile_id,
+            extracted_data=extracted,
+            tags=tags,
+        )
+        db.add(task)
+        await db.flush()
+        link.task_id = task.id
+    else:
+        task.summary = f"[LINEAR] {issue.identifier} {issue.title}"
+        task.extracted_data = extracted
+        task.status = status
+        existing_tags = [str(t).lower().strip() for t in (task.tags or [])]
+        for t in tags:
+            if t not in existing_tags:
+                existing_tags.append(t)
+        task.tags = existing_tags
+
+    link.external_url = issue.url
+    link.external_updated_at = issue.updated_at_remote
+    await db.flush()
+
+
+async def sync_linear_for_business(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    token: str,
+    team_ids: Optional[List[str]] = None,
+) -> int:
+    state = await _get_or_create_sync_state(db, business_profile_id)
+    watermark = state.watermark_updated_at or (datetime.utcnow() - timedelta(days=7))
+    after: Optional[str] = None
+    total = 0
+    max_seen: Optional[datetime] = None
+
+    while True:
+        data = await linear_graphql(
+            token=token,
+            query=ISSUES_QUERY,
+            variables={"updatedAfter": watermark.isoformat() + "Z", "after": after},
+            timeout_seconds=30.0,
+        )
+        issues = (((data or {}).get("issues") or {}).get("nodes")) or []
+        page = ((data or {}).get("issues") or {}).get("pageInfo") or {}
+
+        for item in issues:
+            if not isinstance(item, dict):
+                continue
+            team = item.get("team") or {}
+            if team_ids:
+                tid = str(team.get("id") or "").strip()
+                if tid and tid not in team_ids:
+                    continue
+
+            row = await _upsert_issue(db, business_profile_id=business_profile_id, issue=item)
+            await _ensure_task_for_issue(db, business_profile_id=business_profile_id, issue=row)
+            total += 1
+            if row.updated_at_remote:
+                if not max_seen or row.updated_at_remote > max_seen:
+                    max_seen = row.updated_at_remote
+
+        if page.get("hasNextPage") and page.get("endCursor"):
+            after = str(page.get("endCursor"))
+            continue
+        break
+
+    state.last_run_at = datetime.utcnow()
+    state.last_error = None
+    if max_seen:
+        state.watermark_updated_at = max_seen
+    await db.commit()
+    return total
+
+
+async def run_once() -> None:
+    if not getattr(settings, "LINEAR_INGESTION_ENABLED", False):
+        return
+    if not has_configured_key():
+        logger.warning("Linear ingestion disabled: INTEGRATION_ENCRYPTION_KEY not configured")
+        return
+
+    async with get_async_session() as db:
+        result = await db.execute(
+            select(EngineeringIntegrationConfig).where(
+                and_(
+                    EngineeringIntegrationConfig.provider == "linear_mcp",
+                    EngineeringIntegrationConfig.enabled.is_(True),
+                    EngineeringIntegrationConfig.token_encrypted.is_not(None),
+                )
+            )
+        )
+        configs = result.scalars().all()
+        for cfg in configs:
+            try:
+                token = decrypt_secret(cfg.token_encrypted or "")
+                team_ids = None
+                raw_team_ids = (cfg.config or {}).get("team_ids")
+                if isinstance(raw_team_ids, list):
+                    team_ids = [str(x) for x in raw_team_ids if str(x).strip()]
+                count = await sync_linear_for_business(db, business_profile_id=cfg.business_profile_id, token=token, team_ids=team_ids)
+                logger.info("Linear ingestion synced %s issues for business %s", count, cfg.business_profile_id)
+            except Exception as exc:
+                logger.error("Linear ingestion failed for business %s: %s", cfg.business_profile_id, exc, exc_info=True)
+                # Best-effort: record error in sync state.
+                try:
+                    state = await _get_or_create_sync_state(db, cfg.business_profile_id)
+                    state.last_run_at = datetime.utcnow()
+                    state.last_error = str(exc)[:800]
+                    await db.commit()
+                except Exception:
+                    pass
+
+
+async def run_loop() -> None:
+    poll = int(getattr(settings, "LINEAR_INGESTION_POLL_INTERVAL_SECONDS", 300) or 300)
+    poll = max(30, poll)
+    logger.info("Linear ingestion worker started (poll=%ss)", poll)
+    while True:
+        try:
+            await run_once()
+        except asyncio.CancelledError:
+            logger.info("Linear ingestion worker cancelled - shutdown")
+            raise
+        except Exception as exc:
+            logger.error("Linear ingestion worker error: %s", exc, exc_info=True)
+        await asyncio.sleep(poll)
+

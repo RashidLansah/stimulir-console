@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { 
@@ -32,7 +32,6 @@ import {
   FileText,
   FlaskConical,
   MessageSquare,
-  Rocket,
   Radar,
   Target,
   BookOpen,
@@ -43,8 +42,10 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
 import { 
@@ -55,8 +56,8 @@ import {
   ArtifactFactory, 
   PipelineKanban, 
   ExperimentLab,
-  AgentActionsReview,
 } from '@/components/growth';
+import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
 
 interface AdminStats {
   total_users: number;
@@ -137,10 +138,14 @@ interface AdminTask {
   task_type: string;
   summary: string;
   status: string;
-  confidence_score: number;
+  confidence_score: number | null;
   attempt_count: number;
   created_at: string;
   source_status: string | null;
+  last_error?: string | null;
+  last_error_trace?: string | null;
+  last_error_at?: string | null;
+  last_error_step?: string | null;
 }
 
 interface WorkerBusinessStatus {
@@ -184,6 +189,7 @@ const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces'
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
+  const enableAdminGrowthChat = import.meta.env.VITE_ENABLE_ADMIN_GROWTH_CHAT === 'true';
   // Initialize from cache for instant display
   const [stats, setStats] = useState<AdminStats | null>(() => {
     try {
@@ -219,7 +225,6 @@ export function AdminDashboard() {
   const [queuePauseLoading, setQueuePauseLoading] = useState(false);
   const [injectingTestTasks, setInjectingTestTasks] = useState(false);
   const [injectTestCount, setInjectTestCount] = useState<number>(3);
-  const [showLiveView, setShowLiveView] = useState(false);
 
   // Business task management state
   const [taskStats, setTaskStats] = useState<TaskStats | null>(null);
@@ -228,8 +233,10 @@ export function AdminDashboard() {
 
   // Growth Engine state
   const [searchParams, setSearchParams] = useSearchParams();
-  const growthView = searchParams.get('view') || 'overview';
+  const rawGrowthView = searchParams.get('view') || 'overview';
+  const growthView = !enableAdminGrowthChat && rawGrowthView === 'chat' ? 'overview' : rawGrowthView;
   const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
+  const [growthRefreshKey, setGrowthRefreshKey] = useState(0);
   
   const GROWTH_VIEWS = [
     { id: 'overview', label: 'Overview', icon: BarChart3, description: 'Growth Scorecard' },
@@ -239,12 +246,18 @@ export function AdminDashboard() {
     { id: 'artifacts', label: 'Artifacts', icon: Package, description: 'Content Factory' },
     { id: 'pipeline', label: 'Pipeline', icon: KanbanSquare, description: 'Deal Flow' },
     { id: 'lab', label: 'Experiment Lab', icon: FlaskConical, description: 'Market Simulation' },
-    { id: 'actions', label: 'Agent Actions', icon: Bot, description: 'Human-in-the-Loop' },
+    { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'Collaborate' },
   ] as const;
   
-  const currentGrowthView = GROWTH_VIEWS.find(v => v.id === growthView) || GROWTH_VIEWS[0];
+  const growthViews = useMemo(
+    () => (enableAdminGrowthChat ? GROWTH_VIEWS : GROWTH_VIEWS.filter((view) => view.id !== 'chat')),
+    [enableAdminGrowthChat]
+  );
+
+  const currentGrowthView = growthViews.find(v => v.id === growthView) || growthViews[0];
   
   const setGrowthView = (viewId: string) => {
+    if (!enableAdminGrowthChat && viewId === 'chat') return;
     setSearchParams({ view: viewId });
     setShowGrowthDropdown(false);
   };
@@ -259,6 +272,7 @@ export function AdminDashboard() {
 
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
   const navigate = useNavigate();
   const hasFetchedData = useRef(false);
   
@@ -278,6 +292,13 @@ export function AdminDashboard() {
     return null;
   };
   const cachedSuperadmin = useRef<boolean | null>(getCachedSuperadmin());
+
+  useEffect(() => {
+    if (activeTab === 'growth' && !enableAdminGrowthChat && rawGrowthView === 'chat') {
+      setSearchParams({ view: 'overview' }, { replace: true });
+      return;
+    }
+  }, [activeTab, enableAdminGrowthChat, rawGrowthView, setSearchParams]);
 
   useEffect(() => {
     if (tab !== activeTab) {
@@ -434,7 +455,13 @@ export function AdminDashboard() {
 
   const handleAdminDisconnect = async (biz: BusinessSummary) => {
     if (!biz.integration) return;
-    if (!confirm(`Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`)) return;
+    const confirmed = await confirm({
+      title: 'Disconnect Integration',
+      message: `Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`,
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     try {
       const integrationsRes = await apiClient.get('/api/v1/admin/integrations', {
@@ -505,7 +532,6 @@ export function AdminDashboard() {
 
   const closeWorkerPopover = () => {
     setSelectedWorkerBusiness(null);
-    setShowLiveView(false);
   };
 
   // Fetch task stats for a business
@@ -544,7 +570,12 @@ export function AdminDashboard() {
       ? `PERMANENTLY DELETE all tasks for this business? This cannot be undone!`
       : `Delete all tasks for this business? (Can be restored)`;
 
-    if (!confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: 'Delete Tasks',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingTasks(true);
     try {
@@ -583,7 +614,13 @@ export function AdminDashboard() {
     if (softDeletedCount === 0) return;
 
     const confirmMsg = `PERMANENTLY purge ${softDeletedCount} soft-deleted tasks? This cannot be undone!`;
-    if (!window.confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: 'Purge Soft-Deleted Tasks',
+      message: confirmMsg,
+      confirmText: 'Purge',
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setPurgingSoftDeleted(true);
     try {
@@ -632,7 +669,12 @@ export function AdminDashboard() {
       ? 'PERMANENTLY delete this task? This cannot be undone!'
       : 'Delete this task? (Can be restored)';
 
-    if (!confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: hardDelete ? 'Permanently Delete Task' : 'Delete Task',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingTaskId(taskId);
     try {
@@ -669,7 +711,12 @@ export function AdminDashboard() {
       ? `PERMANENTLY delete ${selectedTaskIds.size} selected tasks? This cannot be undone!`
       : `Delete ${selectedTaskIds.size} selected tasks? (Can be restored)`;
 
-    if (!window.confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: hardDelete ? 'Delete Selected Tasks' : 'Delete Selected Tasks',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingSelected(true);
     let deletedCount = 0;
@@ -733,15 +780,6 @@ export function AdminDashboard() {
       setSelectedTaskIds(new Set(tasksList.map(t => t.id)));
     }
   };
-
-  // Reset worker popover state when business changes
-  useEffect(() => {
-    if (selectedWorkerBusiness) {
-      setShowLiveView(false);
-    } else {
-      setShowLiveView(false);
-    }
-  }, [selectedWorkerBusiness?.business_id]);
 
   // Fetch task stats when business detail opens
   useEffect(() => {
@@ -854,8 +892,16 @@ export function AdminDashboard() {
   });
   const totalContextPending = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_pending, 0);
   const totalContextNeedsReauth = (workerOverview?.businesses || []).reduce((sum, biz) => sum + biz.context_needs_reauth, 0);
-  const hasLiveView = Boolean(workerOverview?.live_view_enabled && workerOverview?.novnc_url);
 
+  useEffect(() => {
+    // Use the same warm/tan theme tokens as Finance Ops so the Overlord header matches the app.
+    document.documentElement.classList.add('finance-ops-theme');
+    document.body.classList.add('finance-ops-theme');
+    return () => {
+      document.documentElement.classList.remove('finance-ops-theme');
+      document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
   // Only show loading screen on FIRST EVER visit (no cached verification)
   // If user was previously verified as superadmin, skip loading entirely
   if ((loading && !stats && !hasCachedVerification) || shouldShowLoading) {
@@ -872,31 +918,28 @@ export function AdminDashboard() {
   }
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="finance-ops-theme min-h-screen bg-background text-foreground">
       {/* Header */}
-      <header className="bg-card border-b border-border px-8 py-4 sticky top-0 z-10">
+      <header className="sticky top-0 z-10 border-b border-border bg-card/80 px-8 py-4 backdrop-blur-xl">
         <div className="max-w-7xl mx-auto">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
-              <img src="/icon-48.png" alt="Stimulir" className="w-10 h-10" />
-              <h1 className="text-xl font-bold text-foreground">Stimulir Overlord</h1>
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent shadow-sm ring-1 ring-primary/20">
+                <StimulirLogo size={22} />
+              </div>
+              <h1 className="flex items-center gap-2 text-xl font-bold text-foreground">
+                <span>Stimulir</span>
+                <span className="rounded-lg bg-accent px-2.5 py-1 text-[13px] font-semibold text-primary ring-1 ring-primary/15">
+                  Overlord
+                </span>
+              </h1>
             </div>
             
             <div className="flex items-center gap-4">
-              <button 
-                onClick={() => {
-                  fetchAdminData();
-                  if (activeTab === 'integrations') fetchIntegrationData();
-                  if (activeTab === 'workers') fetchWorkerOverview();
-                }}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground"
-              >
-                <RefreshCw className="w-5 h-5" />
-              </button>
               <div className="h-8 w-px bg-border" />
               <Link 
                 to="/"
-                className="text-sm font-medium hover:text-primary transition-colors"
+                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
               >
                 Back to App
               </Link>
@@ -904,38 +947,26 @@ export function AdminDashboard() {
           </div>
 
           {/* Tabs */}
-          <div className="flex gap-1 border-b border-border -mb-px">
+          <div className="-mb-px flex gap-1 border-b border-border">
             <button
               onClick={() => navigate('/admin/businesses')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'businesses'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Building2 className="w-4 h-4 inline-block mr-2" />
               Businesses
             </button>
             <button
-              onClick={() => navigate('/admin/growth')}
-              className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
-                activeTab === 'growth'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
-              )}
-            >
-              <Rocket className="w-4 h-4 inline-block mr-2" />
-              Growth
-            </button>
-            <button
               onClick={() => navigate('/admin/integrations')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'integrations'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Link2 className="w-4 h-4 inline-block mr-2" />
@@ -949,10 +980,10 @@ export function AdminDashboard() {
             <button
               onClick={() => navigate('/admin/workers')}
               className={cn(
-                "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
                 activeTab === 'workers'
-                  ? "border-primary text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
               )}
             >
               <Cpu className="w-4 h-4 inline-block mr-2" />
@@ -986,7 +1017,11 @@ export function AdminDashboard() {
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-8 py-8 pb-20">
+      <main className={cn(
+        "mx-auto w-full px-4 py-6 sm:px-6 lg:px-8",
+        activeTab === 'growth' ? "max-w-[92rem]" : "max-w-7xl",
+        activeTab === 'growth' && growthView === 'chat' ? "pb-4" : "pb-20"
+      )}>
         {activeTab === 'businesses' && (
           <>
             {/* Stats Grid */}
@@ -1627,10 +1662,11 @@ export function AdminDashboard() {
           <TracesViewer />
         )}
 
+        {/* shared-by-growthops: keep this admin growth module render path available for fallback while GrowthOps rollout is active */}
         {activeTab === 'growth' && (
           <div className="space-y-6">
             {/* Growth Header with Dropdown */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-4">
                 <div className="relative">
                   <button
@@ -1638,7 +1674,7 @@ export function AdminDashboard() {
                       e.stopPropagation();
                       setShowGrowthDropdown(!showGrowthDropdown);
                     }}
-                    className="flex items-center gap-3 px-4 py-2.5 bg-card border border-border rounded-xl hover:bg-secondary/50 transition-colors min-w-[220px]"
+                    className="flex w-full items-center gap-3 rounded-xl border border-border bg-card px-4 py-2.5 transition-colors hover:bg-secondary/50 sm:min-w-[220px]"
                   >
                     <div className="p-1.5 bg-primary/10 rounded-lg">
                       <currentGrowthView.icon className="w-4 h-4 text-primary" />
@@ -1661,7 +1697,7 @@ export function AdminDashboard() {
                         exit={{ opacity: 0, y: -10 }}
                         className="absolute top-full left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
                       >
-                        {GROWTH_VIEWS.map((view) => {
+                        {growthViews.map((view) => {
                           const Icon = view.icon;
                           const isActive = growthView === view.id;
                           return (
@@ -1701,15 +1737,18 @@ export function AdminDashboard() {
                 transition={{ duration: 0.2 }}
               >
                 {growthView === 'overview' && <GrowthOverview />}
-                {growthView === 'radar' && <DemandRadar />}
+                {growthView === 'radar' && <DemandRadar key={growthRefreshKey} />}
                 {growthView === 'leads' && <LeadDiscovery />}
                 {growthView === 'playbooks' && <PlaybookBuilder />}
                 {growthView === 'artifacts' && <ArtifactFactory />}
                 {growthView === 'pipeline' && <PipelineKanban />}
                 {growthView === 'lab' && <ExperimentLab />}
-                {growthView === 'actions' && <AgentActionsReview />}
+                {growthView === 'chat' && <AgentChat embedded />}
               </motion.div>
             </AnimatePresence>
+
+            {/* Floating AI Chat Button - only show when not on chat view */}
+            {growthView !== 'chat' && <FloatingChatButton />}
           </div>
         )}
       </main>
@@ -1771,35 +1810,9 @@ export function AdminDashboard() {
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-3">
                     Live View
                   </h3>
-                  {hasLiveView ? (
-                    <div className="space-y-3">
-                      {!showLiveView && (
-                        <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
-                          Live view is hidden. Use the button below to show it.
-                        </div>
-                      )}
-                      {showLiveView && workerOverview?.novnc_url && (
-                        <div className="rounded-xl border border-border overflow-hidden bg-black">
-                          <iframe
-                            title="Live browser view"
-                            src={workerOverview.novnc_url}
-                            className="w-full h-72"
-                            loading="lazy"
-                            allow="fullscreen"
-                          />
-                        </div>
-                      )}
-                      {showLiveView && (
-                        <p className="text-xs text-muted-foreground">
-                          If the stream is blank, verify the browser-service and noVNC container are running.
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
-                      Live view is disabled or no URL is configured.
-                    </div>
-                  )}
+                  <div className="p-3 bg-secondary/30 rounded-xl text-xs text-muted-foreground">
+                    Live view is disabled in Overlord.
+                  </div>
                 </div>
 
                 <div>
@@ -1856,19 +1869,6 @@ export function AdminDashboard() {
                         ))}
                       </select>
                     </div>
-                    <button
-                      onClick={() => setShowLiveView((prev) => !prev)}
-                      disabled={!hasLiveView}
-                      className={cn(
-                        "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50",
-                        showLiveView
-                          ? "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"
-                          : "bg-secondary text-muted-foreground hover:text-foreground"
-                      )}
-                    >
-                      <Eye className="w-4 h-4" />
-                      {showLiveView ? 'Hide' : 'Live View'}
-                    </button>
                   </div>
                 </div>
               </div>
@@ -2213,7 +2213,7 @@ export function AdminDashboard() {
                                               {task.status}
                                             </span>
                                             <span className="text-[10px] text-muted-foreground">
-                                              {Math.round(task.confidence_score * 100)}%
+                                              {task.confidence_score !== null ? `${Math.round(task.confidence_score * 100)}%` : 'N/A'}
                                             </span>
                                             {task.attempt_count > 0 && (
                                               <span className="text-[10px] text-purple-600">
@@ -2221,6 +2221,31 @@ export function AdminDashboard() {
                                               </span>
                                             )}
                                           </div>
+                                          {task.last_error && (
+                                            <details className="mt-1">
+                                              <summary className="text-[10px] text-red-600 cursor-pointer">
+                                                Last error
+                                              </summary>
+                                              <div className="text-[10px] text-red-700 whitespace-pre-wrap break-words">
+                                                {task.last_error}
+                                              </div>
+                                              {task.last_error_step && (
+                                                <div className="text-[10px] text-red-500">
+                                                  Step: {task.last_error_step}
+                                                </div>
+                                              )}
+                                              {task.last_error_at && (
+                                                <div className="text-[10px] text-red-500">
+                                                  At: {new Date(task.last_error_at).toLocaleString()}
+                                                </div>
+                                              )}
+                                              {task.last_error_trace && (
+                                                <pre className="mt-1 max-h-32 overflow-y-auto text-[10px] text-red-700 whitespace-pre-wrap break-words bg-red-50 dark:bg-red-900/20 p-1 rounded">
+                                                  {task.last_error_trace}
+                                                </pre>
+                                              )}
+                                            </details>
+                                          )}
                                         </div>
                                         <div className="flex items-center gap-1">
                                           <button

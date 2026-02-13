@@ -1,0 +1,26 @@
+{
+  "name": "stimulir-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "node_modules/expo/AppEntry.js",
+  "scripts": {
+    "start": "expo start",
+    "ios": "expo run:ios",
+    "android": "expo run:android",
+    "build:ios": "eas build --platform ios --profile production",
+    "submit:ios": "eas submit --platform ios --profile production"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.89.0",
+    "expo": "^53.0.0",
+    "expo-constants": "^17.0.0",
+    "expo-device": "^7.0.0",
+    "expo-notifications": "^0.30.0",
+    "react": "^19.0.0",
+    "react-native": "^0.79.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.12",
+    "typescript": "^5.8.2"
+  }
+}

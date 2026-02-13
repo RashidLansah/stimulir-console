@@ -28,6 +28,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -41,6 +42,23 @@ from app.models.agent_trace import (
     ToolCallStatus,
     DebugSeverity,
 )
+from app.models.business_operation import BusinessOperation
+
+
+FINANCE_CONTEXT_DEFAULTS = {
+    "agent_ping": {
+        "domain": "finance_accounting",
+        "operation_type": "reporting",
+        "thread_type": "month_workspace",
+        "mode_context": "list",
+    },
+    "agent_chat_browser": {
+        "domain": "finance_accounting",
+        "operation_type": "month_end_close",
+        "thread_type": "task_thread",
+        "mode_context": "swipe",
+    },
+}
 
 def _estimate_tokens_from_chars(char_count: int) -> int:
     # Heuristic: ~4 chars/token for English-ish text.
@@ -63,6 +81,12 @@ class ChatTraceLogger:
         context_type: str = None,
         prompt_key: str = None,
         prompt_version: int = None,
+        business_operation_domain: str = None,
+        business_operation_type: str = None,
+        business_operation_thread_type: str = None,
+        business_operation_month_key: str = None,
+        business_operation_mode_context: str = None,
+        created_by: uuid.UUID = None,
     ):
         self.db = db
         self.task_id = task_id
@@ -70,6 +94,12 @@ class ChatTraceLogger:
         self.context_type = context_type
         self.prompt_key = prompt_key
         self.prompt_version = prompt_version
+        self.business_operation_domain = business_operation_domain
+        self.business_operation_type = business_operation_type
+        self.business_operation_thread_type = business_operation_thread_type
+        self.business_operation_month_key = business_operation_month_key
+        self.business_operation_mode_context = business_operation_mode_context
+        self.created_by = created_by
 
         self.chat: Optional[AgentChat] = None
         self._sequence_number = 0
@@ -102,6 +132,11 @@ class ChatTraceLogger:
             status="running",
             started_at=datetime.utcnow(),
         )
+
+        operation = await self._resolve_or_create_business_operation()
+        if operation is not None:
+            self.chat.business_operation_id = operation.id
+
         self.db.add(self.chat)
         await self.db.flush()
 
@@ -118,6 +153,58 @@ class ChatTraceLogger:
 
         self._started = True
         return self
+
+    def _normalized_month_key(self) -> Optional[str]:
+        if self.business_operation_month_key and re.match(r"^\d{4}-(0[1-9]|1[0-2])$", self.business_operation_month_key):
+            return self.business_operation_month_key
+        fallback_type = self.business_operation_type or FINANCE_CONTEXT_DEFAULTS.get(self.context_type or "", {}).get("operation_type")
+        return datetime.utcnow().strftime("%Y-%m") if fallback_type else None
+
+    async def _resolve_or_create_business_operation(self) -> Optional[BusinessOperation]:
+        """Resolve existing business operation or create one for finance-scoped traces."""
+        if not self.business_profile_id:
+            return None
+
+        defaults = FINANCE_CONTEXT_DEFAULTS.get(self.context_type or "", {})
+        operation_type = self.business_operation_type or defaults.get("operation_type")
+        if not operation_type:
+            return None
+
+        month_key = self._normalized_month_key()
+        if not month_key:
+            return None
+
+        domain = self.business_operation_domain or defaults.get("domain") or "finance_accounting"
+        thread_type = self.business_operation_thread_type or defaults.get("thread_type") or "task_thread"
+        mode_context = self.business_operation_mode_context or defaults.get("mode_context") or "swipe"
+
+        stmt = select(BusinessOperation).where(
+            BusinessOperation.business_profile_id == self.business_profile_id,
+            BusinessOperation.domain == domain,
+            BusinessOperation.operation_type == operation_type,
+            BusinessOperation.thread_type == thread_type,
+            BusinessOperation.month_key == month_key,
+            BusinessOperation.task_id == self.task_id,
+        )
+        result = await self.db.execute(stmt)
+        existing = result.scalar_one_or_none()
+        if existing:
+            return existing
+
+        operation = BusinessOperation(
+            id=uuid.uuid4(),
+            business_profile_id=self.business_profile_id,
+            task_id=self.task_id,
+            domain=domain,
+            operation_type=operation_type,
+            thread_type=thread_type,
+            month_key=month_key,
+            mode_context=mode_context,
+            created_by=self.created_by,
+        )
+        self.db.add(operation)
+        await self.db.flush()
+        return operation
 
     async def complete(self, success: bool = True, error: str = None):
         """Mark the chat session as completed."""
@@ -242,7 +329,18 @@ class ChatTraceLogger:
 
     async def log_user_message(self, content: str) -> AgentMessage:
         """Log a user message."""
-        return await self.log_message(MessageRole.USER, content=content)
+        msg = await self.log_message(MessageRole.USER, content=content)
+
+        # If the trace doesn't have a title yet, derive a compact one from the first user message.
+        # This prevents Overlord traces from showing "Untitled" for durable sessions.
+        if self.chat and not (self.chat.title or "").strip():
+            candidate = re.sub(r"\s+", " ", (content or "").strip())
+            if candidate:
+                if len(candidate) > 72:
+                    candidate = candidate[:69].rstrip() + "..."
+                self.chat.title = candidate
+
+        return msg
 
     async def log_assistant_message(
         self,
@@ -754,6 +852,12 @@ async def trace_chat(
     context_type: str = None,
     prompt_key: str = None,
     prompt_version: int = None,
+    business_operation_domain: str = None,
+    business_operation_type: str = None,
+    business_operation_thread_type: str = None,
+    business_operation_month_key: str = None,
+    business_operation_mode_context: str = None,
+    created_by: uuid.UUID = None,
 ):
     """
     Convenience context manager for chat tracing.
@@ -770,6 +874,12 @@ async def trace_chat(
         context_type=context_type,
         prompt_key=prompt_key,
         prompt_version=prompt_version,
+        business_operation_domain=business_operation_domain,
+        business_operation_type=business_operation_type,
+        business_operation_thread_type=business_operation_thread_type,
+        business_operation_month_key=business_operation_month_key,
+        business_operation_mode_context=business_operation_mode_context,
+        created_by=created_by,
     )
     try:
         await logger.start()

@@ -24,3 +24,13 @@ declare const chrome: {
   };
 } | undefined;
 
+interface Window {
+  electron?: {
+    ipcRenderer: {
+      send: (channel: string, data?: unknown) => void;
+      on: (channel: string, func: (...args: any[]) => void) => () => void;
+    };
+    chooseWorkspace?: () => Promise<string | null>;
+    openFullDiskAccessSettings?: () => Promise<boolean>;
+  };
+}

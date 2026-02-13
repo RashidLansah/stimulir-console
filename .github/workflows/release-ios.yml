@@ -1,0 +1,81 @@
+name: Release iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-west-2
+      TARGET_ENV: ${{ inputs.environment || 'dev' }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_APP_ID: ${{ secrets.ASC_APP_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Expo and EAS
+        uses: expo/expo-github-action@v8
+        with:
+          expo-version: latest
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Sync Expo public config (API + Supabase) into EAS secrets
+        working-directory: frontend/mobile
+        run: |
+          set -euo pipefail
+          SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
+          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text)"
+          SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
+          SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
+
+          API_URL="${{ secrets.EXPO_PUBLIC_API_URL }}"
+          if [ -z "${API_URL:-}" ]; then
+            API_URL="https://api.stimulir.com"
+          fi
+
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY in Secrets Manager ($SUPABASE_SECRET_ID)" >&2
+            exit 1
+          fi
+
+          eas secret:create --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --non-interactive
+          eas secret:create --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --non-interactive
+          eas secret:create --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --non-interactive
+
+      - name: Install mobile dependencies
+        working-directory: frontend/mobile
+        run: npm install
+
+      - name: Build iOS app (TestFlight)
+        working-directory: frontend/mobile
+        run: eas build --platform ios --profile production --non-interactive
+
+      - name: Submit to TestFlight
+        working-directory: frontend/mobile
+        run: eas submit --platform ios --profile production --non-interactive

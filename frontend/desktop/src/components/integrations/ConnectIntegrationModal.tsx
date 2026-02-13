@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { X, ExternalLink, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { cn } from '@/lib/utils';
 import { Provider, PROVIDER_ICONS, ConnectResponse } from '@/lib/types/integration';
 
@@ -28,6 +29,7 @@ export function ConnectIntegrationModal({
   const [error, setError] = useState<string | null>(null);
   const [connectionId, setConnectionId] = useState<string | null>(null);
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   const availableProviders = providers.filter(p => p.available);
 
@@ -151,10 +153,15 @@ export function ConnectIntegrationModal({
     setConnectionId(null);
   };
 
-  const handleClose = () => {
+  const handleClose = async () => {
     if (step === 'connecting' || step === 'callback') {
-      // Warn user
-      if (!confirm('Connection in progress. Are you sure you want to cancel?')) {
+      const shouldClose = await confirm({
+        title: 'Cancel Connection',
+        message: 'Connection in progress. Are you sure you want to cancel?',
+        confirmText: 'Cancel connection',
+        destructive: true,
+      });
+      if (!shouldClose) {
         return;
       }
     }
@@ -344,4 +351,3 @@ export function ConnectIntegrationModal({
     </AnimatePresence>
   );
 }
-

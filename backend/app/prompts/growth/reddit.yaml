@@ -12,7 +12,7 @@ signal_search:
   platform: "reddit"
   estimated_duration_seconds: 180
   prompt: |
-    Go to https://www.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
+    Go to https://old.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
     
     Click FIRST post to open it.
     
@@ -46,7 +46,7 @@ community_analysis:
     <target_subreddit>{subreddit}</target_subreddit>
 
     <instructions>
-    1. Navigate to https://www.reddit.com/r/{subreddit}
+    1. Navigate to https://old.reddit.com/r/{subreddit}
 
     2. Analyze the subreddit:
        a. Read the sidebar/about section for rules and culture

@@ -623,7 +623,17 @@ def _robust_parse(value: str) -> Any:
     except (ValueError, SyntaxError, RecursionError):
         pass
 
-    # Strategy 5: Parse prose/markdown output (fallback for non-JSON agent output)
+    # Strategy 5: Extract JSON object from surrounding prose text.
+    # This MUST run before prose regex (Strategy 6) because agent output
+    # often wraps valid structured JSON in prose like "Final result:\n{...}".
+    # The prose regex would match flat keys (e.g. "found_invoice": true) and
+    # return a lossy flat dict, discarding the full structured JSON block
+    # that the legacy per-step worker would have captured via schema validation.
+    extracted = _extract_json_from_text(s)
+    if extracted is not None:
+        return extracted
+
+    # Strategy 6: Parse prose/markdown output (true last resort for non-JSON agent output)
     prose_result = _parse_prose_research_output(s)
     if prose_result:
         return prose_result
@@ -893,8 +903,150 @@ def compute_context_aware_confidence(
     if 'gmail_invoice_search' in step_outputs:
         confidence = max(confidence, 0.30)
 
-    # Cap confidence
-    return min(confidence, 0.95)
+    # Cap confidence and round to 2 decimal places
+    return round(min(confidence, 0.95), 2)
+
+
+def _parse_amount_value(raw: Any) -> Optional[float]:
+    """Best-effort parser for currency/amount values."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    # Keep one numeric token, strip currency/symbol noise.
+    cleaned = re.sub(r"[^0-9.,-]", "", text).replace(",", "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_candidate_amounts_from_text(text: str) -> List[float]:
+    """Extract decimal-like monetary amounts from free-form notes."""
+    if not text:
+        return []
+
+    matches: List[float] = []
+    # Capture values like $25, GBP 18.56, 13.73.
+    # Avoid plain integers without currency markers (to reduce year/id noise).
+    pattern = re.compile(
+        r"(?:[$£€]\s*|(?:usd|gbp|eur)\s+)([0-9]{1,6}(?:\.[0-9]{1,2})?)|([0-9]{1,6}\.[0-9]{2})",
+        re.IGNORECASE,
+    )
+    for m1, m2 in pattern.findall(text):
+        value = m1 or m2
+        try:
+            matches.append(float(value))
+        except ValueError:
+            continue
+    return matches
+
+
+def _classify_invoice_match_quality(
+    *,
+    results: List[Dict[str, Any]],
+    txn_amount: Optional[float],
+    invoice_found: bool,
+) -> tuple[str, Optional[str], List[float]]:
+    """
+    Classify match quality without redefining `found_invoice`.
+
+    Returns:
+        (match_quality, match_reason, candidate_amounts)
+    """
+    if invoice_found:
+        return "exact", "invoice_found", []
+
+    notes_fragments: List[str] = []
+    candidate_amounts: List[float] = []
+
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        invoice_step = result.get("gmail_invoice_search")
+        if not isinstance(invoice_step, dict):
+            continue
+
+        details = invoice_step.get("invoice_details")
+        if isinstance(details, dict):
+            parsed_amount = _parse_amount_value(details.get("amount_found"))
+            if parsed_amount is not None:
+                candidate_amounts.append(round(parsed_amount, 2))
+
+        notes = invoice_step.get("notes")
+        if isinstance(notes, str) and notes.strip():
+            notes_fragments.append(notes.strip())
+            candidate_amounts.extend(_extract_candidate_amounts_from_text(notes))
+
+        candidate_matches = invoice_step.get("candidate_matches")
+        if isinstance(candidate_matches, list):
+            for candidate in candidate_matches:
+                if not isinstance(candidate, dict):
+                    continue
+                parsed_candidate_amount = _parse_amount_value(candidate.get("amount_found"))
+                if parsed_candidate_amount is not None:
+                    candidate_amounts.append(round(parsed_candidate_amount, 2))
+                candidate_note = candidate.get("match_notes")
+                if isinstance(candidate_note, str) and candidate_note.strip():
+                    notes_fragments.append(candidate_note.strip())
+
+    # Deduplicate while preserving stable ordering
+    deduped_amounts: List[float] = []
+    for amount in candidate_amounts:
+        rounded = round(amount, 2)
+        if rounded not in deduped_amounts:
+            deduped_amounts.append(rounded)
+
+    # Notes frequently restate the transaction target amount; when additional
+    # candidate amounts exist, ignore the exact target echo.
+    if txn_amount is not None and len(deduped_amounts) > 1:
+        target = round(float(txn_amount), 2)
+        deduped_amounts = [a for a in deduped_amounts if abs(a - target) > 0.01]
+
+    notes_text = " ".join(notes_fragments).lower()
+    has_relevant_hint = any(
+        hint in notes_text
+        for hint in (
+            "no exact match",
+            "found two relevant invoices",
+            "relevant invoices",
+            "date match",
+            "date matches",
+            "currency may differ",
+        )
+    )
+    mentions_currency_mismatch = any(
+        hint in notes_text
+        for hint in ("currency may differ", "usd", "gbp", "fx", "exchange rate")
+    )
+
+    if txn_amount is not None and txn_amount > 0 and deduped_amounts:
+        for candidate in deduped_amounts:
+            relative_gap = abs(candidate - txn_amount) / txn_amount
+            if mentions_currency_mismatch and relative_gap <= 0.15:
+                return (
+                    "currency_adjusted",
+                    f"candidate_amount_close_with_currency_signal:{candidate}",
+                    deduped_amounts,
+                )
+            if relative_gap <= 0.35:
+                return (
+                    "near",
+                    f"candidate_amount_near_transaction:{candidate}",
+                    deduped_amounts,
+                )
+
+    if has_relevant_hint and deduped_amounts:
+        return ("near", "textual_relevant_invoices_found", deduped_amounts)
+
+    return ("no_match", None, deduped_amounts)
 
 
 def aggregate_research_results(
@@ -984,10 +1136,53 @@ def aggregate_research_results(
     for result in results:
         if isinstance(result, dict):
             for key in ['gmail_invoice_search', 'gmail_context_search', 'calendar_event_search']:
-                if key in result:
-                    step_outputs[key] = result[key]
+                value = result.get(key)
+                if isinstance(value, dict):
+                    step_outputs[key] = value
 
     aggregated['overall_confidence'] = compute_context_aware_confidence(step_outputs, amount=amount, category=category)
+
+    match_quality, match_reason, candidate_amounts = _classify_invoice_match_quality(
+        results=results,
+        txn_amount=amount,
+        invoice_found=aggregated['invoice_found'],
+    )
+    aggregated['match_quality'] = match_quality
+    if match_reason:
+        aggregated['match_reason'] = match_reason
+    if candidate_amounts:
+        aggregated['candidate_amounts'] = candidate_amounts[:5]
+
+    def _has_structured_candidate_evidence(raw_results: List[Dict[str, Any]]) -> bool:
+        for result_item in raw_results:
+            if not isinstance(result_item, dict):
+                continue
+            invoice_step = result_item.get("gmail_invoice_search")
+            if not isinstance(invoice_step, dict):
+                continue
+            candidates = invoice_step.get("candidate_matches")
+            if not isinstance(candidates, list):
+                continue
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                if candidate.get("amount_found") and candidate.get("email_date"):
+                    return True
+        return False
+
+    has_candidate_evidence = _has_structured_candidate_evidence(results)
+
+    # Conservative confidence adjustments for informative non-exact matches.
+    # Keep these below graduation threshold unless we have strong invoice evidence.
+    if match_quality == "currency_adjusted":
+        floor = 0.60 if aggregated['invoice_found'] else (0.55 if has_candidate_evidence else 0.45)
+        aggregated['overall_confidence'] = max(aggregated['overall_confidence'], floor)
+        aggregated['suggested_tags'].append('currency_adjusted_match')
+    elif match_quality == "near":
+        floor = 0.50 if aggregated['invoice_found'] else (0.45 if has_candidate_evidence else 0.40)
+        aggregated['overall_confidence'] = max(aggregated['overall_confidence'], floor)
+        aggregated['suggested_tags'].append('near_match')
+    aggregated['overall_confidence'] = round(float(aggregated['overall_confidence']), 2)
 
     # Simple binary tagging: invoice found = auto_matched, else = needs_context
     if aggregated['invoice_found']:

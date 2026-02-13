@@ -42,7 +42,12 @@ const REGIONS: { id: NetworkRegion; label: string }[] = [
   { id: 'apac', label: 'APAC' },
 ];
 
-export function ExperimentLab() {
+
+interface ExperimentLabProps {
+  compact?: boolean;
+}
+
+export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   const [experiments, setExperiments] = useState<GrowthExperiment[]>([]);
   const [personas, setPersonas] = useState<GrowthPersona[]>([]);
   const [loading, setLoading] = useState(true);
@@ -61,15 +66,33 @@ export function ExperimentLab() {
     platforms: SocialPlatform[];
     regions: NetworkRegion[];
     rounds: number;
+    simulation_mode: 'manual' | 'scheduled';
+    schedule_cron: string;
+    schedule_interval_minutes: number;
+    platform_scan_enabled: boolean;
+    platform_scan_mode: 'signals_db' | 'browser';
+    platform_scan_lookback_days: number;
+    society_node_count: number;
+    persona_distribution: Record<string, number>;
+    platform_weights: Partial<Record<SocialPlatform, number>>;
   }>({
     name: '',
     description: '',
     hypothesis: '',
     artifact_ids: [],
     persona_ids: [],
-    platforms: ['linkedin', 'twitter_x'],
+    platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'],
     regions: ['us_west', 'us_east'],
     rounds: 5,
+    simulation_mode: 'manual',
+    schedule_cron: '',
+    schedule_interval_minutes: 0,
+    platform_scan_enabled: true,
+    platform_scan_mode: 'browser',
+    platform_scan_lookback_days: 30,
+    society_node_count: 120,
+    persona_distribution: {},
+    platform_weights: {},
   });
 
   useEffect(() => {
@@ -102,10 +125,25 @@ export function ExperimentLab() {
     }
 
     try {
+      const schedule = newExperiment.simulation_mode === 'scheduled'
+        ? {
+            cron: newExperiment.schedule_cron || undefined,
+            interval_minutes: newExperiment.schedule_interval_minutes || undefined,
+          }
+        : null;
+
       const config: ExperimentConfig = {
         rounds: newExperiment.rounds,
         platforms: newExperiment.platforms,
         regions: newExperiment.regions,
+        simulation_mode: newExperiment.simulation_mode,
+        schedule,
+        platform_scan_enabled: newExperiment.platform_scan_enabled,
+        platform_scan_mode: newExperiment.platform_scan_mode,
+        platform_scan_lookback_days: newExperiment.platform_scan_lookback_days,
+        society_node_count: newExperiment.society_node_count,
+        persona_distribution: newExperiment.persona_distribution,
+        platform_weights: newExperiment.platform_weights,
       };
       
       const experimentData: ExperimentCreate = {
@@ -126,9 +164,18 @@ export function ExperimentLab() {
         hypothesis: '',
         artifact_ids: [],
         persona_ids: [],
-        platforms: ['linkedin', 'twitter_x'],
+        platforms: ['linkedin', 'twitter_x', 'reddit', 'hackernews', 'instagram'],
         regions: ['us_west', 'us_east'],
         rounds: 5,
+        simulation_mode: 'manual',
+        schedule_cron: '',
+        schedule_interval_minutes: 0,
+        platform_scan_enabled: true,
+        platform_scan_mode: 'browser',
+        platform_scan_lookback_days: 30,
+        society_node_count: 120,
+        persona_distribution: {},
+        platform_weights: {},
       });
       fetchData();
     } catch (err: any) {
@@ -148,6 +195,11 @@ export function ExperimentLab() {
     } finally {
       setIsRunning(false);
     }
+  };
+
+  const experimentRuns = (experiment: GrowthExperiment) => {
+    const results = (experiment.results || {}) as Record<string, any>;
+    return results.run_history || [];
   };
 
   const togglePersona = (personaId: string) => {
@@ -187,25 +239,28 @@ export function ExperimentLab() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
+      <div className={cn("flex items-center justify-center", compact ? "py-10" : "py-20")}>
         <RefreshCw className="w-8 h-8 animate-spin text-muted-foreground" />
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className={cn("space-y-6", compact && "space-y-4")}>
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold">Experiment Lab</h2>
+      <div className={cn("flex flex-col justify-between gap-4", !compact && "sm:flex-row sm:items-center")}>
+        <div className="min-w-0">
+          <h2 className={cn("font-bold", compact ? "text-xl" : "text-2xl")}>Experiment Lab</h2>
           <p className="text-muted-foreground mt-1">
             Run multi-agent simulations to test messaging
           </p>
         </div>
         <button
           onClick={() => setShowCreateModal(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors"
+          className={cn(
+            "flex items-center gap-2 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors",
+            compact ? "self-start px-3 py-1.5 text-sm" : "px-4 py-2"
+          )}
         >
           <Plus className="w-4 h-4" />
           New Experiment
@@ -239,6 +294,174 @@ export function ExperimentLab() {
                 className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
                 rows={2}
               />
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <label className="text-sm font-medium block">Simulation Mode</label>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, simulation_mode: 'manual' })}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.simulation_mode === 'manual'
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      Manual
+                    </button>
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, simulation_mode: 'scheduled' })}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.simulation_mode === 'scheduled'
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      Scheduled
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium block">Schedule</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      placeholder="Cron (e.g. 0 9 * * 1)"
+                      value={newExperiment.schedule_cron}
+                      onChange={(e) => setNewExperiment({ ...newExperiment, schedule_cron: e.target.value })}
+                      disabled={newExperiment.simulation_mode !== 'scheduled'}
+                      className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-50"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      placeholder="Interval (min)"
+                      value={newExperiment.schedule_interval_minutes || ''}
+                      onChange={(e) => setNewExperiment({ ...newExperiment, schedule_interval_minutes: parseInt(e.target.value) || 0 })}
+                      disabled={newExperiment.simulation_mode !== 'scheduled'}
+                      className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-50"
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">Use cron or interval minutes for scheduled runs.</p>
+                </div>
+              </div>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div>
+                  <label className="text-sm font-medium mb-2 block">Platform Scan</label>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, platform_scan_enabled: true })}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        newExperiment.platform_scan_enabled
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      Enabled
+                    </button>
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, platform_scan_enabled: false })}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
+                        !newExperiment.platform_scan_enabled
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80"
+                      )}
+                    >
+                      Disabled
+                    </button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, platform_scan_mode: 'signals_db' })}
+                      disabled={!newExperiment.platform_scan_enabled}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-xs font-medium transition-all",
+                        newExperiment.platform_scan_mode === 'signals_db'
+                          ? "bg-primary/80 text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80",
+                        !newExperiment.platform_scan_enabled && "opacity-50 cursor-not-allowed"
+                      )}
+                    >
+                      Signals DB
+                    </button>
+                    <button
+                      onClick={() => setNewExperiment({ ...newExperiment, platform_scan_mode: 'browser' })}
+                      disabled={!newExperiment.platform_scan_enabled}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-xs font-medium transition-all",
+                        newExperiment.platform_scan_mode === 'browser'
+                          ? "bg-primary/80 text-primary-foreground"
+                          : "bg-secondary hover:bg-secondary/80",
+                        !newExperiment.platform_scan_enabled && "opacity-50 cursor-not-allowed"
+                      )}
+                    >
+                      Browser Scan
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={newExperiment.platform_scan_lookback_days}
+                      disabled={!newExperiment.platform_scan_enabled || newExperiment.platform_scan_mode !== 'signals_db'}
+                      onChange={(e) => setNewExperiment({ ...newExperiment, platform_scan_lookback_days: parseInt(e.target.value) || 30 })}
+                      className="w-24 px-2 py-1.5 bg-background border border-border rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-50"
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-1">Use signals data or run a live browser scan.</p>
+                </div>
+                <div>
+                  <label className="text-sm font-medium mb-2 block">Society Size</label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={300}
+                    value={newExperiment.society_node_count || 120}
+                    onChange={(e) => setNewExperiment({ ...newExperiment, society_node_count: parseInt(e.target.value) || 120 })}
+                    className="w-28 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  />
+                  <p className="text-xs text-muted-foreground mt-1">Nodes shown in society visualization.</p>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-sm font-medium mb-2 block">Society Builder</label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const response = await experimentsApi.generateSociety({
+                          name: newExperiment.name,
+                          description: newExperiment.description,
+                          hypothesis: newExperiment.hypothesis,
+                          artifact_ids: newExperiment.artifact_ids,
+                          persona_ids: newExperiment.persona_ids,
+                          platforms: newExperiment.platforms,
+                          regions: newExperiment.regions,
+                        });
+                        setNewExperiment({
+                          ...newExperiment,
+                          persona_distribution: response.persona_distribution || {},
+                          platform_weights: response.platform_weights || {},
+                          society_node_count: response.society_node_count || newExperiment.society_node_count,
+                        });
+                        addToast('Society model generated', 'success');
+                      } catch (err: any) {
+                        addToast(err.response?.data?.detail || 'Failed to generate society model', 'error');
+                      }
+                    }}
+                    className="px-3 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                  >
+                    Generate with AI
+                  </button>
+                  <span className="text-xs text-muted-foreground">Uses selected growth data to infer persona and platform weights.</span>
+                </div>
+              </div>
 
               {/* Personas */}
               <div>
@@ -340,7 +563,7 @@ export function ExperimentLab() {
 
       {/* Experiments Grid */}
       {experiments.length > 0 ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className={cn("grid gap-6", compact ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2")}>
           {experiments.map((experiment) => (
             <div
               key={experiment.id}
@@ -367,14 +590,20 @@ export function ExperimentLab() {
                     <button
                       onClick={() => handleRunExperiment(experiment.id)}
                       disabled={isRunning}
-                      className="flex items-center gap-1 px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+                      className={cn(
+                        "flex items-center gap-1 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition-colors disabled:opacity-50",
+                        compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                      )}
                     >
                       <Play className="w-4 h-4" />
                       Run
                     </button>
                   )}
                   {experiment.status === 'running' && (
-                    <div className="flex items-center gap-1 px-3 py-1.5 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg text-sm font-medium">
+                    <div className={cn(
+                      "flex items-center gap-1 bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 rounded-lg font-medium",
+                      compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-sm"
+                    )}>
                       <RefreshCw className="w-4 h-4 animate-spin" />
                       Running
                     </div>
@@ -399,49 +628,76 @@ export function ExperimentLab() {
                     <Target className="w-3 h-3" />
                     {experiment.config.regions.length} regions
                   </div>
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <Zap className="w-3 h-3" />
+                    {experiment.config.simulation_mode || 'manual'}
+                  </div>
                 </div>
+
+                {experimentRuns(experiment).length > 0 && (
+                  <div className="mt-3">
+                    <div className="text-xs font-medium text-muted-foreground mb-1">Recent runs</div>
+                    <div className="space-y-1">
+                      {experimentRuns(experiment).slice(0, 3).map((run: any) => (
+                        <div key={run.run_id || run.started_at} className="text-xs text-muted-foreground">
+                          {run.started_at ? new Date(run.started_at).toLocaleString() : 'Unknown'}
+                          {run.status ? ` • ${run.status}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Results */}
               {experiment.results && (
                 <div className="p-5">
-                  {/* Stats */}
-                  <div className="grid grid-cols-4 gap-4 mb-4">
-                    <div className="text-center">
-                      <div className="text-2xl font-bold">{experiment.results.total_interactions}</div>
-                      <div className="text-xs text-muted-foreground">Total</div>
-                    </div>
-                    <div className="text-center">
-                      <div className="text-2xl font-bold text-green-600">{experiment.results.positive_responses}</div>
-                      <div className="text-xs text-muted-foreground">Positive</div>
-                    </div>
-                    <div className="text-center">
-                      <div className="text-2xl font-bold text-red-600">{experiment.results.negative_responses}</div>
-                      <div className="text-xs text-muted-foreground">Negative</div>
-                    </div>
-                    <div className="text-center">
-                      <div className="text-2xl font-bold text-blue-600">{experiment.results.confidence_score}%</div>
-                      <div className="text-xs text-muted-foreground">Confidence</div>
-                    </div>
-                  </div>
+                  {(() => {
+                    const summary = experiment.results as Record<string, any>;
+                    const aggregate = summary.aggregate || {};
+                    const insights = summary.key_insights || summary.insights || [];
+                    return (
+                      <>
+                        {/* Stats */}
+                        <div className={cn("grid gap-4 mb-4", compact ? "grid-cols-2" : "grid-cols-4")}>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold">{summary.total_interactions || aggregate.total_reactions || '—'}</div>
+                            <div className="text-xs text-muted-foreground">Total</div>
+                          </div>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold text-green-600">{summary.positive_responses || '—'}</div>
+                            <div className="text-xs text-muted-foreground">Positive</div>
+                          </div>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold text-red-600">{summary.negative_responses || '—'}</div>
+                            <div className="text-xs text-muted-foreground">Negative</div>
+                          </div>
+                          <div className="text-center">
+                            <div className="text-2xl font-bold text-blue-600">{summary.confidence_score || '—'}</div>
+                            <div className="text-xs text-muted-foreground">Confidence</div>
+                          </div>
+                        </div>
 
-                  {/* Key Insights */}
-                  {experiment.results.key_insights && experiment.results.key_insights.length > 0 && (
-                    <div className="p-3 bg-secondary/30 rounded-lg">
-                      <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground mb-2">
-                        <Sparkles className="w-3 h-3" />
-                        Key Insights
-                      </div>
-                      <ul className="space-y-1">
-                        {experiment.results.key_insights.slice(0, 3).map((insight, i) => (
-                          <li key={i} className="text-sm flex items-start gap-2">
-                            <CheckCircle2 className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" />
-                            {insight}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                        {/* Key Insights */}
+                        {insights.length > 0 && (
+                          <div className="p-3 bg-secondary/30 rounded-lg">
+                            <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground mb-2">
+                              <Sparkles className="w-3 h-3" />
+                              Key Insights
+                            </div>
+                            <ul className="space-y-1">
+                              {insights.slice(0, 3).map((insight: string, i: number) => (
+                                <li key={i} className="text-sm flex items-start gap-2">
+                                  <CheckCircle2 className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" />
+                                  {insight}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               )}
 

@@ -10,7 +10,9 @@ Provides endpoints for:
 - Experiment Lab (personas, experiments)
 - Notion Integration
 """
+import json
 import logging
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -24,6 +26,7 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 from app.api import deps
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import User
 from app.models.growth import (
@@ -40,6 +43,9 @@ from app.models.growth import (
     GrowthExperiment,
     GrowthNotionConfig,
     GrowthWorkerTask,
+    GrowthInsight,
+    GrowthAnalysisConfig,
+    GrowthAnalysisTask,
     SignalSource,
     PipelineStage,
     ArtifactType,
@@ -48,6 +54,8 @@ from app.models.growth import (
     PersonaType,
     NetworkRegion,
     SocialPlatform,
+    AnalysisAction,
+    AnalysisStep,
 )
 
 router = APIRouter()
@@ -72,6 +80,62 @@ async def superadmin_only(
             detail="Requires Superadmin privileges"
         )
     return db_user
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+def build_topic_response(db_topic, signal_count: int = 0) -> dict:
+    """Build a properly formatted topic response with defaults for list fields."""
+    return {
+        "id": db_topic.id,
+        "project_id": db_topic.project_id,
+        "name": db_topic.name,
+        "description": db_topic.description,
+        "platform": db_topic.platform,
+        "keywords": db_topic.keywords or [],
+        "subreddits": db_topic.subreddits or [],
+        "hn_tags": db_topic.hn_tags or [],
+        "twitter_hashtags": db_topic.twitter_hashtags or [],
+        "linkedin_keywords": db_topic.linkedin_keywords or [],
+        "linkedin_groups": db_topic.linkedin_groups or [],
+        "substack_publications": db_topic.substack_publications or [],
+        "is_active": db_topic.is_active,
+        "last_run_at": db_topic.last_run_at,
+        "created_at": db_topic.created_at,
+        "updated_at": db_topic.updated_at,
+        "signal_count": signal_count,
+    }
+
+
+def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
+    """Build a properly formatted lead response with defaults for list/dict fields."""
+    return {
+        "id": db_lead.id,
+        "email": db_lead.email,
+        "name": db_lead.name,
+        "linkedin_url": db_lead.linkedin_url,
+        "twitter_handle": db_lead.twitter_handle,
+        "company_name": db_lead.company_name,
+        "company_url": db_lead.company_domain,
+        "title": db_lead.job_title,
+        "icp_id": db_lead.icp_id,
+        "icp_name": icp_name,
+        "icp_score": db_lead.icp_score or 0.0,
+        "icp_match_reasons": db_lead.icp_match_reasons or [],
+        "enrichment_data": db_lead.enrichment_data or {},
+        "enrichment_status": db_lead.enrichment_status or "pending",
+        "stage": db_lead.stage or "qualified",
+        "assigned_to": db_lead.assigned_to or [],
+        "last_contacted_at": db_lead.last_contacted_at,
+        "next_action": db_lead.next_action,
+        "next_action_at": db_lead.next_action_at,
+        "notes": db_lead.notes,
+        "tags": db_lead.tags or [],
+        "created_at": db_lead.created_at,
+        "updated_at": db_lead.updated_at,
+    }
 
 
 # =============================================================================
@@ -112,24 +176,28 @@ class ProjectResponse(BaseModel):
 class TopicCreate(BaseModel):
     project_id: Optional[UUID] = None
     name: str
+    platform: str  # Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
     description: Optional[str] = None
     keywords: List[str] = []
     subreddits: List[str] = []
     hn_tags: List[str] = []
     twitter_hashtags: List[str] = []
     linkedin_keywords: List[str] = []
+    linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool = True
 
 class TopicUpdate(BaseModel):
     project_id: Optional[UUID] = None
     name: Optional[str] = None
+    platform: Optional[str] = None
     description: Optional[str] = None
     keywords: Optional[List[str]] = None
     subreddits: Optional[List[str]] = None
     hn_tags: Optional[List[str]] = None
     twitter_hashtags: Optional[List[str]] = None
     linkedin_keywords: Optional[List[str]] = None
+    linkedin_groups: Optional[List[dict]] = None
     substack_publications: Optional[List[str]] = None
     is_active: Optional[bool] = None
 
@@ -138,15 +206,19 @@ class TopicResponse(BaseModel):
     project_id: Optional[UUID]
     name: str
     description: Optional[str]
+    platform: Optional[str] = None  # reddit, linkedin, twitter, hackernews, etc.
     keywords: List[str]
     subreddits: List[str]
     hn_tags: List[str]
     twitter_hashtags: List[str]
     linkedin_keywords: List[str]
+    linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool
+    signal_count: int = 0  # Number of signals for this topic
     last_run_at: Optional[datetime]
     created_at: datetime
+    updated_at: Optional[datetime] = None
     
     class Config:
         from_attributes = True
@@ -154,6 +226,8 @@ class TopicResponse(BaseModel):
 # --- Radar Run ---
 class RadarRunRequest(BaseModel):
     topic_ids: Optional[List[UUID]] = None
+    platforms: Optional[List[str]] = None  # Filter by platforms: reddit, linkedin, twitter, etc.
+    business_profile_id: Optional[UUID] = None
 
 class PlatformSearchRequest(BaseModel):
     """Request for direct platform search without pre-defined topics."""
@@ -201,6 +275,10 @@ class SignalResponse(BaseModel):
     content: Optional[str]
     author: Optional[str]
     author_profile_url: Optional[str]
+    author_title: Optional[str] = None  # Job title from profile
+    author_company: Optional[str] = None  # Company from profile
+    author_bio: Optional[str] = None  # Bio/headline from profile
+    author_data: Optional[dict] = None  # Additional profile metadata
     comments: List[CommentResponse] = []
     score: Optional[int] = None
     num_comments: Optional[int] = None
@@ -214,6 +292,9 @@ class SignalResponse(BaseModel):
     lead_id: Optional[UUID]
     captured_at: Optional[datetime]
     created_at: datetime
+    # Analysis insight info
+    has_insight: bool = False
+    insight_id: Optional[UUID] = None
     
     class Config:
         from_attributes = True
@@ -230,6 +311,12 @@ class ICPCreate(BaseModel):
     regions: List[str] = []
     scoring_weights: dict = {}
     is_active: bool = True
+
+class ICPGenerateRequest(BaseModel):
+    """Request to generate an ICP using AI based on a description."""
+    description: str
+    product_context: Optional[str] = None
+    industry_focus: Optional[str] = None
 
 class ICPUpdate(BaseModel):
     name: Optional[str] = None
@@ -267,13 +354,23 @@ class LeadCreate(BaseModel):
     linkedin_url: Optional[str] = None
     twitter_handle: Optional[str] = None
     company_name: Optional[str] = None
-    company_domain: Optional[str] = None
-    job_title: Optional[str] = None
+    company_url: Optional[str] = None  # Frontend uses company_url
+    company_domain: Optional[str] = None  # Alias for company_url
+    title: Optional[str] = None  # Frontend uses title
+    job_title: Optional[str] = None  # Alias for title
     icp_id: Optional[UUID] = None
     stage: str = PipelineStage.QUALIFIED.value
     assigned_to: List[str] = []
     notes: Optional[str] = None
     tags: List[str] = []
+    
+    def get_title(self) -> Optional[str]:
+        """Get title from either field."""
+        return self.title or self.job_title
+    
+    def get_company_url(self) -> Optional[str]:
+        """Get company URL from either field."""
+        return self.company_url or self.company_domain
 
 class LeadUpdate(BaseModel):
     email: Optional[str] = None
@@ -297,30 +394,32 @@ class LeadAssignUpdate(BaseModel):
 
 class LeadResponse(BaseModel):
     id: UUID
-    email: Optional[str]
-    name: Optional[str]
-    linkedin_url: Optional[str]
-    twitter_handle: Optional[str]
-    company_name: Optional[str]
-    company_domain: Optional[str]
-    job_title: Optional[str]
-    icp_id: Optional[UUID]
-    icp_score: float
-    icp_match_reasons: List[str]
-    enrichment_data: dict
-    enrichment_status: str
-    stage: str
-    assigned_to: List[str]
-    last_contacted_at: Optional[datetime]
-    next_action: Optional[str]
-    next_action_at: Optional[datetime]
-    notes: Optional[str]
-    tags: List[str]
+    email: Optional[str] = None
+    name: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    twitter_handle: Optional[str] = None
+    company_name: Optional[str] = None
+    company_url: Optional[str] = None  # Alias for frontend (same as company_domain)
+    title: Optional[str] = Field(default=None, validation_alias="job_title")  # Maps from job_title
+    icp_id: Optional[UUID] = None
+    icp_name: Optional[str] = None  # For display
+    icp_score: float = 0.0
+    icp_match_reasons: List[str] = []
+    enrichment_data: dict = {}
+    enrichment_status: str = "pending"
+    stage: str = "qualified"
+    assigned_to: List[str] = []
+    last_contacted_at: Optional[datetime] = None
+    next_action: Optional[str] = None
+    next_action_at: Optional[datetime] = None
+    notes: Optional[str] = None
+    tags: List[str] = []
     created_at: datetime
     updated_at: datetime
     
     class Config:
         from_attributes = True
+        populate_by_name = True  # Allow both field name and alias
 
 # --- Playbooks ---
 class PlaybookCreate(BaseModel):
@@ -344,18 +443,21 @@ class PlaybookUpdate(BaseModel):
     objection_handlers: Optional[dict] = None
     proof_points: Optional[List[dict]] = None
     discovery_questions: Optional[List[str]] = None
+    status: Optional[str] = None  # draft, active, archived
 
 class PlaybookResponse(BaseModel):
     id: UUID
     name: str
     description: Optional[str]
     icp_id: Optional[UUID]
+    icp_name: Optional[str] = None  # For display
     positioning_statement: Optional[str]
     tagline: Optional[str]
     value_props: List[dict]
     objection_handlers: dict
     proof_points: List[dict]
     discovery_questions: List[str]
+    status: str = "active"  # draft, active, archived
     version: float
     notion_page_id: Optional[str]
     created_at: datetime
@@ -370,19 +472,26 @@ class ArtifactCreate(BaseModel):
     artifact_type: str = ArtifactType.EMAIL_SEQUENCE.value
     description: Optional[str] = None
     playbook_id: Optional[UUID] = None
+    lead_id: Optional[UUID] = None
+    icp_id: Optional[UUID] = None
     content: dict = {}
 
 class ArtifactGenerateRequest(BaseModel):
-    playbook_id: UUID
+    playbook_id: Optional[UUID] = None  # Optional - can use lead context instead
+    lead_id: Optional[UUID] = None  # Generate personalized content for this lead
+    icp_id: Optional[UUID] = None  # Use ICP for messaging context
     artifact_type: str
     name: Optional[str] = None
     context: Optional[str] = None  # Additional context for generation
+    lead_context: Optional[dict] = None  # Snapshot of lead data at generation time
 
 class ArtifactUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     content: Optional[dict] = None
     status: Optional[str] = None
+    lead_id: Optional[UUID] = None
+    icp_id: Optional[UUID] = None
 
 class ArtifactResponse(BaseModel):
     id: UUID
@@ -390,6 +499,11 @@ class ArtifactResponse(BaseModel):
     artifact_type: str
     description: Optional[str]
     playbook_id: Optional[UUID]
+    lead_id: Optional[UUID] = None
+    lead_name: Optional[str] = None  # Denormalized for display
+    icp_id: Optional[UUID] = None
+    icp_name: Optional[str] = None  # Denormalized for display
+    lead_context: Optional[dict] = None  # Snapshot at generation time
     content: dict
     status: str
     version: float
@@ -514,6 +628,18 @@ class ExperimentCreate(BaseModel):
         "rounds": 5,
         "regions": ["us_west"],
         "platforms": ["linkedin"],
+        "simulation_mode": "manual",
+        "schedule": None,
+        "platform_weights": {},
+        "persona_distribution": {},
+        "scenario_templates": [],
+        "lead_outcomes": {},
+        "playbook_variants": [],
+        "artifact_variants": [],
+        "platform_scan_enabled": True,
+        "platform_scan_mode": "browser",
+        "platform_scan_lookback_days": 30,
+        "society_node_count": 120,
     })
 
 class ExperimentUpdate(BaseModel):
@@ -523,6 +649,16 @@ class ExperimentUpdate(BaseModel):
     artifact_ids: Optional[List[UUID]] = None
     persona_ids: Optional[List[UUID]] = None
     config: Optional[dict] = None
+
+
+class SocietyGenerateRequest(BaseModel):
+    name: str
+    description: Optional[str] = None
+    hypothesis: Optional[str] = None
+    artifact_ids: Optional[List[UUID]] = None
+    persona_ids: Optional[List[UUID]] = None
+    platforms: Optional[List[str]] = None
+    regions: Optional[List[str]] = None
 
 class ExperimentResponse(BaseModel):
     id: UUID
@@ -566,6 +702,172 @@ class PipelineStatsResponse(BaseModel):
     by_stage: dict
     by_icp: dict
     avg_time_in_stage: dict
+
+# --- Analysis Worker / Insights ---
+class AnalysisConfigCreate(BaseModel):
+    enabled: bool = True
+    min_engagement_score: int = 0
+    required_keywords: List[str] = []
+    excluded_keywords: List[str] = []
+    analyze_pain_points: bool = True
+    analyze_competitors: bool = True
+    analyze_trends: bool = True
+    generate_responses: bool = True
+    use_playbook: bool = True
+    playbook_id: Optional[UUID] = None
+    model_name: str = "anthropic/claude-sonnet-4-5"
+    temperature: float = 0.7
+    max_tokens: int = 4096
+
+class AnalysisConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    min_engagement_score: Optional[int] = None
+    required_keywords: Optional[List[str]] = None
+    excluded_keywords: Optional[List[str]] = None
+    analyze_pain_points: Optional[bool] = None
+    analyze_competitors: Optional[bool] = None
+    analyze_trends: Optional[bool] = None
+    generate_responses: Optional[bool] = None
+    use_playbook: Optional[bool] = None
+    playbook_id: Optional[UUID] = None
+    model_name: Optional[str] = None
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+
+class AnalysisConfigResponse(BaseModel):
+    id: UUID
+    project_id: UUID
+    enabled: bool
+    min_engagement_score: int
+    required_keywords: List[str]
+    excluded_keywords: List[str]
+    analyze_pain_points: bool
+    analyze_competitors: bool
+    analyze_trends: bool
+    generate_responses: bool
+    use_playbook: bool
+    playbook_id: Optional[UUID]
+    model_name: str
+    temperature: float
+    max_tokens: int
+    created_at: datetime
+    updated_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class PainPointResponse(BaseModel):
+    pain: str
+    matched_trigger: Optional[str] = None
+    severity: str = "medium"
+    icp_match: bool = False
+
+class CompetitorMentionResponse(BaseModel):
+    competitor: str
+    sentiment: str = "neutral"
+    context: Optional[str] = None
+    positioning_advice: Optional[str] = None
+
+class ContentOpportunityResponse(BaseModel):
+    topic: str
+    format: str = "blog_post"
+    urgency: str = "medium"
+    seed_content: Optional[str] = None
+    target_keywords: List[str] = []
+
+class InsightResponse(BaseModel):
+    id: UUID
+    signal_id: UUID
+    project_id: Optional[UUID]
+    intent_score: int
+    recommended_action: str
+    action_rationale: Optional[str]
+    pain_points: List[PainPointResponse]
+    suggested_response: Optional[str]
+    response_platform: Optional[str]
+    response_rationale: Optional[str]
+    competitor_mentions: List[CompetitorMentionResponse]
+    content_opportunities: List[ContentOpportunityResponse]
+    trend_tags: List[str]
+    playbook_used: bool
+    playbook_id: Optional[UUID]
+    model_used: Optional[str]
+    tokens_used: Optional[int]
+    analysis_duration_ms: Optional[int]
+    status: str
+    created_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class AnalysisTaskResponse(BaseModel):
+    id: UUID
+    signal_id: UUID
+    project_id: Optional[UUID]
+    current_step: str
+    step_progress: int
+    step_message: Optional[str]
+    completed_steps: List[str]
+    total_steps: int
+    insight_id: Optional[UUID]
+    error_message: Optional[str]
+    created_at: datetime
+    started_at: Optional[datetime]
+    completed_at: Optional[datetime]
+    
+    class Config:
+        from_attributes = True
+
+class AnalyzeSignalsRequest(BaseModel):
+    signal_ids: List[UUID]
+
+class AnalysisWorkerStatusResponse(BaseModel):
+    """Status of the analysis worker for UI display."""
+    is_running: bool
+    current_step: Optional[str]
+    step_message: Optional[str]
+    queued_count: int
+    processing_count: int
+    completed_count: int
+    failed_count: int
+
+
+class GrowthOpsWorkerSectionResponse(BaseModel):
+    running: bool
+    last_tick: Optional[str] = None
+    last_error: Optional[str] = None
+    queued: int = 0
+    active: int = 0
+    completed_24h: int = 0
+    failed_24h: int = 0
+    active_task: Optional[Dict[str, Any]] = None
+    milestones: Optional[Dict[str, Any]] = None
+
+
+class GrowthOpsRecentActivityItem(BaseModel):
+    id: str
+    source_worker: str
+    entity_type: str
+    entity_id: Optional[str] = None
+    stage: Optional[str] = None
+    status: str
+    title: str
+    timestamp: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GrowthOpsStatusResponse(BaseModel):
+    success: bool = True
+    pipeline_counts: Dict[str, int]
+    workers: Dict[str, GrowthOpsWorkerSectionResponse]
+    recent_activity: List[GrowthOpsRecentActivityItem]
+
+
+class GrowthOpsWorkerTasksResponse(BaseModel):
+    success: bool = True
+    worker: str
+    count: int
+    tasks: List[Dict[str, Any]]
 
 
 # =============================================================================
@@ -853,7 +1155,7 @@ async def list_topics(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all growth topics, optionally filtered by project."""
+    """List all growth topics, optionally filtered by project, with signal counts."""
     query = select(GrowthTopic)
     if active_only:
         query = query.where(GrowthTopic.is_active == True)
@@ -861,7 +1163,17 @@ async def list_topics(
         query = query.where(GrowthTopic.project_id == project_id)
     query = query.order_by(desc(GrowthTopic.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    topics = result.scalars().all()
+    
+    # Add signal count for each topic
+    response = []
+    for topic in topics:
+        signal_count_result = await db.execute(
+            select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic.id)
+        )
+        response.append(build_topic_response(topic, signal_count_result.scalar() or 0))
+    
+    return response
 
 
 @router.get("/topics/{topic_id}", response_model=TopicResponse)
@@ -875,7 +1187,13 @@ async def get_topic(
     db_topic = result.scalar_one_or_none()
     if not db_topic:
         raise HTTPException(status_code=404, detail="Topic not found")
-    return db_topic
+    
+    # Get signal count
+    signal_count_result = await db.execute(
+        select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic_id)
+    )
+    
+    return build_topic_response(db_topic, signal_count_result.scalar() or 0)
 
 
 @router.post("/topics", response_model=TopicResponse)
@@ -889,7 +1207,7 @@ async def create_topic(
     db.add(db_topic)
     await db.commit()
     await db.refresh(db_topic)
-    return db_topic
+    return build_topic_response(db_topic, 0)
 
 
 @router.put("/topics/{topic_id}", response_model=TopicResponse)
@@ -900,18 +1218,33 @@ async def update_topic(
     current_user: dict = Depends(superadmin_only),
 ):
     """Update a growth topic."""
-    result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
-    db_topic = result.scalar_one_or_none()
-    if not db_topic:
-        raise HTTPException(status_code=404, detail="Topic not found")
-    
-    for field, value in topic.model_dump(exclude_unset=True).items():
-        setattr(db_topic, field, value)
-    
-    db_topic.updated_at = datetime.utcnow()
-    await db.commit()
-    await db.refresh(db_topic)
-    return db_topic
+    try:
+        logger.info(f"Updating topic {topic_id} with data: {topic.model_dump(exclude_unset=True)}")
+        
+        result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
+        db_topic = result.scalar_one_or_none()
+        if not db_topic:
+            raise HTTPException(status_code=404, detail="Topic not found")
+        
+        for field, value in topic.model_dump(exclude_unset=True).items():
+            setattr(db_topic, field, value)
+        
+        db_topic.updated_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(db_topic)
+        
+        # Get signal count for response
+        signal_count_result = await db.execute(
+            select(func.count()).select_from(DemandSignal).where(DemandSignal.topic_id == topic_id)
+        )
+        
+        logger.info(f"Successfully updated topic {topic_id}")
+        return build_topic_response(db_topic, signal_count_result.scalar() or 0)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error updating topic {topic_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to update topic: {str(e)}")
 
 
 @router.delete("/topics/{topic_id}")
@@ -920,15 +1253,47 @@ async def delete_topic(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete a growth topic."""
+    """Delete a growth topic and all related data."""
+    from sqlalchemy import delete as sql_delete
+    
     result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
     db_topic = result.scalar_one_or_none()
     if not db_topic:
         raise HTTPException(status_code=404, detail="Topic not found")
     
+    # Get all signal IDs for this topic (needed for cascading deletes)
+    signal_result = await db.execute(
+        select(DemandSignal.id).where(DemandSignal.topic_id == topic_id)
+    )
+    signal_ids = [row[0] for row in signal_result.fetchall()]
+    
+    # Delete in correct FK order:
+    # 1. Analysis tasks (have FK to insights and signals)
+    if signal_ids:
+        await db.execute(
+            sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id.in_(signal_ids))
+        )
+    
+    # 2. Insights (have FK to signals)
+    if signal_ids:
+        await db.execute(
+            sql_delete(GrowthInsight).where(GrowthInsight.signal_id.in_(signal_ids))
+        )
+    
+    # 3. Signals (have FK to topic)
+    await db.execute(
+        sql_delete(DemandSignal).where(DemandSignal.topic_id == topic_id)
+    )
+    
+    # 4. Worker tasks (have FK to topic)
+    await db.execute(
+        sql_delete(GrowthWorkerTask).where(GrowthWorkerTask.topic_id == topic_id)
+    )
+    
+    # 5. Finally delete the topic
     await db.delete(db_topic)
     await db.commit()
-    return {"success": True}
+    return {"success": True, "deleted_signals": len(signal_ids)}
 
 
 @router.post("/radar/run")
@@ -952,9 +1317,10 @@ async def run_demand_radar(
     
     topic_ids = request.topic_ids if request else None
     platforms = request.platforms if request and hasattr(request, 'platforms') else None
+    business_profile_id = request.business_profile_id if request else None
     
     # Create tasks in the queue
-    task_ids = await create_radar_scan_tasks(topic_ids=topic_ids, platforms=platforms)
+    task_ids = await create_radar_scan_tasks(topic_ids=topic_ids, platforms=platforms, business_profile_id=business_profile_id)
     
     if not task_ids:
         return {
@@ -1459,8 +1825,12 @@ async def list_signals(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List demand signals with filters."""
-    query = select(DemandSignal)
+    """List demand signals with filters, including insight status."""
+    # Query signals with insight info via left join
+    query = (
+        select(DemandSignal, GrowthInsight.id.label("insight_id"))
+        .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
+    )
     
     conditions = []
     if project_id:
@@ -1479,7 +1849,105 @@ async def list_signals(
     
     query = query.order_by(desc(DemandSignal.created_at)).offset(offset).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    rows = result.all()
+    
+    # Convert to response with has_insight flag
+    signals = []
+    for row in rows:
+        signal = row[0]  # DemandSignal object
+        insight_id = row[1]  # insight_id or None
+        
+        # Convert to dict and add insight info
+        signal_dict = {
+            "id": signal.id,
+            "project_id": signal.project_id,
+            "topic_id": signal.topic_id,
+            "source": signal.source,
+            "source_url": signal.source_url,
+            "source_id": signal.source_id,
+            "title": signal.title,
+            "content": signal.content,
+            "author": signal.author,
+            "author_profile_url": signal.author_profile_url,
+            "author_title": signal.author_title,
+            "author_company": signal.author_company,
+            "author_bio": signal.author_bio,
+            "author_data": signal.author_data,
+            "comments": signal.comments or [],
+            "score": signal.score,
+            "num_comments": signal.num_comments,
+            "posted_ago": signal.posted_ago,
+            "pain_points": signal.pain_points or [],
+            "buying_triggers": signal.buying_triggers or [],
+            "sentiment": signal.sentiment,
+            "urgency_score": signal.urgency_score,
+            "stage": signal.stage,
+            "dismissed": signal.dismissed,
+            "lead_id": signal.lead_id,
+            "captured_at": signal.captured_at,
+            "created_at": signal.created_at,
+            "has_insight": insight_id is not None,
+            "insight_id": insight_id,
+        }
+        signals.append(signal_dict)
+    
+    return signals
+
+
+@router.get("/signals/{signal_id}", response_model=SignalResponse)
+async def get_signal(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single signal by ID with insight status."""
+    # Query signal with insight info via left join
+    query = (
+        select(DemandSignal, GrowthInsight.id.label("insight_id"))
+        .outerjoin(GrowthInsight, DemandSignal.id == GrowthInsight.signal_id)
+        .where(DemandSignal.id == signal_id)
+    )
+    result = await db.execute(query)
+    row = result.one_or_none()
+    
+    if not row:
+        raise HTTPException(status_code=404, detail="Signal not found")
+    
+    signal = row[0]
+    insight_id = row[1]
+    
+    # Convert to dict and add insight info
+    return {
+        "id": signal.id,
+        "project_id": signal.project_id,
+        "topic_id": signal.topic_id,
+        "source": signal.source,
+        "source_url": signal.source_url,
+        "source_id": signal.source_id,
+        "title": signal.title,
+        "content": signal.content,
+        "author": signal.author,
+        "author_profile_url": signal.author_profile_url,
+        "author_title": signal.author_title,
+        "author_company": signal.author_company,
+        "author_bio": signal.author_bio,
+        "author_data": signal.author_data,
+        "comments": signal.comments or [],
+        "score": signal.score,
+        "num_comments": signal.num_comments,
+        "posted_ago": signal.posted_ago,
+        "pain_points": signal.pain_points or [],
+        "buying_triggers": signal.buying_triggers or [],
+        "sentiment": signal.sentiment,
+        "urgency_score": signal.urgency_score,
+        "stage": signal.stage,
+        "dismissed": signal.dismissed,
+        "lead_id": signal.lead_id,
+        "captured_at": signal.captured_at,
+        "created_at": signal.created_at,
+        "has_insight": insight_id is not None,
+        "insight_id": insight_id,
+    }
 
 
 @router.post("/signals", response_model=SignalResponse)
@@ -1505,23 +1973,61 @@ async def qualify_signal(
     current_user: dict = Depends(superadmin_only),
 ):
     """Qualify a signal into a lead."""
-    result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
-    signal = result.scalar_one_or_none()
-    if not signal:
-        raise HTTPException(status_code=404, detail="Signal not found")
-    
-    # Create lead
-    db_lead = GrowthLead(**lead_data.model_dump())
-    db.add(db_lead)
-    await db.flush()
-    
-    # Update signal
-    signal.stage = PipelineStage.QUALIFIED.value
-    signal.lead_id = db_lead.id
-    
-    await db.commit()
-    await db.refresh(db_lead)
-    return db_lead
+    try:
+        result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+        signal = result.scalar_one_or_none()
+        if not signal:
+            raise HTTPException(status_code=404, detail="Signal not found")
+        
+        # Create lead - map frontend field names to model field names
+        lead_dict = lead_data.model_dump(exclude={'company_url', 'title'})
+        lead_dict['company_domain'] = lead_data.company_url or lead_data.company_domain
+        lead_dict['job_title'] = lead_data.title or lead_data.job_title
+        
+        # Auto-populate from signal's author profile data if not provided
+        if not lead_dict.get('name') and signal.author:
+            lead_dict['name'] = signal.author
+        if not lead_dict.get('job_title') and signal.author_title:
+            lead_dict['job_title'] = signal.author_title
+        if not lead_dict.get('company_name') and signal.author_company:
+            lead_dict['company_name'] = signal.author_company
+        
+        # Extract LinkedIn URL from signal if available
+        if not lead_dict.get('linkedin_url') and signal.author_profile_url:
+            lead_dict['linkedin_url'] = signal.author_profile_url
+        
+        # Store signal's author data in enrichment_data for reference
+        enrichment_data = lead_dict.get('enrichment_data') or {}
+        enrichment_data['source_signal'] = {
+            'id': str(signal.id),
+            'platform': signal.source,
+            'source_url': signal.source_url,
+            'author': signal.author,
+            'author_profile_url': signal.author_profile_url,
+            'author_title': signal.author_title,
+            'author_company': signal.author_company,
+            'author_bio': signal.author_bio,
+            'author_data': signal.author_data,
+        }
+        lead_dict['enrichment_data'] = enrichment_data
+        
+        db_lead = GrowthLead(**lead_dict)
+        db.add(db_lead)
+        await db.flush()
+        
+        # Update signal
+        signal.stage = PipelineStage.QUALIFIED.value
+        signal.lead_id = db_lead.id
+        
+        await db.commit()
+        await db.refresh(db_lead)
+        
+        return build_lead_response(db_lead)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error qualifying signal {signal_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to qualify signal: {str(e)}")
 
 
 @router.post("/signals/{signal_id}/dismiss")
@@ -1543,18 +2049,95 @@ async def dismiss_signal(
     return {"success": True}
 
 
+@router.post("/signals/{signal_id}/unqualify")
+async def unqualify_signal(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unqualify a signal - revert it from qualified back to signal stage.
+    Optionally deletes the associated lead.
+    """
+    result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+    signal = result.scalar_one_or_none()
+    if not signal:
+        raise HTTPException(status_code=404, detail="Signal not found")
+    
+    if signal.stage != PipelineStage.QUALIFIED.value:
+        raise HTTPException(status_code=400, detail="Signal is not qualified")
+    
+    # Delete the associated lead if exists
+    lead_id = signal.lead_id
+    if lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            await db.delete(lead)
+    
+    # Revert signal to signal stage
+    signal.stage = PipelineStage.SIGNAL.value
+    signal.lead_id = None
+    
+    await db.commit()
+    return {"success": True, "message": "Signal unqualified and lead removed"}
+
+
+@router.post("/leads/{lead_id}/unqualify")
+async def unqualify_lead(
+    lead_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unqualify a lead - delete the lead and revert associated signal to signal stage.
+    """
+    # Find the lead
+    lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    lead = lead_result.scalar_one_or_none()
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    
+    # Find and update associated signal
+    signal_result = await db.execute(select(DemandSignal).where(DemandSignal.lead_id == lead_id))
+    signal = signal_result.scalar_one_or_none()
+    if signal:
+        signal.stage = PipelineStage.SIGNAL.value
+        signal.lead_id = None
+    
+    # Delete the lead
+    await db.delete(lead)
+    await db.commit()
+    
+    return {"success": True, "message": "Lead deleted and signal reverted"}
+
+
 @router.delete("/signals/{signal_id}")
 async def delete_signal(
     signal_id: UUID,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete a single signal."""
+    """Delete a single signal and its related data (analysis tasks, insights)."""
+    from sqlalchemy import delete as sql_delete
+    
     result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
     signal = result.scalar_one_or_none()
     if not signal:
         raise HTTPException(status_code=404, detail="Signal not found")
     
+    # Delete in correct order due to foreign key constraints:
+    # 1. Analysis tasks (have insight_id FK to insights, signal_id FK to signals)
+    await db.execute(
+        sql_delete(GrowthAnalysisTask).where(GrowthAnalysisTask.signal_id == signal_id)
+    )
+    
+    # 2. Insights (have signal_id FK to signals)
+    await db.execute(
+        sql_delete(GrowthInsight).where(GrowthInsight.signal_id == signal_id)
+    )
+    
+    # 3. Now delete the signal
     await db.delete(signal)
     await db.commit()
     return {"success": True, "deleted_id": str(signal_id)}
@@ -1565,8 +2148,17 @@ async def delete_all_signals(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Delete all demand signals. Use with caution."""
+    """Delete all demand signals and related data. Use with caution."""
     from sqlalchemy import delete as sql_delete
+    
+    # Delete in correct order due to foreign key constraints:
+    # 1. Analysis tasks first (reference insights and signals)
+    await db.execute(sql_delete(GrowthAnalysisTask))
+    
+    # 2. Insights (reference signals)
+    await db.execute(sql_delete(GrowthInsight))
+    
+    # 3. Signals
     result = await db.execute(sql_delete(DemandSignal))
     await db.commit()
     return {"success": True, "deleted_count": result.rowcount}
@@ -1937,64 +2529,24 @@ async def discover_linkedin_communities(
     prompt = f"""You are mapping the LinkedIn ecosystem for B2B market research.
 
 <task>
-Discover LinkedIn communities, groups, companies, and influencers related to: {keywords_str}
-{f"Starting from these seed companies: {seeds_str}" if request.seed_companies else ""}
-{f"Industry focus: {industry}" if request.industry_filter else ""}
+Find LinkedIn groups related to: {keywords_str}
 </task>
 
 <instructions>
-You will search LinkedIn in multiple phases to build a community map:
-
-PHASE 1: Groups
 1. Go to https://www.linkedin.com/search/results/groups/?keywords={request.keywords[0].replace(' ', '%20')}
-2. Find relevant groups, noting:
-   - Group name
-   - Member count
-   - Description
-   - Activity level (recent posts?)
+2. Extract the first {min(request.max_results, 10)} groups you see on the page
+3. For each group, note: name, URL, member count
+4. Return the results as JSON immediately - do NOT navigate to multiple pages
 
-PHASE 2: Companies  
-3. Go to https://www.linkedin.com/search/results/companies/?keywords={request.keywords[0].replace(' ', '%20')}
-4. Find relevant companies, noting:
-   - Company name
-   - Follower count
-   - Industry
-   - Company size
-
-PHASE 3: People/Influencers
-5. Go to https://www.linkedin.com/search/results/people/?keywords={request.keywords[0].replace(' ', '%20')}
-6. Find thought leaders (high follower count, relevant content), noting:
-   - Name and title
-   - Follower count
-   - Company
-   - Recent post topics
-
-PHASE 4: Content/Hashtags
-7. Go to https://www.linkedin.com/search/results/content/?keywords={request.keywords[0].replace(' ', '%20')}
-8. Identify popular hashtags used in relevant content
-
-Return up to {request.max_results} results per category.
+IMPORTANT: Complete this task quickly. Just extract what's visible on the first page.
 </instructions>
 
 <output_format>
-Return JSON:
+Return ONLY valid JSON (no markdown, no explanation):
 {{
   "groups": [
-    {{"name": "Finance Automation Professionals", "url": "...", "members": 15000, "description": "...", "relevance": 0.9}},
-    ...
-  ],
-  "companies": [
-    {{"name": "Xero", "url": "...", "followers": 500000, "industry": "Accounting Software", "size": "1000-5000", "relevance": 0.85}},
-    ...
-  ],
-  "influencers": [
-    {{"name": "Jane Doe", "title": "CFO", "company": "Acme Corp", "url": "...", "followers": 50000, "topics": ["finance", "automation"], "relevance": 0.8}},
-    ...
-  ],
-  "hashtags": [
-    {{"tag": "#FinanceAutomation", "post_count": 5000, "relevance": 0.9}},
-    {{"tag": "#CFOLife", "post_count": 12000, "relevance": 0.7}},
-    ...
+    {{"name": "Group Name", "url": "https://linkedin.com/groups/...", "members": 15000}},
+    {{"name": "Another Group", "url": "https://linkedin.com/groups/...", "members": 8000}}
   ]
 }}
 </output_format>
@@ -2193,6 +2745,102 @@ async def update_icp(
     return db_icp
 
 
+@router.post("/icps/generate", response_model=ICPResponse)
+async def generate_icp(
+    request: ICPGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Generate an ICP using AI based on a description.
+    
+    The AI will suggest:
+    - ICP Name
+    - Industries
+    - Company Sizes  
+    - Job Titles
+    - Regions
+    - Pain Points (as trigger signals)
+    - Tech Stack
+    """
+    from app.services.growth_llm import get_growth_llm
+    
+    llm_client = get_growth_llm()
+    if not llm_client.api_key:
+        raise HTTPException(status_code=503, detail="LLM service not configured")
+    
+    # Build the prompt for ICP generation
+    prompt = f"""Generate an Ideal Customer Profile (ICP) based on the following description:
+
+**Customer Description:**
+{request.description}
+
+**Product/Service Context:**
+{request.product_context or 'Not specified'}
+
+**Industry Focus:**
+{request.industry_focus or 'Open to suggestions'}
+
+Based on this, create a detailed ICP with the following fields:
+- name: A concise name for this ICP (e.g., "Mid-Market SaaS CFO", "Enterprise Finance Leader")
+- description: A 2-3 sentence description of this ideal customer
+- industries: List of 3-5 relevant industries
+- company_sizes: List of company size ranges (e.g., "51-200", "201-500", "501-1000", "1000+")
+- titles: List of 5-8 job titles that match this ICP
+- regions: List of geographic regions (e.g., "US", "Europe", "APAC")
+- tech_stack: List of 3-5 technologies they likely use
+- trigger_signals: List of 3-5 pain points or buying signals
+
+Return as JSON with this exact structure:
+{{
+  "name": "string",
+  "description": "string",
+  "industries": ["string"],
+  "company_sizes": ["string"],
+  "titles": ["string"],
+  "regions": ["string"],
+  "tech_stack": ["string"],
+  "trigger_signals": ["string"]
+}}"""
+
+    try:
+        result = await llm_client.generate(
+            prompt=prompt,
+            system_prompt="You are an expert B2B sales strategist who creates detailed Ideal Customer Profiles. Always respond with valid JSON.",
+            temperature=0.7,
+            max_tokens=2048,
+            response_format="json",
+        )
+        
+        if not result.get("success"):
+            raise HTTPException(status_code=500, detail=f"LLM generation failed: {result.get('error')}")
+        
+        icp_data = result.get("content", {})
+        
+        # Create the ICP in the database
+        db_icp = GrowthICP(
+            name=icp_data.get("name", "Generated ICP"),
+            description=icp_data.get("description"),
+            industries=icp_data.get("industries", []),
+            company_sizes=icp_data.get("company_sizes", []),
+            titles=icp_data.get("titles", []),
+            regions=icp_data.get("regions", []),
+            tech_stack=icp_data.get("tech_stack", []),
+            trigger_signals=icp_data.get("trigger_signals", []),
+            scoring_weights={},
+            is_active=True,
+        )
+        db.add(db_icp)
+        await db.commit()
+        await db.refresh(db_icp)
+        
+        logger.info(f"Generated ICP: {db_icp.name} (id={db_icp.id})")
+        return db_icp
+        
+    except Exception as e:
+        logger.error(f"ICP generation failed: {e}")
+        raise HTTPException(status_code=500, detail=f"ICP generation failed: {str(e)}")
+
+
 @router.get("/leads", response_model=List[LeadResponse])
 async def list_leads(
     stage: Optional[str] = None,
@@ -2219,7 +2867,37 @@ async def list_leads(
     
     query = query.order_by(desc(GrowthLead.created_at)).offset(offset).limit(limit)
     result = await db.execute(query)
-    return result.scalars().all()
+    leads = result.scalars().all()
+    
+    # Get ICP names for all leads with ICP
+    icp_ids = [lead.icp_id for lead in leads if lead.icp_id]
+    icp_names = {}
+    if icp_ids:
+        icp_result = await db.execute(select(GrowthICP.id, GrowthICP.name).where(GrowthICP.id.in_(icp_ids)))
+        icp_names = {row[0]: row[1] for row in icp_result.fetchall()}
+    
+    return [build_lead_response(lead, icp_names.get(lead.icp_id)) for lead in leads]
+
+
+@router.get("/leads/{lead_id}", response_model=LeadResponse)
+async def get_lead(
+    lead_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single lead by ID."""
+    result = await db.execute(select(GrowthLead).where(GrowthLead.id == lead_id))
+    lead = result.scalar_one_or_none()
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    
+    # Get ICP name if available
+    icp_name = None
+    if lead.icp_id:
+        icp_result = await db.execute(select(GrowthICP.name).where(GrowthICP.id == lead.icp_id))
+        icp_name = icp_result.scalar_one_or_none()
+    
+    return build_lead_response(lead, icp_name)
 
 
 @router.post("/leads", response_model=LeadResponse)
@@ -2229,11 +2907,16 @@ async def create_lead(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new lead."""
-    db_lead = GrowthLead(**lead.model_dump())
+    # Map frontend field names to model field names
+    lead_dict = lead.model_dump(exclude={'company_url', 'title'})
+    lead_dict['company_domain'] = lead.company_url or lead.company_domain
+    lead_dict['job_title'] = lead.title or lead.job_title
+    
+    db_lead = GrowthLead(**lead_dict)
     db.add(db_lead)
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.put("/leads/{lead_id}", response_model=LeadResponse)
@@ -2255,7 +2938,7 @@ async def update_lead(
     db_lead.updated_at = datetime.utcnow()
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/stage", response_model=LeadResponse)
@@ -2281,7 +2964,7 @@ async def update_lead_stage(
         "from": old_stage,
         "to": stage_update.stage,
         "timestamp": datetime.utcnow().isoformat(),
-        "by": current_user.get("email", "unknown"),
+        "by": getattr(current_user, 'email', 'unknown'),
         "notes": stage_update.notes,
     }
     db_lead.activity_log = (db_lead.activity_log or []) + [activity]
@@ -2294,7 +2977,7 @@ async def update_lead_stage(
     
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/assign", response_model=LeadResponse)
@@ -2323,13 +3006,13 @@ async def assign_lead(
     
     await db.commit()
     await db.refresh(db_lead)
-    return db_lead
+    return build_lead_response(db_lead)
 
 
 @router.post("/leads/{lead_id}/enrich")
 async def enrich_lead(
     lead_id: UUID,
-    background_tasks: BackgroundTasks,
+    business_profile_id: Optional[UUID] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
@@ -2343,11 +3026,16 @@ async def enrich_lead(
     db_lead.enrichment_status = "in_progress"
     await db.commit()
     
-    # Trigger enrichment in background
-    from app.services.growth_worker import trigger_lead_enrichment
-    background_tasks.add_task(trigger_lead_enrichment, lead_id)
-    
-    return {"success": True, "message": "Enrichment started"}
+    from app.services.growth_worker_executor import create_lead_enrichment_task, start_growth_worker
+
+    # Queue worker task (reliable execution + status visibility)
+    task_id = await create_lead_enrichment_task(lead_id, priority=0, business_profile_id=business_profile_id)
+    try:
+        await start_growth_worker()
+    except Exception as e:
+        logger.warning("Failed to start growth worker after enqueue: %s", e)
+
+    return {"success": True, "message": "Enrichment queued", "task_id": str(task_id)}
 
 
 # =============================================================================
@@ -2357,16 +3045,54 @@ async def enrich_lead(
 @router.get("/playbooks", response_model=List[PlaybookResponse])
 async def list_playbooks(
     icp_id: Optional[UUID] = None,
+    status: Optional[str] = Query(None, description="Filter by status: draft, active, archived"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all playbooks."""
-    query = select(GrowthPlaybook)
+    """List all playbooks with optional filters."""
+    query = select(GrowthPlaybook, GrowthICP.name.label("icp_name")).outerjoin(
+        GrowthICP, GrowthPlaybook.icp_id == GrowthICP.id
+    )
+    
+    conditions = []
     if icp_id:
-        query = query.where(GrowthPlaybook.icp_id == icp_id)
+        conditions.append(GrowthPlaybook.icp_id == icp_id)
+    if status:
+        conditions.append(GrowthPlaybook.status == status)
+    
+    if conditions:
+        query = query.where(and_(*conditions))
+    
     query = query.order_by(desc(GrowthPlaybook.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    rows = result.all()
+    
+    # Build response with icp_name
+    playbooks = []
+    for row in rows:
+        playbook = row[0]
+        icp_name = row[1]
+        playbook_dict = {
+            "id": playbook.id,
+            "name": playbook.name,
+            "description": playbook.description,
+            "icp_id": playbook.icp_id,
+            "icp_name": icp_name,
+            "positioning_statement": playbook.positioning_statement,
+            "tagline": playbook.tagline,
+            "value_props": playbook.value_props or [],
+            "objection_handlers": playbook.objection_handlers or {},
+            "proof_points": playbook.proof_points or [],
+            "discovery_questions": playbook.discovery_questions or [],
+            "status": playbook.status or "active",
+            "version": playbook.version,
+            "notion_page_id": playbook.notion_page_id,
+            "created_at": playbook.created_at,
+            "updated_at": playbook.updated_at,
+        }
+        playbooks.append(playbook_dict)
+    
+    return playbooks
 
 
 @router.post("/playbooks", response_model=PlaybookResponse)
@@ -2403,6 +3129,30 @@ async def update_playbook(
     await db.commit()
     await db.refresh(db_playbook)
     return db_playbook
+
+
+@router.delete("/playbooks/{playbook_id}")
+async def delete_playbook(
+    playbook_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete a playbook. Only archived playbooks can be deleted."""
+    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == playbook_id))
+    db_playbook = result.scalar_one_or_none()
+    if not db_playbook:
+        raise HTTPException(status_code=404, detail="Playbook not found")
+    
+    # Only allow deletion of archived playbooks
+    if db_playbook.status != "archived":
+        raise HTTPException(
+            status_code=400, 
+            detail="Only archived playbooks can be deleted. Archive the playbook first."
+        )
+    
+    await db.delete(db_playbook)
+    await db.commit()
+    return {"success": True, "message": "Playbook deleted"}
 
 
 # =============================================================================
@@ -2532,17 +3282,23 @@ async def regenerate_playbook_section(
 @router.get("/artifacts", response_model=List[ArtifactResponse])
 async def list_artifacts(
     playbook_id: Optional[UUID] = None,
+    lead_id: Optional[UUID] = None,
+    icp_id: Optional[UUID] = None,
     artifact_type: Optional[str] = None,
     status: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """List all artifacts."""
+    """List all artifacts with optional filtering by lead, ICP, playbook, type, or status."""
     query = select(GrowthArtifact)
     
     conditions = []
     if playbook_id:
         conditions.append(GrowthArtifact.playbook_id == playbook_id)
+    if lead_id:
+        conditions.append(GrowthArtifact.lead_id == lead_id)
+    if icp_id:
+        conditions.append(GrowthArtifact.icp_id == icp_id)
     if artifact_type:
         conditions.append(GrowthArtifact.artifact_type == artifact_type)
     if status:
@@ -2553,7 +3309,49 @@ async def list_artifacts(
     
     query = query.order_by(desc(GrowthArtifact.created_at))
     result = await db.execute(query)
-    return result.scalars().all()
+    artifacts = result.scalars().all()
+    
+    # Enrich with lead/ICP names for display
+    enriched = []
+    for artifact in artifacts:
+        artifact_dict = {
+            "id": artifact.id,
+            "name": artifact.name,
+            "artifact_type": artifact.artifact_type,
+            "description": artifact.description,
+            "playbook_id": artifact.playbook_id,
+            "lead_id": artifact.lead_id,
+            "lead_name": None,
+            "icp_id": artifact.icp_id,
+            "icp_name": None,
+            "lead_context": artifact.lead_context,
+            "content": artifact.content,
+            "status": artifact.status,
+            "version": artifact.version,
+            "notion_page_id": artifact.notion_page_id,
+            "published_at": artifact.published_at,
+            "metrics": artifact.metrics,
+            "created_at": artifact.created_at,
+            "updated_at": artifact.updated_at,
+        }
+        
+        # Get lead name if present
+        if artifact.lead_id:
+            lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == artifact.lead_id))
+            lead = lead_result.scalar_one_or_none()
+            if lead:
+                artifact_dict["lead_name"] = lead.name
+        
+        # Get ICP name if present
+        if artifact.icp_id:
+            icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == artifact.icp_id))
+            icp = icp_result.scalar_one_or_none()
+            if icp:
+                artifact_dict["icp_name"] = icp.name
+        
+        enriched.append(artifact_dict)
+    
+    return enriched
 
 
 @router.post("/artifacts", response_model=ArtifactResponse)
@@ -2568,7 +3366,42 @@ async def create_artifact(
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
-    return db_artifact
+    
+    # Build response with lead/ICP names
+    response = {
+        "id": db_artifact.id,
+        "name": db_artifact.name,
+        "artifact_type": db_artifact.artifact_type,
+        "description": db_artifact.description,
+        "playbook_id": db_artifact.playbook_id,
+        "lead_id": db_artifact.lead_id,
+        "lead_name": None,
+        "icp_id": db_artifact.icp_id,
+        "icp_name": None,
+        "lead_context": db_artifact.lead_context,
+        "content": db_artifact.content,
+        "status": db_artifact.status,
+        "version": db_artifact.version,
+        "notion_page_id": db_artifact.notion_page_id,
+        "published_at": db_artifact.published_at,
+        "metrics": db_artifact.metrics,
+        "created_at": db_artifact.created_at,
+        "updated_at": db_artifact.updated_at,
+    }
+    
+    if db_artifact.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == db_artifact.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if lead:
+            response["lead_name"] = lead.name
+    
+    if db_artifact.icp_id:
+        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == db_artifact.icp_id))
+        icp = icp_result.scalar_one_or_none()
+        if icp:
+            response["icp_name"] = icp.name
+    
+    return response
 
 
 @router.post("/artifacts/generate", response_model=ArtifactResponse)
@@ -2577,29 +3410,144 @@ async def generate_artifact(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Generate an artifact using LLM based on playbook."""
-    # Get playbook
-    result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == request.playbook_id))
-    playbook = result.scalar_one_or_none()
-    if not playbook:
-        raise HTTPException(status_code=404, detail="Playbook not found")
+    """Generate an artifact using LLM based on playbook and/or lead context.
+    
+    Can be called with:
+    - playbook_id only: Generic artifact for ICP
+    - lead_id only: Personalized artifact using lead's ICP
+    - playbook_id + lead_id: Personalized artifact using specific playbook
+    """
+    playbook = None
+    lead = None
+    icp = None
+    lead_context_snapshot = request.lead_context or {}
+    
+    # Get lead if provided
+    if request.lead_id:
+        lead_result = await db.execute(select(GrowthLead).where(GrowthLead.id == request.lead_id))
+        lead = lead_result.scalar_one_or_none()
+        if not lead:
+            raise HTTPException(status_code=404, detail="Lead not found")
+        
+        # Build lead context snapshot if not provided
+        if not lead_context_snapshot:
+            # Get enrichment data for additional context
+            enrichment = lead.enrichment_data or {}
+            source_signal = enrichment.get('source_signal', {})
+            
+            lead_context_snapshot = {
+                "name": lead.name,
+                "company": lead.company_name,
+                "title": lead.job_title,
+                "email": lead.email,
+                "linkedin_url": lead.linkedin_url,
+                "company_domain": lead.company_domain,
+                "notes": lead.notes,
+                "source_signal": source_signal,
+                "enrichment_data": enrichment,
+            }
+        
+        # Get lead's ICP if no explicit ICP provided
+        if not request.icp_id and lead.icp_id:
+            request.icp_id = lead.icp_id
+    
+    # Get ICP if provided
+    if request.icp_id:
+        icp_result = await db.execute(select(GrowthICP).where(GrowthICP.id == request.icp_id))
+        icp = icp_result.scalar_one_or_none()
+    
+    # Get playbook if provided
+    if request.playbook_id:
+        playbook_result = await db.execute(select(GrowthPlaybook).where(GrowthPlaybook.id == request.playbook_id))
+        playbook = playbook_result.scalar_one_or_none()
+        if not playbook:
+            raise HTTPException(status_code=404, detail="Playbook not found")
+    elif request.icp_id:
+        # Try to find a playbook for this ICP
+        playbook_result = await db.execute(
+            select(GrowthPlaybook).where(GrowthPlaybook.icp_id == request.icp_id).limit(1)
+        )
+        playbook = playbook_result.scalar_one_or_none()
+    
+    # Must have either playbook or lead context to generate
+    if not playbook and not lead:
+        raise HTTPException(
+            status_code=400, 
+            detail="Must provide either playbook_id or lead_id for artifact generation"
+        )
     
     # Generate artifact content using LLM
     from app.services.growth_worker import generate_artifact_content
-    content = await generate_artifact_content(playbook, request.artifact_type, request.context)
+    
+    # Build generation context string
+    generation_context = request.context or ""
+    if lead:
+        lead_info = f"\n\nLead Context:\n- Name: {lead.name}\n- Company: {lead.company_name}\n- Title: {lead.job_title}"
+        if lead.company_domain:
+            lead_info += f"\n- Company Domain: {lead.company_domain}"
+        if lead.linkedin_url:
+            lead_info += f"\n- LinkedIn: {lead.linkedin_url}"
+        # Get source signal info from enrichment data
+        enrichment = lead.enrichment_data or {}
+        source_signal = enrichment.get('source_signal', {})
+        if source_signal:
+            lead_info += f"\n- Source Platform: {source_signal.get('platform', 'unknown')}"
+            if source_signal.get('author_bio'):
+                lead_info += f"\n- Bio: {source_signal.get('author_bio')}"
+        if lead.notes:
+            lead_info += f"\n- Notes: {lead.notes}"
+        generation_context += lead_info
+    
+    content = await generate_artifact_content(playbook, request.artifact_type, generation_context, lead_context_snapshot)
+    
+    # Determine artifact name
+    if request.name:
+        artifact_name = request.name
+    elif lead:
+        artifact_name = f"{lead.name} - {request.artifact_type}"
+    elif playbook:
+        artifact_name = f"{playbook.name} - {request.artifact_type}"
+    else:
+        artifact_name = f"Artifact - {request.artifact_type}"
     
     # Create artifact
     db_artifact = GrowthArtifact(
-        name=request.name or f"{playbook.name} - {request.artifact_type}",
+        name=artifact_name,
         artifact_type=request.artifact_type,
         playbook_id=request.playbook_id,
+        lead_id=request.lead_id,
+        icp_id=request.icp_id,
+        lead_context=lead_context_snapshot,
         content=content,
-        created_by=current_user.get("email"),
+        created_by=getattr(current_user, 'email', 'unknown'),
     )
     db.add(db_artifact)
     await db.commit()
     await db.refresh(db_artifact)
-    return db_artifact
+    
+    # Build response with lead/ICP names
+    response = {
+        "id": db_artifact.id,
+        "name": db_artifact.name,
+        "artifact_type": db_artifact.artifact_type,
+        "description": db_artifact.description,
+        "playbook_id": db_artifact.playbook_id,
+        "lead_id": db_artifact.lead_id,
+        "lead_name": lead.name if lead else None,
+        "icp_id": db_artifact.icp_id,
+        "icp_name": icp.name if icp else None,
+        "lead_context": db_artifact.lead_context,
+        "content": db_artifact.content,
+        "status": db_artifact.status,
+        "version": db_artifact.version,
+        "notion_page_id": db_artifact.notion_page_id,
+        "published_at": db_artifact.published_at,
+        "metrics": db_artifact.metrics,
+        "created_at": db_artifact.created_at,
+        "updated_at": db_artifact.updated_at,
+    }
+    
+    return response
 
 
 @router.put("/artifacts/{artifact_id}", response_model=ArtifactResponse)
@@ -2647,6 +3595,24 @@ async def publish_artifact(
     await db.commit()
     
     return {"success": True, "notion_page_id": notion_page_id}
+
+
+@router.delete("/artifacts/{artifact_id}")
+async def delete_artifact(
+    artifact_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete an artifact."""
+    result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id == artifact_id))
+    db_artifact = result.scalar_one_or_none()
+    if not db_artifact:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    
+    await db.delete(db_artifact)
+    await db.commit()
+    
+    return {"success": True, "message": "Artifact deleted"}
 
 
 # =============================================================================
@@ -2958,9 +3924,10 @@ async def create_experiment(
     current_user: dict = Depends(superadmin_only),
 ):
     """Create a new experiment."""
+    user_email = current_user.get("email") if isinstance(current_user, dict) else getattr(current_user, "email", None)
     db_experiment = GrowthExperiment(
         **experiment.model_dump(),
-        created_by=current_user.get("email"),
+        created_by=user_email,
     )
     db.add(db_experiment)
     await db.commit()
@@ -2996,7 +3963,7 @@ async def update_experiment(
 @router.post("/experiments/{experiment_id}/run")
 async def run_experiment(
     experiment_id: UUID,
-    background_tasks: BackgroundTasks,
+    business_profile_id: Optional[UUID] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
@@ -3013,12 +3980,63 @@ async def run_experiment(
     db_experiment.status = ExperimentStatus.RUNNING.value
     db_experiment.started_at = datetime.utcnow()
     await db.commit()
-    
-    # Run in background
-    from app.services.experiment_simulation import run_experiment_simulation
-    background_tasks.add_task(run_experiment_simulation, experiment_id)
-    
-    return {"success": True, "message": "Experiment started"}
+
+    from app.services.growth_worker_executor import create_experiment_task, start_growth_worker
+
+    task_id = await create_experiment_task(experiment_id, priority=0, business_profile_id=business_profile_id)
+    try:
+        await start_growth_worker()
+    except Exception as e:
+        logger.warning("Failed to start growth worker after enqueue: %s", e)
+
+    return {"success": True, "message": "Experiment queued", "task_id": str(task_id)}
+
+
+@router.post("/experiments/generate-society")
+async def generate_society_profile(
+    request: SocietyGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    from app.models.growth import GrowthArtifact, GrowthPersona, DemandSignal, GrowthLead
+    from app.services.society_generator import generate_society_profile
+
+    personas: List[GrowthPersona] = []
+    if request.persona_ids:
+        result = await db.execute(select(GrowthPersona).where(GrowthPersona.id.in_(request.persona_ids)))
+        personas = list(result.scalars().all())
+
+    artifacts: List[GrowthArtifact] = []
+    if request.artifact_ids:
+        result = await db.execute(select(GrowthArtifact).where(GrowthArtifact.id.in_(request.artifact_ids)))
+        artifacts = list(result.scalars().all())
+
+    signals_result = await db.execute(
+        select(DemandSignal).order_by(DemandSignal.created_at.desc()).limit(10)
+    )
+    signals = list(signals_result.scalars().all())
+
+    leads_result = await db.execute(
+        select(GrowthLead).order_by(GrowthLead.created_at.desc()).limit(10)
+    )
+    leads = list(leads_result.scalars().all())
+
+    platforms = request.platforms or []
+    regions = request.regions or []
+
+    profile = await generate_society_profile(
+        name=request.name,
+        description=request.description or "",
+        hypothesis=request.hypothesis or "",
+        platforms=platforms,
+        regions=regions,
+        personas=personas,
+        artifacts=artifacts,
+        signals=signals,
+        leads=leads,
+    )
+
+    return profile
 
 
 @router.get("/experiments/{experiment_id}/results")
@@ -3037,6 +4055,7 @@ async def get_experiment_results(
         "status": db_experiment.status,
         "progress": db_experiment.progress,
         "results": db_experiment.results,
+        "raw_results": db_experiment.raw_results,
         "started_at": db_experiment.started_at,
         "completed_at": db_experiment.completed_at,
     }
@@ -3344,14 +4363,14 @@ async def get_browser_service_status(
     import httpx
     from app.core.config import settings
     
-    browser_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
-    novnc_url = settings.GROWTH_NOVNC_URL or settings.NOVNC_URL
+    browser_url = settings.GROWTH_BROWSER_SERVICE_URL
+    novnc_url = settings.GROWTH_NOVNC_URL
     
     if not browser_url:
         return {
             "success": False,
             "configured": False,
-            "message": "No browser service URL configured. Set GROWTH_BROWSER_SERVICE_URL in .env",
+            "message": "GROWTH_BROWSER_SERVICE_URL not configured. Set it in .env",
             "browser_url": None,
             "novnc_url": novnc_url,
         }
@@ -3425,6 +4444,300 @@ async def get_growth_worker_status(
         "worker": worker_status,
         "queue": queue_stats,
     }
+
+
+@router.get("/ops/status", response_model=GrowthOpsStatusResponse)
+async def get_growth_ops_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Unified GrowthOps status payload for DesktopSplitView.
+
+    Includes:
+    - Pipeline lane counts (signals + lead stages)
+    - Worker sections (radar, experiment, growth monitor)
+    - Recent unified activity list
+    """
+    from app.services.growth_worker_executor import get_worker_status
+
+    # Pipeline counts
+    signals_count_q = await db.execute(
+        select(func.count()).select_from(DemandSignal).where(
+            and_(
+                DemandSignal.dismissed == False,
+                or_(DemandSignal.lead_id.is_(None), DemandSignal.stage == PipelineStage.SIGNAL.value),
+            )
+        )
+    )
+    signals_count = int(signals_count_q.scalar() or 0)
+
+    lead_stage_rows = await db.execute(
+        select(GrowthLead.stage, func.count(GrowthLead.id)).group_by(GrowthLead.stage)
+    )
+    lead_stage_counts = {str(stage or "").lower(): int(count) for stage, count in lead_stage_rows.fetchall()}
+
+    pipeline_counts = {
+        "signals": signals_count,
+        "qualified": lead_stage_counts.get("qualified", 0),
+        "contacted": lead_stage_counts.get("contacted", 0),
+        "engaged": lead_stage_counts.get("engaged", 0),
+        "demo": lead_stage_counts.get("demo", 0),
+        "converted": lead_stage_counts.get("converted", 0) + lead_stage_counts.get("closed_won", 0),
+        "lost": lead_stage_counts.get("lost", 0) + lead_stage_counts.get("closed_lost", 0),
+    }
+
+    worker_status = get_worker_status()
+    now_utc = datetime.utcnow()
+    since_24h = now_utc - timedelta(hours=24)
+
+    radar_queued_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status == "pending")
+        )
+    )
+    radar_active_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"]))
+        )
+    )
+    radar_completed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status == "completed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+    radar_failed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "radar_scan",
+                GrowthWorkerTask.status == "failed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+
+    experiment_queued_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status == "pending")
+        )
+    )
+    experiment_active_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"]))
+        )
+    )
+    experiment_completed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status == "completed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+    experiment_failed_24h_q = await db.execute(
+        select(func.count()).select_from(GrowthWorkerTask).where(
+            and_(
+                GrowthWorkerTask.task_type == "experiment_run",
+                GrowthWorkerTask.status == "failed",
+                GrowthWorkerTask.updated_at >= since_24h,
+            )
+        )
+    )
+
+    latest_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).limit(1))
+    prev_metric_q = await db.execute(select(GrowthMetric).order_by(desc(GrowthMetric.date)).offset(1).limit(1))
+    latest_metric = latest_metric_q.scalar_one_or_none()
+    prev_metric = prev_metric_q.scalar_one_or_none()
+
+    conversion_delta = 0
+    if latest_metric and prev_metric:
+        conversion_delta = int((latest_metric.conversions or 0) - (prev_metric.conversions or 0))
+
+    radar_active_task_q = await db.execute(
+        select(GrowthWorkerTask)
+        .where(and_(GrowthWorkerTask.task_type == "radar_scan", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
+        .limit(1)
+    )
+    radar_active_task = radar_active_task_q.scalar_one_or_none()
+
+    experiment_active_task_q = await db.execute(
+        select(GrowthWorkerTask)
+        .where(and_(GrowthWorkerTask.task_type == "experiment_run", GrowthWorkerTask.status.in_(["leased", "running"])))
+        .order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at))
+        .limit(1)
+    )
+    experiment_active_task = experiment_active_task_q.scalar_one_or_none()
+
+    workers = {
+        "radar": GrowthOpsWorkerSectionResponse(
+            running=bool(worker_status.get("running")),
+            last_tick=worker_status.get("heartbeat"),
+            last_error=worker_status.get("last_error"),
+            queued=int(radar_queued_q.scalar() or 0),
+            active=int(radar_active_q.scalar() or 0),
+            completed_24h=int(radar_completed_24h_q.scalar() or 0),
+            failed_24h=int(radar_failed_24h_q.scalar() or 0),
+            active_task=(
+                {
+                    "id": str(radar_active_task.id),
+                    "task_type": radar_active_task.task_type,
+                    "status": radar_active_task.status,
+                    "topic_id": str(radar_active_task.topic_id) if radar_active_task.topic_id else None,
+                    "platform": radar_active_task.platform,
+                    "updated_at": radar_active_task.updated_at.isoformat() if radar_active_task.updated_at else None,
+                }
+                if radar_active_task
+                else None
+            ),
+        ),
+        "experiment": GrowthOpsWorkerSectionResponse(
+            running=bool(worker_status.get("running")),
+            last_tick=worker_status.get("heartbeat"),
+            last_error=worker_status.get("last_error"),
+            queued=int(experiment_queued_q.scalar() or 0),
+            active=int(experiment_active_q.scalar() or 0),
+            completed_24h=int(experiment_completed_24h_q.scalar() or 0),
+            failed_24h=int(experiment_failed_24h_q.scalar() or 0),
+            active_task=(
+                {
+                    "id": str(experiment_active_task.id),
+                    "task_type": experiment_active_task.task_type,
+                    "status": experiment_active_task.status,
+                    "experiment_id": str(experiment_active_task.experiment_id) if experiment_active_task.experiment_id else None,
+                    "updated_at": experiment_active_task.updated_at.isoformat() if experiment_active_task.updated_at else None,
+                }
+                if experiment_active_task
+                else None
+            ),
+        ),
+        "monitor": GrowthOpsWorkerSectionResponse(
+            running=True if latest_metric else False,
+            last_tick=latest_metric.created_at.isoformat() if latest_metric and latest_metric.created_at else None,
+            last_error=None,
+            queued=0,
+            active=0,
+            completed_24h=int(latest_metric.conversions or 0) if latest_metric else 0,
+            failed_24h=0,
+            milestones={
+                "signals_today": int(latest_metric.signals_captured or 0) if latest_metric else 0,
+                "qualified_today": int(latest_metric.leads_qualified or 0) if latest_metric else 0,
+                "conversion_delta": conversion_delta,
+            },
+        ),
+    }
+
+    recent_tasks_q = await db.execute(
+        select(GrowthWorkerTask).order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at)).limit(25)
+    )
+    recent_tasks = recent_tasks_q.scalars().all()
+
+    recent_activity: List[GrowthOpsRecentActivityItem] = []
+    for task in recent_tasks:
+        source_worker = "monitor"
+        if task.task_type == "radar_scan":
+            source_worker = "radar"
+        elif task.task_type == "experiment_run":
+            source_worker = "experiment"
+
+        entity_type = "monitor_event"
+        entity_id: Optional[str] = None
+        if task.lead_id:
+            entity_type = "lead"
+            entity_id = str(task.lead_id)
+        elif task.signal_id:
+            entity_type = "signal"
+            entity_id = str(task.signal_id)
+        elif task.experiment_id:
+            entity_type = "experiment"
+            entity_id = str(task.experiment_id)
+        elif task.topic_id:
+            entity_type = "topic"
+            entity_id = str(task.topic_id)
+
+        timestamp = task.updated_at or task.completed_at or task.started_at or task.created_at
+        recent_activity.append(
+            GrowthOpsRecentActivityItem(
+                id=str(task.id),
+                source_worker=source_worker,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                stage=None,
+                status=task.status,
+                title=f"{task.task_type.replace('_', ' ')}",
+                timestamp=timestamp.isoformat() if timestamp else None,
+                metadata={
+                    "platform": task.platform,
+                    "prompt_name": task.prompt_name,
+                    "conversion_delta": conversion_delta,
+                },
+            )
+        )
+    return GrowthOpsStatusResponse(
+        success=True,
+        pipeline_counts=pipeline_counts,
+        workers=workers,
+        recent_activity=recent_activity[:15],
+    )
+
+
+@router.get("/ops/worker-tasks", response_model=GrowthOpsWorkerTasksResponse)
+async def get_growth_ops_worker_tasks(
+    worker: str = Query("radar"),
+    status: Optional[str] = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Lightweight worker-task feed for GrowthOps popover tabs.
+    """
+    worker_key = (worker or "").strip().lower()
+    task_type_map = {
+        "radar": ["radar_scan"],
+        "experiment": ["experiment_run"],
+        "monitor": ["growth_overview_update", "overview_update", "monitor_update"],
+    }
+    task_types = task_type_map.get(worker_key)
+    if not task_types:
+        raise HTTPException(status_code=400, detail="Invalid worker. Expected one of: radar, experiment, monitor")
+
+    query = select(GrowthWorkerTask).where(GrowthWorkerTask.task_type.in_(task_types))
+    if status:
+        query = query.where(GrowthWorkerTask.status == status)
+
+    query = query.order_by(desc(GrowthWorkerTask.updated_at), desc(GrowthWorkerTask.created_at)).limit(limit)
+    result = await db.execute(query)
+    tasks = result.scalars().all()
+
+    payload: List[Dict[str, Any]] = []
+    for task in tasks:
+        payload.append(
+            {
+                "id": str(task.id),
+                "task_type": task.task_type,
+                "status": task.status,
+                "platform": task.platform,
+                "topic_id": str(task.topic_id) if task.topic_id else None,
+                "lead_id": str(task.lead_id) if task.lead_id else None,
+                "signal_id": str(task.signal_id) if task.signal_id else None,
+                "experiment_id": str(task.experiment_id) if task.experiment_id else None,
+                "attempt_count": task.attempt_count,
+                "max_attempts": task.max_attempts,
+                "last_error": task.last_error,
+                "created_at": task.created_at.isoformat() if task.created_at else None,
+                "started_at": task.started_at.isoformat() if task.started_at else None,
+                "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+                "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+            }
+        )
+
+    return GrowthOpsWorkerTasksResponse(success=True, worker=worker_key, count=len(payload), tasks=payload)
 
 
 @router.post("/worker/start")
@@ -3551,6 +4864,31 @@ async def retry_growth_worker_task(
     task.lease_expires_at = None
     
     await db.commit()
+
+    # Best-effort sync to Ops Task feed (if the task was created with business_profile_id).
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        raw_bp = (task.config or {}).get("business_profile_id")
+        bp_id = UUID(str(raw_bp)) if raw_bp else None
+        ops_task_id = await ensure_growth_ops_task(
+            db,
+            business_profile_id=bp_id,
+            growth_worker_task_id=task.id,
+            growth_task_type=task.task_type,
+            growth_status=task.status,
+            platform=task.platform,
+            prompt_name=task.prompt_name,
+            topic_id=task.topic_id,
+            lead_id=task.lead_id,
+            signal_id=task.signal_id,
+            experiment_id=task.experiment_id,
+            config=task.config or {},
+        )
+        if ops_task_id:
+            task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+    except Exception:
+        pass
     
     return {"success": True, "message": f"Task {task_id} queued for retry"}
 
@@ -3558,11 +4896,13 @@ async def retry_growth_worker_task(
 @router.delete("/worker/tasks/{task_id}")
 async def cancel_growth_worker_task(
     task_id: UUID,
+    force: bool = Query(False, description="Force cancel even if running"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
     """
-    Cancel a pending or failed task.
+    Cancel a pending, failed, or running task.
+    Use force=true to cancel running tasks.
     """
     from app.models.growth import GrowthWorkerTask, GrowthTaskStatus
     
@@ -3574,13 +4914,101 @@ async def cancel_growth_worker_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     
-    if task.status in [GrowthTaskStatus.LEASED.value, GrowthTaskStatus.RUNNING.value]:
-        raise HTTPException(status_code=400, detail="Cannot cancel a running task")
+    if task.status in [GrowthTaskStatus.LEASED.value, GrowthTaskStatus.RUNNING.value] and not force:
+        raise HTTPException(status_code=400, detail="Cannot cancel a running task. Use force=true to override.")
     
     task.status = GrowthTaskStatus.CANCELLED.value
     await db.commit()
+
+    # Best-effort sync CANCELLED -> rejected
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        raw_bp = (task.config or {}).get("business_profile_id")
+        bp_id = UUID(str(raw_bp)) if raw_bp else None
+        ops_task_id = await ensure_growth_ops_task(
+            db,
+            business_profile_id=bp_id,
+            growth_worker_task_id=task.id,
+            growth_task_type=task.task_type,
+            growth_status=task.status,
+            platform=task.platform,
+            prompt_name=task.prompt_name,
+            topic_id=task.topic_id,
+            lead_id=task.lead_id,
+            signal_id=task.signal_id,
+            experiment_id=task.experiment_id,
+            config=task.config or {},
+        )
+        if ops_task_id:
+            task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+    except Exception:
+        pass
     
     return {"success": True, "message": f"Task {task_id} cancelled"}
+
+
+@router.post("/worker/tasks/cancel-all")
+async def cancel_all_growth_worker_tasks(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Cancel all pending and running radar tasks.
+    """
+    from app.models.growth import GrowthWorkerTask, GrowthTaskStatus
+    from sqlalchemy import update
+    
+    # Cancel all pending and running tasks
+    result = await db.execute(
+        update(GrowthWorkerTask)
+        .where(GrowthWorkerTask.status.in_([
+            GrowthTaskStatus.PENDING.value,
+            GrowthTaskStatus.RUNNING.value,
+            GrowthTaskStatus.LEASED.value,
+        ]))
+        .values(status=GrowthTaskStatus.CANCELLED.value)
+        .returning(GrowthWorkerTask.id)
+    )
+    cancelled_ids = result.scalars().all()
+    await db.commit()
+
+    # Best-effort sync for each cancelled task (only if it had ops linkage in config).
+    # Avoid failing the endpoint if sync has issues.
+    try:
+        from app.services.growth_ops_task_sync import ensure_growth_ops_task
+        for tid in cancelled_ids:
+            row = await db.execute(select(GrowthWorkerTask).where(GrowthWorkerTask.id == tid))
+            task = row.scalar_one_or_none()
+            if not task:
+                continue
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+        await db.commit()
+    except Exception:
+        pass
+    
+    return {
+        "success": True, 
+        "message": f"Cancelled {len(cancelled_ids)} tasks",
+        "cancelled_count": len(cancelled_ids)
+    }
 
 
 # =============================================================================
@@ -4151,4 +5579,2139 @@ async def batch_reject_actions(
         "success": True,
         "rejected": rejected,
         "failed": failed,
+    }
+
+
+# =============================================================================
+# BROWSER WORKER POOL ENDPOINTS (Multi-worker mode)
+# =============================================================================
+
+class WorkerInfoResponse(BaseModel):
+    """Response schema for worker information."""
+    id: str
+    status: str
+    task_id: Optional[str]
+    task_name: Optional[str]
+    platform: Optional[str]
+    started_at: Optional[str]
+    last_active_at: str
+    recording: bool
+    stream_clients: int
+
+
+class WorkerListResponse(BaseModel):
+    """Response schema for list of workers."""
+    workers: List[WorkerInfoResponse]
+    pool_stats: Dict[str, Any]
+
+
+class GrowthRecordingResponse(BaseModel):
+    """Response schema for growth recording information."""
+    task_id: str
+    video_url: Optional[str]
+    trace_url: Optional[str]
+    video_size_bytes: int
+    trace_size_bytes: int
+    created_at: datetime
+
+
+@router.get("/workers")
+async def list_browser_workers(
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """
+    List all browser workers and their status.
+    Requires the growth-browser-service to be running with worker pool enabled.
+    """
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
+    if not browser_service_url:
+        return {"error": "browser_service_not_configured", "workers": [], "pool_stats": {}}
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{browser_service_url.rstrip('/')}/workers")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 400:
+                # Worker pool not enabled
+                return {"error": "worker_pool_not_enabled", "workers": [], "pool_stats": {}}
+            else:
+                return {"error": f"browser_service_error_{response.status_code}", "workers": [], "pool_stats": {}}
+    except httpx.ConnectError:
+        return {"error": "browser_service_unreachable", "workers": [], "pool_stats": {}}
+    except Exception as e:
+        logger.error(f"Failed to get workers: {e}")
+        return {"error": str(e), "workers": [], "pool_stats": {}}
+
+
+@router.get("/workers/{worker_id}")
+async def get_browser_worker(
+    worker_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get status of a specific browser worker."""
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
+    if not browser_service_url:
+        raise HTTPException(status_code=400, detail="GROWTH_BROWSER_SERVICE_URL not configured")
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{browser_service_url.rstrip('/')}/workers/{worker_id}")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+            else:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="Browser service unreachable")
+
+
+@router.delete("/workers/{worker_id}")
+async def terminate_browser_worker(
+    worker_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Force terminate a browser worker."""
+    import httpx
+    from app.core.config import settings
+    
+    browser_service_url = settings.GROWTH_BROWSER_SERVICE_URL
+    if not browser_service_url:
+        raise HTTPException(status_code=400, detail="GROWTH_BROWSER_SERVICE_URL not configured")
+    
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.delete(f"{browser_service_url.rstrip('/')}/workers/{worker_id}")
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 404:
+                raise HTTPException(status_code=404, detail=f"Worker {worker_id} not found")
+            else:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503, detail="Browser service unreachable")
+
+
+# =============================================================================
+# GROWTH RECORDINGS ENDPOINTS
+# =============================================================================
+
+@router.get("/recordings", response_model=List[GrowthRecordingResponse])
+async def list_growth_recordings(
+    current_user: dict = Depends(superadmin_only),
+) -> List[Dict[str, Any]]:
+    """
+    List all growth recordings stored in Supabase.
+    Returns recordings with video and trace URLs for playback/download.
+    """
+    from app.services.supabase_storage import supabase_storage_service
+    
+    try:
+        recordings = await supabase_storage_service.list_growth_recordings()
+        return [
+            {
+                "task_id": r.task_id,
+                "video_url": r.video_url,
+                "trace_url": r.trace_url,
+                "video_size_bytes": r.video_size_bytes,
+                "trace_size_bytes": r.trace_size_bytes,
+                "created_at": r.created_at,
+            }
+            for r in recordings
+        ]
+    except Exception as e:
+        logger.error(f"Failed to list recordings: {e}")
+        return []
+
+
+@router.get("/recordings/{task_id}")
+async def get_growth_recording(
+    task_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get recording URLs for a specific task."""
+    from app.services.supabase_storage import supabase_storage_service
+    
+    urls = await supabase_storage_service.get_growth_recording_urls(task_id)
+    if not urls.get("video_url") and not urls.get("trace_url"):
+        raise HTTPException(status_code=404, detail=f"Recording not found for task {task_id}")
+    
+    return {
+        "task_id": task_id,
+        "video_url": urls.get("video_url"),
+        "trace_url": urls.get("trace_url"),
+    }
+
+
+@router.delete("/recordings/{task_id}")
+async def delete_growth_recording(
+    task_id: str,
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Delete a growth recording (video + trace) from Supabase."""
+    from app.services.supabase_storage import supabase_storage_service
+    
+    success = await supabase_storage_service.delete_growth_recording(task_id)
+    return {"deleted": success, "task_id": task_id}
+
+
+@router.delete("/recordings")
+async def delete_all_growth_recordings(
+    confirm: bool = Query(False, description="Must be True to confirm deletion"),
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Delete all growth recordings. Requires confirm=True."""
+    if not confirm:
+        raise HTTPException(
+            status_code=400, 
+            detail="Must set confirm=True to delete all recordings"
+        )
+    
+    from app.services.supabase_storage import supabase_storage_service
+    
+    recordings = await supabase_storage_service.list_growth_recordings()
+    deleted = 0
+    failed = 0
+    
+    for recording in recordings:
+        success = await supabase_storage_service.delete_growth_recording(recording.task_id)
+        if success:
+            deleted += 1
+        else:
+            failed += 1
+    
+    return {
+        "deleted": deleted,
+        "failed": failed,
+        "total": len(recordings),
+    }
+
+
+@router.get("/active-tasks")
+async def get_active_growth_tasks(
+    current_user: dict = Depends(superadmin_only),
+) -> Dict[str, Any]:
+    """Get currently active growth tasks and their worker assignments."""
+    from app.services.growth_worker_executor import GROWTH_ACTIVE_TASK_WORKERS
+    
+    return {
+        "active_tasks": [
+            {
+                "task_id": task_id,
+                **task_info,
+                "started_at": task_info.get("started_at").isoformat() if task_info.get("started_at") else None,
+            }
+            for task_id, task_info in GROWTH_ACTIVE_TASK_WORKERS.items()
+        ],
+        "count": len(GROWTH_ACTIVE_TASK_WORKERS),
+    }
+
+
+# =============================================================================
+# ANALYSIS WORKER / INSIGHTS ENDPOINTS
+# =============================================================================
+
+@router.get("/analysis/status", response_model=AnalysisWorkerStatusResponse)
+async def get_analysis_worker_status(
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Get the current status of the analysis worker.
+    Used by the frontend to display real-time worker status.
+    """
+    # Count tasks by status - extract scalar values immediately (can only be consumed once)
+    queued_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.QUEUED.value)
+    )
+    queued_count = queued_result.scalar() or 0
+    
+    processing_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step.in_([
+            AnalysisStep.LOADING_CONTEXT.value,
+            AnalysisStep.LOADING_PLAYBOOK.value,
+            AnalysisStep.ANALYZING.value,
+            AnalysisStep.GENERATING_RESPONSE.value,
+            AnalysisStep.STORING.value,
+        ]))
+    )
+    processing_count = processing_result.scalar() or 0
+    
+    completed_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.COMPLETED.value)
+    )
+    completed_count = completed_result.scalar() or 0
+    
+    failed_result = await db.execute(
+        select(func.count()).select_from(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step == AnalysisStep.FAILED.value)
+    )
+    failed_count = failed_result.scalar() or 0
+    
+    # Get latest active task for current step info
+    latest_active = await db.execute(
+        select(GrowthAnalysisTask)
+        .where(GrowthAnalysisTask.current_step.notin_([
+            AnalysisStep.QUEUED.value,
+            AnalysisStep.COMPLETED.value,
+            AnalysisStep.FAILED.value,
+        ]))
+        .order_by(desc(GrowthAnalysisTask.started_at))
+        .limit(1)
+    )
+    active_task = latest_active.scalar_one_or_none()
+    
+    return {
+        "is_running": processing_count > 0,
+        "current_step": active_task.current_step if active_task else None,
+        "step_message": active_task.step_message if active_task else None,
+        "queued_count": queued_count,
+        "processing_count": processing_count,
+        "completed_count": completed_count,
+        "failed_count": failed_count,
+    }
+
+
+@router.get("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def get_analysis_config(
+    project_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get analysis configuration for a project."""
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if not config:
+        # Return default config (not yet created)
+        return {
+            "id": uuid.uuid4(),  # Placeholder
+            "project_id": project_id,
+            "enabled": True,
+            "min_engagement_score": 0,
+            "required_keywords": [],
+            "excluded_keywords": [],
+            "analyze_pain_points": True,
+            "analyze_competitors": True,
+            "analyze_trends": True,
+            "generate_responses": True,
+            "use_playbook": True,
+            "playbook_id": None,
+            "model_name": "anthropic/claude-sonnet-4-5",
+            "temperature": 0.7,
+            "max_tokens": 4096,
+            "created_at": datetime.utcnow(),
+            "updated_at": datetime.utcnow(),
+        }
+    
+    return config
+
+
+@router.post("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def create_or_update_analysis_config(
+    project_id: UUID,
+    config_data: AnalysisConfigCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Create or update analysis configuration for a project."""
+    # Check project exists
+    project_result = await db.execute(
+        select(GrowthProject).where(GrowthProject.id == project_id)
+    )
+    if not project_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Project not found")
+    
+    # Check for existing config
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if config:
+        # Update existing
+        for field, value in config_data.model_dump().items():
+            setattr(config, field, value)
+        config.updated_at = datetime.utcnow()
+    else:
+        # Create new
+        config = GrowthAnalysisConfig(
+            project_id=project_id,
+            **config_data.model_dump()
+        )
+        db.add(config)
+    
+    await db.commit()
+    await db.refresh(config)
+    return config
+
+
+@router.patch("/projects/{project_id}/analysis-config", response_model=AnalysisConfigResponse)
+async def patch_analysis_config(
+    project_id: UUID,
+    config_data: AnalysisConfigUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Partially update analysis configuration for a project."""
+    result = await db.execute(
+        select(GrowthAnalysisConfig).where(GrowthAnalysisConfig.project_id == project_id)
+    )
+    config = result.scalar_one_or_none()
+    
+    if not config:
+        raise HTTPException(status_code=404, detail="Analysis config not found. Create it first with POST.")
+    
+    for field, value in config_data.model_dump(exclude_unset=True).items():
+        setattr(config, field, value)
+    
+    config.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(config)
+    return config
+
+
+@router.get("/insights", response_model=List[InsightResponse])
+async def list_insights(
+    project_id: Optional[UUID] = Query(None, description="Filter by project"),
+    signal_id: Optional[UUID] = Query(None, description="Filter by signal"),
+    recommended_action: Optional[str] = Query(None, description="Filter by action: respond, qualify, monitor, ignore"),
+    min_intent_score: Optional[int] = Query(None, description="Minimum intent score (0-100)"),
+    limit: int = Query(50, le=200),
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """List insights with filters."""
+    query = select(GrowthInsight)
+    
+    conditions = []
+    if project_id:
+        conditions.append(GrowthInsight.project_id == project_id)
+    if signal_id:
+        conditions.append(GrowthInsight.signal_id == signal_id)
+    if recommended_action:
+        conditions.append(GrowthInsight.recommended_action == recommended_action)
+    if min_intent_score is not None:
+        conditions.append(GrowthInsight.intent_score >= min_intent_score)
+    
+    if conditions:
+        query = query.where(and_(*conditions))
+    
+    query = query.order_by(desc(GrowthInsight.created_at)).offset(offset).limit(limit)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/insights/{insight_id}", response_model=InsightResponse)
+async def get_insight(
+    insight_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get a single insight by ID."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.id == insight_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    return insight
+
+
+@router.get("/signals/{signal_id}/insight", response_model=InsightResponse)
+async def get_signal_insight(
+    signal_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Get the insight for a specific signal."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.signal_id == signal_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="No insight found for this signal")
+    return insight
+
+
+@router.post("/insights/analyze", response_model=Dict[str, Any])
+async def analyze_signals(
+    request: AnalyzeSignalsRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """
+    Enqueue signals for analysis.
+    
+    Uses a DB-based queue for reliable processing:
+    - Creates GrowthAnalysisTask with status='pending'
+    - Separate worker process polls and processes tasks
+    - More reliable than background tasks
+    """
+    from app.services.analysis_queue_worker import enqueue_analysis
+    from app.models.growth import GrowthAnalysisTask, QueueStatus
+    
+    # Validate signals exist
+    result = await db.execute(
+        select(DemandSignal).where(DemandSignal.id.in_(request.signal_ids))
+    )
+    signals = result.scalars().all()
+    
+    if not signals:
+        raise HTTPException(status_code=404, detail="No signals found")
+    
+    # Check for existing pending/processing tasks to avoid duplicates
+    existing_result = await db.execute(
+        select(GrowthAnalysisTask.signal_id)
+        .where(
+            GrowthAnalysisTask.signal_id.in_([s.id for s in signals]),
+            GrowthAnalysisTask.status.in_([QueueStatus.PENDING.value, QueueStatus.PROCESSING.value])
+        )
+    )
+    existing_signal_ids = {row[0] for row in existing_result}
+    
+    # Enqueue tasks for signals not already queued
+    tasks_created = []
+    for signal in signals:
+        if signal.id not in existing_signal_ids:
+            task = enqueue_analysis(
+                db,
+                signal_id=signal.id,
+                project_id=signal.project_id,
+                priority=0,
+            )
+            tasks_created.append(task)
+    
+    await db.commit()
+    
+    return {
+        "success": True,
+        "message": f"Enqueued {len(tasks_created)} signals for analysis",
+        "signal_count": len(signals),
+        "tasks_created": len(tasks_created),
+        "already_queued": len(existing_signal_ids),
+    }
+
+
+@router.delete("/insights/{insight_id}")
+async def delete_insight(
+    insight_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Delete an insight."""
+    result = await db.execute(
+        select(GrowthInsight).where(GrowthInsight.id == insight_id)
+    )
+    insight = result.scalar_one_or_none()
+    if not insight:
+        raise HTTPException(status_code=404, detail="Insight not found")
+    
+    await db.delete(insight)
+    await db.commit()
+    return {"success": True}
+
+
+@router.get("/analysis/tasks", response_model=List[AnalysisTaskResponse])
+async def list_analysis_tasks(
+    status: Optional[str] = Query(None, description="Filter by step: queued, analyzing, completed, failed"),
+    limit: int = Query(50, le=200),
+    offset: int = 0,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """List analysis tasks for monitoring."""
+    query = select(GrowthAnalysisTask)
+    
+    if status:
+        query = query.where(GrowthAnalysisTask.current_step == status)
+    
+    query = query.order_by(desc(GrowthAnalysisTask.created_at)).offset(offset).limit(limit)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+# =============================================================================
+# AGENT CHAT ENDPOINTS
+# =============================================================================
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., description="Message role: user, assistant, system")
+    content: str = Field(..., description="Message content")
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage] = Field(..., description="Conversation history")
+    mode: str = Field("chat", description="Agent mode: chat, browser, code, auto")
+    context: Optional[Dict[str, Any]] = Field(None, description="Additional context (lead_id, signal_id, etc)")
+
+class ChatResponse(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    content: Optional[str] = None
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+def get_chat_system_prompt(mode: str, context: Optional[Dict[str, Any]] = None) -> str:
+    """Get the system prompt for a chat mode."""
+    system_prompts = {
+        "chat": """You are a helpful AI assistant for Growth Engine, a B2B sales and marketing platform.
+You help users with:
+- Analyzing demand signals and leads
+- Creating outreach content
+- Understanding their pipeline
+- Providing GTM strategy advice
+
+Be concise, practical, and data-driven in your responses. Keep responses under 500 words.""",
+        
+        "browser": """You are a Browser Agent for Growth Engine. 
+You help users with web research, data extraction, and web automation tasks.
+When asked to do browser tasks, describe what you would do step by step.
+Keep responses concise.""",
+        
+        "code": """You are a Code Agent for Growth Engine.
+You help users with code-related tasks, automation scripts, and technical implementations.
+Provide clear, working code examples when asked. Keep explanations brief.""",
+        
+        "auto": """You are a Smart Agent for Growth Engine that automatically chooses the best approach.
+Analyze the user's request and respond appropriately - whether that's conversation, research, or code.
+Be concise and helpful.""",
+    }
+    
+    system_prompt = system_prompts.get(mode, system_prompts["chat"])
+    
+    # Add context to system prompt if provided
+    if context:
+        context_str = "\n\nContext provided:\n"
+        for key, value in context.items():
+            context_str += f"- {key}: {value}\n"
+        system_prompt += context_str
+    
+    return system_prompt
+
+
+def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
+    """Flatten recent chat history into a single prompt for the LLM."""
+    if not messages:
+        return ""
+
+    tail = messages[-14:]
+    role_labels = {"system": "System", "user": "User", "assistant": "Assistant"}
+    parts: List[str] = []
+
+    for msg in tail:
+        role = str(msg.role or "").lower().strip()
+        if role not in role_labels:
+            continue
+        content = str(msg.content or "").strip()
+        if not content:
+            continue
+        # Prevent artifact blocks from recursively bloating follow-up prompts.
+        content = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE).strip()
+        if not content:
+            continue
+        parts.append(f"{role_labels[role]}:\n{content}")
+
+    prompt = "\n\n".join(parts).strip()
+    return prompt[-20_000:] if len(prompt) > 20_000 else prompt
+
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat_completion(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Simple chat completion endpoint for the Growth Agent Chat.
+    Uses the Nebius AI (Qwen) model for fast responses.
+    Falls back to a helpful message if LLM is unavailable.
+    """
+    import os
+    
+    logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        return ChatResponse(success=False, error="No user message provided")
+    
+    last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages) or last_user_message
+    logger.info(f"User message: {last_user_message[:100]}...")
+
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        logger.warning("No NEBIUS_API_KEY configured, returning fallback response")
+        return ChatResponse(
+            success=True,
+            content=f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses.",
+            model="fallback",
+        )
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_chat_system_prompt(request.mode, request.context)
+    
+    try:
+        logger.info(f"Calling Nebius LLM...")
+        result = await llm.generate(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=0.7,
+            max_tokens=1024,
+        )
+        
+        logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
+        
+        if result.get("success"):
+            return ChatResponse(
+                success=True,
+                content=result.get("content"),
+                model=result.get("model"),
+            )
+        else:
+            error_msg = result.get("message", "LLM generation failed")
+            logger.error(f"LLM failed: {error_msg}")
+            # Return a helpful fallback
+            return ChatResponse(
+                success=True,
+                content=f"I'm having trouble connecting to the AI service right now.\n\nYour message: \"{last_user_message}\"\n\nError: {error_msg}\n\nPlease try again in a moment.",
+                model="fallback",
+            )
+    except Exception as e:
+        logger.exception(f"Chat completion error: {e}")
+        return ChatResponse(
+            success=True,
+            content=f"I encountered an error while processing your request.\n\nYour message: \"{last_user_message}\"\n\nError: {str(e)}\n\nPlease try again.",
+            model="fallback",
+        )
+
+
+@router.post("/chat/stream")
+async def chat_completion_stream(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Streaming chat completion endpoint using Server-Sent Events (SSE).
+    Tokens are streamed as they're generated for real-time display.
+    """
+    from fastapi.responses import StreamingResponse
+    import os
+    
+    logger.info(f"Streaming chat request: mode={request.mode}, messages={len(request.messages)}")
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        async def error_stream():
+            yield f"data: {json.dumps({'type': 'error', 'error': 'No user message provided'})}\n\n"
+        return StreamingResponse(error_stream(), media_type="text/event-stream")
+    
+    last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages) or last_user_message
+    logger.info(f"User message (stream): {last_user_message[:100]}...")
+
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        async def fallback_stream():
+            fallback_msg = f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses."
+            # Stream word by word for demo effect
+            for word in fallback_msg.split(' '):
+                yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        return StreamingResponse(fallback_stream(), media_type="text/event-stream")
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_chat_system_prompt(request.mode, request.context)
+    
+    async def generate_stream():
+        """Generator that yields SSE events with keepalive and timeouts."""
+        import asyncio
+        import time
+
+        keepalive_seconds = 10
+        first_token_timeout_seconds = 30
+        total_timeout_seconds = 180
+        started_at = time.monotonic()
+        saw_any_token = False
+
+        # First byte immediately.
+        yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+
+        queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+
+        async def _producer():
+            try:
+                async for chunk in llm.generate_stream(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.7,
+                    max_tokens=1024,
+                ):
+                    await queue.put(chunk)
+            finally:
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+
+        async def _cancel(reason: str):
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+            yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        try:
+            while True:
+                now = time.monotonic()
+                if now - started_at > total_timeout_seconds:
+                    async for line in _cancel("Request timed out (server). Please retry."):
+                        yield line
+                    return
+
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                    if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
+                        async for line in _cancel("No response from AI service (timeout). Please retry."):
+                            yield line
+                        return
+                    continue
+
+                if item is None:
+                    break
+
+                chunk = item
+                if chunk.get("type") == "content" and chunk.get("content"):
+                    saw_any_token = True
+                yield f"data: {json.dumps(chunk)}\n\n"
+        except Exception as e:
+            logger.exception(f"Streaming error: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+            # Always terminate with a canonical done marker so clients can finalize UI state.
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+    return StreamingResponse(
+        generate_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable buffering in nginx
+        },
+    )
+
+
+# =============================================================================
+# ACTION-AWARE CHAT ENDPOINTS
+# =============================================================================
+
+class ChatAttachment(BaseModel):
+    """Attachment in chat message"""
+    id: str
+    type: str  # lead, signal, playbook, artifact
+    name: str
+    content: Optional[str] = None  # JSON-serialized data
+
+class ActionProposal(BaseModel):
+    """Proposed action from the AI"""
+    action_type: str  # send_email, send_linkedin_message, etc.
+    title: str
+    description: str
+    target_type: Optional[str] = None  # lead, signal, etc.
+    target_id: Optional[str] = None
+    payload: Dict[str, Any]  # Action-specific data
+    confidence: float = 0.8
+    reasoning: str
+
+class ActionChatRequest(BaseModel):
+    """Request for action-aware chat"""
+    messages: List[ChatMessage]
+    mode: str = "chat"
+    attachments: Optional[List[ChatAttachment]] = None
+    context: Optional[Dict[str, Any]] = None
+
+class ActionChatResponse(BaseModel):
+    """Response that may include proposed actions"""
+    success: bool
+    content: Optional[str] = None  # Text response
+    proposed_actions: Optional[List[ActionProposal]] = None  # Actions to confirm
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+# Action intent keywords for detection
+ACTION_INTENTS = {
+    "send_email": ["send email", "email them", "send an email", "compose email", "draft email", "email this lead"],
+    "send_linkedin_message": ["send linkedin", "linkedin message", "dm on linkedin", "message on linkedin", "reach out on linkedin"],
+    "send_twitter_dm": ["twitter dm", "tweet them", "dm on twitter"],
+    "update_lead_stage": ["move to", "update stage", "change stage", "move lead", "advance lead"],
+    "qualify_signal": ["qualify", "mark as qualified", "this is qualified"],
+    "dismiss_signal": ["dismiss", "ignore", "not relevant", "mark as irrelevant"],
+    "generate_artifact": ["generate", "create content", "write email", "draft outreach", "create sequence"],
+}
+
+def detect_action_intent(message: str, attachments: List[ChatAttachment] = None) -> Optional[Dict[str, Any]]:
+    """
+    Detect if the user wants to perform an action based on their message and attachments.
+    Returns action type and extracted parameters if detected.
+    """
+    message_lower = message.lower()
+    
+    for action_type, keywords in ACTION_INTENTS.items():
+        for keyword in keywords:
+            if keyword in message_lower:
+                # Found an intent - extract context from attachments
+                return {
+                    "action_type": action_type,
+                    "keyword_matched": keyword,
+                    "has_attachments": bool(attachments and len(attachments) > 0),
+                }
+    
+    return None
+
+
+def get_action_system_prompt(mode: str, attachments: List[ChatAttachment] = None) -> str:
+    """Get system prompt for action-aware chat."""
+    
+    base_prompt = """You are a Growth Engine AI assistant that can both answer questions AND propose actions.
+
+When the user asks you to DO something (send email, reach out, move a lead, etc.), you should:
+1. Analyze the attached data (if any)
+2. Determine the specific action needed
+3. Return a JSON action proposal in your response
+
+IMPORTANT: When proposing an action, include a JSON block in your response like this:
+```json
+{
+  "action_type": "send_email|send_linkedin_message|update_lead_stage|qualify_signal|dismiss_signal|generate_artifact",
+  "title": "Brief action title",
+  "description": "What this action will do",
+  "target_type": "lead|signal|playbook|artifact",
+  "target_id": "id from attachment if available",
+  "payload": {
+    "to": "recipient email or name",
+    "subject": "email subject if applicable",
+    "body": "message content",
+    ... other relevant fields
+  },
+  "confidence": 0.8,
+  "reasoning": "Why this action is appropriate"
+}
+```
+
+If the user is just asking a question (not requesting an action), respond normally without a JSON block.
+
+Keep non-action responses concise (under 300 words)."""
+
+    # Add mode-specific instructions
+    mode_instructions = {
+        "chat": "\n\nYou are in Chat mode - focus on answering questions and proposing simple actions.",
+        "browser": "\n\nYou are in Browser mode - you can propose web actions like sending LinkedIn messages, researching profiles, etc.",
+        "code": "\n\nYou are in Code mode - you can propose generating scripts, automation code, or data transformations.",
+        "auto": "\n\nYou are in Auto mode - intelligently determine whether to answer questions or propose actions based on context.",
+    }
+    
+    prompt = base_prompt + mode_instructions.get(mode, mode_instructions["chat"])
+    
+    # Add attachment context
+    if attachments:
+        prompt += "\n\n--- ATTACHED DATA ---\n"
+        for att in attachments:
+            prompt += f"\n[{att.type.upper()}: {att.name}]\n"
+            if att.content:
+                try:
+                    parsed = json.loads(att.content)
+                    # Extract key fields based on type
+                    if att.type == "lead":
+                        prompt += f"Email: {parsed.get('email', 'N/A')}\n"
+                        prompt += f"LinkedIn: {parsed.get('linkedin_url', 'N/A')}\n"
+                        prompt += f"Company: {parsed.get('company_name', 'N/A')}\n"
+                        prompt += f"Title: {parsed.get('job_title', 'N/A')}\n"
+                        prompt += f"Stage: {parsed.get('stage', 'N/A')}\n"
+                    elif att.type == "signal":
+                        prompt += f"Platform: {parsed.get('platform', 'N/A')}\n"
+                        prompt += f"Content: {parsed.get('content', parsed.get('original_content', 'N/A'))[:500]}\n"
+                        prompt += f"Author: {parsed.get('author_name', 'N/A')}\n"
+                    elif att.type == "playbook":
+                        prompt += f"Description: {parsed.get('description', 'N/A')}\n"
+                        prompt += f"ICP: {parsed.get('icp', 'N/A')}\n"
+                        prompt += f"Trigger: {parsed.get('trigger_source', 'N/A')}\n"
+                    elif att.type == "artifact":
+                        prompt += f"Type: {parsed.get('artifact_type', 'N/A')}\n"
+                        content = parsed.get('content', {})
+                        if isinstance(content, dict) and 'emails' in content:
+                            prompt += f"Email count: {len(content.get('emails', []))}\n"
+                        prompt += f"Content preview: {str(content)[:300]}...\n"
+                    prompt += f"ID: {att.id}\n"
+                except:
+                    prompt += f"Content: {att.content[:500] if att.content else 'N/A'}\n"
+        prompt += "--- END ATTACHED DATA ---\n"
+    
+    return prompt
+
+
+def extract_action_from_response(content: str) -> Optional[ActionProposal]:
+    """Extract action proposal from LLM response if present."""
+    import re
+    
+    # Look for JSON block in response
+    json_pattern = r'```json\s*([\s\S]*?)\s*```'
+    matches = re.findall(json_pattern, content)
+    
+    for match in matches:
+        try:
+            data = json.loads(match)
+            if "action_type" in data:
+                return ActionProposal(
+                    action_type=data.get("action_type"),
+                    title=data.get("title", "Proposed Action"),
+                    description=data.get("description", ""),
+                    target_type=data.get("target_type"),
+                    target_id=data.get("target_id"),
+                    payload=data.get("payload", {}),
+                    confidence=data.get("confidence", 0.8),
+                    reasoning=data.get("reasoning", ""),
+                )
+        except json.JSONDecodeError:
+            continue
+    
+    return None
+
+
+def clean_response_content(content: str) -> str:
+    """Remove JSON action blocks from response for cleaner display."""
+    import re
+    # Remove JSON blocks that contain action_type
+    pattern = r'```json\s*\{[^}]*"action_type"[^}]*\}[\s\S]*?```'
+    cleaned = re.sub(pattern, '', content)
+    # Clean up extra whitespace
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+    return cleaned.strip()
+
+
+@router.post("/chat/action", response_model=ActionChatResponse)
+async def action_aware_chat(
+    request: ActionChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Action-aware chat endpoint.
+    Detects action intents from user messages and attachments,
+    returns text responses AND/OR proposed actions for confirmation.
+    """
+    import os
+    
+    logger.info(f"Action chat request: mode={request.mode}, attachments={len(request.attachments or [])}")
+    
+    # Get the last user message
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        return ActionChatResponse(success=False, error="No user message provided")
+    
+    last_user_message = user_messages[-1].content
+    
+    # Detect if this looks like an action request
+    intent = detect_action_intent(last_user_message, request.attachments)
+    logger.info(f"Detected intent: {intent}")
+    
+    # Check if LLM is configured
+    nebius_key = os.getenv('NEBIUS_API_KEY')
+    if not nebius_key:
+        return ActionChatResponse(
+            success=True,
+            content="AI assistant not configured (missing NEBIUS_API_KEY). Cannot process action requests.",
+            model="fallback",
+        )
+    
+    from app.services.growth_llm import get_growth_llm
+    
+    llm = get_growth_llm()
+    system_prompt = get_action_system_prompt(request.mode, request.attachments)
+    
+    try:
+        result = await llm.generate(
+            prompt=last_user_message,
+            system_prompt=system_prompt,
+            temperature=0.5,  # Lower temperature for more consistent action extraction
+            max_tokens=1500,
+        )
+        
+        if result.get("success"):
+            raw_content = result.get("content", "")
+            
+            # Try to extract action proposal
+            proposed_action = extract_action_from_response(raw_content)
+            
+            # Clean the response content (remove JSON blocks)
+            display_content = clean_response_content(raw_content)
+            
+            response = ActionChatResponse(
+                success=True,
+                content=display_content if display_content else None,
+                proposed_actions=[proposed_action] if proposed_action else None,
+                model=result.get("model"),
+            )
+            
+            logger.info(f"Action chat response: has_content={bool(display_content)}, has_actions={bool(proposed_action)}")
+            return response
+        else:
+            return ActionChatResponse(
+                success=False,
+                error=result.get("message", "LLM generation failed"),
+            )
+    except Exception as e:
+        logger.exception(f"Action chat error: {e}")
+        return ActionChatResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+class ExecuteActionRequest(BaseModel):
+    """Request to execute a proposed action"""
+    action: ActionProposal
+    confirmed: bool = True  # User confirmed the action
+
+
+class ExecuteActionResponse(BaseModel):
+    """Response from action execution"""
+    success: bool
+    message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/action/execute", response_model=ExecuteActionResponse)
+async def execute_chat_action(
+    request: ExecuteActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a confirmed action from the chat interface.
+    Creates an AgentAction record and executes it.
+    """
+    from app.models.agent_actions import AgentAction, ActionStatus
+    from app.services.agent_collaboration import execute_action
+    from uuid import UUID
+    
+    if not request.confirmed:
+        return ExecuteActionResponse(
+            success=False,
+            error="Action not confirmed by user",
+        )
+    
+    action = request.action
+    logger.info(f"Executing action: {action.action_type} - {action.title}")
+    
+    try:
+        # Create an AgentAction record for audit trail
+        agent_action = AgentAction(
+            action_type=action.action_type,
+            title=action.title,
+            description=action.description,
+            target_type=action.target_type,
+            target_id=UUID(action.target_id) if action.target_id else None,
+            payload=action.payload,
+            reasoning=action.reasoning,
+            confidence=action.confidence,
+            status=ActionStatus.APPROVED.value,
+            reviewed_by=current_user.get("email", "unknown"),
+            reviewed_at=datetime.utcnow(),
+            context={"source": "chat_action"},
+        )
+        db.add(agent_action)
+        await db.flush()
+        
+        # Execute the action
+        try:
+            result = await execute_action(db, agent_action)
+            
+            # Update status to executed
+            agent_action.status = ActionStatus.EXECUTED.value
+            agent_action.executed_at = datetime.utcnow()
+            agent_action.execution_result = result
+            await db.commit()
+            
+            return ExecuteActionResponse(
+                success=True,
+                message=f"Action '{action.title}' executed successfully",
+                result=result,
+            )
+        except Exception as exec_error:
+            # Update status to failed
+            agent_action.status = ActionStatus.FAILED.value
+            agent_action.error_message = str(exec_error)
+            await db.commit()
+            
+            logger.exception(f"Action execution failed: {exec_error}")
+            return ExecuteActionResponse(
+                success=False,
+                error=f"Action execution failed: {str(exec_error)}",
+            )
+    
+    except Exception as e:
+        await db.rollback()
+        logger.exception(f"Execute action error: {e}")
+        return ExecuteActionResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+# =============================================================================
+# AUTO MODE ENDPOINTS
+# =============================================================================
+
+class AutoModeAttachment(BaseModel):
+    """Attachment for auto mode messages."""
+    id: str
+    type: str  # lead, signal, playbook, artifact
+    name: str
+    content: Optional[str] = None  # JSON serialized data
+
+
+class AutoModeRequest(BaseModel):
+    """Request for auto mode processing."""
+    chat_session_id: str
+    message: str
+    attachments: Optional[List[AutoModeAttachment]] = None
+    conversation_history: Optional[List[ChatMessage]] = None
+
+
+class AutoModeActionProposal(BaseModel):
+    """Action proposal from auto mode."""
+    id: str
+    action_type: str
+    title: str
+    description: str
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
+    target_name: Optional[str] = None
+    payload: Dict[str, Any] = {}
+    confidence: float = 0.0
+    reasoning: str = ""
+    requires_confirmation: bool = True
+    auto_execute_eligible: bool = False
+
+
+class AutoModeExecutionStep(BaseModel):
+    """A single step in auto mode execution."""
+    action: str
+    description: str
+    url: Optional[str] = None
+    element: Optional[str] = None
+    duration_ms: Optional[int] = None
+    success: bool = True
+    error: Optional[str] = None
+
+
+class AutoModeResponse(BaseModel):
+    """Response from auto mode processing."""
+    success: bool
+    intent_type: str  # question, browser_action, code_action, data_action
+    content: Optional[str] = None  # For questions - the answer
+    action_proposal: Optional[AutoModeActionProposal] = None  # For data_action only
+    session_id: Optional[str] = None
+    auto_execute_enabled: bool = False
+    error: Optional[str] = None
+    model: Optional[str] = None
+    intent_confidence: float = 0.0
+
+    # Direct execution results (for browser_action, code_action)
+    execution_id: Optional[str] = None
+    thinking: Optional[str] = None  # LLM reasoning (collapsible)
+    thinking_duration_ms: Optional[int] = None  # How long thinking took
+    steps: Optional[List[AutoModeExecutionStep]] = None  # Execution steps (collapsible)
+    trace_id: Optional[str] = None  # Link to full trace
+    extracted_data: Optional[Dict[str, Any]] = None  # Data extracted from execution
+
+
+@router.post("/chat/auto", response_model=AutoModeResponse)
+async def auto_mode_chat(
+    request: AutoModeRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Process a message in Auto mode with intelligent intent routing.
+    
+    Auto mode:
+    - Classifies user intent (question, browser_action, code_action, data_action)
+    - For questions: Returns a helpful answer
+    - For actions: Returns an action proposal for confirmation
+    
+    Supports attachments (leads, signals, playbooks, artifacts) for context.
+    """
+    from app.services.auto_mode import process_auto_mode_message
+    
+    logger.info(f"Auto mode request: session={request.chat_session_id}, attachments={len(request.attachments or [])}")
+    
+    # Convert attachments to dict format
+    attachments = None
+    if request.attachments:
+        attachments = [
+            {
+                "id": att.id,
+                "type": att.type,
+                "name": att.name,
+                "content": att.content,
+            }
+            for att in request.attachments
+        ]
+    
+    # Convert conversation history
+    conversation_history = None
+    if request.conversation_history:
+        conversation_history = [
+            {"role": msg.role, "content": msg.content}
+            for msg in request.conversation_history
+        ]
+    
+    # Process with Auto mode orchestrator
+    result = await process_auto_mode_message(
+        db=db,
+        chat_session_id=request.chat_session_id,
+        message=request.message,
+        attachments=attachments,
+        conversation_history=conversation_history,
+        user_id=current_user.get("email"),
+    )
+
+    await db.commit()
+
+    # Convert response
+    action_proposal = None
+    if result.action_proposal:
+        action_proposal = AutoModeActionProposal(
+            id=result.action_proposal.id,
+            action_type=result.action_proposal.action_type,
+            title=result.action_proposal.title,
+            description=result.action_proposal.description,
+            target_type=result.action_proposal.target_type,
+            target_id=result.action_proposal.target_id,
+            target_name=result.action_proposal.target_name,
+            payload=result.action_proposal.payload,
+            confidence=result.action_proposal.confidence,
+            reasoning=result.action_proposal.reasoning,
+            requires_confirmation=result.action_proposal.requires_confirmation,
+            auto_execute_eligible=result.action_proposal.auto_execute_eligible,
+        )
+    
+    # Convert execution steps if present
+    steps = None
+    if result.steps:
+        steps = [
+            AutoModeExecutionStep(
+                action=step.action,
+                description=step.description,
+                url=step.url,
+                element=step.element,
+                duration_ms=step.duration_ms,
+                success=step.success,
+                error=step.error,
+            )
+            for step in result.steps
+        ]
+
+    return AutoModeResponse(
+        success=result.success,
+        intent_type=result.intent_type,
+        content=result.content,
+        action_proposal=action_proposal,
+        session_id=result.session_id,
+        auto_execute_enabled=result.auto_execute_enabled,
+        error=result.error,
+        model=result.model,
+        intent_confidence=result.intent_confidence,
+        # Direct execution fields
+        execution_id=result.execution_id,
+        thinking=result.thinking,
+        thinking_duration_ms=result.thinking_duration_ms,
+        steps=steps,
+        trace_id=result.trace_id,
+        extracted_data=result.extracted_data,
+    )
+
+
+class ExecuteAutoActionRequest(BaseModel):
+    """Request to execute an auto mode action."""
+    action_id: str
+    auto_executed: bool = False  # Was this auto-executed?
+
+
+class ExecuteAutoActionResponse(BaseModel):
+    """Response from auto action execution."""
+    success: bool
+    message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/auto/execute", response_model=ExecuteAutoActionResponse)
+async def execute_auto_action(
+    request: ExecuteAutoActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a confirmed action from auto mode.
+    
+    Called when user clicks "Approve" on an action proposal,
+    or automatically if auto-execute is enabled.
+    """
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Execute auto action: {request.action_id}, auto_executed={request.auto_executed}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.execute_action(
+        action_log_id=request.action_id,
+        auto_executed=request.auto_executed,
+    )
+    
+    await db.commit()
+    
+    return ExecuteAutoActionResponse(
+        success=result.get("success", False),
+        message=result.get("summary") or result.get("message"),
+        result=result if result.get("success") else None,
+        error=result.get("error"),
+    )
+
+
+class CancelAutoActionRequest(BaseModel):
+    """Request to cancel an auto mode action."""
+    action_id: str
+
+
+@router.post("/chat/auto/cancel", response_model=ExecuteAutoActionResponse)
+async def cancel_auto_action(
+    request: CancelAutoActionRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Cancel a proposed action from auto mode."""
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Cancel auto action: {request.action_id}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.cancel_action(request.action_id)
+    
+    await db.commit()
+    
+    return ExecuteAutoActionResponse(
+        success=result.get("success", False),
+        message=result.get("message"),
+        error=result.get("error"),
+    )
+
+
+class ToggleAutoExecuteRequest(BaseModel):
+    """Request to toggle auto-execute."""
+    chat_session_id: str
+    enabled: bool
+
+
+class ToggleAutoExecuteResponse(BaseModel):
+    """Response from toggle auto-execute."""
+    success: bool
+    auto_execute: bool = False
+    error: Optional[str] = None
+
+
+@router.post("/chat/auto/toggle-auto-execute", response_model=ToggleAutoExecuteResponse)
+async def toggle_auto_execute(
+    request: ToggleAutoExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Toggle auto-execute mode for a chat session."""
+    from app.services.auto_mode import AutoModeOrchestrator
+    
+    logger.info(f"Toggle auto-execute: session={request.chat_session_id}, enabled={request.enabled}")
+    
+    orchestrator = AutoModeOrchestrator(db)
+    result = await orchestrator.toggle_auto_execute(
+        chat_session_id=request.chat_session_id,
+        enabled=request.enabled,
+    )
+    
+    await db.commit()
+    
+    return ToggleAutoExecuteResponse(
+        success=result.get("success", False),
+        auto_execute=result.get("auto_execute", False),
+        error=result.get("error"),
+    )
+
+
+# =============================================================================
+# AGENT CHAT BROWSER MODE ENDPOINTS
+# =============================================================================
+
+class BrowserExecuteRequest(BaseModel):
+    """Request for agent chat browser execution."""
+    chat_session_id: str
+    message: str  # User's browser task request
+    platform: Optional[str] = None  # Target platform for auth (linkedin, twitter, etc.)
+    target_url: Optional[str] = None  # Specific URL to navigate to
+    business_profile_id: Optional[str] = None  # For fetching stored browser context
+    conversation_history: Optional[List[ChatMessage]] = None
+    model: Optional[str] = None  # Model key: minimax-m2.1 (default), kimi-k2, glm-4.7
+
+
+class BrowserExecutionStep(BaseModel):
+    """A single step in browser execution."""
+    action: str  # navigate, click, type, extract, etc.
+    description: str  # Human-readable description
+    url: Optional[str] = None
+    element: Optional[str] = None
+    duration_ms: Optional[int] = None
+    screenshot: Optional[str] = None  # base64 if captured
+    success: bool = True
+    error: Optional[str] = None
+
+
+class BrowserExecuteResponse(BaseModel):
+    """Response from agent chat browser execution."""
+    success: bool
+    status: str  # pending, running, completed, failed
+    execution_id: Optional[str] = None
+    vnc_url: Optional[str] = None  # noVNC URL for live viewing
+
+    # Structured response fields
+    content: Optional[str] = None  # Clean summary for display (no raw logs)
+    thinking: Optional[str] = None  # LLM reasoning (collapsible)
+    thinking_duration_ms: Optional[int] = None  # How long thinking took
+    steps: Optional[List[BrowserExecutionStep]] = None  # Navigation steps (collapsible)
+
+    # Trace integration
+    trace_id: Optional[str] = None  # Link to full trace in Traces tab
+
+    # Additional data
+    extracted_data: Optional[Dict[str, Any]] = None  # Data extracted from browser
+    error: Optional[str] = None
+    model: Optional[str] = None
+
+
+class BrowserStatusResponse(BaseModel):
+    """Browser execution status response."""
+    success: bool
+    status: str  # pending, running, completed, failed
+    execution_id: str
+    vnc_url: Optional[str] = None
+    progress: Optional[Dict[str, Any]] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@router.post("/chat/browser/execute", response_model=BrowserExecuteResponse)
+async def execute_browser_task(
+    request: BrowserExecuteRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute a browser automation task from Agent Chat.
+
+    This endpoint:
+    1. Loads the browser agent prompt from PromptManager
+    2. Injects stored browser context (cookies) for authenticated access
+    3. Routes to AGENT_BROWSER_SERVICE_URL (headed, with noVNC)
+    4. Returns vnc_url for live viewing via Eye icon toggle
+
+    The browser container runs in headed mode with noVNC for visibility.
+    """
+    import os
+    import uuid
+    from app.services.growth_worker import execute_growth_browser_task, get_stored_browser_context
+
+    logger.info(f"Browser execute request: session={request.chat_session_id}, platform={request.platform}")
+
+    execution_id = f"browser-{uuid.uuid4().hex[:12]}"
+
+    # Get browser service URL - use AGENT service for agent chat (headed with noVNC)
+    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL
+
+    if not agent_browser_url:
+        return BrowserExecuteResponse(
+            success=False,
+            status="failed",
+            error="AGENT_BROWSER_SERVICE_URL or GROWTH_BROWSER_SERVICE_URL not configured.",
+        )
+
+    # Get noVNC URL for live viewing - use AGENT_NOVNC_URL for agent browser service
+    vnc_url = settings.AGENT_NOVNC_URL or settings.GROWTH_NOVNC_URL
+    if not vnc_url and agent_browser_url:
+        # Try to derive noVNC URL from browser service URL
+        # Default noVNC runs on port 6081
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(agent_browser_url)
+            vnc_url = f"http://{parsed.hostname}:6081/vnc_lite.html?autoconnect=true"
+        except:
+            pass
+
+    # Load browser agent prompt from PromptManager (if synced) or use default
+    from app.services.prompt_manager import render_prompt
+
+    system_prompt = None
+    try:
+        system_prompt = await render_prompt(
+            db,
+            "agent_chat_browser_system",
+            {
+                "user_request": request.message,
+                "context_info": f"Platform: {request.platform}" if request.platform else "General web task",
+            }
+        )
+    except Exception as e:
+        logger.warning(f"Failed to load browser prompt from PromptManager: {e}")
+
+    if not system_prompt:
+        # Default prompt when PromptManager doesn't have the prompt yet
+        system_prompt = """You are a Browser Agent with full automation capabilities.
+You have access to stored browser authentication (cookies/sessions) for platforms like LinkedIn, Twitter, Gmail, and Reddit.
+
+When asked to access accounts or perform actions:
+1. Use the provided authentication context to log into accounts
+2. Navigate to the requested pages
+3. Perform the requested actions (read emails, send messages, etc.)
+4. Extract and report relevant data
+
+You can:
+- Access authenticated sessions on social platforms
+- Read and compose emails in Gmail
+- Browse LinkedIn profiles and messages
+- Post and interact on Twitter/X
+- Browse Reddit discussions
+
+Execute the user's request step by step and report results clearly."""
+
+    # Build the task prompt
+    task_prompt = f"""{system_prompt}
+
+User Request: {request.message}
+"""
+    if request.target_url:
+        task_prompt += f"\nTarget URL: {request.target_url}"
+    if request.platform:
+        task_prompt += f"\nPlatform: {request.platform}"
+
+    # Determine platform for auth context
+    platform = request.platform
+
+    # Try to detect platform from URL first
+    if not platform and request.target_url:
+        url_lower = (request.target_url or "").lower()
+        if "linkedin" in url_lower:
+            platform = "linkedin"
+        elif "twitter" in url_lower or "x.com" in url_lower:
+            platform = "twitter"
+        elif "reddit" in url_lower:
+            platform = "reddit"
+        elif "gmail" in url_lower or "mail.google" in url_lower or "google.com" in url_lower:
+            platform = "gmail"
+
+    # If still no platform, try to detect from message content
+    if not platform:
+        message_lower = request.message.lower()
+        if any(kw in message_lower for kw in ['email', 'gmail', 'inbox', 'mail']):
+            platform = "gmail"
+        elif any(kw in message_lower for kw in ['linkedin', 'profile', 'connection']):
+            platform = "linkedin"
+        elif any(kw in message_lower for kw in ['twitter', 'tweet', 'x.com']):
+            platform = "twitter"
+        elif any(kw in message_lower for kw in ['reddit', 'subreddit', 'r/']):
+            platform = "reddit"
+        elif any(kw in message_lower for kw in ['calendar', 'schedule', 'meeting', 'event']):
+            platform = "calendar"
+
+    logger.info(f"Browser task platform detection: platform={platform}, message_preview={request.message[:50]}...")
+
+    # Execute browser task with auth context
+    business_profile_uuid = None
+    if request.business_profile_id:
+        try:
+            business_profile_uuid = UUID(request.business_profile_id)
+        except:
+            pass
+
+    # Create trace for this execution
+    from app.services.trace_logger import ChatTraceLogger
+    import time
+
+    trace_id = None
+    start_time = time.time()
+
+    try:
+        # Start trace logging
+        async with ChatTraceLogger(
+            db,
+            business_profile_id=business_profile_uuid,
+            context_type="agent_chat_browser",
+        ) as trace:
+            trace.set_model("browser-agent", "browser-use")
+            await trace.log_user_message(request.message)
+
+            trace_id = str(trace.chat.id) if trace.chat else None
+
+            # Execute with the agent browser service (headed mode with noVNC)
+            # Model selection: use request.model or default from settings
+            selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
+            result = await execute_growth_browser_task(
+                prompt=task_prompt,
+                task_name=execution_id,
+                platform=platform,
+                use_auth=True,  # Always try to use stored auth
+                business_profile_id=business_profile_uuid,
+                record_session=True,  # Record for agent chat visibility
+                service_url=agent_browser_url,
+                model=selected_model,  # Pass model to browser service
+            )
+
+            if result.get("error"):
+                await trace.log_error(result.get("message") or result.get("error"))
+                return BrowserExecuteResponse(
+                    success=False,
+                    status="failed",
+                    execution_id=execution_id,
+                    vnc_url=vnc_url,
+                    trace_id=trace_id,
+                    error=result.get("message") or result.get("error"),
+                )
+
+            # Parse result - separate thinking from content
+            raw_output = result.get("output", "")
+            history = result.get("history", [])
+
+            # Extract thinking and clean content
+            thinking = None
+            content = raw_output
+
+            # Parse thinking from model_output if present
+            if isinstance(raw_output, str):
+                # Look for thinking patterns: "thinking=..." or "<thinking>..." blocks
+                import re
+                thinking_match = re.search(
+                    r'(?:thinking[=:"\']|<thinking>)(.*?)(?:["\']|</thinking>|(?=\n\n|\nUser Request:))',
+                    raw_output,
+                    re.DOTALL | re.IGNORECASE
+                )
+                if thinking_match:
+                    thinking = thinking_match.group(1).strip()
+
+                # Clean content: remove raw execution logs, keep summary
+                # Look for clean summary patterns
+                summary_patterns = [
+                    r'(?:I attempted|I navigated|Current status|To complete|Summary)[:\s]+(.*?)(?=\n\nExecution Steps:|$)',
+                    r'^(.*?)(?=\n\n(?:Execution Steps|1\. model_output|<step_info>))',
+                ]
+                for pattern in summary_patterns:
+                    match = re.search(pattern, raw_output, re.DOTALL)
+                    if match:
+                        content = match.group(1).strip()
+                        break
+                else:
+                    # If no pattern matched, just take first 500 chars and truncate
+                    if len(raw_output) > 500:
+                        content = raw_output[:500] + "..."
+
+            # Build structured steps from history
+            # browser-use returns history in different formats depending on version
+            steps = []
+            for entry in history:
+                if isinstance(entry, dict):
+                    # Extract action from various possible formats
+                    action = entry.get("action") or entry.get("type") or "navigate"
+                    description = entry.get("description", "")
+
+                    # Handle browser-use ActionResult format
+                    if not description:
+                        # Try to build description from result data
+                        if "result" in entry:
+                            result_data = entry.get("result")
+                            if isinstance(result_data, str):
+                                description = result_data[:200]
+                            elif isinstance(result_data, list) and result_data:
+                                # ActionResult list
+                                first_result = result_data[0] if result_data else {}
+                                if isinstance(first_result, dict):
+                                    description = first_result.get("extracted_content", "") or str(first_result)[:200]
+                        elif "model_output" in entry:
+                            model_out = entry.get("model_output")
+                            if model_out:
+                                description = str(model_out)[:200]
+
+                    # Try to extract URL from various sources
+                    url = entry.get("url")
+                    if not url and "state" in entry:
+                        state = entry.get("state", {})
+                        if isinstance(state, dict):
+                            url = state.get("url")
+
+                    # Determine success from result
+                    success = entry.get("success", True)
+                    if "result" in entry:
+                        result_data = entry.get("result")
+                        if isinstance(result_data, list) and result_data:
+                            first_result = result_data[0] if result_data else {}
+                            if isinstance(first_result, dict):
+                                success = first_result.get("is_done", True) or first_result.get("success", True)
+
+                    steps.append(BrowserExecutionStep(
+                        action=action if action != "unknown" else "navigate",
+                        description=description or f"Step {len(steps) + 1}",
+                        url=url,
+                        element=entry.get("element"),
+                        duration_ms=entry.get("duration_ms"),
+                        success=success if success is not None else True,
+                        error=entry.get("error"),
+                    ))
+
+            # Log to trace
+            await trace.log_assistant_message(content)
+            for step in steps:
+                await trace.log_info(f"Step: {step.action} - {step.description}")
+
+            thinking_duration = int((time.time() - start_time) * 1000)
+
+            return BrowserExecuteResponse(
+                success=True,
+                status="completed",
+                execution_id=execution_id,
+                vnc_url=vnc_url,
+                content=content,
+                thinking=thinking,
+                thinking_duration_ms=thinking_duration,
+                steps=steps if steps else None,
+                trace_id=trace_id,
+                extracted_data=result.get("extracted_data"),
+                model="browser-agent",
+            )
+
+    except Exception as e:
+        logger.exception(f"Browser execution error: {e}")
+        return BrowserExecuteResponse(
+            success=False,
+            status="failed",
+            execution_id=execution_id,
+            vnc_url=vnc_url,
+            error=str(e),
+        )
+
+
+@router.get("/chat/browser/status/{execution_id}", response_model=BrowserStatusResponse)
+async def get_browser_status(
+    execution_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Get the status of a browser execution task.
+
+    This allows the frontend to poll for completion and display progress.
+    """
+    # For now, since we execute synchronously above, this is mostly for future async support
+    # In production, you'd store execution state in DB or Redis
+
+    vnc_url = settings.GROWTH_NOVNC_URL
+
+    return BrowserStatusResponse(
+        success=True,
+        status="unknown",  # Would be fetched from state store
+        execution_id=execution_id,
+        vnc_url=vnc_url,
+        progress=None,
+        result=None,
+    )
+
+
+@router.get("/chat/browser/vnc-url")
+async def get_browser_vnc_url(
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Get the noVNC URL for the agent browser service.
+
+    Used by the frontend Eye icon toggle to show/hide live browser view.
+    """
+    # Use AGENT_NOVNC_URL for the agent browser (headed with noVNC on port 6082)
+    vnc_url = settings.AGENT_NOVNC_URL or settings.GROWTH_NOVNC_URL
+    agent_browser_url = settings.AGENT_BROWSER_SERVICE_URL or settings.GROWTH_BROWSER_SERVICE_URL
+
+    # Try to check if browser service is available
+    browser_ok = False
+    if agent_browser_url:
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.get(f"{agent_browser_url.rstrip('/')}/status")
+                browser_ok = response.status_code == 200
+        except:
+            pass
+
+    return {
+        "vnc_url": vnc_url,
+        "browser_service_url": agent_browser_url,
+        "browser_service_available": browser_ok,
+        "live_view_enabled": bool(vnc_url and browser_ok),
+    }
+
+
+# =============================================================================
+# AGENT CHAT CODE MODE ENDPOINTS
+# =============================================================================
+
+class CodeExecuteRequest(BaseModel):
+    """Request for agent chat code execution."""
+    chat_session_id: str
+    code: str  # Code to execute
+    language: str = "python"  # python, javascript, shell
+    show_in_terminal: bool = True  # Display in terminal window
+    timeout: float = 60.0  # Timeout in seconds
+    model: Optional[str] = None  # Model key for code generation
+
+
+class CodeGenerateRequest(BaseModel):
+    """Request for code generation + execution."""
+    chat_session_id: str
+    prompt: str  # Natural language prompt
+    language: str = "python"  # Target language
+    execute: bool = True  # Execute after generation
+    show_in_terminal: bool = True
+    timeout: float = 60.0
+    model: Optional[str] = None  # Model key: minimax-m2.1, kimi-k2, glm-4.7
+    # File content for analysis (from attachments)
+    file_content: Optional[str] = None
+    file_name: Optional[str] = None
+
+
+class CodeExecuteResponse(BaseModel):
+    """Response from code execution."""
+    success: bool
+    output: Optional[str] = None
+    error: Optional[str] = None
+    exit_code: int = 0
+    language: str = "python"
+    duration_ms: Optional[int] = None
+    execution_id: Optional[str] = None
+    generated_code: Optional[str] = None
+    model_used: Optional[str] = None
+
+
+@router.post("/chat/code/execute", response_model=CodeExecuteResponse)
+async def execute_code_task(
+    request: CodeExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Execute code via the unified agent container.
+
+    Code is executed in the container's terminal (xterm/tmux) and
+    output is captured and returned.
+    """
+    import httpx
+
+    agent_service_url = settings.AGENT_BROWSER_SERVICE_URL
+
+    if not agent_service_url:
+        return CodeExecuteResponse(
+            success=False,
+            error="Agent service not configured. Set AGENT_BROWSER_SERVICE_URL.",
+        )
+
+    execute_url = f"{agent_service_url.rstrip('/')}/code/execute"
+    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
+    logger.info(f"Code execute request: language={request.language}, model={selected_model}")
+
+    try:
+        async with httpx.AsyncClient(timeout=request.timeout + 10) as client:
+            response = await client.post(
+                execute_url,
+                json={
+                    "code": request.code,
+                    "language": request.language,
+                    "show_in_terminal": request.show_in_terminal,
+                    "timeout": request.timeout,
+                    "model": selected_model,
+                }
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                return CodeExecuteResponse(
+                    success=result.get("success", False),
+                    output=result.get("output"),
+                    error=result.get("error"),
+                    exit_code=result.get("exit_code", 0),
+                    language=result.get("language", request.language),
+                    duration_ms=result.get("duration_ms"),
+                    execution_id=result.get("execution_id"),
+                )
+            else:
+                return CodeExecuteResponse(
+                    success=False,
+                    error=f"Agent service error: {response.status_code}",
+                )
+
+    except httpx.ConnectError as e:
+        logger.error(f"Cannot connect to agent service: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=f"Cannot connect to agent service. Is the container running?",
+        )
+    except Exception as e:
+        logger.exception(f"Code execution error: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+@router.post("/chat/code/generate", response_model=CodeExecuteResponse)
+async def generate_code_task(
+    request: CodeGenerateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Generate code from natural language prompt and optionally execute it.
+
+    Uses the selected LLM model to generate code, then executes it
+    in the unified agent container if execute=True.
+    """
+    import httpx
+
+    agent_service_url = settings.AGENT_BROWSER_SERVICE_URL
+
+    if not agent_service_url:
+        return CodeExecuteResponse(
+            success=False,
+            error="Agent service not configured. Set AGENT_BROWSER_SERVICE_URL.",
+        )
+
+    generate_url = f"{agent_service_url.rstrip('/')}/code/generate"
+    selected_model = request.model or settings.DEFAULT_AGENT_MODEL
+
+    logger.info(f"Code generate request: language={request.language}, model={selected_model}")
+
+    try:
+        async with httpx.AsyncClient(timeout=request.timeout + 30) as client:
+            response = await client.post(
+                generate_url,
+                json={
+                    "prompt": request.prompt,
+                    "language": request.language,
+                    "execute": request.execute,
+                    "show_in_terminal": request.show_in_terminal,
+                    "timeout": request.timeout,
+                    "model": selected_model,
+                    "file_content": request.file_content,
+                    "file_name": request.file_name,
+                }
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                return CodeExecuteResponse(
+                    success=result.get("success", False),
+                    output=result.get("output"),
+                    error=result.get("error"),
+                    exit_code=result.get("exit_code", 0),
+                    language=result.get("language", request.language),
+                    duration_ms=result.get("duration_ms"),
+                    execution_id=result.get("execution_id"),
+                    generated_code=result.get("generated_code"),
+                    model_used=result.get("model_used"),
+                )
+            else:
+                return CodeExecuteResponse(
+                    success=False,
+                    error=f"Agent service error: {response.status_code}",
+                )
+
+    except httpx.ConnectError as e:
+        logger.error(f"Cannot connect to agent service: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=f"Cannot connect to agent service. Is the container running?",
+        )
+    except Exception as e:
+        logger.exception(f"Code generation error: {e}")
+        return CodeExecuteResponse(
+            success=False,
+            error=str(e),
+        )
+
+
+@router.get("/chat/code/models")
+async def list_code_models(
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    List available models for code generation.
+    """
+    return {
+        "default": settings.DEFAULT_AGENT_MODEL,
+        "models": {
+            "kimi-k2.5": {
+                "id": "moonshotai/Kimi-K2.5",
+                "name": "Kimi K2.5",
+                "description": "Default",
+            },
+            "minimax-m2.1": {
+                "id": "MiniMaxAI/MiniMax-M2.1",
+                "name": "MiniMax M2.1",
+                "description": "Fallback (fast)",
+            },
+            "kimi-k2": {
+                "id": "moonshotai/Kimi-K2.5",
+                "name": "Kimi K2 (alias)",
+                "description": "Alias for K2.5",
+            },
+            "glm-4.7": {
+                "id": "zai-org/GLM-4.7-FP8",
+                "name": "GLM 4.7",
+                "description": "Alternative reasoning",
+            },
+        },
     }

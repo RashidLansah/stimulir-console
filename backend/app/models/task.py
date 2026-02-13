@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, JSON, Enum as SQLEnum, Integer, Text, Boolean, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -13,8 +13,9 @@ class TaskStatus(str, enum.Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
     NEEDS_CONTEXT = "needs_context"
-    NEEDS_HUMAN = "needs_human"  # Exceeded max attempts, needs manual intervention
     FAILED = "failed"  # Terminal failure state
+    BOOKKEEPING = "bookkeeping"  # Being processed by bookkeeper worker
+    BOOKED = "booked"  # Bookkeeping completed successfully (terminal state)
 
 
 class SourceStatus(str, enum.Enum):
@@ -29,6 +30,7 @@ class TaskType(str, enum.Enum):
     EXPENSE = "expense"
     RECONCILIATION = "reconciliation"
     BANK_TRANSACTION = "bank_transaction"
+    BOOKKEEPING = "bookkeeping"  # Xero automation tasks
 
 class BusinessProfile(Base):
     __tablename__ = "business_profiles"
@@ -85,8 +87,16 @@ class Task(Base):
     # Metadata
     created_at = Column(DateTime, default=datetime.utcnow)
     verified_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)  # Terminal completion timestamp (booked/failed/etc.)
     verified_by = Column(UUID(as_uuid=True), nullable=True)  # User ID from Auth
     deleted_at = Column(DateTime, nullable=True)  # Soft delete timestamp
+
+    # Error tracking (worker failures)
+    last_error = Column(Text, nullable=True)
+    last_error_trace = Column(Text, nullable=True)
+    last_error_at = Column(DateTime, nullable=True)
+    last_error_run_id = Column(String, nullable=True)
+    last_error_step = Column(String, nullable=True)
 
     # Task lineage - for linking reconciliation tasks to source bank_transactions
     source_task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True)
@@ -98,6 +108,11 @@ class Task(Base):
     session_recording_url = Column(String, nullable=True)  # Supabase storage URL
     session_recording_duration = Column(Float, nullable=True)  # Duration in seconds
 
+    # Lightpanda/Chrome executor: Screenshots and timeline (no video)
+    screenshot_urls = Column(JSONB, default=list)  # Array of Supabase screenshot URLs
+    execution_timeline = Column(JSONB, nullable=True)  # JSON timeline of execution steps
+    executor_type = Column(String, default="browser_use", nullable=True)  # lightpanda, chrome_headless, browser_use
+
     # Relationships
     business_profile = relationship("BusinessProfile", back_populates="tasks")
     source_connection = relationship("NangoConnection", back_populates="tasks")
@@ -106,3 +121,30 @@ class Task(Base):
 
     # Self-referential relationship for task lineage
     source_task = relationship("Task", remote_side=[id], foreign_keys=[source_task_id])
+
+
+class StepDefinition(Base):
+    """
+    Step definitions for executor flows.
+
+    Database-driven step definitions allow updating automation flows
+    without code changes. Used by StepExecutor for Lightpanda/Chrome.
+    """
+    __tablename__ = "step_definitions"
+
+    id = Column(Integer, primary_key=True)
+    flow_name = Column(String, nullable=False, index=True)
+    step_number = Column(Integer, nullable=False)
+    action = Column(String, nullable=False)  # navigate, click, fill, wait_for_selector, etc.
+    selector = Column(Text, nullable=True)  # CSS selector for target element
+    value = Column(Text, nullable=True)  # Value to fill or URL to navigate
+    milestone = Column(Boolean, default=False, nullable=False)  # Capture screenshot after this step
+    timeout = Column(Integer, default=10000, nullable=False)  # Timeout in milliseconds
+    retry_count = Column(Integer, default=0, nullable=False)  # Number of retries on failure
+    condition = Column(Text, nullable=True)  # Conditional logic (e.g., "skip if already logged in")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('flow_name', 'step_number', name='uq_step_definition_flow_step'),
+    )

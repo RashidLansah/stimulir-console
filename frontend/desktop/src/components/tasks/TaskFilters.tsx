@@ -106,11 +106,11 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
         ref={toggleRef}
         onClick={onToggle}
         className={cn(
-          "flex items-center gap-2 px-3 py-2 rounded-lg border transition-all",
-          isOpen ? "bg-primary text-primary-foreground border-primary" : "bg-card hover:bg-secondary border-border"
+          "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-card transition-colors",
+          isOpen ? "bg-accent text-foreground border-primary/25" : "text-foreground hover:bg-secondary/60"
         )}
       >
-        <Filter className="w-4 h-4" />
+        <Filter className={cn("w-4 h-4", isOpen && "text-primary")} />
         <span className="text-sm font-medium">Filters</span>
         {activeFiltersCount > 0 && (
           <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-accent text-accent-foreground">
@@ -240,4 +240,3 @@ export function TaskFilters({ filters, onChange, isOpen, onToggle }: TaskFilters
     </div>
   );
 }
-

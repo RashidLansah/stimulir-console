@@ -1,118 +1,42 @@
 #!/bin/bash
 set -e
 
-# Browser-Use Service Entrypoint
-# Starts Xvfb, x11vnc, noVNC, and the application
+XVFB_PID=""
+WEBSOCKIFY_PID=""
 
-echo "Starting browser-use service..."
+cleanup() {
+    kill "$XVFB_PID" 2>/dev/null || true
+    kill "$WEBSOCKIFY_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
 
-# Start Xvfb (virtual framebuffer)
-echo "Starting Xvfb on display :99..."
-Xvfb :99 -screen 0 1920x1080x24 -ac &
+# Start Xvfb (virtual framebuffer) in background
+Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
 XVFB_PID=$!
+export DISPLAY=:99
 
 # Wait for Xvfb to start
-sleep 2
-
-# Verify Xvfb is running
-if ! kill -0 $XVFB_PID 2>/dev/null; then
-    echo "ERROR: Xvfb failed to start"
-    exit 1
-fi
-echo "Xvfb started (PID: $XVFB_PID)"
-
-# Start x11vnc (VNC server)
-echo "Starting x11vnc on port ${VNC_PORT:-5900}..."
-
-# Build x11vnc command - passwordless if VNC_PASSWORD is empty or "none"
-VNC_AUTH_ARGS=""
-if [ -z "$VNC_PASSWORD" ] || [ "$VNC_PASSWORD" = "none" ]; then
-    echo "Running in passwordless mode"
-    VNC_AUTH_ARGS="-nopw"
-else
-    VNC_AUTH_ARGS="-passwd $VNC_PASSWORD"
-fi
-
-x11vnc -display :99 \
-    -forever \
-    -shared \
-    -rfbport ${VNC_PORT:-5900} \
-    $VNC_AUTH_ARGS \
-    -xkb \
-    -noxrecord \
-    -noxfixes \
-    -noxdamage \
-    -bg
-
-# Wait for x11vnc to start
-sleep 2
-
-echo "x11vnc started on port ${VNC_PORT:-5900}"
-
-# Start noVNC (web-based VNC client)
-echo "Starting noVNC on port ${NOVNC_PORT:-6080}..."
-
-# Find noVNC installation
-NOVNC_PATH="/usr/share/novnc"
-if [ ! -d "$NOVNC_PATH" ]; then
-    NOVNC_PATH="/opt/novnc"
-fi
-
-# Start websockify (noVNC proxy)
-websockify \
-    --web=$NOVNC_PATH \
-    ${NOVNC_PORT:-6080} \
-    localhost:${VNC_PORT:-5900} &
-WEBSOCKIFY_PID=$!
-
-# Wait for websockify to start
-sleep 2
-
-if ! kill -0 $WEBSOCKIFY_PID 2>/dev/null; then
-    echo "WARNING: noVNC/websockify may not have started properly"
-else
-    echo "noVNC started on port ${NOVNC_PORT:-6080}"
-    echo "Access browser view at: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
-fi
-
-# Start browser-use API service
-echo "Starting browser-use API on port ${BROWSER_SERVICE_PORT:-8888}..."
-uvicorn app:app --host 0.0.0.0 --port ${BROWSER_SERVICE_PORT:-8888} &
-API_PID=$!
-
-# Wait for API to start
 sleep 1
 
-if ! kill -0 $API_PID 2>/dev/null; then
-    echo "WARNING: browser-use API may not have started properly"
-else
-    echo "browser-use API started on port ${BROWSER_SERVICE_PORT:-8888}"
+# Start noVNC if VNC_ENABLED is not explicitly false
+if [ "${VNC_ENABLED:-true}" = "true" ]; then
+    mkdir -p /tmp/novnc
+    cd /usr/share/novnc
+    # Debian's noVNC package ships novnc_proxy under /usr/share/novnc/utils.
+    if [ -x /usr/share/novnc/utils/novnc_proxy ]; then
+        /usr/share/novnc/utils/novnc_proxy --listen 0.0.0.0:${NOVNC_PORT:-6080} --vnc localhost:${VNC_PORT:-5900} &
+        WEBSOCKIFY_PID=$!
+    elif command -v novnc_proxy >/dev/null 2>&1; then
+        novnc_proxy --listen 0.0.0.0:${NOVNC_PORT:-6080} --vnc localhost:${VNC_PORT:-5900} &
+        WEBSOCKIFY_PID=$!
+    elif command -v websockify >/dev/null 2>&1; then
+        websockify --web=/usr/share/novnc 0.0.0.0:${NOVNC_PORT:-6080} localhost:${VNC_PORT:-5900} &
+        WEBSOCKIFY_PID=$!
+    else
+        echo "WARN: websockify is unavailable, skipping noVNC startup"
+    fi
 fi
 
-# Print status
-echo ""
-echo "========================================="
-echo "Browser-Use Service Ready"
-echo "========================================="
-echo "Display: :99"
-echo "VNC Port: ${VNC_PORT:-5900}"
-echo "noVNC Port: ${NOVNC_PORT:-6080}"
-echo "noVNC URL: http://localhost:${NOVNC_PORT:-6080}/vnc.html"
-echo "API Port: ${BROWSER_SERVICE_PORT:-8888}"
-echo "========================================="
-echo ""
-
-# If a command was passed, execute it
-if [ "$#" -gt 0 ]; then
-    exec "$@"
-else
-    # Keep the container running
-    echo "Browser service running. Press Ctrl+C to stop."
-
-    # Wait for any child process to exit
-    wait -n
-
-    # If a process exits unexpectedly, log and exit
-    echo "A service exited unexpectedly. Shutting down..."
-    exit 1
-fi
+# Return to app directory and start the browser-use service
+cd /app
+exec python3 app.py

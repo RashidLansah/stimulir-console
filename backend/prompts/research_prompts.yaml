@@ -1,5 +1,5 @@
 # Research Prompts - Browser-use research task prompts
-# These prompts are used by the research worker to search Gmail, Calendar, etc.
+# Optimized for fast, tool-capable models (default: Kimi-K2.5) - concise, directive, minimal deliberation.
 # Variables use {{variable_name}} syntax and are escaped before injection.
 
 - key: gmail_invoice_search
@@ -15,73 +15,35 @@
     date_range_start: string
     date_range_end: string
   content: |
-    You are researching a bank transaction to find matching invoices or receipts in Gmail.
+    Search Gmail for an invoice or receipt matching this bank transaction.
 
     <transaction>
       <vendor>{{vendor_name}}</vendor>
       <amount>{{currency}} {{amount}}</amount>
       <date>{{transaction_date}}</date>
       <reference>{{reference}}</reference>
-      <description>{{description}}</description>
     </transaction>
 
-    <search_parameters>
-      <date_range_start>{{date_range_start}}</date_range_start>
-      <date_range_end>{{date_range_end}}</date_range_end>
-    </search_parameters>
-
     <instructions>
-    1. Navigate to Gmail (https://mail.google.com)
-    2. Click the search bar at the top
+    1. Go to https://mail.google.com
+    2. Click the search bar and search: `{{vendor_name}} after:{{date_range_start}} before:{{date_range_end}}`
+    3. If results found: click the most relevant email, open it, and extract details below
+    4. If no results: try `from:{{vendor_name}}` OR `{{vendor_name}} invoice`
+    5. Stop after finding a match or trying 3 searches max
 
-    **SEARCH STRATEGY - Start Broad, Then Narrow:**
-
-    **Round 1 - Broadest Search (try first):**
-    Search: `{{vendor_name}} after:{{date_range_start}} before:{{date_range_end}}`
-    - This searches EVERYWHERE (subject, body, sender) for the vendor name
-    - If you find relevant results, examine them before trying other searches
-
-    **Round 2 - If Round 1 has too many results or no matches:**
-    Try ONE of these variations:
-    - `{{vendor_name}} invoice` (add "invoice" to narrow)
-    - `{{vendor_name}} receipt`
-    - `{{vendor_name}} payment`
-    - `{{vendor_name}} {{amount}}` (add amount to narrow)
-
-    **Round 3 - If still no match, try sender-based:**
-    - `from:{{vendor_name}}`
-    - `from:billing` (for billing@vendor.com addresses)
-    - `from:invoice` (for invoice@vendor.com addresses)
-
-    **IMPORTANT:**
-    - Do NOT use `subject:` prefix unless other searches fail - it's too restrictive
-    - Always include the date filter: `after:{{date_range_start}} before:{{date_range_end}}`
-    - Stop searching once you find a relevant email - don't try all variations
-    - **Currency Note:** Bank transaction is in {{currency}}, but the invoice email may show a different currency (e.g., USD $). The amounts should roughly match after conversion.
-
-    3. **When you find a relevant email in search results:**
-       - **CLICK on the email** to open it (don't just read the preview)
-       - Wait for the email to fully load
-       - Read the email body for invoice/receipt details
-       - Check for attachments (PDFs, images)
-
-    4. **Extract these details from the opened email:**
-       - Email subject and sender address
-       - Invoice/receipt number
-       - Amount and currency
-       - Date of invoice
-       - Attachment names (if any)
-       - Any order/transaction reference numbers
-
-    5. **If the email has attachments:**
-       - Note the attachment names (e.g., "Invoice_123.pdf")
-       - You don't need to open attachments - just note they exist
-
-    6. **Mark task complete** once you have extracted the details
+    IMPORTANT:
+    - Do NOT use `subject:` prefix - Gmail default search is broader
+    - Currency may differ between bank ({{currency}}) and invoice email - match by vendor name
+    - Click the email to open it before extracting details
+    - Prioritize emails where BOTH date and amount are closest to transaction
+    - Rank candidate invoices by: (1) amount closeness, (2) date closeness, (3) vendor/domain match
+    - If multiple invoices exist, explicitly pick the best candidate and explain why it best matches this transaction
+    - If amount is in a different currency (e.g. USD vs {{currency}}), include approximate conversion in notes
+    - When currency differs, estimate converted amount and include whether it is within a reasonable tolerance
+    - If no exact invoice match exists, still return top candidate invoices with amount/date evidence
     </instructions>
 
     <output_format>
-    Return a JSON object with:
     {
       "found_invoice": true/false,
       "confidence": 0.0-1.0,
@@ -93,8 +55,21 @@
         "amount_found": "...",
         "attachments": ["..."]
       },
+      "candidate_matches": [
+        {
+          "invoice_number": "...",
+          "amount_found": "...",
+          "currency": "...",
+          "email_date": "...",
+          "amount_delta": "absolute difference vs transaction amount (in transaction currency if converted)",
+          "date_delta_days": "difference in days vs transaction date",
+          "fx_estimate": "optional converted amount approximation when currency differs",
+          "match_notes": "why this candidate is close (date, amount, FX approximation)"
+        }
+      ],
+      "best_match_reason": "why top candidate was selected",
       "search_queries_tried": ["..."],
-      "notes": "Any relevant observations"
+      "notes": "Brief observation"
     }
     </output_format>
 
@@ -111,58 +86,34 @@
     date_range_start: string
     date_range_end: string
   content: |
-    You are gathering additional context about a high-value bank transaction from Gmail.
+    Search Gmail for context about this high-value transaction.
 
     <transaction>
       <vendor>{{vendor_name}}</vendor>
       <amount>{{currency}} {{amount}}</amount>
       <date>{{transaction_date}}</date>
       <category>{{category}}</category>
-      <description>{{description}}</description>
     </transaction>
 
-    <search_parameters>
-      <date_range_start>{{date_range_start}}</date_range_start>
-      <date_range_end>{{date_range_end}}</date_range_end>
-    </search_parameters>
-
     <instructions>
-    1. Navigate to Gmail (https://mail.google.com)
-    2. Search for any correspondence related to this transaction:
-       - Booking confirmations
-       - Approval emails
-       - Team discussions about this expense
-       - Travel itineraries (if travel-related)
-    3. Search queries to try:
-       - {{vendor_name}}
-       - {{category}} {{vendor_name}}
-       - "{{description}}"
-    4. Look for context that explains:
-       - Why this expense was made
-       - Who approved it
-       - What project/client it relates to
-       - Any associated meetings or events
+    1. Go to https://mail.google.com (or use existing Gmail tab)
+    2. Search: `{{vendor_name}} after:{{date_range_start}} before:{{date_range_end}}`
+    3. Look for: booking confirmations, approval emails, team discussions about this expense
+    4. If found, click to open and note purpose, approver, related project
+    5. Try at most 2 searches, then report findings
     </instructions>
 
     <output_format>
-    Return a JSON object with:
     {
       "context_found": true/false,
       "confidence": 0.0-1.0,
       "context_details": {
         "purpose": "Why this expense was made",
-        "project_or_client": "Related project/client if mentioned",
+        "project_or_client": "Related project if mentioned",
         "approved_by": "Who approved if mentioned",
-        "related_emails": [
-          {
-            "subject": "...",
-            "from": "...",
-            "date": "...",
-            "relevance": "How this relates to the transaction"
-          }
-        ]
+        "related_emails": [{"subject": "...", "from": "...", "date": "..."}]
       },
-      "notes": "Any relevant observations"
+      "notes": "Brief observation"
     }
     </output_format>
 
@@ -179,41 +130,24 @@
     date_range_start: string
     date_range_end: string
   content: |
-    You are searching Google Calendar for events related to a bank transaction.
+    Search Google Calendar for events related to this transaction.
 
     <transaction>
       <vendor>{{vendor_name}}</vendor>
       <amount>{{currency}} {{amount}}</amount>
       <date>{{transaction_date}}</date>
       <category>{{category}}</category>
-      <description>{{description}}</description>
     </transaction>
 
-    <search_parameters>
-      <date_range_start>{{date_range_start}}</date_range_start>
-      <date_range_end>{{date_range_end}}</date_range_end>
-    </search_parameters>
-
     <instructions>
-    1. Navigate to Google Calendar (https://calendar.google.com)
-    2. Go to the date range around the transaction
-    3. Look for calendar events that might relate to this transaction:
-       - Meetings with the vendor
-       - Travel events (flights, hotels, conferences)
-       - Client meetings
-       - Team events
-    4. Search the calendar for:
-       - {{vendor_name}}
-       - Events on or around {{transaction_date}}
-    5. Extract relevant event details:
-       - Event title and description
-       - Attendees
-       - Location
-       - Any notes or attachments
+    1. Go to https://calendar.google.com
+    2. Navigate to the week of {{transaction_date}}
+    3. Look for events mentioning {{vendor_name}} or related to {{category}}
+    4. If found, note event title, date, attendees, location
+    5. Quick check only - spend at most 2-3 steps here
     </instructions>
 
     <output_format>
-    Return a JSON object with:
     {
       "event_found": true/false,
       "confidence": 0.0-1.0,
@@ -222,10 +156,9 @@
         "event_date": "...",
         "event_location": "...",
         "attendees": ["..."],
-        "description": "...",
-        "relevance": "How this event relates to the transaction"
+        "relevance": "How this relates to the transaction"
       },
-      "notes": "Any relevant observations"
+      "notes": "Brief observation"
     }
     </output_format>
 
@@ -250,23 +183,21 @@
     vendor_account_code: string
     vendor_notes: string
   content: |
-    # Multi-Step Research Task
+    Research a bank transaction. Complete {{task_count}} task(s) sequentially.
 
-    You are researching a bank transaction. Complete the following {{task_count}} research task(s) **sequentially**.
-
-    <transaction_summary>
+    <transaction>
       <vendor>{{vendor_name}}</vendor>
       <amount>{{currency}} {{amount}}</amount>
       <date>{{transaction_date}}</date>
       <category>{{category}}</category>
-    </transaction_summary>
+    </transaction>
 
     <vendor_context>
-      <known_vendor>{{vendor_known}}</known_vendor>
-      <average_transaction_amount>{{vendor_avg_amount}}</average_transaction_amount>
-      <total_past_transactions>{{vendor_total_transactions}}</total_past_transactions>
-      <last_transaction_date>{{vendor_last_transaction}}</last_transaction_date>
-      <default_account_code>{{vendor_account_code}}</default_account_code>
+      <known>{{vendor_known}}</known>
+      <avg_amount>{{vendor_avg_amount}}</avg_amount>
+      <past_transactions>{{vendor_total_transactions}}</past_transactions>
+      <last_transaction>{{vendor_last_transaction}}</last_transaction>
+      <account_code>{{vendor_account_code}}</account_code>
       <notes>{{vendor_notes}}</notes>
     </vendor_context>
 
@@ -274,94 +205,20 @@
     {{research_tasks}}
     ---
 
-    <execution_strategy>
-    1. **Sequential Execution:** Complete each task in order before moving to the next
-    2. **Same-Tab Optimization:** Gmail tasks should be done in the same tab (no need to navigate away)
-    3. **New Tab for Calendar:** If calendar search is needed, open a new tab
-    4. **Early Exit:** If you find a high-confidence invoice match in Task 1, note it but still complete other applicable tasks for full context
-    </execution_strategy>
+    RULES:
+    - Complete each task in order
+    - Gmail tasks: stay in same tab
+    - Calendar: open new tab if needed
+    - Stop each search after 3 attempts max
+    - Click emails to open them before reading
 
-    <browser_interaction_rules>
-    **CRITICAL: Follow these rules for reliable browser automation**
-
-    1. **Wait for Pages:** After any navigation or click, wait for the page to fully load before taking the next action
-    2. **Scroll Before Click:** If an element is not visible in the viewport, scroll to make it visible before clicking
-    3. **Use Visible Elements:** Only interact with elements that are currently visible and not covered by other elements
-    4. **Input Fields:** Click on an input field first to focus it, then type your text
-    5. **Search Execution:** After typing in a search box, press Enter or click the search button to execute
-    6. **Verify Actions:** After performing an action, verify it succeeded before moving on
-    7. **Handle Popups:** If a popup or dialog appears, handle it before continuing with the main task
-
-    **Error Recovery:**
-    - If an element is not found, try scrolling the page to find it
-    - If a click doesn't work, try clicking again or using a different selector
-    - If Gmail shows a loading spinner, wait for it to complete
-    - If you get stuck, note the issue and try an alternative approach
-    </browser_interaction_rules>
-
-    <search_best_practices>
-    **Gmail Search Strategy (IMPORTANT):**
-    1. **Start BROAD:** First search just `{{vendor_name}}` with date filters
-    2. **Don't use subject: prefix** - it's too restrictive. Gmail's default search looks everywhere.
-    3. **Add filters progressively:** Only add `invoice`, `receipt`, `payment` if the broad search has too many results
-    4. **Date filter format:** `after:YYYY/MM/DD before:YYYY/MM/DD` (use slashes, not dashes)
-    5. **Stop when found:** Don't try all variations - stop once you find a relevant email
-    6. **Currency mismatch:** Bank transaction is in {{currency}}, but invoice emails often show USD ($) or other currencies. Match by vendor name, not exact amount.
-
-    **Common Vendor Email Patterns:**
-    - Supabase: from `team@supabase.io` or `noreply@supabase.io`
-    - Figma: from `noreply@figma.com` or `billing@figma.com`
-    - Many SaaS: from `billing@`, `invoice@`, `noreply@`
-
-    **When You Find a Match - CLICK TO OPEN:**
-    1. **Click on the email row** in search results to open it
-    2. Wait for the email content to load
-    3. Read the full email body for invoice details
-    4. Note any attachments (PDF invoices, etc.)
-    5. Extract: subject, sender, date, amount, invoice number
-    6. You're done with this search task once you have the details
-    </search_best_practices>
-
-    <extraction_strategy>
-    **IMPORTANT: Save findings as you go**
-
-    After completing each search task, immediately record your findings:
-    1. **Note Results Immediately:** As soon as you find a relevant email or document, write down the key details
-    2. **Don't Rely on Memory:** Don't assume you'll remember details from earlier - record everything
-    3. **Track Search Queries:** Keep a list of search queries you've tried and their results
-    4. **Record Negative Results:** If a search found nothing, record that too - it's valuable information
-
-    **Per-Task Recording Format:**
-    After each search task, mentally note:
-    - Search queries attempted: [list]
-    - Results found: [yes/no]
-    - If yes, key details: [subject, sender, date, amount]
-    - Confidence in this finding: [low/medium/high]
-    </extraction_strategy>
-
-    <memory_management>
-    **For Long Research Sessions:**
-
-    This task may involve multiple searches and navigation. To avoid losing track:
-    1. **Keep Focus:** Remember the vendor "{{vendor_name}}" and amount "{{currency}} {{amount}}" throughout
-    2. **Task Tracking:** You are on task X of {{task_count}} - complete each before moving on
-    3. **Cumulative Findings:** Build up your findings as you go - each task adds to the overall picture
-    4. **Final Summary:** At the end, combine all findings into the output JSON
-
-    **If You Get Confused:**
-    - Re-read the transaction details at the top of this prompt
-    - Focus on the current task only
-    - Move to the next task once current is complete
-    </memory_management>
-
-    <combined_output_format>
-    Return a single JSON object combining all findings:
-
+    <output_format>
+    Return ONE JSON object:
     {
       "research_completed": true,
       "tasks_executed": {{task_count}},
       {{included_searches}}
       "overall_confidence": 0.0-1.0,
-      "research_notes": "Summary of findings across all tasks"
+      "research_notes": "Brief summary"
     }
-    </combined_output_format>
+    </output_format>

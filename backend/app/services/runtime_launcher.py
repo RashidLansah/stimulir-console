@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+VALID_APP_ROLES = {
+    "all",
+    "api",
+    "worker-research",
+    "worker-bookkeeper",
+    "worker-growth",
+    "scheduler",
+}
+
+
+def normalize_role(role: Optional[str]) -> str:
+    raw = (role or "all").strip().lower()
+    if raw not in VALID_APP_ROLES:
+        logger.warning("Unknown APP_ROLE=%s, defaulting to 'all'", raw)
+        return "all"
+    return raw
+
+
+def includes_role(app_role: str, role: str) -> bool:
+    return app_role == "all" or app_role == role
+
+
+@dataclass
+class RuntimeTasks:
+    research_worker_task: Optional[asyncio.Task] = None
+    choreo_worker_task: Optional[asyncio.Task] = None
+    lease_cleanup_task: Optional[asyncio.Task] = None
+    growth_worker_task: Optional[asyncio.Task] = None
+    experiment_scheduler_task: Optional[asyncio.Task] = None
+    bookkeeper_worker_task: Optional[asyncio.Task] = None
+    notification_dispatcher_task: Optional[asyncio.Task] = None
+    linear_ingestion_task: Optional[asyncio.Task] = None
+
+    def iter_tasks(self):
+        for task in (
+            self.research_worker_task,
+            self.choreo_worker_task,
+            self.lease_cleanup_task,
+            self.growth_worker_task,
+            self.experiment_scheduler_task,
+            self.bookkeeper_worker_task,
+            self.notification_dispatcher_task,
+            self.linear_ingestion_task,
+        ):
+            if task:
+                yield task
+
+
+async def sync_prompts() -> None:
+    logger.info("Syncing prompts from seed files...")
+    try:
+        from app.core.database import get_async_session
+        from app.services.prompt_manager import PromptManager
+
+        async with get_async_session() as db:
+            manager = PromptManager(db)
+            results = await manager.sync_all_prompts()
+            logger.info(
+                "Prompts synced: %s synced, %s skipped, %s failed",
+                results["synced"],
+                results["skipped"],
+                results["failed"],
+            )
+    except Exception as exc:
+        logger.error("Failed to sync prompts on startup: %s", exc)
+
+
+async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
+    app_role = normalize_role(app_role)
+    tasks = RuntimeTasks()
+
+    run_research = includes_role(app_role, "worker-research")
+    run_bookkeeper = includes_role(app_role, "worker-bookkeeper")
+    run_growth = includes_role(app_role, "worker-growth")
+    run_scheduler = includes_role(app_role, "scheduler")
+
+    if run_research:
+        if settings.CHOREO_ENABLED:
+            from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
+
+            if not getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
+                tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
+            tasks.choreo_worker_task = asyncio.create_task(start_choreo_worker())
+            if tasks.lease_cleanup_task:
+                logger.info("Started choreo research worker and lease cleanup worker")
+            else:
+                logger.info("Started choreo research worker with durable runtime kit")
+        else:
+            from app.services import WorkerExecutor
+
+            worker = WorkerExecutor()
+            tasks.research_worker_task = asyncio.create_task(worker.run_loop())
+            logger.info("Started legacy research worker")
+
+    if run_bookkeeper and getattr(settings, "BOOKKEEPER_ENABLED", False):
+        if settings.CHOREO_ENABLED:
+            from app.services import bookkeeper_worker  # noqa: F401
+            from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
+
+            # In choreo mode, bookkeeper functions are served by the shared choreo worker.
+            # Ensure the worker is running even if this process is dedicated to bookkeeper.
+            if tasks.lease_cleanup_task is None and not getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
+                tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
+            if tasks.choreo_worker_task is None:
+                tasks.choreo_worker_task = asyncio.create_task(start_choreo_worker())
+            if tasks.lease_cleanup_task:
+                logger.info("Registered bookkeeper functions on shared choreo worker")
+            else:
+                logger.info("Registered bookkeeper functions on shared durable runtime worker")
+        else:
+            from app.services.bookkeeper_worker import start_bookkeeper_worker
+
+            async def _run_bookkeeper():
+                while True:
+                    try:
+                        await start_bookkeeper_worker()
+                    except asyncio.CancelledError:
+                        logger.info("Bookkeeper worker cancelled - shutdown")
+                        raise
+                    except Exception as exc:
+                        logger.error("Bookkeeper worker crashed: %s", exc, exc_info=True)
+                        logger.info("Restarting bookkeeper worker in 5 seconds...")
+                        await asyncio.sleep(5)
+
+            tasks.bookkeeper_worker_task = asyncio.create_task(_run_bookkeeper())
+            logger.info("Started legacy bookkeeper worker")
+
+    if run_growth and getattr(settings, "GROWTH_WORKER_ENABLED", False):
+        from app.services.growth_worker_executor import GrowthWorkerExecutor
+
+        growth_worker = GrowthWorkerExecutor()
+        tasks.growth_worker_task = asyncio.create_task(growth_worker.run_loop())
+        logger.info("Started growth worker")
+
+    if run_scheduler and getattr(settings, "EXPERIMENT_SCHEDULER_ENABLED", False):
+        from app.services.experiment_scheduler import ExperimentScheduler
+
+        scheduler = ExperimentScheduler()
+        tasks.experiment_scheduler_task = asyncio.create_task(scheduler.run_loop())
+        logger.info("Started experiment scheduler")
+
+    if run_scheduler and getattr(settings, "NOTIFICATION_DISPATCHER_ENABLED", False):
+        from app.services.notification_dispatcher import start_notification_dispatcher
+
+        tasks.notification_dispatcher_task = asyncio.create_task(start_notification_dispatcher())
+        logger.info("Started notification dispatcher")
+
+    if run_scheduler and getattr(settings, "LINEAR_INGESTION_ENABLED", False):
+        from app.services.linear_ingestion_worker import run_loop as run_linear_ingestion_loop
+
+        tasks.linear_ingestion_task = asyncio.create_task(run_linear_ingestion_loop())
+        logger.info("Started Linear ingestion worker")
+
+    return tasks
+
+
+async def stop_runtime_tasks(tasks: RuntimeTasks) -> None:
+    for task in tasks.iter_tasks():
+        task.cancel()
+
+    for task in tasks.iter_tasks():
+        try:
+            await task
+        except asyncio.CancelledError:
+            continue
+        except Exception as exc:
+            logger.error("Error while stopping runtime task: %s", exc, exc_info=True)

@@ -85,6 +85,7 @@ npm run dev
 - [UX Design](./docs/UX_DESIGN.md) - User experience specifications
 - [API Specification](./docs/API_SPECIFICATION.md) - REST API documentation
 - [Quick Start](./docs/QUICK_START.md) - Setup guide
+- [Agent-Ping Integration](./docs/AGENT_PING_INTEGRATION.md) - Context Studio and channel transport integration
 
 ## 🛠️ Tech Stack
 

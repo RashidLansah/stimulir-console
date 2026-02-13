@@ -1,0 +1,75 @@
+name: Deploy Infra
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+      apply:
+        description: "Apply changes"
+        required: true
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "infra/terraform/**"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-west-2
+      TF_IN_AUTOMATION: "true"
+      TARGET_ENV: ${{ inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Resolve current image tag
+        run: |
+          set -euo pipefail
+          CLUSTER_NAME="stimulir-${TARGET_ENV}-cluster"
+          CURRENT_TASK_DEF="$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services stimulir-api --query 'services[0].taskDefinition' --output text 2>/dev/null || true)"
+          CURRENT_IMAGE=""
+          if [ -n "$CURRENT_TASK_DEF" ] && [ "$CURRENT_TASK_DEF" != "None" ]; then
+            CURRENT_IMAGE="$(aws ecs describe-task-definition --task-definition "$CURRENT_TASK_DEF" --query 'taskDefinition.containerDefinitions[0].image' --output text 2>/dev/null || true)"
+          fi
+          if [ -n "$CURRENT_IMAGE" ] && echo "$CURRENT_IMAGE" | grep -q ":"; then
+            echo "TF_IMAGE_TAG=${CURRENT_IMAGE##*:}" >> "$GITHUB_ENV"
+          else
+            echo "TF_IMAGE_TAG=latest" >> "$GITHUB_ENV"
+          fi
+
+      - name: Terraform Init
+        working-directory: infra/terraform/env/${{ env.TARGET_ENV }}
+        run: terraform init
+
+      - name: Terraform Validate
+        working-directory: infra/terraform/env/${{ env.TARGET_ENV }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        working-directory: infra/terraform/env/${{ env.TARGET_ENV }}
+        run: terraform plan -var "image_tag=${{ env.TF_IMAGE_TAG }}" -out=tfplan
+
+      - name: Terraform Apply
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.apply == true }}
+        working-directory: infra/terraform/env/${{ env.TARGET_ENV }}
+        run: terraform apply -auto-approve tfplan

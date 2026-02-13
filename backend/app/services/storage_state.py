@@ -101,10 +101,18 @@ def convert_to_storage_state(
         if not domain:
             continue
 
+        # Normalize domain: .www.example.com -> .example.com
+        # This ensures cookies work across all subdomains
+        normalized_domain = domain
+        if domain.startswith('.www.'):
+            normalized_domain = '.' + domain[5:]  # Remove 'www.' but keep leading dot
+        elif domain.startswith('www.'):
+            normalized_domain = '.' + domain[4:]  # Remove 'www.' and add leading dot
+
         playwright_cookie = {
             'name': cookie.get('name', ''),
             'value': cookie.get('value', ''),
-            'domain': domain,
+            'domain': normalized_domain,
             'path': cookie.get('path', '/'),
             'expires': cookie.get('expires', -1),
             'httpOnly': cookie.get('httpOnly', False),

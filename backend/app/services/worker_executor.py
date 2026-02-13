@@ -24,7 +24,7 @@ import httpx
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, update, func
 
 from app.core.database import get_async_session
 from app.core.config import settings
@@ -51,7 +51,11 @@ WORKER_LAST_ERROR: Optional[str] = None
 # Configuration
 POLL_INTERVAL_SECONDS = 60
 CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
-LEASE_DURATION_SECONDS = 90
+LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
+
+# Leader election lock ID (PostgreSQL advisory lock)
+# This ensures only ONE WorkerExecutor instance runs across all uvicorn workers
+WORKER_LEADER_LOCK_ID = 123456789  # Arbitrary unique ID for research worker
 
 # Domain mapping by task type - these domains are needed for browser mode execution
 TASK_DOMAIN_MAP = {
@@ -66,7 +70,9 @@ TASK_DOMAIN_MAP = {
 }
 
 # Confidence threshold below which we use browser mode for additional research
-LOW_CONFIDENCE_THRESHOLD = 0.5
+# Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
+# Tasks below this threshold are queued for research.
+LOW_CONFIDENCE_THRESHOLD = 50
 
 
 class WorkerExecutor:
@@ -82,60 +88,125 @@ class WorkerExecutor:
         self.business_profile_id = business_profile_id
         self.running = False
         self._current_task: Optional[Task] = None
+        self._last_cleanup_at: Optional[datetime] = None
 
     async def run_loop(self):
         """Main worker loop that continuously processes tasks."""
         global WORKER_RUNNING, WORKER_HEARTBEAT
-        self.running = True
-        WORKER_RUNNING = True
-        WORKER_HEARTBEAT = datetime.utcnow()
-        logger.info(f"Worker {self.worker_id} starting for profile {self.business_profile_id}")
 
-        # Check browser service availability at startup
-        browser_ok = await self._check_browser_service()
-        if not browser_ok:
-            logger.error(
-                "Browser service not available! Research Worker requires the browser-service container.\n"
-                "Start it with: docker-compose up browser-service\n"
-                "Or set BROWSER_SERVICE_URL to a running browser-use instance."
+        # Leader election: acquire and HOLD advisory lock for entire worker lifecycle
+        # pg_advisory_lock is session-level - released when connection closes
+        # So we keep one connection open for the lock while using separate sessions for work
+        from app.core.database import engine
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import sessionmaker
+
+        async_session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        # Create a dedicated session for holding the advisory lock
+        lock_session = async_session_factory()
+        try:
+            # Try to acquire the advisory lock (non-blocking)
+            result = await lock_session.execute(
+                select(func.pg_try_advisory_lock(WORKER_LEADER_LOCK_ID))
             )
-            # Continue anyway - will retry on each task and create proper notifications
-            logger.warning("Worker will continue but browser mode tasks will fail until service is available.")
+            acquired = result.scalar()
 
-        while self.running:
-            try:
-                await self._process_next_task()
-            except Exception as e:
-                global WORKER_LAST_ERROR
-                WORKER_LAST_ERROR = str(e)
-                logger.exception(f"Error in worker loop: {e}")
+            if not acquired:
+                logger.info(f"Worker {self.worker_id} not elected as leader, another instance is running. Exiting.")
+                await lock_session.close()
+                return
 
+            logger.info(f"Worker {self.worker_id} elected as leader, acquired advisory lock")
+
+            # Main worker loop - runs while holding the advisory lock
+            self.running = True
+            WORKER_RUNNING = True
             WORKER_HEARTBEAT = datetime.utcnow()
-            # Wait before polling again
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            logger.info(f"Worker {self.worker_id} starting for profile {self.business_profile_id}")
 
-        WORKER_RUNNING = False
-        logger.info(f"Worker {self.worker_id} stopped")
+            # Check browser service availability at startup
+            browser_ok = await self._check_browser_service()
+            if not browser_ok:
+                logger.error(
+                    "Browser service not available! Research Worker requires the browser-service container.\n"
+                    "Start it with: docker-compose up browser-service\n"
+                    "Or set BROWSER_SERVICE_URL to a running browser-use instance."
+                )
+                # Continue anyway - will retry on each task and create proper notifications
+                logger.warning("Worker will continue but browser mode tasks will fail until service is available.")
+
+            while self.running:
+                try:
+                    await self._cleanup_stale_leases_if_due()
+                    await self._process_next_task()
+                except Exception as e:
+                    global WORKER_LAST_ERROR
+                    WORKER_LAST_ERROR = str(e)
+                    logger.exception(f"Error in worker loop: {e}")
+
+                WORKER_HEARTBEAT = datetime.utcnow()
+                # Wait before polling again
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+            WORKER_RUNNING = False
+            logger.info(f"Worker {self.worker_id} stopped")
+
+        finally:
+            # Release the advisory lock by closing the dedicated session
+            logger.info(f"Worker {self.worker_id} releasing advisory lock")
+            await lock_session.close()
+
+    async def _cleanup_stale_leases_if_due(self):
+        now = datetime.utcnow()
+        if self._last_cleanup_at and (now - self._last_cleanup_at).total_seconds() < 300:
+            return
+        self._last_cleanup_at = now
+
+        async with get_async_session() as db:
+            cutoff = now - timedelta(seconds=LEASE_DURATION_SECONDS * 2)
+            # In Choreo mode, the worker queue is:
+            #   status='leased' AND lease_id IS NULL
+            # so stale leases should be cleared back to queued leased, not pending.
+            new_status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
+            result = await db.execute(
+                update(Task)
+                .where(Task.status == TaskStatus.LEASED.value)
+                # Only reset tasks that were actively leased by a worker.
+                # Queued-for-agent tasks use: status='leased' AND lease_id IS NULL
+                # and must not be reset back to pending.
+                .where(Task.lease_id != None)
+                .where(
+                    or_(
+                        Task.lease_expires_at == None,
+                        Task.lease_expires_at < now,
+                        Task.leased_at < cutoff,
+                    )
+                )
+                .values(
+                    status=new_status,
+                    lease_id=None,
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            if result.rowcount:
+                await db.commit()
+                logger.warning(f"Reset {result.rowcount} stale leased tasks")
 
     async def _check_browser_service(self) -> bool:
-        """Check if the browser service container is available."""
-        if not settings.BROWSER_SERVICE_URL:
-            logger.warning("BROWSER_SERVICE_URL not configured - browser mode will use local execution")
-            return True  # Local execution fallback
-
-        health_url = f"{settings.BROWSER_SERVICE_URL.rstrip('/')}/health"
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(health_url)
-                if response.status_code == 200:
-                    logger.info(f"Browser service is healthy at {settings.BROWSER_SERVICE_URL}")
-                    return True
-                else:
-                    logger.warning(f"Browser service returned status {response.status_code}")
-                    return False
-        except httpx.RequestError as e:
-            logger.warning(f"Cannot connect to browser service at {settings.BROWSER_SERVICE_URL}: {e}")
-            return False
+        """Check if browser service is available (LEGACY - not used when CHOREO_ENABLED=true).
+        
+        This method is part of the legacy WorkerExecutor and is only active when
+        CHOREO_ENABLED=false. When choreo is enabled, research uses choreo_worker.py
+        which has its own browser service configuration via RESEARCH_BROWSER_SERVICE_URL.
+        """
+        # Legacy: BROWSER_SERVICE_URL is no longer used
+        # Research now uses RESEARCH_BROWSER_SERVICE_URL via choreo_worker
+        return True  # Skip service check - choreo handles browser service selection
 
     async def stop(self):
         """Stop the worker loop gracefully."""
@@ -301,10 +372,11 @@ class WorkerExecutor:
                     return  # Wait for user input
 
                 if result.get("needs_human") or result.get("needs_reauth"):
-                    reason = result.get("reason", "needs_human_input")
+                    # Legacy agents may still emit needs_human; unify it to a context request.
+                    reason = result.get("reason", "needs_context_input")
                     # This is a final failure needing human - not recoverable by retry
                     await self._fail_task(db, task, reason=reason, recoverable=False)
-                    logger.info(f"Task {task.id} needs human intervention: {reason}")
+                    logger.info(f"Task {task.id} needs context/human intervention: {reason}")
                 elif result.get("success") is False:
                     # Generic failure that might be recoverable
                     reason = result.get("reason", "execution_failed")
@@ -331,16 +403,26 @@ class WorkerExecutor:
         now = datetime.utcnow()
 
         # First, reset any expired leases back to pending
+        # In Choreo mode, reset back to queued leased instead.
+        new_status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
         await db.execute(
             Task.__table__.update()
             .where(
                 and_(
                     Task.status == TaskStatus.LEASED.value,
-                    Task.lease_expires_at < now
+                    # Only reset active leases. Queued-for-agent tasks use:
+                    #   status='leased' AND lease_id IS NULL
+                    # and must not be touched by cleanup.
+                    Task.lease_id != None,
+                    or_(
+                        Task.lease_expires_at == None,
+                        Task.lease_expires_at < now,
+                        Task.leased_by == None,
+                    ),
                 )
             )
             .values(
-                status=TaskStatus.PENDING.value,
+                status=new_status,
                 lease_id=None,
                 leased_by=None,
                 leased_at=None,
@@ -349,12 +431,14 @@ class WorkerExecutor:
         )
 
         # Find the oldest runnable task
+        # Only lease low-confidence tasks - high confidence tasks should go to human review
         query = (
             select(Task)
             .where(
                 and_(
                     Task.task_type == TaskType.BANK_TRANSACTION.value,  # MVP: only bank transactions
                     Task.status == TaskStatus.PENDING.value,
+                    Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,  # Only research low-confidence tasks
                     Task.attempt_count < Task.max_attempts,
                     Task.deleted_at.is_(None),
                     or_(
@@ -517,7 +601,7 @@ class WorkerExecutor:
             except Exception:
                 pass
             # Context timeout is recoverable - worker can retry and user can provide context next time
-            # Only goes to NEEDS_HUMAN after max_attempts exceeded (handled by _fail_task)
+            # Only goes to NEEDS_CONTEXT after max_attempts exceeded (handled by _fail_task)
             return {
                 "success": False,
                 "reason": "context_timeout",
@@ -1626,6 +1710,11 @@ class WorkerExecutor:
         task.leased_by = None
         task.lease_expires_at = None
 
+        # CRITICAL: Commit all task changes (including recording URL) before graduation
+        # This ensures the recording URL is persisted and inherited by the reconciliation task
+        await db.commit()
+        await db.refresh(task)
+
         # GRADUATION: bank_transaction -> reconciliation
         if task.task_type == 'bank_transaction':
             try:
@@ -1693,6 +1782,13 @@ class WorkerExecutor:
                     bank_transaction_task=task,
                     research_results=research_results,
                 )
+                if reconciliation_task.task_type != TaskType.RECONCILIATION.value:
+                    logger.warning(
+                        "Graduation skipped for task %s (guarded task_type=%s)",
+                        task.id,
+                        reconciliation_task.task_type,
+                    )
+                    return
 
                 # Durable session: propagate session metadata to reconciliation extracted_data (easy lookup)
                 try:
@@ -1765,10 +1861,32 @@ class WorkerExecutor:
         """Mark a task as failed."""
         now = datetime.utcnow()
 
+        # CRITICAL: Refresh task from DB to get latest state (avoid race conditions)
+        await db.refresh(task)
+
+        # Guard: If task has already graduated (verified_at is set), do NOT overwrite status
+        # This prevents late-arriving failures from overwriting COMPLETED status
+        if task.verified_at is not None:
+            logger.warning(
+                f"Task {task.id} already graduated (verified_at={task.verified_at}). "
+                f"Ignoring late failure: {reason}"
+            )
+            return
+
+        # Guard: If task is already COMPLETED, do NOT overwrite
+        if task.status == TaskStatus.COMPLETED.value:
+            logger.warning(
+                f"Task {task.id} already COMPLETED. Ignoring late failure: {reason}"
+            )
+            return
+
         will_retry = recoverable and task.attempt_count < task.max_attempts
 
         if will_retry:
-            task.status = TaskStatus.PENDING.value
+            # In Choreo mode, retries should remain in the queued-for-agent lane:
+            #   status='leased' AND lease_id IS NULL
+            # Legacy mode uses PENDING as the worker queue.
+            task.status = TaskStatus.LEASED.value if settings.CHOREO_ENABLED else TaskStatus.PENDING.value
         else:
             task.status = TaskStatus.FAILED.value
 

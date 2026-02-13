@@ -132,6 +132,41 @@ const broadcastLogoutToExtension = () => {
   }
 };
 
+const CLIENT_ENDPOINT_TOKEN_KEY = 'stimulir_client_endpoint_token';
+
+const getOrCreateClientEndpointToken = (): string => {
+  try {
+    const existing = localStorage.getItem(CLIENT_ENDPOINT_TOKEN_KEY);
+    if (existing) return existing;
+    const token = `web-${crypto.randomUUID()}`;
+    localStorage.setItem(CLIENT_ENDPOINT_TOKEN_KEY, token);
+    return token;
+  } catch {
+    return `web-${Date.now()}`;
+  }
+};
+
+const registerClientNotificationEndpoint = async (session: Session) => {
+  try {
+    const token = getOrCreateClientEndpointToken();
+    const isDesktop = typeof navigator !== 'undefined' && navigator.userAgent.toLowerCase().includes('electron');
+
+    await apiClient.post('/api/v1/notification-endpoints/', {
+      platform: isDesktop ? 'macos' : 'web',
+      channel: 'email',
+      token,
+      environment: 'production',
+      metadata: {
+        app: isDesktop ? 'desktop' : 'web',
+        user_agent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+        user_id: session.user.id,
+      }
+    });
+  } catch (error) {
+    console.log('Failed to register client notification endpoint:', error);
+  }
+};
+
 interface AuthContextType {
   user: User | null
   session: Session | null
@@ -176,35 +211,97 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
-    // Handle OAuth callback (check for hash fragments)
-    const handleOAuthCallback = async () => {
+    let isMounted = true;
+
+    // Handle OAuth callback (query-code and hash token flows)
+    const handleOAuthCallback = async (): Promise<boolean> => {
+      const searchParams = new URLSearchParams(window.location.search);
       const hashParams = new URLSearchParams(window.location.hash.substring(1));
-      if (hashParams.get('access_token') || hashParams.get('error')) {
-        // OAuth callback detected, let Supabase handle it
+
+      const authCode = searchParams.get('code');
+      const hashHasAuthPayload = Boolean(
+        hashParams.get('access_token') ||
+        hashParams.get('refresh_token') ||
+        hashParams.get('error')
+      );
+      const hasOAuthCallbackPayload = Boolean(authCode || hashHasAuthPayload);
+
+      if (!hasOAuthCallbackPayload) {
+        return false;
+      }
+
+      if (authCode) {
+        const { data, error } = await supabase.auth.exchangeCodeForSession(authCode);
+        if (error) {
+          console.error('OAuth code exchange failed:', error);
+          if (isMounted) setLoading(false);
+          return true;
+        }
+        if (data.session) {
+          if (!isMounted) return true;
+          setSession(data.session);
+          setUser(data.session.user);
+          setLoading(false);
+          setIsSynced(false);
+          syncUserWithBackend();
+          broadcastSessionToExtension(data.session);
+          registerClientNotificationEndpoint(data.session);
+          window.history.replaceState(null, '', window.location.pathname);
+        } else if (isMounted) {
+          setLoading(false);
+        }
+        return true;
+      }
+
+      if (hashHasAuthPayload) {
+        // OAuth callback detected, let Supabase hydrate session
         const { data: { session } } = await supabase.auth.getSession();
         if (session) {
+          if (!isMounted) return true;
+          setSession(session);
+          setUser(session.user);
+          setLoading(false);
+          setIsSynced(false);
+          syncUserWithBackend();
+          broadcastSessionToExtension(session);
+          registerClientNotificationEndpoint(session);
           // Clear hash from URL
           window.history.replaceState(null, '', window.location.pathname);
+        } else if (isMounted) {
+          setLoading(false);
         }
+        return true;
+      }
+
+      return false;
+    };
+
+    
+    const initAuthState = async () => {
+      const callbackHandled = await handleOAuthCallback();
+      if (callbackHandled || !isMounted) {
+        return;
+      }
+
+      // Standard boot path (non-callback pages)
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!isMounted) return;
+      setSession(session);
+      setUser(session?.user ?? null);
+      setLoading(false);
+      if (session?.user) {
+        setIsSynced(false);
+        syncUserWithBackend();
+        registerClientNotificationEndpoint(session);
       }
     };
-    
-    handleOAuthCallback();
-
-    // Check active session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session)
-      setUser(session?.user ?? null)
-      setLoading(false)
-      if (session?.user) {
-        syncUserWithBackend();
-      }
-    })
+    void initAuthState();
 
     // Listen for changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!isMounted) return;
       setSession(session)
       
       // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
@@ -222,10 +319,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
+        setIsSynced(false);
         syncUserWithBackend();
         
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
+        registerClientNotificationEndpoint(session);
       } else if (session?.user && event === 'TOKEN_REFRESHED') {
         // Just broadcast to extension on token refresh, don't re-sync
         broadcastSessionToExtension(session);
@@ -242,25 +341,51 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const handleStorageChange = (e: StorageEvent) => {
         if (e.key === 'stimulir_auth_sync') {
             supabase.auth.getSession().then(({ data: { session } }) => {
+                if (!isMounted) return;
                 setSession(session)
-                setUser(session?.user ?? null)
+                setUser(prevUser => {
+                  if (!session?.user) return null;
+                  const isSuperadmin = (prevUser as any)?.is_superadmin;
+                  if (isSuperadmin !== undefined) {
+                    return { ...session.user, is_superadmin: isSuperadmin } as any;
+                  }
+                  return session.user;
+                })
             })
         }
     }
     window.addEventListener('storage', handleStorageChange)
 
     return () => {
+      isMounted = false;
       subscription.unsubscribe()
       window.removeEventListener('storage', handleStorageChange)
     }
   }, [])
 
   const signInWithPassword = async (email: string, password: string) => {
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
         email,
         password
     })
     if (error) throw error;
+    if (!data.session) {
+      throw new Error('Sign-in did not return an active session. Verify your email or complete any pending auth step, then try again.');
+    }
+
+    // Hydrate auth state immediately to avoid navigation races in route guards.
+    setSession(data.session);
+    setUser(prevUser => {
+      const isSuperadmin = (prevUser as any)?.is_superadmin;
+      if (isSuperadmin !== undefined) {
+        return { ...data.session.user, is_superadmin: isSuperadmin } as any;
+      }
+      return data.session.user;
+    });
+    setLoading(false);
+    setIsSynced(false);
+    void syncUserWithBackend();
+    broadcastSessionToExtension(data.session);
   }
 
   const signUpWithPassword = async (email: string, password: string) => {
@@ -268,7 +393,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         email,
         password,
         options: {
-            emailRedirectTo: `${window.location.origin}/`,
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -278,7 +403,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { error } = await supabase.auth.signInWithOAuth({ 
         provider: 'google',
         options: {
-            redirectTo: `${window.location.origin}/`,
+            redirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -288,7 +413,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { error } = await supabase.auth.signInWithOtp({
         email,
         options: {
-            emailRedirectTo: `${window.location.origin}/`,
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
         }
     })
     if (error) throw error;
@@ -301,6 +426,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await supabase.auth.signOut()
     setSession(null)
     setUser(null)
+    setIsSynced(false)
   }
 
   const getToken = async () => {

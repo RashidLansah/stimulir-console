@@ -12,7 +12,11 @@ import {
   UserPlus,
   Loader2,
   Sparkles,
+  Trash2,
+  Brain,
+  RotateCcw,
 } from 'lucide-react';
+import apiClient from '@/lib/api/client';
 
 // Platform icons mapping with colors for fallback
 const PLATFORM_CONFIG: Record<string, { icon: string; color: string; bg: string }> = {
@@ -78,10 +82,15 @@ interface SignalCardProps {
   status?: 'new' | 'qualified' | 'converted' | 'dismissed';
   leadId?: string;
   onQualify?: (id: string) => void;
+  onUnqualify?: (id: string) => void;
   onDismiss?: (id: string) => void;
   onConvert?: (id: string) => void;
+  onDelete?: (id: string) => void;
   onAutoConvert?: (id: string) => Promise<{ success: boolean; lead_id?: string; error?: string }>;
+  onAnalyze?: (id: string) => void;
+  hasInsight?: boolean;
   onClick?: () => void;
+  compact?: boolean;
   className?: string;
 }
 
@@ -107,14 +116,20 @@ export function SignalCard({
   status = 'new',
   leadId,
   onQualify,
+  onUnqualify,
   onDismiss,
   onConvert,
+  onDelete,
   onAutoConvert,
+  onAnalyze,
+  hasInsight,
   onClick,
+  compact = false,
   className,
 }: SignalCardProps) {
   const [isAutoConverting, setIsAutoConverting] = useState(false);
   const [autoConvertError, setAutoConvertError] = useState<string | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
   
   const handleAutoConvert = async () => {
     if (!onAutoConvert) return;
@@ -136,6 +151,20 @@ export function SignalCard({
   
   // Check if signal has author info for auto-conversion
   const canAutoConvert = !!(author || authorProfileUrl) && !leadId && status !== 'dismissed';
+  
+  const handleAnalyze = async () => {
+    setIsAnalyzing(true);
+    try {
+      await apiClient.post('/api/v1/growth/insights/analyze', {
+        signal_ids: [id],
+      });
+      onAnalyze?.(id);
+    } catch (err) {
+      console.error('Analysis trigger failed:', err);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
   
   // Build source URL from sourceId if url not provided
   const getSourceUrl = () => {
@@ -184,7 +213,8 @@ export function SignalCard({
   return (
     <div 
       className={cn(
-        "bg-card border border-border rounded-xl p-4 border-l-4 transition-all hover:shadow-md",
+        "bg-card border border-border rounded-xl border-l-4 transition-all hover:shadow-md flex flex-col",
+        compact ? "p-3" : "p-4",
         onClick && "cursor-pointer",
         statusColors[status],
         className
@@ -193,30 +223,27 @@ export function SignalCard({
     >
       {/* Header */}
       <div className="flex items-start justify-between gap-3 mb-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <PlatformIcon source={source} size="sm" />
           <span className="text-xs text-muted-foreground capitalize">{source}</span>
-          {author && (
-            <>
-              <span className="text-muted-foreground">·</span>
-              <span className="text-xs text-muted-foreground">@{author}</span>
-            </>
-          )}
+          <span className="text-muted-foreground">·</span>
+          <span className="text-xs text-muted-foreground truncate">
+            {author ? `@${author}` : <span className="italic text-muted-foreground/50">Unknown author</span>}
+          </span>
         </div>
         
-        <div className="flex items-center gap-2">
-          {intentScore !== undefined && (
-            <div className={cn(
-              "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
-              intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
-              intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
-              "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
-            )}>
-              <Zap className="w-3 h-3" />
-              {intentScore}
-            </div>
-          )}
-          {/* Only show sentiment if it's not neutral (neutral = no real analysis) */}
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {/* Intent score - always show for consistency */}
+          <div className={cn(
+            "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
+            intentScore !== undefined && intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
+            intentScore !== undefined && intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
+            "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+          )}>
+            <Zap className="w-3 h-3" />
+            {intentScore ?? '-'}
+          </div>
+          {/* Sentiment - show if analyzed */}
           {sentiment && sentiment !== 'neutral' && (
             <span className={cn(
               "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
@@ -229,60 +256,116 @@ export function SignalCard({
       </div>
 
       {/* Title */}
-      <h4 className="font-semibold text-foreground mb-2 line-clamp-2">
+      <h4 className={cn("font-semibold text-foreground mb-2 line-clamp-2", compact && "text-base")}>
         {title}
       </h4>
 
       {/* Content preview */}
-      <p className="text-sm text-muted-foreground line-clamp-3 mb-3">
+      <p className={cn("text-sm text-muted-foreground line-clamp-3 mb-3", compact && "text-xs mb-2")}>
         {content}
       </p>
 
-      {/* Engagement metrics - use new score/numComments or fallback to engagement */}
-      {(score !== undefined || numComments !== undefined || commentsCount !== undefined || engagement) && (
-        <div className="flex items-center gap-3 mb-3 text-xs text-muted-foreground">
-          {(score !== undefined || engagement?.likes !== undefined) && (
-            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
-              <ThumbsUp className="w-3 h-3" />
-              {score ?? engagement?.likes}
-            </span>
-          )}
-          {(numComments !== undefined || commentsCount !== undefined || engagement?.comments !== undefined) && (
-            <span className="flex items-center gap-1 px-2 py-0.5 bg-secondary/50 rounded">
-              <MessageSquare className="w-3 h-3" />
-              {numComments ?? commentsCount ?? engagement?.comments}
-            </span>
-          )}
-        </div>
-      )}
+      {/* Engagement metrics - always show for consistent height */}
+      <div className={cn("flex items-center gap-3 mb-3 text-xs text-muted-foreground min-h-[24px]", compact && "mb-2 gap-2")}>
+        <span className={cn(
+          "flex items-center gap-1 px-2 py-0.5 rounded",
+          (score !== undefined || engagement?.likes !== undefined) ? "bg-secondary/50" : "bg-secondary/20 text-muted-foreground/50"
+        )}>
+          <ThumbsUp className="w-3 h-3" />
+          {score ?? engagement?.likes ?? 0}
+        </span>
+        <span className={cn(
+          "flex items-center gap-1 px-2 py-0.5 rounded",
+          (numComments !== undefined || commentsCount !== undefined || engagement?.comments !== undefined) ? "bg-secondary/50" : "bg-secondary/20 text-muted-foreground/50"
+        )}>
+          <MessageSquare className="w-3 h-3" />
+          {numComments ?? commentsCount ?? engagement?.comments ?? 0}
+        </span>
+      </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between pt-3 border-t border-border">
+      <div className={cn("pt-3 border-t border-border", compact && "pt-2")}>
+        <div className={cn("flex items-center justify-between gap-2", compact && "flex-col items-start")}>
         <div className="flex items-center gap-1 text-xs text-muted-foreground" title={`Posted: ${new Date(capturedAt).toLocaleString()}`}>
           <Clock className="w-3 h-3" />
           <span>Posted {formatTimeAgo(capturedAt)}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className={cn("flex items-center gap-2", compact && "w-full flex-wrap gap-1.5")}>
           {status === 'new' && (
             <>
+              {onDelete && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onDelete(id); }}
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
+                  title="Delete permanently"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
               {onDismiss && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onDismiss(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-red-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-orange-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Dismiss"
                 >
                   <XCircle className="w-4 h-4" />
                 </button>
               )}
-              {onQualify && (
+              {onQualify && (status as string) !== 'qualified' && (
                 <button
                   onClick={(e) => { e.stopPropagation(); onQualify(id); }}
-                  className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-green-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
                   title="Qualify"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                 </button>
+              )}
+              {onUnqualify && (status as string) === 'qualified' && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onUnqualify(id); }}
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-amber-600",
+                    compact ? "p-1" : "p-1.5"
+                  )}
+                  title="Unqualify (revert to signal)"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              )}
+              {/* Analyze button - trigger AI analysis */}
+              {!hasInsight && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); handleAnalyze(); }}
+                  disabled={isAnalyzing}
+                  className={cn(
+                    compact ? "p-1 rounded-lg transition-colors" : "p-1.5 rounded-lg transition-colors",
+                    isAnalyzing
+                      ? "bg-amber-100 text-amber-600 dark:bg-amber-900/30"
+                      : "hover:bg-secondary text-muted-foreground hover:text-amber-600"
+                  )}
+                  title="Analyze with AI"
+                >
+                  {isAnalyzing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Brain className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+              {hasInsight && (
+                <span className="p-1.5 text-amber-500" title="AI analysis available">
+                  <Brain className="w-4 h-4" />
+                </span>
               )}
               {/* Auto-convert button - searches LinkedIn and creates enriched lead */}
               {canAutoConvert && onAutoConvert && (
@@ -290,7 +373,8 @@ export function SignalCard({
                   onClick={(e) => { e.stopPropagation(); handleAutoConvert(); }}
                   disabled={isAutoConverting}
                   className={cn(
-                    "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
+                    "flex items-center gap-1 rounded text-xs font-medium transition-colors",
+                    compact ? "px-1.5 py-1" : "px-2 py-1",
                     isAutoConverting
                       ? "bg-blue-100 text-blue-600 dark:bg-blue-900/30"
                       : "bg-gradient-to-r from-blue-500 to-cyan-500 text-white hover:from-blue-600 hover:to-cyan-600"
@@ -302,7 +386,7 @@ export function SignalCard({
                   ) : (
                     <Sparkles className="w-3 h-3" />
                   )}
-                  <span>{isAutoConverting ? 'Converting...' : 'Auto-Convert'}</span>
+                  <span>{isAutoConverting ? (compact ? 'Converting' : 'Converting...') : (compact ? 'Auto' : 'Auto-Convert')}</span>
                 </button>
               )}
             </>
@@ -328,12 +412,16 @@ export function SignalCard({
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => e.stopPropagation()}
-              className="p-1.5 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
+                  className={cn(
+                    "hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground",
+                    compact ? "p-1" : "p-1.5"
+                  )}
               title="View original"
             >
               <ExternalLink className="w-4 h-4" />
             </a>
           )}
+        </div>
         </div>
         {/* Auto-convert error message */}
         {autoConvertError && (

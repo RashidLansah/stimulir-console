@@ -56,13 +56,21 @@ GROWTH_WORKER_LAST_ERROR: Optional[str] = None
 GROWTH_WORKER_TASKS_PROCESSED = 0
 GROWTH_WORKER_TASKS_FAILED = 0
 
+# Track which browser worker is executing which task (for multi-worker mode)
+# Maps task_id -> {"worker_id": str, "started_at": datetime}
+GROWTH_ACTIVE_TASK_WORKERS: Dict[str, Dict[str, Any]] = {}
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 
-POLL_INTERVAL_SECONDS = 10  # How often to check for new tasks
-LEASE_DURATION_SECONDS = 300  # 5 minutes - browser tasks can be slow
+# Growth can be very DB chatty; keep conservative defaults for local dev.
+# Override via env: GROWTH_WORKER_POLL_INTERVAL_SECONDS, GROWTH_WORKER_MAX_PARALLEL_TASKS.
+POLL_INTERVAL_SECONDS = int(getattr(settings, "GROWTH_WORKER_POLL_INTERVAL_SECONDS", 15))
+LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
+RUNNING_TIMEOUT_SECONDS = 600  # 10 minutes - max time a task can be in RUNNING state
 MAX_CONSECUTIVE_ERRORS = 5  # Stop worker after this many consecutive errors
+MAX_PARALLEL_TASKS = int(getattr(settings, "GROWTH_WORKER_MAX_PARALLEL_TASKS", 1))
 
 # Context types for trace logging
 GROWTH_RADAR_CONTEXT = "growth_radar"
@@ -88,26 +96,31 @@ class GrowthWorkerExecutor:
     - Lease-based execution with automatic expiry
     - Retry logic with exponential backoff potential
     - Heartbeat tracking for monitoring
+    
+    Supports parallel task execution to utilize multiple browser workers.
     """
     
     def __init__(
         self, 
         worker_id: Optional[str] = None,
+        max_parallel: int = MAX_PARALLEL_TASKS,
     ):
         self.worker_id = worker_id or f"growth-worker-{uuid.uuid4().hex[:8]}"
         self.running = False
-        self._current_task: Optional[GrowthWorkerTask] = None
+        self._current_tasks: Dict[str, GrowthWorkerTask] = {}  # task_id -> task
         self._consecutive_errors = 0
+        self._max_parallel = max_parallel
+        self._running_tasks: set = set()  # Set of asyncio.Task objects
     
     async def run_loop(self):
-        """Main worker loop that continuously processes tasks."""
+        """Main worker loop that continuously processes tasks in parallel."""
         global GROWTH_WORKER_RUNNING, GROWTH_WORKER_HEARTBEAT
         
         self.running = True
         GROWTH_WORKER_RUNNING = True
         GROWTH_WORKER_HEARTBEAT = datetime.utcnow()
         
-        logger.info(f"Growth Worker {self.worker_id} starting")
+        logger.info(f"Growth Worker {self.worker_id} starting (max_parallel={self._max_parallel})")
         
         # Check browser service availability at startup
         browser_ok = await self._check_browser_service()
@@ -118,44 +131,272 @@ class GrowthWorkerExecutor:
             )
         
         while self.running:
+            sleep_seconds = POLL_INTERVAL_SECONDS
             try:
-                await self._process_next_task()
-                self._consecutive_errors = 0  # Reset on success
+                # Clean up completed tasks
+                done_tasks = {t for t in self._running_tasks if t.done()}
+                for t in done_tasks:
+                    self._running_tasks.discard(t)
+                    # Check for exceptions
+                    try:
+                        t.result()
+                    except Exception as e:
+                        logger.error(f"Task raised exception: {e}")
+                
+                # Calculate available slots
+                available_slots = self._max_parallel - len(self._running_tasks)
+                
+                if available_slots > 0:
+                    # Try to lease and start multiple tasks
+                    await self._process_parallel_tasks(available_slots)
+                    self._consecutive_errors = 0  # Reset on success
                 
             except Exception as e:
                 global GROWTH_WORKER_LAST_ERROR
                 GROWTH_WORKER_LAST_ERROR = str(e)
                 self._consecutive_errors += 1
                 logger.exception(f"Error in growth worker loop: {e}")
+
+                # Backoff on DB pooler saturation to avoid a tight retry loop.
+                # This materially improves overall backend stability when Supabase limits are hit.
+                msg = str(e).lower()
+                sleep_seconds = min(60, max(POLL_INTERVAL_SECONDS, POLL_INTERVAL_SECONDS * (2 ** min(self._consecutive_errors, 5))))
+                if "max client connections reached" in msg:
+                    sleep_seconds = max(sleep_seconds, 30)
                 
                 if self._consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                     logger.error(f"Too many consecutive errors ({self._consecutive_errors}), stopping worker")
                     break
             
             GROWTH_WORKER_HEARTBEAT = datetime.utcnow()
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            await asyncio.sleep(sleep_seconds)
+    
+    async def _process_parallel_tasks(self, max_tasks: int):
+        """Lease and start multiple tasks in parallel."""
+        async with get_async_session() as db:
+            # Lease multiple tasks at once
+            tasks = await self._lease_multiple_tasks(db, max_tasks)
+            
+            if not tasks:
+                logger.debug("No growth tasks available")
+                return
+            
+            logger.info(f"Leased {len(tasks)} growth tasks for parallel execution")
+            
+            # Start each task as a background asyncio task
+            for task in tasks:
+                self._current_tasks[str(task.id)] = task
+                asyncio_task = asyncio.create_task(
+                    self._process_single_task(task),
+                    name=f"growth-task-{task.id}"
+                )
+                self._running_tasks.add(asyncio_task)
+    
+    async def _lease_multiple_tasks(self, db: AsyncSession, max_tasks: int) -> List[GrowthWorkerTask]:
+        """Lease multiple pending tasks atomically."""
+        # Release any expired leases first (LEASED tasks that timed out)
+        await db.execute(
+            update(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.LEASED,
+                    GrowthWorkerTask.lease_expires_at < datetime.utcnow()
+                )
+            )
+            .values(
+                status=GrowthTaskStatus.PENDING,
+                lease_id=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+                updated_at=datetime.utcnow(),
+            )
+        )
+        
+        # Also handle stuck RUNNING tasks (started but never completed)
+        # These are tasks where the worker crashed mid-execution
+        running_timeout = datetime.utcnow() - timedelta(seconds=RUNNING_TIMEOUT_SECONDS)
+        stuck_result = await db.execute(
+            update(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.RUNNING,
+                    or_(
+                        GrowthWorkerTask.started_at == None,
+                        GrowthWorkerTask.started_at < running_timeout,
+                    )
+                )
+            )
+            .values(
+                status=GrowthTaskStatus.FAILED,
+                last_error=f"Task timed out after {RUNNING_TIMEOUT_SECONDS}s in RUNNING state",
+                completed_at=datetime.utcnow(),
+                updated_at=datetime.utcnow(),
+            )
+        )
+        if stuck_result.rowcount > 0:
+            logger.warning(f"Marked {stuck_result.rowcount} stuck RUNNING tasks as FAILED (timeout)")
+        
+        await db.commit()
+        
+        # Select and lock multiple pending tasks
+        result = await db.execute(
+            select(GrowthWorkerTask)
+            .where(
+                and_(
+                    GrowthWorkerTask.status == GrowthTaskStatus.PENDING,
+                    GrowthWorkerTask.attempt_count < GrowthWorkerTask.max_attempts,
+                )
+            )
+            .order_by(GrowthWorkerTask.priority.desc(), GrowthWorkerTask.created_at.asc())
+            .limit(max_tasks)
+            .with_for_update(skip_locked=True)
+        )
+        tasks = list(result.scalars().all())
+        
+        if not tasks:
+            await db.rollback()
+            return []
+        
+        # Lease all tasks
+        lease_id = uuid.uuid4()
+        lease_expires = datetime.utcnow() + timedelta(seconds=LEASE_DURATION_SECONDS)
+        
+        for task in tasks:
+            task.status = GrowthTaskStatus.LEASED
+            task.lease_id = lease_id
+            task.leased_by = self.worker_id
+            task.leased_at = datetime.utcnow()
+            task.lease_expires_at = lease_expires
+            task.attempt_count += 1
+            task.last_attempt_at = datetime.utcnow()
+            task.updated_at = datetime.utcnow()
+
+            # Best-effort sync to Ops Task feed (requires business_profile_id in config).
+            try:
+                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+                raw_bp = (task.config or {}).get("business_profile_id")
+                bp_id = UUID(str(raw_bp)) if raw_bp else None
+                ops_task_id = await ensure_growth_ops_task(
+                    db,
+                    business_profile_id=bp_id,
+                    growth_worker_task_id=task.id,
+                    growth_task_type=task.task_type,
+                    growth_status=task.status,
+                    platform=task.platform,
+                    prompt_name=task.prompt_name,
+                    topic_id=task.topic_id,
+                    lead_id=task.lead_id,
+                    signal_id=task.signal_id,
+                    experiment_id=task.experiment_id,
+                    config=task.config or {},
+                )
+                if ops_task_id:
+                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            except Exception:
+                pass
+        
+        await db.commit()
+        return tasks
+    
+    async def _process_single_task(self, task: GrowthWorkerTask):
+        """Process a single task (runs as background asyncio task)."""
+        try:
+            async with get_async_session() as db:
+                # Re-fetch task to ensure we have fresh state
+                result = await db.execute(
+                    select(GrowthWorkerTask).where(GrowthWorkerTask.id == task.id)
+                )
+                task = result.scalar_one_or_none()
+                if not task:
+                    logger.warning(f"Task {task.id} not found during processing")
+                    return
+                
+                context_type = self._get_context_type(task.task_type)
+                trace = ChatTraceLogger(
+                    db,
+                    task_id=None,
+                    context_type=context_type,
+                    prompt_key=f"{task.prompt_name or task.task_type}:{task.id}",
+                )
+                
+                try:
+                    await trace.start()
+                    trace.set_title(f"Growth: {task.task_type} - {task.platform or 'general'}")
+                    
+                    await trace.log_info(
+                        f"Starting {task.task_type} task",
+                        {
+                            "task_id": str(task.id),
+                            "platform": task.platform,
+                            "attempt": task.attempt_count,
+                            "topic_id": str(task.topic_id) if task.topic_id else None,
+                        }
+                    )
+                    
+                    # Execute based on task type
+                    result = await self._execute_task(db, task, trace, fork=None)
+                    
+                    if result.get("success"):
+                        await self._complete_task(db, task, result)
+                        await trace.log_info("Task completed successfully", result)
+                        await trace.complete(success=True)
+                        
+                        global GROWTH_WORKER_TASKS_PROCESSED
+                        GROWTH_WORKER_TASKS_PROCESSED += 1
+                        logger.info(f"Growth task {task.id} completed successfully")
+                    else:
+                        error = result.get("error", "Unknown error")
+                        recoverable = result.get("recoverable", True)
+                        await self._release_task(db, task, error=error, recoverable=recoverable)
+                        await trace.log_error(f"Task failed: {error}", result)
+                        await trace.complete(success=False, error=error)
+                        
+                        global GROWTH_WORKER_TASKS_FAILED
+                        GROWTH_WORKER_TASKS_FAILED += 1
+                        logger.warning(f"Growth task {task.id} failed: {error}")
+                        
+                except Exception as e:
+                    logger.exception(f"Error executing growth task {task.id}: {e}")
+                    await self._release_task(db, task, error=str(e), recoverable=True)
+                    GROWTH_WORKER_TASKS_FAILED += 1
+                    try:
+                        await trace.complete(success=False, error=str(e))
+                    except:
+                        pass
+                        
+        finally:
+            # Clean up tracking
+            self._current_tasks.pop(str(task.id), None)
+    
+    async def stop(self):
+        """Stop the worker loop gracefully."""
+        global GROWTH_WORKER_RUNNING
+        logger.info(f"Stopping Growth Worker {self.worker_id}")
+        self.running = False
+        
+        # Cancel all running tasks
+        for asyncio_task in self._running_tasks:
+            asyncio_task.cancel()
+        
+        # Release all current task leases
+        if self._current_tasks:
+            async with get_async_session() as db:
+                for task in self._current_tasks.values():
+                    await self._release_task(
+                        db, 
+                        task, 
+                        error="worker_shutdown",
+                        recoverable=True
+                    )
         
         GROWTH_WORKER_RUNNING = False
         logger.info(f"Growth Worker {self.worker_id} stopped")
     
-    async def stop(self):
-        """Stop the worker loop gracefully."""
-        logger.info(f"Stopping Growth Worker {self.worker_id}")
-        self.running = False
-        
-        if self._current_task:
-            # Release the current lease
-            async with get_async_session() as db:
-                await self._release_task(
-                    db, 
-                    self._current_task, 
-                    error="worker_shutdown",
-                    recoverable=True
-                )
-    
     async def _check_browser_service(self) -> bool:
         """Check if the growth browser service is available."""
-        browser_url = settings.GROWTH_BROWSER_SERVICE_URL or settings.BROWSER_SERVICE_URL
+        browser_url = settings.GROWTH_BROWSER_SERVICE_URL
         if not browser_url:
             return False
         
@@ -171,128 +412,6 @@ class GrowthWorkerExecutor:
         
         return False
     
-    async def _process_next_task(self):
-        """Attempt to lease and process the next available task."""
-        async with get_async_session() as db:
-            # Try to lease a task
-            task = await self._lease_task(db)
-            if not task:
-                logger.debug("No growth tasks available")
-                return
-            
-            self._current_task = task
-            logger.info(f"Leased growth task {task.id} (type: {task.task_type}, attempt: {task.attempt_count})")
-            
-            # Note: Durable sessions have a FK constraint to 'tasks' table,
-            # which doesn't apply to growth_worker_tasks. We skip durable sessions
-            # for growth tasks and rely solely on ChatTraceLogger for tracing.
-            # This keeps the growth engine decoupled from the research worker's task system.
-            fork = None  # Durable sessions not used for growth tasks
-            
-            # Create trace logger for this task
-            # Note: We don't pass task_id because agent_chats.task_id has a FK to 'tasks' table
-            # which doesn't include growth_worker_tasks. Instead, we use context_type and
-            # prompt_key to identify growth-related traces.
-            context_type = self._get_context_type(task.task_type)
-            trace = ChatTraceLogger(
-                db,
-                task_id=None,  # Can't use growth task ID due to FK constraint
-                context_type=context_type,
-                prompt_key=f"{task.prompt_name or task.task_type}:{task.id}",  # Include task ID in key
-            )
-            
-            try:
-                await trace.start()
-                trace.set_title(f"Growth: {task.task_type} - {task.platform or 'general'}")
-                
-                # Log initial state
-                await trace.log_info(
-                    f"Starting {task.task_type} task",
-                    {
-                        "task_id": str(task.id),
-                        "platform": task.platform,
-                        "attempt": task.attempt_count,
-                        "topic_id": str(task.topic_id) if task.topic_id else None,
-                    }
-                )
-                
-                # Execute based on task type
-                result = await self._execute_task(db, task, trace, fork)
-                
-                if result.get("success"):
-                    await self._complete_task(db, task, result)
-                    await trace.log_info("Task completed successfully", result)
-                    await trace.complete(success=True)
-                    
-                    # Log completion event to durable session
-                    if fork:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_COMPLETED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"complete:{task.id}:{task.attempt_count}",
-                            payload={"result": result},
-                        )
-                        await db.commit()
-                    
-                    global GROWTH_WORKER_TASKS_PROCESSED
-                    GROWTH_WORKER_TASKS_PROCESSED += 1
-                    logger.info(f"Growth task {task.id} completed successfully")
-                else:
-                    error = result.get("error", "Unknown error")
-                    recoverable = result.get("recoverable", True)
-                    await self._release_task(db, task, error=error, recoverable=recoverable)
-                    await trace.log_error(f"Task failed: {error}", result)
-                    await trace.complete(success=False, error=error)
-                    
-                    # Log failure event to durable session
-                    if fork:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_FAILED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"fail:{task.id}:{task.attempt_count}",
-                            payload={"error": error, "recoverable": recoverable},
-                        )
-                        await db.commit()
-                    
-                    logger.warning(f"Growth task {task.id} failed: {error}")
-                    
-            except Exception as e:
-                logger.exception(f"Error executing growth task {task.id}: {e}")
-                await self._release_task(db, task, error=str(e), recoverable=True)
-                await trace.log_error(f"Task exception: {e}")
-                await trace.complete(success=False, error=str(e))
-                
-                # Log exception to durable session
-                if fork:
-                    try:
-                        await ds.append_event(
-                            db,
-                            session_id=task.id,
-                            fork_id=fork.id,
-                            event_type=ds.DurableSessionEventTypes.STEP_FAILED,
-                            actor_type="worker",
-                            actor_id=self.worker_id,
-                            idempotency_key=f"exception:{task.id}:{task.attempt_count}",
-                            payload={"error": str(e), "recoverable": True},
-                        )
-                        await db.commit()
-                    except Exception:
-                        pass
-                
-                global GROWTH_WORKER_TASKS_FAILED
-                GROWTH_WORKER_TASKS_FAILED += 1
-            
-            finally:
-                self._current_task = None
-    
     def _get_context_type(self, task_type: str) -> str:
         """Map task type to trace context type."""
         mapping = {
@@ -303,77 +422,6 @@ class GrowthWorkerExecutor:
             GrowthTaskType.EXPERIMENT_RUN.value: GROWTH_EXPERIMENT_CONTEXT,
         }
         return mapping.get(task_type, GROWTH_RADAR_CONTEXT)
-    
-    async def _lease_task(self, db: AsyncSession) -> Optional[GrowthWorkerTask]:
-        """
-        Acquire a lease on the next runnable task.
-        
-        Uses SELECT FOR UPDATE with SKIP LOCKED to prevent race conditions
-        when multiple workers are running.
-        """
-        now = datetime.utcnow()
-        
-        # First, reset any expired leases back to pending
-        await db.execute(
-            update(GrowthWorkerTask)
-            .where(
-                and_(
-                    GrowthWorkerTask.status == GrowthTaskStatus.LEASED.value,
-                    GrowthWorkerTask.lease_expires_at < now
-                )
-            )
-            .values(
-                status=GrowthTaskStatus.PENDING.value,
-                lease_id=None,
-                leased_by=None,
-                leased_at=None,
-                lease_expires_at=None
-            )
-        )
-        await db.commit()
-        
-        # Find the next runnable task (ordered by priority desc, then created_at asc)
-        query = (
-            select(GrowthWorkerTask)
-            .where(
-                and_(
-                    GrowthWorkerTask.status == GrowthTaskStatus.PENDING.value,
-                    GrowthWorkerTask.attempt_count < GrowthWorkerTask.max_attempts,
-                )
-            )
-            .order_by(
-                GrowthWorkerTask.priority.desc(),
-                GrowthWorkerTask.created_at.asc()
-            )
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-        
-        result = await db.execute(query)
-        task = result.scalar_one_or_none()
-        
-        if not task:
-            return None
-        
-        # Acquire lease
-        new_lease_id = uuid.uuid4()
-        lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-        
-        task.status = GrowthTaskStatus.LEASED.value
-        task.lease_id = new_lease_id
-        task.leased_by = self.worker_id
-        task.leased_at = now
-        task.lease_expires_at = lease_expires
-        task.attempt_count += 1
-        task.last_attempt_at = now
-        
-        if task.attempt_count == 1:
-            task.started_at = now
-        
-        await db.commit()
-        await db.refresh(task)
-        
-        return task
     
     async def _execute_task(
         self, 
@@ -386,7 +434,34 @@ class GrowthWorkerExecutor:
         
         # Update status to RUNNING
         task.status = GrowthTaskStatus.RUNNING.value
+        task.started_at = datetime.utcnow()
         await db.commit()
+
+        # Best-effort sync RUNNING -> leased in Ops (we keep Task.status=leased while executing).
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
         
         # Log mode selection to durable session
         if fork:
@@ -507,12 +582,44 @@ class GrowthWorkerExecutor:
         logger.info(f"Executing radar scan for topic '{topic.name}' on {platform}")
         await trace.log_browser_started(prompt_text[:500])
         
-        browser_result = await execute_growth_browser_task(
-            prompt=prompt_text,
-            task_name=task.prompt_name or f"radar_{platform}_{topic.name}",
-            platform=platform,
-            use_auth=task.config.get("use_auth", False),
-        )
+        # Use task.id as the task_name for unique recording IDs
+        task_name = str(task.id)
+        
+        # Track active task
+        GROWTH_ACTIVE_TASK_WORKERS[task_name] = {
+            "task_id": str(task.id),
+            "started_at": datetime.utcnow(),
+            "platform": platform,
+            "topic_name": topic.name,
+        }
+        
+        try:
+            browser_result = await execute_growth_browser_task(
+                prompt=prompt_text,
+                task_name=task_name,
+                platform=platform,
+                use_auth=task.config.get("use_auth", False),
+                record_session=True,  # Always record
+            )
+            
+            # Track which worker executed the task
+            worker_id = browser_result.get("worker_id")
+            if worker_id:
+                GROWTH_ACTIVE_TASK_WORKERS[task_name]["worker_id"] = worker_id
+                await trace.log_info(f"Task executed by worker {worker_id}", {"worker_id": worker_id})
+            
+            # Store recording URLs if available
+            recording_urls = browser_result.get("recording_urls")
+            if recording_urls:
+                task.result = {
+                    **(task.result or {}),
+                    "recording_urls": recording_urls,
+                    "worker_id": worker_id,
+                }
+                await db.commit()
+        finally:
+            # Clean up active task tracking
+            GROWTH_ACTIVE_TASK_WORKERS.pop(task_name, None)
         
         parsed = parse_browser_result(browser_result)
         
@@ -735,14 +842,16 @@ class GrowthWorkerExecutor:
     ) -> Dict[str, Any]:
         """Execute OASIS experiment."""
         from app.services.oasis_integration import run_oasis_experiment
-        
+
         if not task.experiment_id:
             return {"success": False, "error": "No experiment_id specified"}
-        
-        await trace.log_info(f"Starting OASIS experiment", {
-            "experiment_id": str(task.experiment_id),
+
+        experiment_id = str(task.experiment_id)
+
+        await trace.log_info("Starting OASIS experiment", {
+            "experiment_id": experiment_id,
         })
-        
+
         # Log to durable session
         if fork:
             await ds.append_event(
@@ -753,17 +862,36 @@ class GrowthWorkerExecutor:
                 actor_type="worker",
                 actor_id=self.worker_id,
                 idempotency_key=f"experiment_start:{task.id}",
-                payload={"experiment_id": str(task.experiment_id)},
+                payload={"experiment_id": experiment_id},
             )
             await db.commit()
-        
-        # Run experiment (this is already async)
-        result = await run_oasis_experiment(task.experiment_id)
-        
-        await trace.log_info(f"Experiment completed", {
+
+        service_url = settings.OASIS_SIMULATION_SERVICE_URL
+        if service_url:
+            try:
+                async with httpx.AsyncClient(timeout=900.0) as client:
+                    response = await client.post(
+                        f"{service_url}/simulate",
+                        json={
+                            "experiment_id": experiment_id,
+                            "trigger_source": "growth_worker",
+                        },
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                result = payload.get("result", {})
+            except Exception as exc:
+                await trace.log_warning("Simulation service failed, falling back", {
+                    "error": str(exc),
+                })
+                result = await run_oasis_experiment(task.experiment_id)
+        else:
+            result = await run_oasis_experiment(task.experiment_id)
+
+        await trace.log_info("Experiment completed", {
             "success": "error" not in result,
         })
-        
+
         return {
             "success": "error" not in result,
             "result": result,
@@ -780,6 +908,32 @@ class GrowthWorkerExecutor:
         task.lease_expires_at = None
         
         await db.commit()
+
+        # Best-effort sync COMPLETED -> approved in Ops feed.
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
     
     async def _release_task(
         self, 
@@ -804,6 +958,32 @@ class GrowthWorkerExecutor:
         
         await db.commit()
 
+        # Best-effort sync PENDING/FAILED in Ops feed.
+        try:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+
+            raw_bp = (task.config or {}).get("business_profile_id")
+            bp_id = UUID(str(raw_bp)) if raw_bp else None
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=bp_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                platform=task.platform,
+                prompt_name=task.prompt_name,
+                topic_id=task.topic_id,
+                lead_id=task.lead_id,
+                signal_id=task.signal_id,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+            await db.commit()
+        except Exception:
+            pass
+
 
 # =============================================================================
 # TASK CREATION HELPERS
@@ -812,6 +992,7 @@ class GrowthWorkerExecutor:
 async def create_radar_scan_tasks(
     topic_ids: Optional[List[UUID]] = None,
     platforms: Optional[List[str]] = None,
+    business_profile_id: Optional[UUID] = None,
 ) -> List[UUID]:
     """
     Create radar scan tasks for topics.
@@ -857,7 +1038,7 @@ async def create_radar_scan_tasks(
                 # For HN: create one task per keyword
                 if platform == "reddit":
                     for subreddit in subreddits:
-                        for keyword in keywords[:3]:  # Limit to 3 keywords per subreddit
+                        for keyword in keywords:  # Use all keywords
                             prompt_obj = loader.get_prompt('reddit', 'signal_search', 
                                                           subreddit=subreddit, keyword=keyword)
                             if not prompt_obj:
@@ -873,15 +1054,32 @@ async def create_radar_scan_tasks(
                                     "use_auth": prompt_obj.requires_auth,
                                     "subreddit": subreddit,
                                     "keyword": keyword,
+                                    "business_profile_id": str(business_profile_id) if business_profile_id else None,
                                 },
                                 priority=1,
                                 max_attempts=3,
                             )
                             db.add(task)
+                            await db.flush()
+                            if business_profile_id:
+                                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                ops_task_id = await ensure_growth_ops_task(
+                                    db,
+                                    business_profile_id=business_profile_id,
+                                    growth_worker_task_id=task.id,
+                                    growth_task_type=task.task_type,
+                                    growth_status=task.status,
+                                    platform=task.platform,
+                                    prompt_name=task.prompt_name,
+                                    topic_id=task.topic_id,
+                                    config=task.config or {},
+                                )
+                                if ops_task_id:
+                                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                             created_task_ids.append(task.id)
                             
                 elif platform == "hackernews":
-                    for keyword in keywords[:3]:  # Limit to 3 keywords
+                    for keyword in keywords:  # Use all keywords
                         prompt_obj = loader.get_prompt('hackernews', 'signal_search', keyword=keyword)
                         if not prompt_obj:
                             continue
@@ -895,12 +1093,116 @@ async def create_radar_scan_tasks(
                                 "prompt": prompt_obj.prompt,
                                 "use_auth": prompt_obj.requires_auth,
                                 "keyword": keyword,
+                                "business_profile_id": str(business_profile_id) if business_profile_id else None,
                             },
                             priority=1,
                             max_attempts=3,
                         )
                         db.add(task)
+                        await db.flush()
+                        if business_profile_id:
+                            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                            ops_task_id = await ensure_growth_ops_task(
+                                db,
+                                business_profile_id=business_profile_id,
+                                growth_worker_task_id=task.id,
+                                growth_task_type=task.task_type,
+                                growth_status=task.status,
+                                platform=task.platform,
+                                prompt_name=task.prompt_name,
+                                topic_id=task.topic_id,
+                                config=task.config or {},
+                            )
+                            if ops_task_id:
+                                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
                         created_task_ids.append(task.id)
+                        
+                elif platform == "linkedin":
+                    # LinkedIn signal search - requires auth
+                    linkedin_groups = topic.linkedin_groups or []
+                    
+                    # If topic has LinkedIn groups, search in those groups
+                    if linkedin_groups:
+                        for group in linkedin_groups:  # Use all groups
+                            for keyword in keywords:  # Use all keywords
+                                prompt_obj = loader.get_prompt('linkedin', 'signal_search', 
+                                                              group_name=group.get('name', ''),
+                                                              keyword=keyword)
+                                if not prompt_obj:
+                                    continue
+                                
+                                task = GrowthWorkerTask(
+                                    task_type=GrowthTaskType.RADAR_SCAN.value,
+                                    topic_id=topic.id,
+                                    platform=platform,
+                                    prompt_name=f"radar_li_{group.get('name', 'group')[:15]}_{keyword[:10]}",
+                                    config={
+                                        "prompt": prompt_obj.prompt,
+                                        "use_auth": True,  # LinkedIn always requires auth
+                                        "group": group,
+                                        "keyword": keyword,
+                                        "business_profile_id": str(business_profile_id) if business_profile_id else None,
+                                    },
+                                    priority=1,
+                                    max_attempts=3,
+                                )
+                                db.add(task)
+                                await db.flush()
+                                if business_profile_id:
+                                    from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                    ops_task_id = await ensure_growth_ops_task(
+                                        db,
+                                        business_profile_id=business_profile_id,
+                                        growth_worker_task_id=task.id,
+                                        growth_task_type=task.task_type,
+                                        growth_status=task.status,
+                                        platform=task.platform,
+                                        prompt_name=task.prompt_name,
+                                        topic_id=task.topic_id,
+                                        config=task.config or {},
+                                    )
+                                    if ops_task_id:
+                                        task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+                                created_task_ids.append(task.id)
+                    else:
+                        # General LinkedIn search by keywords
+                        for keyword in keywords:  # Use all keywords
+                            prompt_obj = loader.get_prompt('linkedin', 'signal_search', keyword=keyword)
+                            if not prompt_obj:
+                                continue
+                            
+                            task = GrowthWorkerTask(
+                                task_type=GrowthTaskType.RADAR_SCAN.value,
+                                topic_id=topic.id,
+                                platform=platform,
+                                prompt_name=f"radar_li_{keyword[:20]}",
+                                config={
+                                    "prompt": prompt_obj.prompt,
+                                    "use_auth": True,
+                                    "keyword": keyword,
+                                    "business_profile_id": str(business_profile_id) if business_profile_id else None,
+                                },
+                                priority=1,
+                                max_attempts=3,
+                            )
+                            db.add(task)
+                            await db.flush()
+                            if business_profile_id:
+                                from app.services.growth_ops_task_sync import ensure_growth_ops_task
+                                ops_task_id = await ensure_growth_ops_task(
+                                    db,
+                                    business_profile_id=business_profile_id,
+                                    growth_worker_task_id=task.id,
+                                    growth_task_type=task.task_type,
+                                    growth_status=task.status,
+                                    platform=task.platform,
+                                    prompt_name=task.prompt_name,
+                                    topic_id=task.topic_id,
+                                    config=task.config or {},
+                                )
+                                if ops_task_id:
+                                    task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
+                            created_task_ids.append(task.id)
         
         await db.commit()
         logger.info(f"Created {len(created_task_ids)} radar scan tasks for {len(topics)} topics")
@@ -908,7 +1210,7 @@ async def create_radar_scan_tasks(
         return created_task_ids
 
 
-async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0) -> UUID:
+async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create a lead enrichment task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
@@ -916,15 +1218,30 @@ async def create_lead_enrichment_task(lead_id: UUID, priority: int = 0) -> UUID:
             lead_id=lead_id,
             priority=priority,
             max_attempts=3,
+            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
         )
         db.add(task)
+        await db.flush()
+        if business_profile_id:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                lead_id=task.lead_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
         await db.commit()
         
         logger.info(f"Created lead enrichment task {task.id} for lead {lead_id}")
         return task.id
 
 
-async def create_experiment_task(experiment_id: UUID, priority: int = 0) -> UUID:
+async def create_experiment_task(experiment_id: UUID, priority: int = 0, business_profile_id: Optional[UUID] = None) -> UUID:
     """Create an experiment run task."""
     async with get_async_session() as db:
         task = GrowthWorkerTask(
@@ -932,8 +1249,23 @@ async def create_experiment_task(experiment_id: UUID, priority: int = 0) -> UUID
             experiment_id=experiment_id,
             priority=priority,
             max_attempts=2,  # Experiments are expensive, fewer retries
+            config={"business_profile_id": str(business_profile_id)} if business_profile_id else {},
         )
         db.add(task)
+        await db.flush()
+        if business_profile_id:
+            from app.services.growth_ops_task_sync import ensure_growth_ops_task
+            ops_task_id = await ensure_growth_ops_task(
+                db,
+                business_profile_id=business_profile_id,
+                growth_worker_task_id=task.id,
+                growth_task_type=task.task_type,
+                growth_status=task.status,
+                experiment_id=task.experiment_id,
+                config=task.config or {},
+            )
+            if ops_task_id:
+                task.config = {**(task.config or {}), "ops_task_id": str(ops_task_id)}
         await db.commit()
         
         logger.info(f"Created experiment task {task.id} for experiment {experiment_id}")

@@ -51,6 +51,8 @@ import type {
   ArtifactType,
   ArtifactStatus,
   ExperimentStatus,
+  SocialPlatform,
+  NetworkRegion,
 } from '../types/growth';
 
 const GROWTH_BASE = '/api/v1/growth';
@@ -145,9 +147,10 @@ export const topicsApi = {
     await apiClient.delete(`${GROWTH_BASE}/topics/${id}`);
   },
 
-  runRadar: async (topicIds?: string[]): Promise<{ success: boolean; message: string }> => {
+  runRadar: async (topicIds?: string[], platforms?: string[]): Promise<{ success: boolean; message: string }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, {
       topic_ids: topicIds,
+      platforms: platforms,
     });
     return res.data;
   },
@@ -293,6 +296,62 @@ export interface TaskListResponse {
   tasks: GrowthWorkerTask[];
 }
 
+export interface GrowthOpsWorkerSection {
+  running: boolean;
+  last_tick?: string | null;
+  last_error?: string | null;
+  queued: number;
+  active: number;
+  completed_24h: number;
+  failed_24h: number;
+  active_task?: Record<string, any> | null;
+  milestones?: Record<string, any> | null;
+}
+
+export interface GrowthOpsRecentActivityItem {
+  id: string;
+  source_worker: 'radar' | 'experiment' | 'monitor' | string;
+  entity_type: 'signal' | 'lead' | 'experiment' | 'monitor_event' | string;
+  entity_id?: string | null;
+  stage?: string | null;
+  status: string;
+  title: string;
+  timestamp?: string | null;
+  metadata?: Record<string, any>;
+}
+
+export interface GrowthOpsStatusResponse {
+  success: boolean;
+  pipeline_counts: Record<'signals' | 'qualified' | 'contacted' | 'engaged' | 'demo' | 'converted' | 'lost', number>;
+  workers: Record<'radar' | 'experiment' | 'monitor', GrowthOpsWorkerSection>;
+  recent_activity: GrowthOpsRecentActivityItem[];
+}
+
+export interface GrowthOpsWorkerTask {
+  id: string;
+  task_type: string;
+  status: string;
+  platform?: string | null;
+  topic_id?: string | null;
+  lead_id?: string | null;
+  signal_id?: string | null;
+  experiment_id?: string | null;
+  attempt_count?: number;
+  max_attempts?: number;
+  last_error?: string | null;
+  created_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GrowthOpsWorkerTasksResponse {
+  success: boolean;
+  worker: 'radar' | 'experiment' | 'monitor' | string;
+  count: number;
+  tasks: GrowthOpsWorkerTask[];
+}
+
 export const workerApi = {
   /**
    * Get the status of the growth worker and task queue
@@ -342,8 +401,41 @@ export const workerApi = {
   /**
    * Cancel a pending task
    */
-  cancelTask: async (taskId: string): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`);
+  cancelTask: async (taskId: string, force: boolean = false): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/worker/tasks/${taskId}`, { params: { force } });
+    return res.data;
+  },
+
+  /**
+   * Cancel all pending and running tasks
+   */
+  cancelAllTasks: async (): Promise<{ success: boolean; message: string; cancelled_count: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/worker/tasks/cancel-all`);
+    return res.data;
+  },
+};
+
+export const growthOpsApi = {
+  getOpsStatus: async (): Promise<GrowthOpsStatusResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/status`);
+    return res.data;
+  },
+
+  getStatus: async (): Promise<GrowthOpsStatusResponse> => {
+    return growthOpsApi.getOpsStatus();
+  },
+
+  runRadar: async (payload?: { topic_ids?: string[]; platforms?: string[]; business_profile_id?: string }): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, payload || {});
+    return res.data;
+  },
+
+  getWorkerTasks: async (params: {
+    worker: 'radar' | 'experiment' | 'monitor';
+    status?: string;
+    limit?: number;
+  }): Promise<GrowthOpsWorkerTasksResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/ops/worker-tasks`, { params });
     return res.data;
   },
 };
@@ -405,6 +497,11 @@ export const signalsApi = {
     return res.data;
   },
 
+  get: async (id: string): Promise<DemandSignal> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/signals/${id}`);
+    return res.data;
+  },
+
   delete: async (id: string): Promise<void> => {
     await apiClient.delete(`${GROWTH_BASE}/signals/${id}`);
   },
@@ -426,6 +523,11 @@ export const signalsApi = {
 
   dismiss: async (id: string, reason?: string): Promise<void> => {
     await apiClient.post(`${GROWTH_BASE}/signals/${id}/dismiss`, { reason });
+  },
+
+  unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/signals/${id}/unqualify`);
+    return res.data;
   },
 
   /**
@@ -466,6 +568,12 @@ export const signalsApi = {
 // ICP API
 // =============================================================================
 
+export interface ICPGenerateRequest {
+  description: string;
+  product_context?: string;
+  industry_focus?: string;
+}
+
 export const icpsApi = {
   list: async (activeOnly = true): Promise<GrowthICP[]> => {
     const res = await apiClient.get(`${GROWTH_BASE}/icps`, {
@@ -491,6 +599,15 @@ export const icpsApi = {
 
   delete: async (id: string): Promise<void> => {
     await apiClient.delete(`${GROWTH_BASE}/icps/${id}`);
+  },
+
+  /**
+   * Generate an ICP using AI based on a description.
+   * The AI will suggest industries, company sizes, titles, regions, and pain points.
+   */
+  generate: async (data: ICPGenerateRequest): Promise<GrowthICP> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/icps/generate`, data);
+    return res.data;
   },
 };
 
@@ -543,6 +660,11 @@ export const leadsApi = {
     const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/enrich`);
     return res.data;
   },
+
+  unqualify: async (id: string): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/leads/${id}/unqualify`);
+    return res.data;
+  },
 };
 
 // =============================================================================
@@ -554,6 +676,8 @@ export interface PlaybookGenerateRequest {
   name?: string;
   competitors?: string[];
   sections?: ('value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning')[];
+  context?: string;  // Additional context from prompt template or user input
+  prompt_template_key?: string;  // Key of the prompt template to use
 }
 
 export interface PlaybookRegenerateSectionResponse {
@@ -621,12 +745,23 @@ export const artifactsApi = {
   list: async (params?: {
     playbook_id?: string;
     icp_id?: string;
+    lead_id?: string;
     artifact_type?: ArtifactType;
     status?: ArtifactStatus;
     limit?: number;
     offset?: number;
   }): Promise<GrowthArtifact[]> => {
     const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, { params });
+    return res.data;
+  },
+
+  /**
+   * List artifacts for a specific lead
+   */
+  listForLead: async (leadId: string): Promise<GrowthArtifact[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/artifacts`, {
+      params: { lead_id: leadId },
+    });
     return res.data;
   },
 
@@ -805,9 +940,22 @@ export const experimentsApi = {
     status: ExperimentStatus;
     progress?: number;
     results?: ExperimentResults;
+    raw_results?: Record<string, any>;
     error_message?: string;
   }> => {
     const res = await apiClient.get(`${GROWTH_BASE}/experiments/${id}/results`);
+    return res.data;
+  },
+  generateSociety: async (data: {
+    name: string;
+    description?: string;
+    hypothesis?: string;
+    artifact_ids?: string[];
+    persona_ids?: string[];
+    platforms?: SocialPlatform[];
+    regions?: NetworkRegion[];
+  }): Promise<{ persona_distribution: Record<string, number>; platform_weights: Record<string, number>; society_node_count?: number }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/experiments/generate-society`, data);
     return res.data;
   },
 };
@@ -1335,6 +1483,123 @@ export const actionBatchesApi = {
 };
 
 // =============================================================================
+// BROWSER WORKERS API (Multi-worker mode)
+// =============================================================================
+
+import type {
+  WorkerInfo,
+  WorkerListResponse,
+  GrowthRecording,
+  ActiveTasksResponse,
+} from '../types/growth';
+
+export const workersApi = {
+  /**
+   * List all browser workers and their status.
+   */
+  list: async (): Promise<WorkerListResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/workers`);
+    return res.data;
+  },
+
+  /**
+   * Get a specific worker's status.
+   */
+  get: async (workerId: string): Promise<WorkerInfo> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/workers/${workerId}`);
+    return res.data;
+  },
+
+  /**
+   * Force terminate a worker.
+   */
+  terminate: async (workerId: string): Promise<{ terminated: boolean; worker_id: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/workers/${workerId}`);
+    return res.data;
+  },
+
+  /**
+   * Get WebSocket URL for worker stream.
+   * Connects directly to browser-service for MJPEG streaming.
+   */
+  getStreamUrl: (workerId: string): string => {
+    // Connect directly to browser-service for WebSocket streaming
+    // The browser-service exposes WebSocket endpoints on port 8889
+    const browserServiceUrl = import.meta.env.VITE_GROWTH_BROWSER_SERVICE_URL || 'http://localhost:8889';
+    const wsUrl = browserServiceUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/ws/workers/${workerId}/stream`;
+  },
+
+  /**
+   * Get WebSocket URL for thumbnails stream.
+   * Connects directly to browser-service for thumbnail updates.
+   */
+  getThumbnailsUrl: (): string => {
+    // Connect directly to browser-service for WebSocket streaming
+    const browserServiceUrl = import.meta.env.VITE_GROWTH_BROWSER_SERVICE_URL || 'http://localhost:8889';
+    const wsUrl = browserServiceUrl.replace('http://', 'ws://').replace('https://', 'wss://');
+    return `${wsUrl}/ws/workers/thumbnails`;
+  },
+
+  /**
+   * Get currently active growth tasks.
+   */
+  getActiveTasks: async (): Promise<ActiveTasksResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/active-tasks`);
+    return res.data;
+  },
+};
+
+// =============================================================================
+// GROWTH RECORDINGS API
+// =============================================================================
+
+export const recordingsApi = {
+  /**
+   * List all growth recordings.
+   */
+  list: async (): Promise<GrowthRecording[]> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings`);
+    return res.data;
+  },
+
+  /**
+   * Get a specific recording's URLs.
+   */
+  get: async (taskId: string): Promise<{ task_id: string; video_url: string | null; trace_url: string | null }> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/recordings/${taskId}`);
+    return res.data;
+  },
+
+  /**
+   * Delete a recording (video + trace).
+   */
+  delete: async (taskId: string): Promise<{ deleted: boolean; task_id: string }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings/${taskId}`);
+    return res.data;
+  },
+
+  /**
+   * Delete all recordings. Requires confirmation.
+   */
+  deleteAll: async (): Promise<{ deleted: number; failed: number; total: number }> => {
+    const res = await apiClient.delete(`${GROWTH_BASE}/recordings`, {
+      params: { confirm: true },
+    });
+    return res.data;
+  },
+
+  /**
+   * Format bytes to human-readable string.
+   */
+  formatSize: (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  },
+};
+
+// =============================================================================
 // COMBINED EXPORT
 // =============================================================================
 
@@ -1359,6 +1624,62 @@ export const growthApi = {
   browserService: browserServiceApi,
   agentActions: agentActionsApi,
   actionBatches: actionBatchesApi,
+  workers: workersApi,
+  ops: growthOpsApi,
+  recordings: recordingsApi,
+};
+
+// =============================================================================
+// PROMPT TEMPLATES API (for Playbook Generation)
+// =============================================================================
+
+export interface PromptTemplate {
+  id: string;
+  key: string;
+  name: string;
+  content: string;
+  prompt_type: string | null;
+  variables: Record<string, any>;
+  version: number;
+  label: string | null;
+  active: boolean;
+  change_notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const promptTemplatesApi = {
+  /**
+   * List all prompt templates, optionally filtered by type
+   * Uses type=playbook-template to get playbook generation templates
+   */
+  list: async (promptType?: string): Promise<PromptTemplate[]> => {
+    const res = await apiClient.get('/api/v1/admin/prompts', {
+      params: promptType ? { prompt_type: promptType } : undefined,
+    });
+    // Filter by prompt_type if specified (in case backend doesn't filter)
+    const templates = res.data as PromptTemplate[];
+    if (promptType) {
+      return templates.filter(t => t.prompt_type === promptType);
+    }
+    return templates;
+  },
+
+  /**
+   * Get playbook prompt templates specifically
+   */
+  listPlaybookTemplates: async (): Promise<PromptTemplate[]> => {
+    return promptTemplatesApi.list('playbook-template');
+  },
+
+  /**
+   * Get a specific prompt template by key
+   */
+  get: async (key: string): Promise<PromptTemplate | null> => {
+    const res = await apiClient.get('/api/v1/admin/prompts');
+    const templates = res.data as PromptTemplate[];
+    return templates.find(t => t.key === key) || null;
+  },
 };
 
 export default growthApi;

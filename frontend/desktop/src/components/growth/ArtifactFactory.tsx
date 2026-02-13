@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { artifactsApi, notionApi } from '@/lib/api/growth';
-import type { GrowthArtifact, ArtifactCreate, ArtifactGenerateRequest, ArtifactType, ArtifactStatus } from '@/lib/types/growth';
+import { artifactsApi, notionApi, leadsApi, playbooksApi } from '@/lib/api/growth';
+import type { GrowthArtifact, ArtifactCreate, ArtifactGenerateRequest, ArtifactType, ArtifactStatus, GrowthLead, GrowthPlaybook } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
 import { 
   Package, 
@@ -10,6 +10,7 @@ import {
   Search,
   Filter,
   Edit,
+  Edit2,
   Copy,
   ExternalLink,
   Send,
@@ -18,9 +19,14 @@ import {
   MessageSquare,
   Calculator,
   Presentation,
-  CheckCircle2
+  CheckCircle2,
+  User,
+  X,
+  BookOpen,
+  Trash2,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
+import { ArtifactContentEditor } from './ArtifactContentEditor';
 
 const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { value: 'cold_email', label: 'Cold Email', icon: Mail },
@@ -35,13 +41,20 @@ const ARTIFACT_TYPES: { value: ArtifactType; label: string; icon: React.Componen
 
 export function ArtifactFactory() {
   const [artifacts, setArtifacts] = useState<GrowthArtifact[]>([]);
+  const [leads, setLeads] = useState<GrowthLead[]>([]);
+  const [playbooks, setPlaybooks] = useState<GrowthPlaybook[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedArtifact, setSelectedArtifact] = useState<GrowthArtifact | null>(null);
+  const [isEditingArtifact, setIsEditingArtifact] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [leadFilter, setLeadFilter] = useState<string>('all');
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [selectedLead, setSelectedLead] = useState<GrowthLead | null>(null);
+  const [selectedPlaybook, setSelectedPlaybook] = useState<GrowthPlaybook | null>(null);
   const { addToast } = useToast();
 
   // Generate form state
@@ -49,19 +62,23 @@ export function ArtifactFactory() {
     artifact_type: 'cold_email',
     icp_id: undefined,
     playbook_id: undefined,
+    lead_id: undefined,
     context: undefined,
   });
 
   useEffect(() => {
     fetchArtifacts();
-  }, [typeFilter, statusFilter]);
+    fetchLeads();
+    fetchPlaybooks();
+  }, [typeFilter, statusFilter, leadFilter]);
 
   const fetchArtifacts = async () => {
     setLoading(true);
     try {
-      const params: { artifact_type?: ArtifactType; status?: ArtifactStatus } = {};
+      const params: { artifact_type?: ArtifactType; status?: ArtifactStatus; lead_id?: string } = {};
       if (typeFilter !== 'all') params.artifact_type = typeFilter as ArtifactType;
       if (statusFilter !== 'all') params.status = statusFilter as ArtifactStatus;
+      if (leadFilter !== 'all') params.lead_id = leadFilter;
       
       const data = await artifactsApi.list(params);
       setArtifacts(data || []);
@@ -74,13 +91,57 @@ export function ArtifactFactory() {
     }
   };
 
+  const fetchLeads = async () => {
+    try {
+      const data = await leadsApi.list({ limit: 100 });
+      setLeads(data || []);
+    } catch (err: any) {
+      console.error('Failed to fetch leads:', err);
+      setLeads([]);
+    }
+  };
+
+  const fetchPlaybooks = async () => {
+    try {
+      const data = await playbooksApi.list();
+      // Only show active playbooks
+      setPlaybooks((data || []).filter(p => p.status !== 'archived'));
+    } catch (err: any) {
+      console.error('Failed to fetch playbooks:', err);
+      setPlaybooks([]);
+    }
+  };
+
   const handleGenerateArtifact = async () => {
     setIsGenerating(true);
     try {
-      const artifact = await artifactsApi.generate(generateForm);
+      // Build request with lead context if a lead is selected
+      const request: ArtifactGenerateRequest = {
+        ...generateForm,
+      };
+      
+      if (selectedLead) {
+        request.lead_id = selectedLead.id;
+        request.lead_context = {
+          name: selectedLead.name,
+          company: selectedLead.company_name,
+          title: selectedLead.title,
+          email: selectedLead.email,
+          linkedin_url: selectedLead.linkedin_url,
+          notes: selectedLead.notes,
+        };
+      }
+      
+      if (selectedPlaybook) {
+        request.playbook_id = selectedPlaybook.id;
+      }
+      
+      const artifact = await artifactsApi.generate(request);
       addToast('Artifact generated successfully', 'success');
       setShowGenerateModal(false);
-      setGenerateForm({ artifact_type: 'cold_email', icp_id: undefined, playbook_id: undefined, context: undefined });
+      setGenerateForm({ artifact_type: 'cold_email', icp_id: undefined, playbook_id: undefined, lead_id: undefined, context: undefined });
+      setSelectedLead(null);
+      setSelectedPlaybook(null);
       fetchArtifacts();
       // Open the generated artifact
       setSelectedArtifact(artifact);
@@ -115,17 +176,44 @@ export function ArtifactFactory() {
   const handleDuplicateArtifact = async (artifact: GrowthArtifact) => {
     try {
       const artifactData: ArtifactCreate = {
-        title: `${artifact.title} (Copy)`,
+        name: `${artifact.name} (Copy)`,
         artifact_type: artifact.artifact_type,
         content: artifact.content,
         icp_id: artifact.icp_id,
         playbook_id: artifact.playbook_id,
+        lead_id: artifact.lead_id,
       };
       await artifactsApi.create(artifactData);
       addToast('Artifact duplicated', 'success');
       fetchArtifacts();
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to duplicate artifact', 'error');
+    }
+  };
+
+  const handleUpdateArtifactContent = async (artifactId: string, content: any) => {
+    try {
+      await artifactsApi.update(artifactId, { content });
+      addToast('Artifact updated', 'success');
+      setIsEditingArtifact(false);
+      // Refresh the artifact
+      const updated = await artifactsApi.get(artifactId);
+      setSelectedArtifact(updated);
+      fetchArtifacts();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to update artifact', 'error');
+    }
+  };
+
+  const handleDeleteArtifact = async (artifactId: string) => {
+    try {
+      await artifactsApi.delete(artifactId);
+      addToast('Artifact deleted', 'success');
+      setSelectedArtifact(null);
+      setShowDeleteConfirm(false);
+      fetchArtifacts();
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to delete artifact', 'error');
     }
   };
 
@@ -141,14 +229,48 @@ export function ArtifactFactory() {
     archived: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
   };
 
+  // Get a human-readable preview of artifact content
+  const getContentPreview = (content: any, artifactType: string): string => {
+    if (!content) return 'No content';
+    
+    // Handle nested content structure
+    const innerContent = content?.content || content;
+    
+    // For email sequences, show first email subject
+    if ((artifactType === 'cold_email' || artifactType === 'email_sequence') && innerContent?.emails?.length) {
+      const firstEmail = innerContent.emails[0];
+      return `${innerContent.emails.length} email${innerContent.emails.length > 1 ? 's' : ''} - "${firstEmail.subject}"`;
+    }
+    
+    // For LinkedIn sequences
+    if ((artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') && innerContent?.messages?.length) {
+      const firstMsg = innerContent.messages[0];
+      const preview = firstMsg.message?.substring(0, 80) || '';
+      return `${innerContent.messages.length} message${innerContent.messages.length > 1 ? 's' : ''} - ${preview}...`;
+    }
+    
+    // For string content
+    if (typeof content === 'string') {
+      return content.substring(0, 150);
+    }
+    
+    // Fallback - try to get any meaningful text
+    if (innerContent?.sequence_name) {
+      return innerContent.sequence_name;
+    }
+    
+    return 'Click to view content';
+  };
+
   const filteredArtifacts = artifacts.filter(artifact => {
     if (searchQuery) {
       const query = searchQuery.toLowerCase();
       const contentStr = typeof artifact.content === 'string' ? artifact.content : JSON.stringify(artifact.content || '');
       return (
-        artifact.title.toLowerCase().includes(query) ||
+        artifact.name.toLowerCase().includes(query) ||
         contentStr.toLowerCase().includes(query) ||
-        artifact.icp_name?.toLowerCase().includes(query)
+        artifact.icp_name?.toLowerCase().includes(query) ||
+        artifact.lead_name?.toLowerCase().includes(query)
       );
     }
     return true;
@@ -184,9 +306,10 @@ export function ArtifactFactory() {
       {/* Generate Modal */}
       {showGenerateModal && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-md">
+          <div className="bg-card border border-border rounded-xl p-6 w-full max-w-lg">
             <h3 className="text-lg font-semibold mb-4">Generate New Artifact</h3>
             <div className="space-y-4">
+              {/* Artifact Type */}
               <div>
                 <label className="text-sm font-medium mb-2 block">Artifact Type</label>
                 <select
@@ -199,20 +322,144 @@ export function ArtifactFactory() {
                   ))}
                 </select>
               </div>
+
+              {/* Lead Selection (Optional) */}
               <div>
-                <label className="text-sm font-medium mb-2 block">Context / Instructions</label>
+                <label className="text-sm font-medium mb-2 block">
+                  Personalize for Lead <span className="text-muted-foreground font-normal">(optional)</span>
+                </label>
+                {selectedLead ? (
+                  <div className="flex items-center justify-between p-3 bg-secondary/50 rounded-lg">
+                    <div className="flex items-center gap-3">
+                      <div className="p-2 bg-primary/10 rounded-full">
+                        <User className="w-4 h-4 text-primary" />
+                      </div>
+                      <div>
+                        <p className="font-medium">{selectedLead.name}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {selectedLead.title} {selectedLead.company_name ? `at ${selectedLead.company_name}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setSelectedLead(null)}
+                      className="p-1 hover:bg-secondary rounded transition-colors"
+                    >
+                      <X className="w-4 h-4 text-muted-foreground" />
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const lead = leads.find(l => l.id === e.target.value);
+                      if (lead) {
+                        setSelectedLead(lead);
+                        setGenerateForm(prev => ({ ...prev, lead_id: lead.id }));
+                      }
+                    }}
+                    className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  >
+                    <option value="">Select a lead for personalization...</option>
+                    {leads.map((lead) => (
+                      <option key={lead.id} value={lead.id}>
+                        {lead.name} {lead.company_name ? `- ${lead.company_name}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <p className="text-xs text-muted-foreground mt-1">
+                  Selecting a lead will personalize the content with their name, company, and context
+                </p>
+              </div>
+
+              {/* Lead context preview */}
+              {selectedLead && (
+                <div className="p-3 bg-primary/5 border border-primary/20 rounded-lg">
+                  <p className="text-xs font-medium text-primary mb-2">Will include in personalization:</p>
+                  <div className="text-xs text-muted-foreground space-y-1">
+                    <p>Name: {selectedLead.name}</p>
+                    {selectedLead.company_name && <p>Company: {selectedLead.company_name}</p>}
+                    {selectedLead.title && <p>Title: {selectedLead.title}</p>}
+                    {selectedLead.notes && <p>Notes: {selectedLead.notes.substring(0, 100)}...</p>}
+                  </div>
+                </div>
+              )}
+
+              {/* Playbook Selection (Optional) */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">
+                  Use Playbook <span className="text-muted-foreground font-normal">(optional)</span>
+                </label>
+                {selectedPlaybook ? (
+                  <div className="flex items-center justify-between p-3 bg-secondary/50 rounded-lg">
+                    <div className="flex items-center gap-3">
+                      <div className="p-2 bg-purple-500/10 rounded-full">
+                        <BookOpen className="w-4 h-4 text-purple-500" />
+                      </div>
+                      <div>
+                        <p className="font-medium">{selectedPlaybook.name}</p>
+                        {selectedPlaybook.icp_name && (
+                          <p className="text-xs text-muted-foreground">
+                            ICP: {selectedPlaybook.icp_name}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setSelectedPlaybook(null);
+                        setGenerateForm(prev => ({ ...prev, playbook_id: undefined }));
+                      }}
+                      className="p-1 hover:bg-secondary rounded transition-colors"
+                    >
+                      <X className="w-4 h-4 text-muted-foreground" />
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const playbook = playbooks.find(p => p.id === e.target.value);
+                      if (playbook) {
+                        setSelectedPlaybook(playbook);
+                        setGenerateForm(prev => ({ ...prev, playbook_id: playbook.id }));
+                      }
+                    }}
+                    className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  >
+                    <option value="">Select a playbook for messaging guidance...</option>
+                    {playbooks.map((playbook) => (
+                      <option key={playbook.id} value={playbook.id}>
+                        {playbook.name} {playbook.icp_name ? `(${playbook.icp_name})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <p className="text-xs text-muted-foreground mt-1">
+                  Selecting a playbook will use its value props and messaging for the artifact
+                </p>
+              </div>
+
+              {/* Context / Instructions */}
+              <div>
+                <label className="text-sm font-medium mb-2 block">Additional Context / Instructions</label>
                 <textarea
                   value={generateForm.context || ''}
                   onChange={(e) => setGenerateForm({ ...generateForm, context: e.target.value || undefined })}
-                  placeholder="Provide context for the AI to generate relevant content..."
+                  placeholder="Provide additional context for the AI to generate relevant content..."
                   className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
-                  rows={4}
+                  rows={3}
                 />
               </div>
             </div>
             <div className="flex justify-end gap-2 mt-6">
               <button
-                onClick={() => setShowGenerateModal(false)}
+                onClick={() => {
+                  setShowGenerateModal(false);
+                  setSelectedLead(null);
+                  setSelectedPlaybook(null);
+                }}
                 className="px-4 py-2 text-sm hover:bg-secondary rounded-lg transition-colors"
               >
                 Cancel
@@ -246,7 +493,7 @@ export function ArtifactFactory() {
             className="w-full pl-10 pr-4 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <Filter className="w-4 h-4 text-muted-foreground" />
           <select
             value={typeFilter}
@@ -269,6 +516,18 @@ export function ArtifactFactory() {
             <option value="published">Published</option>
             <option value="archived">Archived</option>
           </select>
+          <select
+            value={leadFilter}
+            onChange={(e) => setLeadFilter(e.target.value)}
+            className="px-3 py-2 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+          >
+            <option value="all">All Leads</option>
+            {leads.map((lead) => (
+              <option key={lead.id} value={lead.id}>
+                {lead.name}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -277,11 +536,11 @@ export function ArtifactFactory() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredArtifacts.map((artifact) => {
             const TypeIcon = getTypeIcon(artifact.artifact_type);
-            const contentStr = typeof artifact.content === 'string' ? artifact.content : JSON.stringify(artifact.content || '');
+            const contentPreview = getContentPreview(artifact.content, artifact.artifact_type);
             return (
               <div
                 key={artifact.id}
-                className="bg-card border border-border rounded-xl p-4 hover:shadow-md transition-all cursor-pointer"
+                className="bg-card border border-border rounded-xl p-4 hover:shadow-md transition-all cursor-pointer flex flex-col"
                 onClick={() => setSelectedArtifact(artifact)}
               >
                 {/* Header */}
@@ -291,7 +550,7 @@ export function ArtifactFactory() {
                       <TypeIcon className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <h4 className="font-semibold truncate">{artifact.title}</h4>
+                      <h4 className="font-semibold truncate">{artifact.name}</h4>
                       <span className="text-xs text-muted-foreground capitalize">
                         {artifact.artifact_type.replace('_', ' ')}
                       </span>
@@ -306,14 +565,21 @@ export function ArtifactFactory() {
                 </div>
 
                 {/* Content Preview */}
-                {contentStr && (
-                  <p className="text-sm text-muted-foreground line-clamp-2 mb-3">
-                    {contentStr.substring(0, 150)}...
-                  </p>
-                )}
+                <p className="text-sm text-muted-foreground line-clamp-2 mb-3">
+                  {contentPreview}
+                </p>
 
-                {/* Meta */}
-                <div className="flex flex-wrap gap-2 mb-3">
+                {/* Meta - always show for consistent height */}
+                <div className="flex flex-wrap gap-2 mb-3 min-h-[24px]">
+                  <span className={cn(
+                    "px-2 py-0.5 rounded text-xs flex items-center gap-1",
+                    artifact.lead_name 
+                      ? "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400" 
+                      : "bg-secondary/30 text-muted-foreground/50"
+                  )}>
+                    <User className="w-3 h-3" />
+                    {artifact.lead_name || 'No lead'}
+                  </span>
                   {artifact.icp_name && (
                     <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs">
                       {artifact.icp_name}
@@ -407,64 +673,130 @@ export function ArtifactFactory() {
       {/* Artifact Detail Modal */}
       {selectedArtifact && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-xl w-full max-w-2xl max-h-[80vh] overflow-hidden flex flex-col">
+          <div className="bg-card border border-border rounded-xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col">
+            {/* Header */}
             <div className="px-6 py-4 border-b border-border flex items-center justify-between">
               <div>
-                <h3 className="text-lg font-semibold">{selectedArtifact.title}</h3>
+                <h3 className="text-lg font-semibold">{selectedArtifact.name}</h3>
                 <span className="text-sm text-muted-foreground capitalize">
                   {selectedArtifact.artifact_type.replace('_', ' ')}
                 </span>
               </div>
-              <button
-                onClick={() => setSelectedArtifact(null)}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors"
-              >
-                <span className="sr-only">Close</span>
-                &times;
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-6">
-              <div className="prose prose-sm dark:prose-invert max-w-none">
-                <pre className="whitespace-pre-wrap bg-secondary/30 rounded-lg p-4 text-sm">
-                  {typeof selectedArtifact.content === 'string' 
-                    ? selectedArtifact.content 
-                    : JSON.stringify(selectedArtifact.content, null, 2) || 'No content yet'}
-                </pre>
-              </div>
-            </div>
-            <div className="px-6 py-4 border-t border-border flex items-center justify-between">
               <div className="flex items-center gap-2">
-                {selectedArtifact.icp_name && (
-                  <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs">
-                    {selectedArtifact.icp_name}
-                  </span>
-                )}
-                <span className={cn(
-                  "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
-                  statusColors[selectedArtifact.status]
-                )}>
-                  {selectedArtifact.status}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => handlePublishToNotion(selectedArtifact.id)}
-                  className="px-3 py-1.5 text-sm border border-border rounded-lg hover:bg-secondary transition-colors"
-                >
-                  Publish to Notion
-                </button>
-                {selectedArtifact.status !== 'published' && (
+                {!isEditingArtifact && (
                   <button
-                    onClick={() => {
-                      handlePublishArtifact(selectedArtifact.id);
-                      setSelectedArtifact(null);
-                    }}
-                    className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                    onClick={() => setIsEditingArtifact(true)}
+                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                    title="Edit artifact"
                   >
-                    Publish
+                    <Edit2 className="w-4 h-4" />
                   </button>
                 )}
+                <button
+                  onClick={() => setShowDeleteConfirm(true)}
+                  className="p-2 hover:bg-destructive/10 hover:text-destructive rounded-lg transition-colors"
+                  title="Delete artifact"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => {
+                    setSelectedArtifact(null);
+                    setIsEditingArtifact(false);
+                  }}
+                  className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
+            </div>
+
+            {/* Content */}
+            <div className="flex-1 overflow-y-auto p-6">
+              <ArtifactContentEditor
+                content={selectedArtifact.content}
+                artifactType={selectedArtifact.artifact_type}
+                isEditing={isEditingArtifact}
+                onSave={(content) => handleUpdateArtifactContent(selectedArtifact.id, content)}
+                onCancel={() => setIsEditingArtifact(false)}
+              />
+            </div>
+
+            {/* Footer */}
+            {!isEditingArtifact && (
+              <div className="px-6 py-4 border-t border-border flex items-center justify-between">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {selectedArtifact.lead_name && (
+                    <span className="px-2 py-0.5 bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 rounded text-xs flex items-center gap-1">
+                      <User className="w-3 h-3" />
+                      {selectedArtifact.lead_name}
+                    </span>
+                  )}
+                  {selectedArtifact.icp_name && (
+                    <span className="px-2 py-0.5 bg-primary/10 text-primary rounded text-xs">
+                      {selectedArtifact.icp_name}
+                    </span>
+                  )}
+                  <span className={cn(
+                    "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
+                    statusColors[selectedArtifact.status]
+                  )}>
+                    {selectedArtifact.status}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => handleDuplicateArtifact(selectedArtifact)}
+                    className="px-3 py-1.5 text-sm border border-border rounded-lg hover:bg-secondary transition-colors flex items-center gap-1.5"
+                  >
+                    <Copy className="w-4 h-4" />
+                    Duplicate
+                  </button>
+                  <button
+                    onClick={() => handlePublishToNotion(selectedArtifact.id)}
+                    className="px-3 py-1.5 text-sm border border-border rounded-lg hover:bg-secondary transition-colors"
+                  >
+                    Publish to Notion
+                  </button>
+                  {selectedArtifact.status !== 'published' && (
+                    <button
+                      onClick={() => {
+                        handlePublishArtifact(selectedArtifact.id);
+                        setSelectedArtifact(null);
+                      }}
+                      className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors"
+                    >
+                      Publish
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {showDeleteConfirm && selectedArtifact && (
+        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-card border border-border rounded-xl p-6 max-w-md w-full">
+            <h3 className="text-lg font-semibold mb-2">Delete Artifact</h3>
+            <p className="text-muted-foreground mb-4">
+              Are you sure you want to delete "{selectedArtifact.name}"? This action cannot be undone.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                onClick={() => setShowDeleteConfirm(false)}
+                className="px-4 py-2 text-sm border border-border rounded-lg hover:bg-secondary transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => handleDeleteArtifact(selectedArtifact.id)}
+                className="px-4 py-2 text-sm bg-destructive text-destructive-foreground rounded-lg hover:bg-destructive/90 transition-colors"
+              >
+                Delete
+              </button>
             </div>
           </div>
         </div>

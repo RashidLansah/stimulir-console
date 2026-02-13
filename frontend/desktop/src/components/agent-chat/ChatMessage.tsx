@@ -1,0 +1,603 @@
+/**
+ * ChatMessage Component
+ * Renders a single chat message with support for streaming, tool calls, and attachments
+ */
+
+import React, { useState, memo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import { cn } from '@/lib/utils';
+import {
+  Copy,
+  Check,
+  RefreshCw,
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
+  Wrench,
+  Paperclip,
+  ExternalLink,
+  Clock,
+  Eye,
+  EyeOff,
+  Code,
+  FileCode2,
+} from 'lucide-react';
+import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
+import { ThinkingBlock } from './ThinkingBlock';
+import { parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
+import { StimulirLogo } from '@/components/brand/StimulirLogo';
+
+interface ChatMessageProps {
+  message: ChatMessageType;
+  isStreaming?: boolean;
+  showAvatar?: boolean;
+  userInitials?: string;
+  assistantAvatar?: 'logo' | 'S';
+  onRetry?: () => void;
+  onCopy?: () => void;
+  showBrowserView?: boolean;
+  onToggleBrowserView?: () => void;
+  isBrowserMode?: boolean;
+  onOpenArtifact?: (artifact: ParsedArtifactPayload) => void;
+}
+
+export function ChatMessage({
+  message,
+  isStreaming = false,
+  showAvatar = true,
+  userInitials,
+  assistantAvatar = 'logo',
+  onRetry,
+  onCopy,
+  showBrowserView,
+  onToggleBrowserView,
+  isBrowserMode = false,
+  onOpenArtifact,
+}: ChatMessageProps) {
+  const [copied, setCopied] = useState(false);
+  const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
+
+  const isUser = message.role === 'user';
+  const isAssistant = message.role === 'assistant';
+  const isError = message.status === 'error';
+  const userAvatarText = (userInitials || 'U').trim().slice(0, 2).toUpperCase() || 'U';
+  const inlineArtifacts = isAssistant ? parseArtifactsFromText(message.content || '') : [];
+  const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
+  const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
+  const artifactOnlyNotice =
+    isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
+      ? `Artifact ready. Open from the card below.`
+      : '';
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(message.content);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+    onCopy?.();
+  };
+
+  const toggleToolExpanded = (toolId: string) => {
+    setExpandedTools(prev => {
+      const next = new Set(prev);
+      if (next.has(toolId)) {
+        next.delete(toolId);
+      } else {
+        next.add(toolId);
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div
+      className={cn(
+        "group relative px-6 py-6 transition-colors",
+        isUser
+          ? "bg-[hsl(var(--chat-bg-user,0_0%_100%))]"
+          : "bg-[hsl(var(--chat-bg-assistant,30_20%_96%))]",
+        isError && "bg-red-50/50"
+      )}
+    >
+      <div className="mx-auto flex max-w-3xl gap-4">
+        {/* Avatar */}
+        {showAvatar && (
+          <div className="flex-shrink-0 pt-0.5">
+            <div
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-lg text-[11px] font-semibold overflow-hidden",
+                isUser
+                  ? "bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]"
+                  : isError
+                  ? "bg-red-100 text-red-600"
+                  : "bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]"
+              )}
+            >
+              {isUser ? (
+                userAvatarText
+              ) : assistantAvatar === 'logo' ? (
+                <StimulirLogo size={18} />
+              ) : (
+                'S'
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Content */}
+        <div className="flex-1 min-w-0 space-y-2">
+          {/* Header */}
+          <div className="flex items-baseline gap-2">
+            <span className="text-[13px] font-semibold tracking-tight text-foreground">
+              {isUser ? 'You' : 'Stimulir'}
+            </span>
+            <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+              {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </span>
+            {isStreaming && (
+              <span className="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[hsl(var(--chat-accent,27_55%_63%))]" />
+                Thinking
+              </span>
+            )}
+            {/* Browser View Toggle */}
+            {isBrowserMode && onToggleBrowserView && (
+              <button
+                onClick={onToggleBrowserView}
+                className="flex items-center gap-1 px-2 py-0.5 text-xs text-[hsl(var(--chat-muted,30_10%_55%))] hover:text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-lg transition-colors"
+                title={showBrowserView ? "Hide browser view" : "Show browser view"}
+              >
+                {showBrowserView ? (
+                  <>
+                    <EyeOff className="w-3 h-3" />
+                    <span className="hidden sm:inline">Hide</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3 h-3" />
+                    <span className="hidden sm:inline">Watch</span>
+                  </>
+                )}
+              </button>
+            )}
+            {isError && (
+              <span className="flex items-center gap-1 text-xs text-red-500">
+                <AlertCircle className="w-3 h-3" />
+                Error
+              </span>
+            )}
+          </div>
+
+          {/* Attachments */}
+          {message.attachments && message.attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {message.attachments.map((attachment) => (
+                <AttachmentBadge key={attachment.id} attachment={attachment} />
+              ))}
+            </div>
+          )}
+
+          {/* Message content */}
+          <div className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
+            {visibleContent ? (
+              <MarkdownContent content={visibleContent} />
+            ) : isArtifactStreaming ? (
+              <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">Generating visual artifact...</p>
+            ) : artifactOnlyNotice ? (
+              <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{artifactOnlyNotice}</p>
+            ) : isStreaming ? (
+              <div className="flex items-center gap-1 text-[hsl(var(--chat-muted,30_10%_55%))]">
+                <span className="animate-pulse">...</span>
+              </div>
+            ) : null}
+
+            {/* Streaming cursor */}
+            {isStreaming && message.content && (
+              <span className="inline-block h-[1.1em] w-[3px] translate-y-[2px] animate-pulse rounded-full bg-[hsl(var(--chat-accent,27_55%_63%))] ml-0.5" />
+            )}
+          </div>
+
+          {/* Browser Thinking/Steps Block */}
+          {(message.thinking || message.browserSteps) && (
+            <ThinkingBlock
+              thinking={message.thinking}
+              thinkingDurationMs={message.thinkingDurationMs}
+              steps={message.browserSteps}
+              traceId={message.traceId}
+              isExecuting={isStreaming && !message.content}
+            />
+          )}
+
+          {/* Inline Artifact Cards */}
+          {inlineArtifacts.length > 0 && (
+            <div className="mt-4 space-y-2">
+              {inlineArtifacts.map((artifact, index) => (
+                <button
+                  key={`${artifact.identifier || artifact.id || index}`}
+                  type="button"
+                  onClick={() => onOpenArtifact?.(artifact)}
+                  className="group/artifact flex w-full items-center gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 text-left shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
+                >
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))] transition-colors group-hover/artifact:bg-[hsl(var(--chat-accent,27_55%_63%))]/20">
+                    <FileCode2 className="h-[18px] w-[18px]" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-foreground">
+                      {artifact.title || artifact.identifier || 'Generated artifact'}
+                    </p>
+                    <p className="truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
+                      {artifact.type || 'text/markdown'}
+                    </p>
+                  </div>
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))] opacity-0 transition-all group-hover/artifact:opacity-100">
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Tool Calls */}
+          {message.toolCalls && message.toolCalls.length > 0 && (
+            <div className="space-y-2 mt-3">
+              {message.toolCalls.map((tool) => (
+                <ToolCallDisplay
+                  key={tool.id}
+                  tool={tool}
+                  expanded={expandedTools.has(tool.id)}
+                  onToggle={() => toggleToolExpanded(tool.id)}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Actions (hover-reveal) */}
+          {isAssistant && !isStreaming && (
+            <div className="mt-3 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+              <button
+                onClick={handleCopy}
+                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    Copy
+                  </>
+                )}
+              </button>
+              {isError && onRetry && (
+                <button
+                  onClick={onRetry}
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-500 hover:bg-red-50 transition-colors"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              )}
+              {message.tokens && (
+                <span className="ml-auto text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/40">
+                  {message.tokens.total.toLocaleString()} tokens
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// SUB-COMPONENTS
+// =============================================================================
+
+function CollapsibleCodeBlock({
+  code,
+  language,
+  title = 'Generated Code',
+  defaultExpanded = false,
+}: {
+  code: string;
+  language: string;
+  title?: string;
+  defaultExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="border border-[hsl(var(--chat-border,30_15%_90%))] rounded-xl overflow-hidden my-3">
+      <button
+        onClick={() => setExpanded(!expanded)}
+        className="w-full flex items-center gap-2 px-3.5 py-2.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors text-left"
+      >
+        {expanded ? (
+          <ChevronDown className="w-4 h-4 text-[hsl(var(--chat-muted,30_10%_55%))]" />
+        ) : (
+          <ChevronRight className="w-4 h-4 text-[hsl(var(--chat-muted,30_10%_55%))]" />
+        )}
+        <Code className="w-4 h-4 text-[hsl(var(--chat-accent,27_55%_63%))]" />
+        <span className="font-medium text-sm flex-1">{title}</span>
+        <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))] px-2 py-0.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-lg">
+          {language}
+        </span>
+        <button
+          onClick={handleCopy}
+          className="p-1 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-lg transition-colors text-[hsl(var(--chat-muted,30_10%_55%))] hover:text-foreground"
+          title="Copy code"
+        >
+          {copied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
+        </button>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))]">
+          <SyntaxHighlighter
+            style={oneLight as { [key: string]: React.CSSProperties }}
+            language={language}
+            PreTag="div"
+            className="!rounded-none !my-0 text-sm"
+            customStyle={{ margin: 0, borderRadius: 0, background: 'hsl(30, 25%, 98%)' }}
+          >
+            {code}
+          </SyntaxHighlighter>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function parseGeneratedCode(content: string): {
+  beforeCode: string;
+  generatedCode: { code: string; language: string } | null;
+  afterCode: string;
+} {
+  const generatedCodePattern = /\*\*Generated Code:\*\*\s*```(\w*)\n([\s\S]*?)```/;
+  const match = content.match(generatedCodePattern);
+
+  if (!match) {
+    return { beforeCode: content, generatedCode: null, afterCode: '' };
+  }
+
+  const fullMatch = match[0];
+  const language = match[1] || 'python';
+  const code = match[2].trim();
+  const matchIndex = content.indexOf(fullMatch);
+
+  return {
+    beforeCode: content.slice(0, matchIndex).trim(),
+    generatedCode: { code, language },
+    afterCode: content.slice(matchIndex + fullMatch.length).trim(),
+  };
+}
+
+const MarkdownContent = memo(function MarkdownContent({ content }: { content: string }) {
+  const { beforeCode, generatedCode, afterCode } = parseGeneratedCode(content);
+
+  const renderMarkdown = (text: string) => (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        code({ className, children, ...props }) {
+          const match = /language-(\w+)/.exec(className || '');
+          const isInline = !match && !className;
+
+          if (isInline) {
+            return (
+              <code
+                className="px-1.5 py-0.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-md text-sm font-mono"
+                {...props}
+              >
+                {children}
+              </code>
+            );
+          }
+
+          return (
+            <SyntaxHighlighter
+              style={oneLight as { [key: string]: React.CSSProperties }}
+              language={match ? match[1] : 'text'}
+              PreTag="div"
+              className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] text-sm !my-3"
+              customStyle={{ background: 'hsl(30, 25%, 98%)', borderRadius: '12px' }}
+            >
+              {String(children).replace(/\n$/, '')}
+            </SyntaxHighlighter>
+          );
+        },
+        a({ href, children, ...props }) {
+          return (
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[hsl(var(--chat-accent,27_55%_63%))] hover:underline"
+              {...props}
+            >
+              {children}
+            </a>
+          );
+        },
+        ul({ children, ...props }) {
+          return (
+            <ul className="list-disc list-inside space-y-1" {...props}>
+              {children}
+            </ul>
+          );
+        },
+        ol({ children, ...props }) {
+          return (
+            <ol className="list-decimal list-inside space-y-1" {...props}>
+              {children}
+            </ol>
+          );
+        },
+        blockquote({ children, ...props }) {
+          return (
+            <blockquote
+              className="border-l-4 border-[hsl(var(--chat-accent,27_55%_63%))]/30 pl-4 italic text-[hsl(var(--chat-muted,30_10%_55%))]"
+              {...props}
+            >
+              {children}
+            </blockquote>
+          );
+        },
+        table({ children, ...props }) {
+          return (
+            <div className="overflow-x-auto my-3">
+              <table className="min-w-full border-collapse border border-[hsl(var(--chat-border,30_15%_90%))]" {...props}>
+                {children}
+              </table>
+            </div>
+          );
+        },
+        th({ children, ...props }) {
+          return (
+            <th className="border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 px-3 py-2 text-left font-medium" {...props}>
+              {children}
+            </th>
+          );
+        },
+        td({ children, ...props }) {
+          return (
+            <td className="border border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2" {...props}>
+              {children}
+            </td>
+          );
+        },
+      }}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+
+  if (!generatedCode) {
+    return renderMarkdown(content);
+  }
+
+  return (
+    <>
+      {beforeCode && renderMarkdown(beforeCode)}
+      <CollapsibleCodeBlock
+        code={generatedCode.code}
+        language={generatedCode.language}
+        title="Generated Code"
+        defaultExpanded={false}
+      />
+      {afterCode && renderMarkdown(afterCode)}
+    </>
+  );
+});
+
+function AttachmentBadge({ attachment }: { attachment: ChatAttachment }) {
+  const getIcon = () => {
+    switch (attachment.type) {
+      case 'url':
+        return <ExternalLink className="w-3 h-3" />;
+      case 'image':
+      case 'screenshot':
+        return <Paperclip className="w-3 h-3" />;
+      default:
+        return <Paperclip className="w-3 h-3" />;
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-1.5 px-2.5 py-1 bg-[hsl(var(--chat-accent-soft,27_40%_94%))] rounded-lg text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
+      {getIcon()}
+      <span className="truncate max-w-32">{attachment.name}</span>
+    </div>
+  );
+}
+
+function ToolCallDisplay({
+  tool,
+  expanded,
+  onToggle,
+}: {
+  tool: ToolCall;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const isRunning = tool.status === 'running';
+  const isError = tool.status === 'error';
+  const isComplete = tool.status === 'completed';
+
+  return (
+    <div className={cn(
+      "border rounded-xl overflow-hidden",
+      isError ? "border-red-300" : "border-[hsl(var(--chat-border,30_15%_90%))]"
+    )}>
+      <button
+        onClick={onToggle}
+        className="w-full flex items-center gap-2 px-3.5 py-2.5 bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors text-left"
+      >
+        {expanded ? (
+          <ChevronDown className="w-4 h-4 text-[hsl(var(--chat-muted,30_10%_55%))]" />
+        ) : (
+          <ChevronRight className="w-4 h-4 text-[hsl(var(--chat-muted,30_10%_55%))]" />
+        )}
+        <Wrench className={cn(
+          "w-4 h-4",
+          isRunning && "animate-spin",
+          isError ? "text-red-500" : isComplete ? "text-green-600" : "text-[hsl(var(--chat-muted,30_10%_55%))]"
+        )} />
+        <span className="font-mono text-sm flex-1">{tool.name}</span>
+        {isRunning && (
+          <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">Running...</span>
+        )}
+        {tool.durationMs && (
+          <span className="flex items-center gap-1 text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">
+            <Clock className="w-3 h-3" />
+            {tool.durationMs}ms
+          </span>
+        )}
+      </button>
+
+      {expanded && (
+        <div className="p-3.5 space-y-2 text-xs">
+          {tool.arguments && Object.keys(tool.arguments).length > 0 && (
+            <div>
+              <div className="font-medium text-[hsl(var(--chat-muted,30_10%_55%))] mb-1">Arguments</div>
+              <pre className="p-3 bg-[hsl(var(--chat-bg,30_25%_98%))] rounded-xl overflow-x-auto">
+                {JSON.stringify(tool.arguments, null, 2)}
+              </pre>
+            </div>
+          )}
+
+          {tool.output && (
+            <div>
+              <div className="font-medium text-[hsl(var(--chat-muted,30_10%_55%))] mb-1">Output</div>
+              <pre className="p-3 bg-[hsl(var(--chat-bg,30_25%_98%))] rounded-xl overflow-x-auto max-h-48">
+                {typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output, null, 2)}
+              </pre>
+            </div>
+          )}
+
+          {tool.error && (
+            <div className="p-3 bg-red-50 dark:bg-red-900/30 rounded-xl text-red-600 dark:text-red-400">
+              {tool.error}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default ChatMessage;
