@@ -230,7 +230,16 @@ def decide_xero_login_policy(
     if probe_error and not probe_blocked_reason:
         return "unknown", False, False, None
     if auth_mode == "session_only":
-        return "unauthenticated", False, True, probe_blocked_reason or "login_wall"
+        # In session-only mode we never automate login.
+        # For unknown/ambiguous probe states, let one automation attempt run and let
+        # runtime output drive explicit handoff, avoiding false positives that loop.
+        if probe_blocked_reason == "waf_block":
+            return "unauthenticated", False, True, "waf_block"
+        if probe_blocked_reason == "policy_login_blocked":
+            return "unauthenticated", False, True, "policy_login_blocked"
+        if probe_blocked_reason:
+            return "unauthenticated", False, True, probe_blocked_reason
+        return "unauthenticated", False, False, None
     if login_attempted:
         return "unauthenticated", False, True, "login_wall"
     return "unauthenticated", True, False, None
