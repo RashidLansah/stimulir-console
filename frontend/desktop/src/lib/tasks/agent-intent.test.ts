@@ -27,6 +27,13 @@ describe('parseAgentIntent', () => {
     expect(parseAgentIntent('need context from client')).toEqual({ action: 'context', query: 'need context from client' });
   });
 
+  it('does not misclassify natural language prompts containing context', () => {
+    expect(parseAgentIntent('Give me more context and chart and visualise the numbers')).toEqual({
+      action: 'ask',
+      query: 'Give me more context and chart and visualise the numbers',
+    });
+  });
+
   it('falls back to ask', () => {
     expect(parseAgentIntent('what is this vendor')).toEqual({ action: 'ask', query: 'what is this vendor' });
   });

@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
 import { Link } from 'react-router-dom';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 // Fallback prompt templates (used if no templates exist in Overlord)
 const FALLBACK_PROMPT_TEMPLATES = [
@@ -63,6 +64,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   const [regeneratingSection, setRegeneratingSection] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'active' | 'archived'>('active');
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   // New playbook form state
   const [newPlaybook, setNewPlaybook] = useState({
@@ -249,7 +251,14 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   };
 
   const handleDeletePlaybook = async (playbookId: string) => {
-    if (!confirm('Are you sure you want to permanently delete this playbook? This cannot be undone.')) {
+    const shouldDelete = await confirm({
+      title: 'Delete playbook',
+      message: 'Permanently delete this playbook? This cannot be undone.',
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDelete) {
       return;
     }
     try {

@@ -32,6 +32,8 @@ resource "aws_lb" "this" {
   load_balancer_type = "application"
   security_groups    = [aws_security_group.alb.id]
   subnets            = var.public_subnet_ids
+  # SSE streaming can be idle between tokens; keep a conservative idle timeout.
+  idle_timeout       = 300
 
   tags = merge(var.tags, { Name = "${var.name}-alb" })
 }

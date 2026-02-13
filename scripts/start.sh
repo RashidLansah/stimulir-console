@@ -190,6 +190,22 @@ check_env() {
 
     hydrate_secrets_from_aws
 
+    # Fail fast if required secrets are still missing after sourcing/hydration.
+    # This prevents "no-op" UIs where takeover clicks do nothing because the backend never booted.
+    local missing=()
+    [ -z "${DATABASE_URL:-}" ] && missing+=("DATABASE_URL")
+    [ -z "${SUPABASE_URL:-}" ] && missing+=("SUPABASE_URL")
+    [ -z "${SUPABASE_ANON_KEY:-}" ] && missing+=("SUPABASE_ANON_KEY")
+    [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ] && missing+=("SUPABASE_SERVICE_ROLE_KEY")
+    [ -z "${SECRET_KEY:-}" ] && missing+=("SECRET_KEY")
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_error "Missing required secrets: ${missing[*]}"
+        log_info "Set them in backend/.env, or enable AWS materialization:"
+        log_info "  USE_AWS_SECRETS_MANAGER=true"
+        log_info "  AWS_SECRETS_MANAGER_SECRET_IDS=comma,separated,secret,ids"
+        exit 1
+    fi
+
     # Bridge backend secret values to Vite runtime env for local frontend dev.
     # This avoids storing frontend secrets in frontend/.env after scrubbing.
     if [ -n "${SUPABASE_URL:-}" ] && [ -z "${VITE_SUPABASE_URL:-}" ]; then

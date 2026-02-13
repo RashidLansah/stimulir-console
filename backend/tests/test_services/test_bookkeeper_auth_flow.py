@@ -164,3 +164,17 @@ def test_probe_waf_fast_handoff():
     assert allow_login is False
     assert requires_handoff is True
     assert blocked_reason == "waf_block"
+
+
+def test_probe_error_does_not_force_handoff_in_session_only():
+    auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="session_only",
+        probe_authenticated=False,
+        probe_blocked_reason=None,
+        login_attempted=False,
+        probe_error="probe_runtime_exception",
+    )
+    assert auth_state == "unknown"
+    assert allow_login is False
+    assert requires_handoff is False
+    assert blocked_reason is None

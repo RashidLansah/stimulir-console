@@ -57,8 +57,14 @@ function getStoredSessions(): StoredSession[] {
 }
 
 // Helper to save sessions to local storage
-function saveStoredSessions(sessions: StoredSession[]) {
-  localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+function saveStoredSessions(sessions: StoredSession[]): boolean {
+  try {
+    localStorage.setItem(CHAT_SESSIONS_KEY, JSON.stringify(sessions));
+    return true;
+  } catch (error) {
+    console.error('[useAgentChat] Failed to persist sessions', error);
+    return false;
+  }
 }
 
 // Helper to get messages for a session
@@ -72,8 +78,14 @@ function getStoredMessages(sessionId: string): ChatMessage[] {
 }
 
 // Helper to save messages for a session
-function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
-  localStorage.setItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
+function saveStoredMessages(sessionId: string, messages: ChatMessage[]): boolean {
+  try {
+    localStorage.setItem(`${CHAT_MESSAGES_KEY}_${sessionId}`, JSON.stringify(messages));
+    return true;
+  } catch (error) {
+    console.error('[useAgentChat] Failed to persist messages', { sessionId, error });
+    return false;
+  }
 }
 
 // Helper to delete messages for a session
@@ -312,7 +324,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [isCodeExecuting, setIsCodeExecuting] = useState(false);
   const [codeExecutionId, setCodeExecutionId] = useState<string | null>(null);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string>('minimax-m2.1');
+  const [selectedModel, setSelectedModel] = useState<string>('kimi-k2.5');
 
   // Refs
   const streamRef = useRef<ReturnType<typeof createChatStream> | null>(null);
@@ -324,6 +336,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const requestTimedOutRef = useRef(false);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
   const systemPreambleHashRef = useRef<string | null>(null);
 
@@ -523,6 +536,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Load an existing session
   const loadSession = useCallback(async (sessionId: string): Promise<void> => {
+    // Guard: the Context Studio URL sync can set `sessionId` immediately after
+    // `createSession()` resolves (before React state updates flush). In that
+    // window, route effects may call `loadSession()` with the same session id,
+    // which would otherwise wipe in-flight messages (blank screen / stuck send).
+    if (sessionRef.current?.id === sessionId) {
+      return;
+    }
+
     setIsLoading(true);
     setError(null);
     
@@ -667,6 +688,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     if (useSimpleMode) {
       // Create abort controller for cancellation
       abortControllerRef.current = new AbortController();
+      requestTimedOutRef.current = false;
+      const localController = abortControllerRef.current;
+      // Avoid infinite "sending" hangs when backend/cloud is unreachable.
+      // Only abort if this controller is still the active one when the timer fires.
+      window.setTimeout(() => {
+        if (abortControllerRef.current !== localController) return;
+        requestTimedOutRef.current = true;
+        try {
+          localController.abort();
+        } catch {
+          // ignore
+        }
+      }, 90_000);
       
       // Create a placeholder assistant message
       const assistantMsgId = `assistant-${Date.now()}`;
@@ -1072,15 +1106,17 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       }
 
       const artifactPreferences = inferArtifactPreferences(content);
+      const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const financeContext = {
-        domain: session?.context?.metadata?.domain || 'finance_ops',
-        operation_type: session?.context?.metadata?.operationType || 'month_end_close',
-        thread_type: session?.context?.metadata?.threadType || 'task_thread',
-        mode_context: session?.context?.metadata?.modeContext || initialMode,
-        month_key: session?.context?.metadata?.monthKey,
-        task_id: session?.context?.topicId,
-        business_profile_id: session?.context?.metadata?.businessProfileId,
-        chat_session_id: session?.id,
+        domain: sessionMetadata.domain || 'finance_ops',
+        operation_type: sessionMetadata.operationType || 'month_end_close',
+        thread_type: sessionMetadata.threadType || 'task_thread',
+        mode_context: sessionMetadata.modeContext || initialMode,
+        month_key: sessionMetadata.monthKey,
+        task_id: sessionTopicId,
+        business_profile_id: sessionMetadata.businessProfileId,
+        chat_session_id: currentSession?.id || session?.id,
         artifact_type: artifactPreferences.artifactType,
         visualization_required: artifactPreferences.visualizationRequired,
         output_style: artifactPreferences.outputStyle,
@@ -1207,12 +1243,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
               }
               
-                // Save to localStorage if we have a session
+                // Do not block input re-enable on title/summary generation.
                 if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
                   const existingMessages = getStoredMessages(sessionId);
                   const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
                   const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
-                  await saveConversationWithGeneratedTitle(
+                  void saveConversationWithGeneratedTitle(
                     sessionId,
                     allMessagesToSave,
                     content,
@@ -1244,6 +1280,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onEvent
             (event: Record<string, any>) => {
+              // Cloud streaming can emit status/ping events before content.
+              // Use them to make UI feel responsive and avoid "silent hangs".
+              if (event.type === 'status' && event.status === 'starting') {
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? { ...msg, content: msg.content || 'Working...', status: 'streaming' as MessageStatus }
+                    : msg
+                ));
+              }
+
               if (event.type === 'artifact_complete' && event.artifact?.content) {
                 const artifactBlock = buildArtifactBlock(event.artifact);
                 accumulatedContent = accumulatedContent
@@ -1273,8 +1319,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         } catch (err: any) {
           // Handle abort
           if (err.name === 'AbortError') {
-            setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
-            conversationRef.current.pop();
+            if (requestTimedOutRef.current) {
+              const timeoutMsg = 'Request timed out. Check that the backend/API URL is reachable and try again.';
+              setError(timeoutMsg);
+              onError?.(timeoutMsg);
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: timeoutMsg, status: 'error' as MessageStatus }
+                  : msg
+              ));
+            } else {
+              setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+              conversationRef.current.pop();
+            }
           }
           setIsLoading(false);
           setIsStreaming(false);
@@ -1318,9 +1375,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           // Check if it was cancelled
           if (err.name === 'CanceledError' || err.name === 'AbortError') {
             // Remove the streaming message or mark as cancelled
-            setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
-            // Also remove the user message from conversation history since we cancelled
-            conversationRef.current.pop();
+            if (requestTimedOutRef.current) {
+              const timeoutMsg = 'Request timed out. Check that the backend/API URL is reachable and try again.';
+              setError(timeoutMsg);
+              onError?.(timeoutMsg);
+              setMessages(prev => prev.map(msg =>
+                msg.id === assistantMsgId
+                  ? { ...msg, content: timeoutMsg, status: 'error' as MessageStatus }
+                  : msg
+              ));
+            } else {
+              setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+              // Also remove the user message from conversation history since we cancelled
+              conversationRef.current.pop();
+            }
           } else {
             const errorMsg = err.response?.data?.detail || err.message || 'Failed to send message';
             setError(errorMsg);

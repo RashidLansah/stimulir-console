@@ -175,11 +175,53 @@ async def _classify_xero_probe_page(page: Any) -> tuple[bool, str | None, str | 
     - Use final URL + minimal DOM/content heuristics
     - Detect WAF/challenge pages to fast-fail to takeover
     """
-    final_url: str | None = None
-    try:
-        final_url = getattr(page, "url", None)
-    except Exception:
-        final_url = None
+    def _coerce_url(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value
+        try:
+            return str(value)
+        except Exception:
+            return None
+
+    async def _get_page_url(p: Any) -> str | None:
+        """Best-effort URL extraction across Playwright + browser-use wrappers."""
+        # Playwright Page: `page.url` is a string property.
+        try:
+            url_attr = getattr(p, "url", None)
+            if isinstance(url_attr, str) and url_attr:
+                return url_attr
+            # Some wrappers expose a callable `url()`.
+            if callable(url_attr):
+                try:
+                    return _coerce_url(url_attr())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # Nested wrappers sometimes expose the underlying Playwright page as `.page`.
+        try:
+            inner = getattr(p, "page", None)
+            if inner is not None:
+                inner_url = getattr(inner, "url", None)
+                if isinstance(inner_url, str) and inner_url:
+                    return inner_url
+        except Exception:
+            pass
+
+        # Last resort: evaluate location.href if supported.
+        try:
+            if hasattr(p, "evaluate"):
+                href = await p.evaluate("() => window.location.href")
+                return _coerce_url(href)
+        except Exception:
+            pass
+
+        return None
+
+    final_url = await _get_page_url(page)
 
     # First: URL-based decision.
     if _is_xero_authenticated(final_url):
@@ -214,6 +256,20 @@ async def _classify_xero_probe_page(page: Any) -> tuple[bool, str | None, str | 
         pass
 
     return False, None, str(final_url) if final_url else None
+
+
+async def _probe_goto_xero(page: Any) -> None:
+    """Navigate to Xero probe URL with compatibility fallback for page wrappers."""
+    try:
+        await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+        return
+    except TypeError as exc:
+        # Some page wrappers in browser-use do not accept wait_until.
+        if "wait_until" not in str(exc):
+            raise
+        logger.info("probe_auth: page.goto does not support wait_until, retrying without it")
+
+    await page.goto("https://go.xero.com/")
 
 
 @app.get("/health")
@@ -251,10 +307,11 @@ async def probe_auth(
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
         page = await runtime.open_page_for_capture(browser)
         if page and hasattr(page, "goto"):
-            await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+            await _probe_goto_xero(page)
             # Give redirects a chance to complete. Some Xero sessions redirect after initial paint.
             try:
-                await page.wait_for_load_state("networkidle", timeout=10_000)
+                if hasattr(page, "wait_for_load_state"):
+                    await page.wait_for_load_state("networkidle", timeout=10_000)
             except Exception:
                 pass
             await asyncio.sleep(2.0)
@@ -294,9 +351,10 @@ async def probe_auth_post(request: ProbeAuthRequest):
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
         page = await runtime.open_page_for_capture(browser)
         if page and hasattr(page, "goto"):
-            await page.goto("https://go.xero.com/", wait_until="domcontentloaded")
+            await _probe_goto_xero(page)
             try:
-                await page.wait_for_load_state("networkidle", timeout=10_000)
+                if hasattr(page, "wait_for_load_state"):
+                    await page.wait_for_load_state("networkidle", timeout=10_000)
             except Exception:
                 pass
             await asyncio.sleep(2.0)
@@ -329,7 +387,10 @@ async def execute_task(request: ExecuteRequest):
     browser = None
     storage_state_path = None
     page = None
-    policy_login_blocked = {"hit": False, "urls": []}
+    # Track Xero login traffic that would indicate a genuine auth redirect.
+    # IMPORTANT: Xero may load assets/iframes from login.xero.com even while authenticated.
+    # We only want to treat *navigation/document* requests as an auth wall.
+    policy_login_blocked = {"hit": False, "hit_navigation": False, "urls": []}
 
     cookie_count = (
         len(request.storage_state.get("cookies", []))
@@ -364,8 +425,26 @@ async def execute_task(request: ExecuteRequest):
                         if "login.xero.com" in url.lower():
                             policy_login_blocked["hit"] = True
                             policy_login_blocked["urls"].append(url)
-                            await route.abort()
-                            return
+                            # Only abort *navigation/document* requests. Allow subresources so we
+                            # don't break the app and we don't incorrectly force takeover.
+                            is_nav = False
+                            try:
+                                is_nav_fn = getattr(req, "is_navigation_request", None)
+                                if callable(is_nav_fn):
+                                    is_nav = bool(is_nav_fn())
+                            except Exception:
+                                pass
+
+                            resource_type = ""
+                            try:
+                                resource_type = str(getattr(req, "resource_type", "") or "")
+                            except Exception:
+                                resource_type = ""
+
+                            if is_nav or resource_type.lower() == "document":
+                                policy_login_blocked["hit_navigation"] = True
+                                await route.abort()
+                                return
                     except Exception:
                         # If anything goes wrong, fall back to allow the request.
                         pass
@@ -393,7 +472,7 @@ async def execute_task(request: ExecuteRequest):
         history = _normalize_history(result)
 
         # Enforce policy even if history doesn't contain URLs (route guard is preferred).
-        if policy_block_login_xero and policy_login_blocked["hit"]:
+        if policy_block_login_xero and policy_login_blocked["hit_navigation"]:
             return ExecuteResponse(
                 success=False,
                 output={
@@ -406,6 +485,7 @@ async def execute_task(request: ExecuteRequest):
                 message="policy_login_blocked",
             )
 
+        # If the model actually navigated to the login page (captured in history), treat it as auth blocked.
         if policy_block_login_xero and _history_contains_login_xero(history):
             return ExecuteResponse(
                 success=False,
@@ -426,9 +506,20 @@ async def execute_task(request: ExecuteRequest):
         if not success and page is not None and await _detect_waf_from_page(page):
             output = {"reauth_required": True, "blocked_reason": "waf_block"}
 
+        # If we saw *non-navigation* login.xero.com requests, attach them for debugging, but do not
+        # override the agent result or force takeover.
+        coerced = _coerce_json(output)
+        if (
+            policy_block_login_xero
+            and policy_login_blocked["hit"]
+            and not policy_login_blocked["hit_navigation"]
+            and isinstance(coerced, dict)
+        ):
+            coerced.setdefault("policy_urls", policy_login_blocked["urls"][:3])
+
         return ExecuteResponse(
             success=success,
-            output=_coerce_json(output),
+            output=coerced,
             history=history,
             task_id=task_id,
         )

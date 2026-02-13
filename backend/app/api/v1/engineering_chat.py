@@ -247,16 +247,85 @@ async def engineering_chat_stream(
     current_user: dict = Depends(deps.get_current_user),
     db_user: Any = Depends(rbac.get_db_user),
 ):
+    logger.info(
+        "engineering_chat_stream start mode=%s message_count=%s",
+        request.mode,
+        len(request.messages or []),
+    )
     async def gen() -> AsyncGenerator[str, None]:
+        import asyncio
+        import time
+
+        keepalive_seconds = 10
+        first_token_timeout_seconds = 30
+        total_timeout_seconds = 180
+        started_at = time.monotonic()
+        saw_any_token = False
+
+        # First byte immediately.
+        yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+
+        queue: "asyncio.Queue[str | None]" = asyncio.Queue()
+
+        async def _producer():
+            try:
+                async for chunk in _engineering_chat_stream_impl(request, db, current_user, db_user):
+                    await queue.put(chunk)
+            finally:
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+
+        async def _cancel(reason: str):
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+            yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
+
         try:
-            async for chunk in _engineering_chat_stream_impl(request, db, current_user, db_user):
-                payload = {"type": "content", "content": chunk}
-                yield f"data: {json.dumps(payload)}\\n\\n"
-            yield "data: {\"type\":\"done\"}\\n\\n"
-            yield "data: [DONE]\\n\\n"
+            while True:
+                now = time.monotonic()
+                if now - started_at > total_timeout_seconds:
+                    async for line in _cancel("Request timed out (server). Please retry."):
+                        yield line
+                    return
+
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                    if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
+                        async for line in _cancel("No response from agent (timeout). Please retry."):
+                            yield line
+                        return
+                    continue
+
+                if item is None:
+                    break
+
+                if item:
+                    saw_any_token = True
+                    payload = {"type": "content", "content": item}
+                    yield f"data: {json.dumps(payload)}\n\n"
+
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
         except Exception as exc:
             msg = str(exc) or "Engineering chat failed"
-            yield f"data: {json.dumps({'type': 'error', 'error': msg})}\\n\\n"
+            yield f"data: {json.dumps({'type': 'error', 'error': msg})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -329,4 +398,3 @@ async def _engineering_chat_stream_impl(
             delta = str(data.get("delta") or event.get("delta") or "")
             if delta:
                 yield delta
-

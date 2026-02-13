@@ -5,6 +5,7 @@
 
 import React, { useState, useCallback } from 'react';
 import { cn } from '@/lib/utils';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import {
   Folder,
   FolderOpen,
@@ -103,6 +104,7 @@ export function FileBrowser({
   const [searchQuery, setSearchQuery] = useState('');
   const [showNewMenu, setShowNewMenu] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ file: FileInfo; x: number; y: number } | null>(null);
+  const { prompt, confirm } = useAppDialog();
 
   // Parse current path into segments
   const pathSegments = currentPath.split('/').filter(Boolean);
@@ -222,8 +224,15 @@ export function FileBrowser({
                 <div className="fixed inset-0 z-10" onClick={() => setShowNewMenu(false)} />
                 <div className="absolute right-0 top-full mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-20 min-w-32">
                   <button
-                    onClick={() => {
-                      const name = prompt('File name:');
+                    onClick={async () => {
+                      const name = await prompt({
+                        title: 'Create file',
+                        message: 'Enter a file name.',
+                        inputLabel: 'File name',
+                        confirmText: 'Create',
+                        cancelText: 'Cancel',
+                        defaultValue: '',
+                      });
                       if (name) onFileCreate(currentPath + '/' + name, 'file');
                       setShowNewMenu(false);
                     }}
@@ -233,8 +242,15 @@ export function FileBrowser({
                     New File
                   </button>
                   <button
-                    onClick={() => {
-                      const name = prompt('Folder name:');
+                    onClick={async () => {
+                      const name = await prompt({
+                        title: 'Create folder',
+                        message: 'Enter a folder name.',
+                        inputLabel: 'Folder name',
+                        confirmText: 'Create',
+                        cancelText: 'Cancel',
+                        defaultValue: '',
+                      });
                       if (name) onFileCreate(currentPath + '/' + name, 'directory');
                       setShowNewMenu(false);
                     }}
@@ -334,8 +350,15 @@ export function FileBrowser({
             </button>
             {onFileDelete && (
               <button
-                onClick={() => {
-                  if (confirm(`Delete ${contextMenu.file.name}?`)) {
+                onClick={async () => {
+                  const shouldDelete = await confirm({
+                    title: 'Delete file',
+                    message: `Delete ${contextMenu.file.name}?`,
+                    confirmText: 'Delete',
+                    cancelText: 'Cancel',
+                    destructive: true,
+                  });
+                  if (shouldDelete) {
                     onFileDelete(contextMenu.file.path);
                   }
                   closeContextMenu();

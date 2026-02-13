@@ -18,7 +18,6 @@ class TestTaskEnums:
         assert TaskStatus.APPROVED.value == "approved"
         assert TaskStatus.REJECTED.value == "rejected"
         assert TaskStatus.NEEDS_CONTEXT.value == "needs_context"
-        assert TaskStatus.NEEDS_HUMAN.value == "needs_human"
         assert TaskStatus.FAILED.value == "failed"
         assert TaskStatus.BOOKKEEPING.value == "bookkeeping"
         assert TaskStatus.BOOKED.value == "booked"

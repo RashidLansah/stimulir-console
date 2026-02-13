@@ -3,6 +3,7 @@ import { cn } from '@/lib/utils';
 import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { useAuth } from '@/lib/auth/auth-context';
 import { 
   X, 
@@ -70,6 +71,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('staff');
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
   const { user } = useAuth();
   const isOverlord = Boolean((user as any)?.is_superadmin);
   
@@ -375,7 +377,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
   const handleDisconnect = async () => {
     if (!integration) return;
-    if (!confirm('Are you sure you want to disconnect? This will stop syncing data.')) return;
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Integration',
+      message: 'Are you sure you want to disconnect? This will stop syncing data.',
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!shouldDisconnect) return;
     
     try {
       await apiClient.delete(`/api/v1/integrations/${integration.id}`);
@@ -453,7 +461,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
   const handleRemoveMember = async (userId: string) => {
     if (!profile) return;
-    if (!confirm('Are you sure you want to remove this member?')) return;
+    const shouldRemove = await confirm({
+      title: 'Remove Team Member',
+      message: 'Are you sure you want to remove this member?',
+      confirmText: 'Remove',
+      destructive: true,
+    });
+    if (!shouldRemove) return;
     
     try {
       await apiClient.delete(`/api/v1/business-profiles/${profile.id}/members/${userId}`);

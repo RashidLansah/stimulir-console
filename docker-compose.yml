@@ -98,10 +98,11 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
-    env_file:
-      - ./backend/.env
     environment:
-      # Runtime secrets/materialized values (override scrubbed env_file values in local mode)
+      # Runtime secrets/materialized values.
+      # IMPORTANT: Use ./scripts/start.sh to load backend/.env and/or hydrate from AWS Secrets
+      # Manager into the shell environment before starting docker-compose. We intentionally
+      # do not rely on env_file here because this repo keeps scrubbed .env values.
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
@@ -119,6 +120,8 @@ services:
       - AGENT_BROWSER_SERVICE_URL=http://agent-browser-service:8888
       - BOOKKEEPER_BROWSER_SERVICE_URL=http://bookkeeper-browser-service:8888
       - RESEARCH_BROWSER_SERVICE_URL=http://research-browser-service:8888
+      - AGENT_AUTH_SERVICE_URL=http://agent-auth-service:8888
+      - AGENT_AUTH_PUBLIC_URL=http://localhost:8893
       - AGENT_CODE_SANDBOX_URL=http://agent-code-sandbox:7777
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
@@ -127,7 +130,7 @@ services:
       - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
       - SANDBOX_AGENT_DEFAULT_AGENT=opencode
-      - SANDBOX_AGENT_DEFAULT_MODEL=nebius-token-factory/MiniMaxAI/MiniMax-M2.1
+      - SANDBOX_AGENT_DEFAULT_MODEL=nebius-token-factory/moonshotai/Kimi-K2.5
       - SANDBOX_AGENT_DEFAULT_PERMISSION_MODE=bypass
       - SANDBOX_AGENT_DEFAULT_AGENT_MODE=build
       # Lightpanda (DISABLED - using bookkeeper-browser-service instead)
@@ -144,6 +147,7 @@ services:
       - sandbox-agent
       - research-browser-service
       - bookkeeper-browser-service
+      - agent-auth-service
     networks:
       - stimulir-network
     healthcheck:
@@ -157,10 +161,8 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    env_file:
-      - ./backend/.env
     environment:
-      # Runtime secrets/materialized values (override scrubbed env_file values in local mode)
+      # See note in backend service about secrets/materialized values.
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
@@ -237,7 +239,8 @@ services:
       # Single worker, headless - sequential research tasks
       - HEADLESS=true
       - ENABLE_WORKER_POOL=false
-      - DEFAULT_AGENT_MODEL=minimax-m2.1
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
       # Screenshot retention for timeline display (90 days)
       - SCREENSHOT_RETENTION_DAYS=90
     ports:
@@ -270,7 +273,8 @@ services:
       - HEADLESS=true
       - ENABLE_WORKER_POOL=false
       - VNC_ENABLED=false
-      - DEFAULT_AGENT_MODEL=minimax-m2.1
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
     ports:
       - "8891:8888"  # Dedicated port for bookkeeper
     volumes:
@@ -289,7 +293,7 @@ services:
 
   # Unified Agent Container (Browser + Code Terminal)
   # Dedicated single-worker container with noVNC showing browser + terminal split view
-  # Supports multi-model via Nebius AI: MiniMax-M2.1 (primary), Kimi-K2, GLM-4.7
+  # Supports multi-model via Nebius AI: Kimi-K2.5 (primary), MiniMax-M2.1 (fallback), GLM-4.7
   agent-browser-service:
     build:
       context: ./docker/browser-service
@@ -304,7 +308,8 @@ services:
       - ENABLE_WORKER_POOL=false
       - VNC_ENABLED=true
       # Default model for agent tasks
-      - DEFAULT_AGENT_MODEL=minimax-m2.1
+      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - LLM_TIMEOUT_SECONDS=180
     ports:
       - "8890:8888"  # Unified agent API (browser + code endpoints)
       - "6082:6080"  # noVNC web client (shows browser on left, terminal on right)
@@ -313,6 +318,36 @@ services:
       - /tmp/agent-browser-sessions:/tmp/browser-sessions
       - /tmp/agent-recordings:/tmp/recordings
       - /tmp/agent-code-workspace:/tmp/code-workspace  # Code execution workspace
+    networks:
+      - stimulir-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Agent Auth Service (Managed Auth Overlay)
+  # Dedicated headed browser + noVNC UI for session-only auth refresh.
+  # This is used for manual takeovers (mobile/desktop friendly).
+  agent-auth-service:
+    build:
+      context: ./docker/agent-auth-service
+      dockerfile: Dockerfile
+    environment:
+      - DISPLAY=:99
+      - VNC_PASSWORD=${VNC_PASSWORD:-none}
+      - NOVNC_PUBLIC_PORT=6083
+      - PUBLIC_BASE_URL=http://localhost:8893
+      - AUTH_SESSION_TTL_SECONDS=1800
+    ports:
+      - "8893:8888"  # Auth control plane + themed takeover UI
+      - "6083:6080"  # noVNC web client
+      - "5903:5900"  # VNC server
+    volumes:
+      - /tmp/agent-auth-sessions:/tmp/auth-sessions
     networks:
       - stimulir-network
     deploy:

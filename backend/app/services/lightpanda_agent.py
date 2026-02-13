@@ -25,8 +25,8 @@ from app.services import durable_sessions as ds
 logger = logging.getLogger(__name__)
 
 # Nebius AI Studio configuration (OpenAI-compatible API)
-NEBIUS_BASE_URL = "https://api.studio.nebius.ai/v1/"
-NEBIUS_MODEL = "MiniMaxAI/MiniMax-M2.1"
+NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
+NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
 
 # Limits based on intuition
 MAX_STEPS_DEFAULT = 30  # Reasonable for most Xero tasks

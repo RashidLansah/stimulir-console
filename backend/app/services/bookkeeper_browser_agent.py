@@ -84,7 +84,10 @@ class BookkeeperBrowserAgent:
 
         for attempt in range(self._max_retries + 1):
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+                # Xero reconciliation can legitimately take >5 minutes when the UI is slow.
+                # Keep a generous timeout to avoid client-side timeouts while the browser-service
+                # is still making progress.
+                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
                     health_response = await client.get(health_url)
                     if health_response.status_code != 200:
                         logger.error(f"Bookkeeper browser-service unhealthy: {health_response.status_code}")
@@ -119,7 +122,7 @@ class BookkeeperBrowserAgent:
             }
 
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
                     logger.info(f"Calling bookkeeper browser service: {execute_url} (attempt {attempt + 1})")
                     response = await client.post(execute_url, json=payload)
 

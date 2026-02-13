@@ -63,7 +63,7 @@ class TestCryptoContextEncryption:
 
     def test_decrypt_with_wrong_private_key_fails(self):
         """Test decryption fails with wrong private key."""
-        from app.services.crypto import generate_keypair, encrypt_for_extension
+        from app.services.crypto import generate_keypair, encrypt_for_extension, decrypt_context
         
         public_key, _ = generate_keypair()
         _, wrong_private_key = generate_keypair()

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
+import { ManagedAuthPopover } from './ManagedAuthPopover';
 import {
   X,
   FileText,
@@ -28,6 +29,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
+import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 
 const formatExtractedValue = (value: any) => {
   if (value === null || value === undefined) return '';
@@ -138,6 +140,16 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   const [loadingExecution, setLoadingExecution] = useState(false);
   const [executionFlowCollapsed, setExecutionFlowCollapsed] = useState(false);
   const [takeoverLoading, setTakeoverLoading] = useState(false);
+  const [takeoverMessage, setTakeoverMessage] = useState<string | null>(null);
+  const [takeoverError, setTakeoverError] = useState<string | null>(null);
+  const [managedAuthOpen, setManagedAuthOpen] = useState(false);
+  const [managedAuthUrl, setManagedAuthUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    // Reset managed-auth UI when switching tasks.
+    setManagedAuthOpen(false);
+    setManagedAuthUrl(null);
+  }, [task?.id]);
   const confidenceValue = typeof task?.confidence === 'number' && Number.isFinite(task.confidence)
     ? task.confidence
     : null;
@@ -174,10 +186,12 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
     if (task) {
       fetchExecutionDetail();
       setExecutionFlowCollapsed(false);
+      setTakeoverMessage(null);
+      setTakeoverError(null);
     }
   }, [task?.id]);
 
-  const fetchExecutionDetail = async () => {
+  const fetchExecutionDetail = async (): Promise<ExecutionDetailResponse | null> => {
     if (!task || !session?.access_token) return;
     setLoadingExecution(true);
     try {
@@ -194,12 +208,14 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
       if (response.ok) {
         const data = await response.json();
         setExecutionDetail(data);
+        return data;
       }
     } catch (error) {
       console.log('No execution detail found or error fetching:', error);
     } finally {
       setLoadingExecution(false);
     }
+    return null;
   };
 
   const hasExecutionTimeline =
@@ -237,28 +253,50 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
-    if (!executionDetail?.browser_context_request_id || !session?.access_token) return;
+    // The worker may set reauth flags before the BrowserContextRequest row is created.
+    // Retry a couple times to avoid "no request id" dead-ends in the UI.
+    let current = executionDetail;
+    for (let i = 0; i < 3; i++) {
+      if (current?.browser_context_request_id) break;
+      current = await fetchExecutionDetail();
+      if (current?.browser_context_request_id) break;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    const requestId = current?.browser_context_request_id;
+    if (!requestId) {
+      setTakeoverError('No takeover request id available yet. Please wait a moment and retry.');
+      return;
+    }
     setTakeoverLoading(true);
+    setTakeoverError(null);
+    setTakeoverMessage(action === 'start' ? 'Starting takeover…' : 'Resuming automation…');
     try {
-      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const endpoint =
-        action === 'start'
-          ? `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/start`
-          : `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/complete`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${session.access_token}`,
-          'Content-Type': 'application/json',
-        },
-        body: action === 'complete' ? JSON.stringify({ context_metadata: {} }) : undefined,
-      });
-      if (!response.ok) {
-        throw new Error(`Takeover ${action} failed`);
+      if (action === 'start') {
+        const resp = await startBrowserContextTakeover(requestId);
+        const viewerUrl: string | undefined =
+          (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
+        if (viewerUrl) {
+          // Prefer keeping the user in-app; open the managed auth popover.
+          setManagedAuthUrl(viewerUrl);
+          setManagedAuthOpen(true);
+          setTakeoverMessage('Takeover started. Complete login in the embedded session, then click Resume Automation.');
+        } else {
+          setTakeoverMessage('Takeover started. Open the managed auth session from the task timeline, then click Resume Automation.');
+        }
+      } else {
+        await completeBrowserContextTakeover(requestId, {});
+        setTakeoverMessage('Resume requested. If session is refreshed, automation will re-queue shortly.');
+        setManagedAuthOpen(false);
       }
       await fetchExecutionDetail();
     } catch (error) {
       console.error(error);
+      const message =
+        error && typeof error === 'object' && 'message' in error
+          ? String((error as any).message)
+          : 'Takeover request failed';
+      setTakeoverError(message);
+      setTakeoverMessage(null);
     } finally {
       setTakeoverLoading(false);
     }
@@ -377,26 +415,32 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
               )}
             </div>
 
-            {task.status === 'needs_context' && executionDetail?.graduation_reason && (
+            {task.status === 'needs_context' && (
               <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
                 <p className="text-xs font-semibold uppercase tracking-wide text-amber-800">
                   Needs Context Reason
                 </p>
                 <p className="mt-1 text-sm text-amber-900">
-                  {executionDetail.graduation_reason === 'below_threshold'
-                    ? 'Graduation score is below the configured threshold.'
-                    : executionDetail.graduation_reason === 'invoice_found'
-                      ? 'Invoice evidence found but additional review is still required.'
-                      : 'Graduation score policy requested human context.'}
+                  {reauthRequired
+                    ? 'Session refresh is required to continue automation. Start takeover to refresh your Xero session.'
+                    : executionDetail?.graduation_reason === 'below_threshold'
+                      ? 'Graduation score is below the configured threshold.'
+                      : executionDetail?.graduation_reason === 'invoice_found'
+                        ? 'Invoice evidence found but additional review is still required.'
+                        : executionDetail?.graduation_reason
+                          ? 'Graduation score policy requested human context.'
+                          : (String((task.extractedData as any)?.needs_context_reason || '') || 'Additional context is required to proceed.')}
                 </p>
-                <p className="mt-1 text-xs text-amber-800/90">
-                  Graduation score: {typeof executionDetail.graduation_confidence === 'number'
-                    ? `${(executionDetail.graduation_confidence * 100).toFixed(0)}%`
-                    : 'N/A'}
-                  {typeof executionDetail.graduation_threshold === 'number'
-                    ? `, threshold: ${(executionDetail.graduation_threshold * 100).toFixed(0)}%`
-                    : ''}
-                </p>
+                {!reauthRequired && executionDetail?.graduation_reason && (
+                  <p className="mt-1 text-xs text-amber-800/90">
+                    Graduation score: {typeof executionDetail.graduation_confidence === 'number'
+                      ? `${(executionDetail.graduation_confidence * 100).toFixed(0)}%`
+                      : 'N/A'}
+                    {typeof executionDetail.graduation_threshold === 'number'
+                      ? `, threshold: ${(executionDetail.graduation_threshold * 100).toFixed(0)}%`
+                      : ''}
+                  </p>
+                )}
               </div>
             )}
 
@@ -441,21 +485,31 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                     <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={!executionDetail.browser_context_request_id || takeoverLoading}
+                      disabled={takeoverLoading}
                       onClick={() => runTakeoverAction('start')}
+                      title={executionDetail.browser_context_request_id ? 'Start manual takeover' : 'Will refresh execution details to resolve takeover request id'}
                       className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-100 text-amber-800 hover:bg-amber-200 disabled:opacity-60"
                     >
                       Start Takeover
                     </button>
                     <button
                       type="button"
-                      disabled={!executionDetail.browser_context_request_id || takeoverLoading}
+                      disabled={takeoverLoading}
                       onClick={() => runTakeoverAction('complete')}
+                      title={executionDetail.browser_context_request_id ? 'Resume automation after takeover' : 'Will refresh execution details to resolve takeover request id'}
                       className="px-2.5 py-1 rounded-md text-xs font-medium bg-green-100 text-green-800 hover:bg-green-200 disabled:opacity-60"
                     >
                       Resume Automation
                     </button>
                     </div>
+                    {(takeoverMessage || takeoverError) && (
+                      <p className={cn(
+                        "text-[11px] rounded-md px-2 py-1",
+                        takeoverError ? "bg-red-50 text-red-700 border border-red-200" : "bg-secondary/50 text-muted-foreground border border-border"
+                      )}>
+                        {takeoverError || takeoverMessage}
+                      </p>
+                    )}
                     {(reauthRequestedAt || authProbeFinalUrl) && (
                       <p className="text-[11px] text-muted-foreground">
                         {reauthRequestedAt ? `Requested: ${formatDate(reauthRequestedAt)}` : 'Requested: -'}
@@ -827,6 +881,13 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
               </div>
             )}
           </div>
+
+          <ManagedAuthPopover
+            isOpen={managedAuthOpen}
+            viewerUrl={managedAuthUrl}
+            onClose={() => setManagedAuthOpen(false)}
+            title="Stimulir Managed Auth"
+          />
         </motion.div>
       )}
     </AnimatePresence>
@@ -848,7 +909,6 @@ function getStatusColor(status: string) {
     case 'approved': return 'bg-green-100 text-green-800';
     case 'rejected': return 'bg-red-100 text-red-800';
     case 'needs_context': return 'bg-blue-100 text-blue-800';
-    case 'needs_human': return 'bg-orange-100 text-orange-800';
     case 'leased': return 'bg-indigo-100 text-indigo-700';
     case 'failed': return 'bg-rose-100 text-rose-700';
     case 'completed': return 'bg-emerald-100 text-emerald-700';

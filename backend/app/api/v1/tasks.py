@@ -53,7 +53,7 @@ class BrowserExecution(BaseModel):
     sessionId: Optional[str] = None
     startedAt: Optional[str] = None
     completedAt: Optional[str] = None
-    result: Optional[str] = None  # success, partial, failed, needs_human
+    result: Optional[str] = None  # success, partial, failed, needs_context
     contextGathered: Optional[dict] = None
     error: Optional[str] = None
 
@@ -313,8 +313,20 @@ async def update_task(
             # Store original state for recovery on permanent failure
             db_task.extracted_data = db_task.extracted_data or {}
             if isinstance(db_task.extracted_data, dict):
-                db_task.extracted_data.setdefault("original_task_type", db_task.task_type)
-                db_task.extracted_data.setdefault("original_status", db_task.status)
+                # setdefault won't overwrite existing nulls; treat null/empty as unset
+                if not db_task.extracted_data.get("original_task_type"):
+                    db_task.extracted_data["original_task_type"] = db_task.task_type
+                if not db_task.extracted_data.get("original_status"):
+                    db_task.extracted_data["original_status"] = db_task.status
+
+                raw_seq = db_task.extracted_data.get("bookkeeping_enqueue_seq")
+                seq = 0
+                if isinstance(raw_seq, int):
+                    seq = raw_seq
+                elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                    seq = int(raw_seq)
+                seq += 1
+                db_task.extracted_data["bookkeeping_enqueue_seq"] = seq
             # Transition task to bookkeeping
             db_task.task_type = TaskType.BOOKKEEPING.value
             db_task.status = TaskStatus.BOOKKEEPING.value
@@ -326,6 +338,7 @@ async def update_task(
             await emit_bookkeeping_event(
                 task_id=str(db_task.id),
                 business_profile_id=str(db_task.business_profile_id) if db_task.business_profile_id else None,
+                enqueue_seq=int(db_task.extracted_data.get("bookkeeping_enqueue_seq") or 0) if isinstance(db_task.extracted_data, dict) else 0,
                 db=db,
             )
             # Commit outbox row so the dispatcher can deliver the event.

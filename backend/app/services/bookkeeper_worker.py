@@ -211,6 +211,7 @@ def decide_xero_login_policy(
     probe_authenticated: bool,
     probe_blocked_reason: Optional[str],
     login_attempted: bool,
+    probe_error: Optional[str] = None,
 ) -> tuple[str, bool, bool, Optional[str]]:
     """Return (auth_state, allow_login, requires_handoff, blocked_reason).
 
@@ -224,6 +225,10 @@ def decide_xero_login_policy(
         return "unauthenticated", False, True, "waf_block"
     if probe_authenticated:
         return "authenticated", False, False, None
+    # Probe infrastructure/runtime errors are unknown-state, not auth-wall.
+    # Keep session-only safety (no login automation) but avoid false takeover.
+    if probe_error and not probe_blocked_reason:
+        return "unknown", False, False, None
     if auth_mode == "session_only":
         return "unauthenticated", False, True, probe_blocked_reason or "login_wall"
     if login_attempted:
@@ -304,14 +309,14 @@ async def bookkeep_reconciliation(ctx, step):
                 "reason": blocked_reason,
                 "reauth_handoff_required": True,
             })
-            await _mark_task_needs_human_takeover(
+            await _mark_task_needs_context_takeover(
                 task_id,
                 blocked_reason=blocked_reason,
                 error=str(reconciliation_result.get("error") or "Authentication wall detected"),
             )
             return {
                 "task_id": task_id,
-                "outcome": "needs_human",
+                "outcome": "needs_context",
                 "blocked_reason": blocked_reason,
                 "steps_completed": step.get_completed_steps(),
             }
@@ -591,9 +596,14 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 "context_age_seconds": age_seconds,
             }
 
-            if not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
-                # Fresh cookies — use directly
-                logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+            # Session-first behavior:
+            # - Always try stored cookies first (then probe deterministically).
+            # - Fresh-context policy is enforced by probing go.xero.com and escalating to takeover,
+            #   not by waiting on extension polling.
+            if age_seconds <= COOKIE_MAX_AGE_SECONDS and not stored.refresh_requested:
+                logger.info(
+                    f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)"
+                )
                 return {
                     "cookies": stored.cookies or [],
                     "local_storage": [],
@@ -601,12 +611,12 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "stored_context_id": str(stored.id),
                     "context_age_seconds": age_seconds,
                 }
-            elif not REQUIRE_FRESH_CONTEXT and age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
-                # Stale but likely still valid — use with warning, request refresh in background
+
+            if age_seconds <= COOKIE_GRACE_PERIOD_SECONDS:
                 logger.warning(
-                    f"Task {task_id}: using stale cookies ({age_seconds:.0f}s old) — may still work"
+                    f"Task {task_id}: using stale cookies ({age_seconds:.0f}s old) — may still work; will probe auth"
                 )
-                if not stored.refresh_requested:
+                if REQUIRE_FRESH_CONTEXT and not stored.refresh_requested:
                     stored.refresh_requested = True
                     stored.refresh_requested_at = datetime.utcnow()
                     stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
@@ -619,22 +629,24 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "stale": True,
                     "context_age_seconds": age_seconds,
                 }
-            else:
-                # Fresh-context mode or ancient cookies: always request new context.
-                if REQUIRE_FRESH_CONTEXT:
-                    logger.info(
-                        f"Task {task_id}: fresh-context policy enabled — requesting new browser context "
-                        f"(existing cookies age={age_seconds:.0f}s)"
-                    )
-                else:
-                    # Ancient cookies (> 4 hours) — fall to slow path
-                    logger.warning(
-                        f"Task {task_id}: cookies too old ({age_seconds:.0f}s) — requesting fresh context"
-                    )
+
+            # Ancient cookies: still return them for a probe attempt, but mark refresh needed.
+            logger.warning(
+                f"Task {task_id}: cookies too old ({age_seconds:.0f}s) — will probe auth and likely require takeover"
+            )
+            if REQUIRE_FRESH_CONTEXT and not stored.refresh_requested:
                 stored.refresh_requested = True
                 stored.refresh_requested_at = datetime.utcnow()
-                stored.refresh_reason = f"fresh_context_policy: {age_seconds:.0f}s old" if REQUIRE_FRESH_CONTEXT else f"ancient_cookies: {age_seconds:.0f}s old"
+                stored.refresh_reason = f"ancient_cookies: {age_seconds:.0f}s old"
                 await db.commit()
+            return {
+                "cookies": stored.cookies or [],
+                "local_storage": [],
+                "extension_context": {},
+                "stored_context_id": str(stored.id),
+                "stale": True,
+                "context_age_seconds": age_seconds,
+            }
 
     if REQUIRE_FRESH_CONTEXT and not fallback_context:
         logger.warning(
@@ -869,6 +881,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             probe_authenticated=probe_authenticated,
             probe_blocked_reason=probe_blocked_reason,
             login_attempted=xero_login_attempted,
+            probe_error=probe_message if not probe_authenticated else None,
         )
 
         if probe_authenticated:
@@ -1236,9 +1249,9 @@ async def _fail_task(task_id: str, error: str) -> None:
 
         # Auth-wall style failures should hand off to human immediately.
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
-            task.status = TaskStatus.NEEDS_HUMAN.value
-            logger.warning("Task %s marked NEEDS_HUMAN due to blocked_reason=%s", task_id, blocked_reason)
-            status_transition = "leased->needs_human"
+            task.status = TaskStatus.NEEDS_CONTEXT.value
+            logger.warning("Task %s marked NEEDS_CONTEXT due to blocked_reason=%s", task_id, blocked_reason)
+            status_transition = "leased->needs_context"
         # Check if max attempts exceeded
         elif task.attempt_count >= task.max_attempts:
             task.status = TaskStatus.FAILED.value
@@ -1268,6 +1281,11 @@ async def _fail_task(task_id: str, error: str) -> None:
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
             existing_data["auth_profile_state"] = "blocked"
             existing_data["reauth_requested_at"] = _resolve_reauth_requested_at(existing_data)
+            # Ensure UI "needs context" messaging matches the actual trigger.
+            existing_data["needs_context_reason"] = (
+                f"Session refresh required to access Xero (blocked: {blocked_reason}). "
+                "Start takeover to refresh your session."
+            )
         existing_data["auth_state"] = "unauthenticated" if blocked_reason in AUTH_WALL_BLOCK_REASONS else existing_data.get("auth_state", "unknown")
         existing_data["reauth_handoff_required"] = blocked_reason in AUTH_WALL_BLOCK_REASONS
         existing_data["failed_at"] = datetime.utcnow().isoformat()
@@ -1283,22 +1301,83 @@ async def _fail_task(task_id: str, error: str) -> None:
         )
 
 
-async def _mark_task_needs_human_takeover(task_id: str, *, blocked_reason: str, error: str) -> None:
+async def _mark_task_needs_context_takeover(task_id: str, *, blocked_reason: str, error: str) -> None:
     """Transition task to explicit human handoff when auth wall is detected."""
+    from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+    from app.services.browser_context_rules import get_required_domains, get_required_storage_types
+    from app.services.crypto import ContextCrypto
+    from sqlalchemy import select, and_
+
     async with get_async_session() as db:
         result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
         task = result.scalar_one_or_none()
         if not task:
-            logger.warning("Task %s not found for needs_human transition", task_id)
+            logger.warning("Task %s not found for needs_context transition", task_id)
             return
 
-        task.status = TaskStatus.NEEDS_HUMAN.value
+        # Ensure we have a BrowserContextRequest id so the UI can initiate takeover.
+        # This is the anchor for managed auth sessions and is required for clickable CTAs.
+        browser_context_request_id = None
+        try:
+            now = datetime.utcnow()
+            ttl_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600) or 600)
+            expires_at = now + timedelta(seconds=max(300, ttl_seconds))
+
+            req_res = await db.execute(
+                select(BrowserContextRequest)
+                .where(
+                    and_(
+                        BrowserContextRequest.task_id == task.id,
+                        BrowserContextRequest.business_profile_id == task.business_profile_id,
+                    )
+                )
+                .order_by(BrowserContextRequest.created_at.desc())
+                .limit(1)
+            )
+            req = req_res.scalar_one_or_none()
+            if req:
+                # Reactivate/repurpose the latest request for takeover.
+                req.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
+                req.expires_at = expires_at
+                meta = req.context_metadata or {}
+                meta["blocked_reason"] = blocked_reason
+                meta["reauth_requested_at"] = now.isoformat()
+                req.context_metadata = meta
+                browser_context_request_id = req.id
+            else:
+                crypto = ContextCrypto()
+                domains = get_required_domains(task) or [".xero.com", "login.xero.com", "go.xero.com"]
+                storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
+                req = BrowserContextRequest(
+                    task_id=task.id,
+                    business_profile_id=task.business_profile_id,
+                    domains=domains,
+                    storage_types=storage_types,
+                    public_key=crypto.public_key,
+                    private_key_encrypted=crypto.encrypted_private_key,
+                    status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                    expires_at=expires_at,
+                    context_metadata={
+                        "blocked_reason": blocked_reason,
+                        "reauth_requested_at": now.isoformat(),
+                        "created_by": "bookkeeper_worker",
+                    },
+                )
+                db.add(req)
+                await db.flush()
+                browser_context_request_id = req.id
+        except Exception:
+            logger.exception("Task %s: failed to ensure BrowserContextRequest for takeover", task_id)
+
+        task.status = TaskStatus.NEEDS_CONTEXT.value
         task.lease_id = None
         task.leased_by = None
         task.leased_at = None
         task.lease_expires_at = None
 
         existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        if browser_context_request_id:
+            existing_data["browser_context_request_id"] = str(browser_context_request_id)
         existing_data["bookkeeper_error"] = error[:500]
         existing_data["bookkeeper_error_meta"] = {
             "blocked_reason": blocked_reason,
@@ -1306,6 +1385,10 @@ async def _mark_task_needs_human_takeover(task_id: str, *, blocked_reason: str, 
             "retryable": False,
             "captured_at": datetime.utcnow().isoformat(),
         }
+        existing_data["needs_context_reason"] = (
+            f"Session refresh required to access Xero (blocked: {blocked_reason}). "
+            "Start takeover to refresh your session."
+        )
         existing_data["reauth_handoff_required"] = True
         existing_data["auth_state"] = "unauthenticated"
         existing_data["auth_policy"] = _get_auth_mode()
@@ -1316,7 +1399,7 @@ async def _mark_task_needs_human_takeover(task_id: str, *, blocked_reason: str, 
         await db.commit()
 
         logger.warning(
-            "bookkeeper_handoff_required task_id=%s blocked_reason=%s status_transition=leased->needs_human",
+            "bookkeeper_handoff_required task_id=%s blocked_reason=%s status_transition=leased->needs_context",
             task_id,
             blocked_reason,
         )
@@ -1427,20 +1510,47 @@ async def _reset_stale_leases() -> int:
 # Public API functions
 # =============================================================================
 
-async def emit_bookkeeping_event(task_id: str, business_profile_id: Optional[str], db=None) -> None:
+async def emit_bookkeeping_event(
+    task_id: str,
+    business_profile_id: Optional[str],
+    *,
+    enqueue_seq: Optional[int] = None,
+    db=None,
+) -> None:
     """Send bookkeeping event directly to Choreo (no outbox).
 
-    Called from tasks.py when a high-confidence task is approved.
+    IMPORTANT: idempotency must be per-enqueue attempt, not per-task forever.
+    Otherwise, re-approving/re-queuing a task after a prior run will be deduped
+    by Choreo and the task will appear "stuck" in BOOKKEEPING.
     """
     try:
+        if enqueue_seq is None and db is not None:
+            try:
+                from uuid import UUID
+
+                task = await db.get(Task, UUID(str(task_id)))
+                extracted = (task.extracted_data or {}) if task else {}
+                if isinstance(extracted, dict):
+                    raw = extracted.get("bookkeeping_enqueue_seq")
+                    if isinstance(raw, int):
+                        enqueue_seq = raw
+                    elif isinstance(raw, str) and raw.isdigit():
+                        enqueue_seq = int(raw)
+            except Exception:
+                enqueue_seq = None
+
+        if enqueue_seq is None:
+            enqueue_seq = 0
+
         await choreo.send(
             "reconciliation.bookkeeping_needed",
             {
                 "task_id": task_id,
                 "business_profile_id": business_profile_id,
                 "triggered_at": datetime.utcnow().isoformat(),
+                "enqueue_seq": int(enqueue_seq),
             },
-            idempotency_key=f"bookkeeping:{task_id}",  # Choreo SDK handles deduplication
+            idempotency_key=f"bookkeeping:{task_id}:{int(enqueue_seq)}",
         )
         logger.info(f"Sent bookkeeping event for task {task_id}")
     except Exception as e:

@@ -17,13 +17,25 @@ class _FakeInteractiveAdapter:
     async def health(self, force: bool = False) -> UpstreamHealth:
         return UpstreamHealth(healthy=True)
 
-    async def create_session(self, user_id: str, chat_session_id: str, cwd: str) -> SessionState:
+    async def create_session(
+        self,
+        user_id: str,
+        chat_session_id: str,
+        cwd: str,
+        execution_target: str = "cloud",
+        permission_profile: str = "default",
+        permission_mode: str = "bypass",
+        client_platform: str = "desktop",
+    ) -> SessionState:
         return SessionState(
             id="dev-1",
             user_id=user_id,
             chat_session_id=chat_session_id,
             sandbox_session_id="sandbox-1",
             working_directory=cwd,
+            execution_target=execution_target,
+            permission_profile=permission_profile,
+            client_platform=client_platform,
             status="ready",
             environment={"workingDirectory": cwd, "runtimes": {}},
         )

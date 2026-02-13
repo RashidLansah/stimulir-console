@@ -98,7 +98,7 @@ except ImportError as e:
 
 # Nebius AI Studio configuration for Kimi K2
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2-Instruct"
+NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
 
 
 # =============================================================================

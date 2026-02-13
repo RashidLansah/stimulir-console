@@ -19,6 +19,7 @@ import {
 import { LeadCard } from './LeadCard';
 import { LeadSidePanel } from './LeadSidePanel';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 interface LeadDiscoveryProps {
   onSelectLead?: (lead: GrowthLead) => void;
@@ -43,6 +44,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   const [editingICP, setEditingICP] = useState<GrowthICP | null>(null);
   const [savingICP, setSavingICP] = useState(false);
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   // New ICP form state
   const [newICP, setNewICP] = useState({
@@ -247,7 +249,14 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
   };
 
   const handleDeleteICP = async (icpId: string) => {
-    if (!confirm('Are you sure you want to delete this ICP? This will not delete associated leads.')) return;
+    const shouldDelete = await confirm({
+      title: 'Delete ICP',
+      message: 'Delete this ICP? This will not delete associated leads.',
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDelete) return;
     
     try {
       await icpsApi.delete(icpId);

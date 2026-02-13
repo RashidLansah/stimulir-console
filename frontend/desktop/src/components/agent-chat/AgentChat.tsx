@@ -39,6 +39,7 @@ import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { ChatMessage } from './ChatMessage';
 import type { AgentMode, ChatSessionSummary, ChatAttachment } from '@/lib/types/agent-chat';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { AttachmentSelector, AttachmentChip } from './AttachmentSelector';
 import { ActionProposalCard } from './ActionProposalCard';
 import { AutoModeActionCard } from './AutoModeActionCard';
@@ -100,14 +101,19 @@ const MODE_CONFIG = {
 
 // Model configuration for Nebius AI models
 const MODEL_CONFIG = {
+  'kimi-k2.5': {
+    label: 'Kimi K2.5',
+    description: 'Default',
+    color: 'blue',
+  },
   'minimax-m2.1': {
     label: 'MiniMax M2.1',
-    description: 'Fast & efficient (default)',
+    description: 'Fallback (fast)',
     color: 'emerald',
   },
   'kimi-k2': {
     label: 'Kimi K2',
-    description: 'Deep reasoning',
+    description: 'Alias for K2.5',
     color: 'blue',
   },
   'glm-4.7': {
@@ -142,6 +148,7 @@ export function AgentChat({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const browserEyeButtonRef = useRef<HTMLButtonElement>(null);
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   const {
     session,
@@ -280,7 +287,13 @@ export function AgentChat({
   };
 
   const handleDeleteSession = async (sessionId: string) => {
-    if (!confirm('Delete this conversation?')) return;
+    const shouldDelete = await confirm({
+      title: 'Delete Conversation',
+      message: 'Delete this conversation?',
+      confirmText: 'Delete',
+      destructive: true,
+    });
+    if (!shouldDelete) return;
     await deleteSession(sessionId);
     loadSessionsList();
   };

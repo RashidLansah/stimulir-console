@@ -16,7 +16,7 @@ Execution Modes:
 
 Usage:
     # Cloud backend (default)
-    adapter = OpenCodeAdapter(model="nebius-token-factory/moonshotai/Kimi-K2-Instruct")
+    adapter = OpenCodeAdapter(model="nebius-token-factory/moonshotai/Kimi-K2.5")
     result = await adapter.run("Analyze this signal: ...")
     
     # With Docker isolation

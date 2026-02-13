@@ -45,6 +45,7 @@ import { cn } from '@/lib/utils';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
 import { 
@@ -271,6 +272,7 @@ export function AdminDashboard() {
 
   const { user, loading: authLoading, isSynced } = useAuth();
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
   const navigate = useNavigate();
   const hasFetchedData = useRef(false);
   
@@ -453,7 +455,13 @@ export function AdminDashboard() {
 
   const handleAdminDisconnect = async (biz: BusinessSummary) => {
     if (!biz.integration) return;
-    if (!confirm(`Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`)) return;
+    const confirmed = await confirm({
+      title: 'Disconnect Integration',
+      message: `Are you sure you want to disconnect ${biz.name}'s integration? This will stop all data syncing.`,
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     try {
       const integrationsRes = await apiClient.get('/api/v1/admin/integrations', {
@@ -562,7 +570,12 @@ export function AdminDashboard() {
       ? `PERMANENTLY DELETE all tasks for this business? This cannot be undone!`
       : `Delete all tasks for this business? (Can be restored)`;
 
-    if (!confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: 'Delete Tasks',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingTasks(true);
     try {
@@ -601,7 +614,13 @@ export function AdminDashboard() {
     if (softDeletedCount === 0) return;
 
     const confirmMsg = `PERMANENTLY purge ${softDeletedCount} soft-deleted tasks? This cannot be undone!`;
-    if (!window.confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: 'Purge Soft-Deleted Tasks',
+      message: confirmMsg,
+      confirmText: 'Purge',
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setPurgingSoftDeleted(true);
     try {
@@ -650,7 +669,12 @@ export function AdminDashboard() {
       ? 'PERMANENTLY delete this task? This cannot be undone!'
       : 'Delete this task? (Can be restored)';
 
-    if (!confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: hardDelete ? 'Permanently Delete Task' : 'Delete Task',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingTaskId(taskId);
     try {
@@ -687,7 +711,12 @@ export function AdminDashboard() {
       ? `PERMANENTLY delete ${selectedTaskIds.size} selected tasks? This cannot be undone!`
       : `Delete ${selectedTaskIds.size} selected tasks? (Can be restored)`;
 
-    if (!window.confirm(confirmMsg)) return;
+    const confirmed = await confirm({
+      title: hardDelete ? 'Delete Selected Tasks' : 'Delete Selected Tasks',
+      message: confirmMsg,
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     setDeletingSelected(true);
     let deletedCount = 0;

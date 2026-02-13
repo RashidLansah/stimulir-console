@@ -158,8 +158,8 @@ export const simpleChatApi = {
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
-        // Request was cancelled, not an error
-        onDone();
+        // Let caller differentiate user-cancel vs timeout and set UI state correctly.
+        throw err;
       } else {
         onError(err.message || 'Streaming request failed');
       }
@@ -265,7 +265,8 @@ export const growthSimpleChatApi = {
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
-        onDone();
+        // Let caller differentiate user-cancel vs timeout and set UI state correctly.
+        throw err;
       } else {
         onError(err.message || 'Streaming request failed');
       }
@@ -801,7 +802,7 @@ export interface CodeExecuteRequest {
   language?: string; // python, javascript, shell
   show_in_terminal?: boolean;
   timeout?: number;
-  model?: string; // minimax-m2.1, kimi-k2, glm-4.7
+  model?: string; // kimi-k2.5, minimax-m2.1, kimi-k2, glm-4.7
 }
 
 export interface CodeGenerateRequest {

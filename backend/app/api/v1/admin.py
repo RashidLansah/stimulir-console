@@ -824,6 +824,7 @@ async def _hard_delete_tasks_with_cleanup(
     task_ids: List[uuid.UUID]
 ) -> Dict[str, int]:
     from app.models.notification import Notification
+    from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
@@ -878,20 +879,34 @@ async def _hard_delete_tasks_with_cleanup(
             ContextResponse.__table__.delete()
             .where(ContextResponse.request_id.in_(context_req_ids))
         )
-        ctx_notif_result = await db.execute(
-            Notification.__table__.delete()
-            .where(Notification.context_request_id.in_(context_req_ids))
+
+    # Notifications may have delivery pipeline rows referencing them. Delete those
+    # first to avoid FK violations when purging tasks.
+    notif_conditions = [Notification.task_id.in_(task_ids)]
+    if context_req_ids:
+        notif_conditions.append(Notification.context_request_id.in_(context_req_ids))
+    notification_ids_result = await db.execute(
+        select(Notification.id).where(or_(*notif_conditions))
+    )
+    notification_ids = [row[0] for row in notification_ids_result.all()]
+    if notification_ids:
+        await db.execute(
+            NotificationDeliveryAttempt.__table__.delete()
+            .where(NotificationDeliveryAttempt.notification_id.in_(notification_ids))
         )
-        notifications_deleted += ctx_notif_result.rowcount or 0
+        await db.execute(
+            NotificationOutbox.__table__.delete()
+            .where(NotificationOutbox.notification_id.in_(notification_ids))
+        )
+        notif_result = await db.execute(
+            Notification.__table__.delete().where(Notification.id.in_(notification_ids))
+        )
+        notifications_deleted += notif_result.rowcount or 0
+
     await db.execute(
         ContextRequest.__table__.delete()
         .where(ContextRequest.task_id.in_(task_ids))
     )
-    task_notif_result = await db.execute(
-        Notification.__table__.delete()
-        .where(Notification.task_id.in_(task_ids))
-    )
-    notifications_deleted += task_notif_result.rowcount or 0
     if notifications_deleted > 0:
         logger.info(f"Deleted {notifications_deleted} task notifications")
 
@@ -1211,6 +1226,7 @@ async def admin_delete_single_task(
     bank_transaction, and deleting a bank_transaction also deletes its child reconciliation.
     """
     from app.models.notification import Notification
+    from app.models.notification_delivery import NotificationDeliveryAttempt, NotificationOutbox
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
@@ -1319,23 +1335,34 @@ async def admin_delete_single_task(
                     ContextResponse.__table__.delete()
                     .where(ContextResponse.request_id.in_(context_req_ids))
                 )
-                # 5. Delete notifications referencing context requests we're about to delete
-                ctx_notif_result = await db.execute(
-                    Notification.__table__.delete()
-                    .where(Notification.context_request_id.in_(context_req_ids))
+
+            # Notifications may have delivery pipeline rows referencing them. Delete those
+            # first to avoid FK violations when hard deleting tasks.
+            notif_conditions = [Notification.task_id == tid]
+            if context_req_ids:
+                notif_conditions.append(Notification.context_request_id.in_(context_req_ids))
+            notif_ids_result = await db.execute(
+                select(Notification.id).where(or_(*notif_conditions))
+            )
+            notif_ids = [row[0] for row in notif_ids_result.all()]
+            if notif_ids:
+                await db.execute(
+                    NotificationDeliveryAttempt.__table__.delete()
+                    .where(NotificationDeliveryAttempt.notification_id.in_(notif_ids))
                 )
-                notifications_deleted += ctx_notif_result.rowcount or 0
+                await db.execute(
+                    NotificationOutbox.__table__.delete()
+                    .where(NotificationOutbox.notification_id.in_(notif_ids))
+                )
+                notif_del_result = await db.execute(
+                    Notification.__table__.delete().where(Notification.id.in_(notif_ids))
+                )
+                notifications_deleted += notif_del_result.rowcount or 0
             # 6. Delete ContextRequest entries (nullable=False)
             await db.execute(
                 ContextRequest.__table__.delete()
                 .where(ContextRequest.task_id == tid)
             )
-            # 7. Delete notifications referencing this task (they're meaningless without the task)
-            task_notif_result = await db.execute(
-                Notification.__table__.delete()
-                .where(Notification.task_id == tid)
-            )
-            notifications_deleted += task_notif_result.rowcount or 0
             # 8. Nullify browser sessions referencing this task
             await db.execute(
                 BrowserSession.__table__.update()

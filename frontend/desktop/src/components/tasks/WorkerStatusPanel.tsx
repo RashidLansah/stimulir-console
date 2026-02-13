@@ -10,6 +10,7 @@ import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
 import { growthOpsApi, workerApi, type GrowthOpsStatusResponse } from '@/lib/api/growth';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
@@ -161,6 +162,7 @@ export function WorkerStatusPopover({
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
   const [growthQueueStatus, setGrowthQueueStatus] = useState<Awaited<ReturnType<typeof workerApi.getStatus>> | null>(null);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const { alert } = useAppDialog();
 
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
@@ -194,7 +196,10 @@ export function WorkerStatusPopover({
       setSelectedTask(null);
     } catch (err) {
       console.error('Failed to reset task:', err);
-      alert(err instanceof Error ? err.message : 'Failed to reset task');
+      void alert({
+        title: 'Reset task failed',
+        message: err instanceof Error ? err.message : 'Failed to reset task',
+      });
     } finally {
       setResettingTask(null);
     }
@@ -1448,19 +1453,42 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     const checkActivity = async () => {
       try {
         const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-        const response = await fetch(
-          `${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`,
-          {
-            headers: {
-              'Authorization': `Bearer ${session.access_token}`,
-              'Content-Type': 'application/json',
-            },
-          }
-        );
-        if (response.ok) {
-          const data = await response.json();
-          setHasActivity(data.tasks_executing > 0 || data.tasks_queued > 0);
+        const headers = {
+          'Authorization': `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        };
+
+        const [researchRes, bookkeeperRes] = await Promise.allSettled([
+          fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
+          fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
+        ]);
+
+        let researchActive = false;
+        if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
+          const data = await researchRes.value.json();
+          // Be conservative: counts are primary, but fall back to presence signals so
+          // the Live indicator stays correct even if backend counters drift.
+          researchActive = Boolean(
+            (data?.tasks_executing ?? 0) > 0 ||
+            (data?.tasks_queued ?? 0) > 0 ||
+            Boolean(data?.currently_executing) ||
+            (data?.queued_tasks?.length ?? 0) > 0
+          );
         }
+
+        let bookkeeperActive = false;
+        if (bookkeeperRes.status === 'fulfilled' && bookkeeperRes.value.ok) {
+          const data = await bookkeeperRes.value.json();
+          // "pending" means queued for booking; "executing" means actively leased.
+          bookkeeperActive = Boolean(
+            (data?.tasks_executing ?? 0) > 0 ||
+            (data?.tasks_pending ?? 0) > 0 ||
+            Boolean(data?.currently_executing) ||
+            (data?.queued_tasks?.length ?? 0) > 0
+          );
+        }
+
+        setHasActivity(researchActive || bookkeeperActive);
       } catch (e) {
         // Ignore errors
       }
@@ -1470,7 +1498,9 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
 
     const startPolling = () => {
       if (interval) return;
-      interval = setInterval(checkActivity, 10000);
+      // Bookkeeper tasks can complete quickly; use a slightly tighter poll so the Live
+      // indicator catches short-lived "pending/executing" windows.
+      interval = setInterval(checkActivity, 5000);
     };
 
     const stopPolling = () => {

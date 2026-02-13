@@ -16,7 +16,9 @@ import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
 import { RequireAuth } from './components/auth/RequireAuth'
 import { RequireOverlord } from './components/auth/RequireOverlord'
+import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import './index.css'
+import { AppDialogProvider } from './components/ui/app-dialog'
 
 function LegacyContextRedirect() {
   const { taskId = '' } = useParams();
@@ -64,7 +66,13 @@ const router = createBrowserRouter([
       },
       {
         path: "ops/finance/context/:taskId",
-        element: <RequireAuth><ContextStudio opsDomain="finance" /></RequireAuth>,
+        element: (
+          <RequireAuth>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudio opsDomain="finance" />
+            </ErrorBoundary>
+          </RequireAuth>
+        ),
       },
       {
         path: "ops/engineering",
@@ -81,7 +89,9 @@ const router = createBrowserRouter([
         element: (
           <RequireAuth>
             <RequireOverlord>
-              <ContextStudio opsDomain="engineering" />
+              <ErrorBoundary name="Context Studio">
+                <ContextStudio opsDomain="engineering" />
+              </ErrorBoundary>
             </RequireOverlord>
           </RequireAuth>
         ),
@@ -101,7 +111,9 @@ const router = createBrowserRouter([
         element: (
           <RequireAuth>
             <RequireOverlord>
-              <GrowthOpsContextRoute />
+              <ErrorBoundary name="Context Studio">
+                <GrowthOpsContextRoute />
+              </ErrorBoundary>
             </RequireOverlord>
           </RequireAuth>
         ),
@@ -137,12 +149,14 @@ const router = createBrowserRouter([
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <AuthProvider>
-      <BusinessProvider>
-        <ToastProvider>
-          <RouterProvider router={router} />
-        </ToastProvider>
-      </BusinessProvider>
-    </AuthProvider>
+        <AuthProvider>
+          <BusinessProvider>
+            <ToastProvider>
+              <AppDialogProvider>
+                <RouterProvider router={router} />
+              </AppDialogProvider>
+            </ToastProvider>
+          </BusinessProvider>
+        </AuthProvider>
   </React.StrictMode>,
 )

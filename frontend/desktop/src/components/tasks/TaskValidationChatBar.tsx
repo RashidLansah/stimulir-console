@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
-import { Send } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Beaker, Radar, Send, Terminal, UserPlus } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
 import { cn } from '@/lib/utils';
 
 interface TaskValidationChatBarProps {
+  opsDomain?: 'finance' | 'engineering' | 'growth';
   viewMode: ViewMode;
   currentTask: Task | null;
   selectedTask: Task | null;
@@ -27,7 +28,26 @@ interface TaskValidationChatBarProps {
 type ExecutionTarget = 'cloud' | 'local_project';
 type PermissionProfile = 'default' | 'full';
 
+type MentionSuggestion = {
+  key: string;
+  command: string;
+  label: string;
+  description?: string;
+  icon: React.ReactNode;
+};
+
+function getMentionBounds(text: string, cursor: number): { start: number; end: number } | null {
+  if (!text) return null;
+  const end = Math.max(0, Math.min(cursor, text.length));
+  let i = end - 1;
+  while (i >= 0 && !/\s/.test(text[i] || '')) i--;
+  const start = i + 1;
+  if (text[start] !== '@') return null;
+  return { start, end };
+}
+
 export function TaskValidationChatBar({
+  opsDomain = 'finance',
   viewMode,
   currentTask,
   selectedTask,
@@ -43,6 +63,10 @@ export function TaskValidationChatBar({
 }: TaskValidationChatBarProps) {
   const [input, setInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [caretPos, setCaretPos] = useState<number>(0);
+  const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
   const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => {
     try {
       const raw = localStorage.getItem('stimulir_task_chat_exec_target_v1');
@@ -85,6 +109,116 @@ export function TaskValidationChatBar({
     if (executionTarget !== 'local_project') return 'Cloud runtime';
     return localModeAllowed ? 'Local runtime (desktop)' : 'Local mode disabled on web';
   }, [executionTarget, localModeAllowed]);
+
+  const currentMention = useMemo(() => {
+    const bounds = getMentionBounds(input, caretPos);
+    if (!bounds) return '';
+    return input.slice(bounds.start, bounds.end);
+  }, [caretPos, input]);
+
+  const insertMention = useCallback(
+    (command: string) => {
+      setInput((prev) => {
+        const bounds = getMentionBounds(prev, caretPos);
+        if (!bounds) return prev;
+        const next = `${prev.slice(0, bounds.start)}${command} ${prev.slice(bounds.end)}`;
+        return next.replace(/\s{2,}/g, ' ');
+      });
+
+      const nextCaret = (() => {
+        const bounds = getMentionBounds(input, caretPos);
+        if (!bounds) return caretPos;
+        return bounds.start + command.length + 1;
+      })();
+
+      setCaretPos(nextCaret);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        try {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // ignore
+        }
+      });
+    },
+    [caretPos, input]
+  );
+
+  const mentionSuggestions: MentionSuggestion[] = useMemo(() => {
+    if (!currentMention.startsWith('@')) return [];
+    const needle = currentMention.toLowerCase();
+
+    const suggestions: MentionSuggestion[] = [];
+
+    // Always available: developer worker attach (handled inside Context Studio on send)
+    if (['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'].some((c) => c.startsWith(needle))) {
+      suggestions.push({
+        key: 'developer_worker',
+        command: '@developer',
+        label: 'Developer Worker',
+        description: 'Attach local/cloud runtime tools in Context Studio',
+        icon: (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+            <Terminal className="h-4 w-4" />
+          </span>
+        ),
+      });
+    }
+
+    if (opsDomain === 'growth') {
+      if (['@radar', '@demand-radar', '@growth_radar'].some((c) => c.startsWith(needle))) {
+        suggestions.push({
+          key: 'growth_radar',
+          command: '@radar',
+          label: 'Demand Radar',
+          description: 'Scan for fresh demand signals',
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+              <Radar className="h-4 w-4" />
+            </span>
+          ),
+        });
+      }
+      if (['@experiment', '@market-sim', '@market-simulation', '@growth_experiment'].some((c) => c.startsWith(needle))) {
+        suggestions.push({
+          key: 'growth_experiment',
+          command: '@experiment',
+          label: 'Experiment Lab',
+          description: 'Run a growth experiment',
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+              <Beaker className="h-4 w-4" />
+            </span>
+          ),
+        });
+      }
+      if (['@lead', '@apply-lead', '@lead-apply', '@apply_lead'].some((c) => c.startsWith(needle))) {
+        suggestions.push({
+          key: 'growth_lead',
+          command: '@lead',
+          label: 'Lead',
+          description: 'Apply current context to a pinned lead',
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+              <UserPlus className="h-4 w-4" />
+            </span>
+          ),
+        });
+      }
+    }
+
+    return suggestions;
+  }, [currentMention, opsDomain]);
+
+  useEffect(() => {
+    setMentionSelectedIndex(0);
+    if (mentionDismissed) setMentionDismissed(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMention]);
+
+  const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
 
   const submit = async () => {
     const text = input.trim();
@@ -201,27 +335,97 @@ export function TaskValidationChatBar({
           ) : null}
           <span className="text-muted-foreground/70">{executionHint}</span>
         </div>
-        {input.includes('@') && (
-          <div className="text-[11px] text-muted-foreground/80">
-            Tools run in full Context Studio. Open context, then use <code>@radar</code>, <code>@experiment</code>, or <code>@apply-lead</code>.
-          </div>
-        )}
         <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  submit();
+            <div className="relative w-full flex-1">
+              {suggestionsOpen ? (
+                <div className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-2xl border border-border bg-card shadow-lg">
+                  <div className="px-3 py-2 text-[10px] font-semibold text-muted-foreground/70">Tools</div>
+                  <div className="max-h-[240px] overflow-auto">
+                    {mentionSuggestions.map((suggestion, idx) => (
+                      <button
+                        key={suggestion.key}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setMentionSelectedIndex(idx);
+                          insertMention(suggestion.command);
+                        }}
+                        className={cn(
+                          'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
+                          idx === mentionSelectedIndex ? 'bg-secondary/60' : 'hover:bg-secondary/60'
+                        )}
+                      >
+                        <div className="flex-shrink-0">{suggestion.icon}</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[12px] font-semibold text-foreground">{suggestion.label}</span>
+                            <span className="flex-shrink-0 font-mono text-[11px] text-muted-foreground">
+                              {suggestion.command}
+                            </span>
+                          </div>
+                          {suggestion.description ? (
+                            <div className="mt-0.5 truncate text-[11px] text-muted-foreground/75">{suggestion.description}</div>
+                          ) : null}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="border-t border-border px-3 py-2 text-[10px] text-muted-foreground/60">
+                    Use ↑↓ to select, Enter to insert, Esc to close
+                  </div>
+                </div>
+              ) : null}
+
+              <textarea
+                ref={textareaRef}
+                value={input}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  setCaretPos(e.target.selectionStart ?? e.target.value.length);
+                  if (mentionDismissed) setMentionDismissed(false);
+                }}
+                onClick={(e) => {
+                  const el = e.currentTarget;
+                  setCaretPos(el.selectionStart ?? el.value.length);
+                }}
+                onKeyDown={(e) => {
+                  if (suggestionsOpen) {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setMentionSelectedIndex((prev) => (prev + 1) % mentionSuggestions.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setMentionSelectedIndex((prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+                      return;
+                    }
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      const picked = mentionSuggestions[mentionSelectedIndex];
+                      if (picked) insertMention(picked.command);
+                      return;
+                    }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation(); // prevent global Esc from closing the chat; Esc should close the tool menu first
+                    setMentionDismissed(true);
+                    return;
+                  }
                 }
-              }}
-              rows={1}
-              placeholder="Ask about active task, or type approve/reject/skip/context..."
-              className="max-h-40 min-h-[40px] w-full flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/50"
-              style={{ fontFamily: 'var(--font-sans)' }}
-            />
+
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    submit();
+                  }
+                }}
+                rows={1}
+                placeholder="Ask about active task, or type approve/reject/skip/context..."
+                className="max-h-40 min-h-[40px] w-full flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/50"
+                style={{ fontFamily: 'var(--font-sans)' }}
+              />
+            </div>
           </div>
           <button
             type="button"

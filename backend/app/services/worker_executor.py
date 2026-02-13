@@ -372,10 +372,11 @@ class WorkerExecutor:
                     return  # Wait for user input
 
                 if result.get("needs_human") or result.get("needs_reauth"):
-                    reason = result.get("reason", "needs_human_input")
+                    # Legacy agents may still emit needs_human; unify it to a context request.
+                    reason = result.get("reason", "needs_context_input")
                     # This is a final failure needing human - not recoverable by retry
                     await self._fail_task(db, task, reason=reason, recoverable=False)
-                    logger.info(f"Task {task.id} needs human intervention: {reason}")
+                    logger.info(f"Task {task.id} needs context/human intervention: {reason}")
                 elif result.get("success") is False:
                     # Generic failure that might be recoverable
                     reason = result.get("reason", "execution_failed")
@@ -600,7 +601,7 @@ class WorkerExecutor:
             except Exception:
                 pass
             # Context timeout is recoverable - worker can retry and user can provide context next time
-            # Only goes to NEEDS_HUMAN after max_attempts exceeded (handled by _fail_task)
+            # Only goes to NEEDS_CONTEXT after max_attempts exceeded (handled by _fail_task)
             return {
                 "success": False,
                 "reason": "context_timeout",

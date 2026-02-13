@@ -46,6 +46,7 @@ import type {
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 import { ArtifactContentEditor } from './ArtifactContentEditor';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 interface LeadSidePanelProps {
   leadId: string | null;
@@ -114,6 +115,7 @@ export function LeadSidePanel({
   const [savingNotes, setSavingNotes] = useState(false);
   const { addToast } = useToast();
   const { user } = useAuth();
+  const { confirm } = useAppDialog();
 
   // Artifacts state
   const [artifacts, setArtifacts] = useState<GrowthArtifact[]>([]);
@@ -273,7 +275,14 @@ export function LeadSidePanel({
 
   const handleDelete = async () => {
     if (!lead) return;
-    if (!confirm('Are you sure you want to delete this lead? This action cannot be undone.')) return;
+    const shouldDelete = await confirm({
+      title: 'Delete lead',
+      message: 'Delete this lead? This action cannot be undone.',
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDelete) return;
     try {
       await leadsApi.delete(lead.id);
       onLeadDeleted?.(lead.id);
@@ -464,7 +473,14 @@ export function LeadSidePanel({
 
   // Delete artifact
   const handleDeleteArtifact = async (artifactId: string) => {
-    if (!confirm('Delete this artifact?')) return;
+    const shouldDeleteArtifact = await confirm({
+      title: 'Delete artifact',
+      message: 'Delete this artifact?',
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDeleteArtifact) return;
     try {
       await artifactsApi.delete(artifactId);
       setArtifacts(prev => prev.filter(a => a.id !== artifactId));

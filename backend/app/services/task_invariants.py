@@ -35,7 +35,7 @@ def _is_terminal_status(status: str | None) -> bool:
         TaskStatus.COMPLETED.value,
         TaskStatus.APPROVED.value,
         TaskStatus.REJECTED.value,
-        TaskStatus.NEEDS_HUMAN.value,
+        TaskStatus.NEEDS_CONTEXT.value,
         TaskStatus.FAILED.value,
         TaskStatus.BOOKED.value,
     }
@@ -75,7 +75,7 @@ def enforce_choreo_queue_invariants(
         if score is None or score >= LOW_CONFIDENCE_THRESHOLD:
             continue
 
-        # If attempts are exhausted, let the worker mark FAILED/NEEDS_HUMAN.
+        # If attempts are exhausted, let the worker mark FAILED/NEEDS_CONTEXT.
         if (obj.max_attempts or 0) and (obj.attempt_count or 0) >= (obj.max_attempts or 0):
             continue
 

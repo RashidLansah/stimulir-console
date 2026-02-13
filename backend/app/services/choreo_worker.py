@@ -421,7 +421,7 @@ async def research_bank_transaction(ctx, step):
         })
 
         # Check for needs_reauth.
-        # Policy: retry once with refreshed context, then terminalize as needs_human.
+        # Policy: retry once with refreshed context, then terminalize as needs_context.
         if isinstance(research_result, dict) and research_result.get("needs_reauth"):
             reauth_reason = str(research_result.get("error") or research_result.get("reason") or "auth_failure")
             terminalized = await _handle_auth_wall_retry_policy(
@@ -438,7 +438,7 @@ async def research_bank_transaction(ctx, step):
             })
             if terminalized:
                 logger.warning(
-                    "Task %s: auth wall persisted after refresh retry; marked needs_human/needs_reauth",
+                    "Task %s: auth wall persisted after refresh retry; marked needs_context/needs_reauth",
                     task_id,
                 )
                 return {
@@ -548,7 +548,7 @@ async def research_bank_transaction(ctx, step):
         #
         # Legacy contract: bank_transaction tasks always graduate IF they produced
         # valid output. But legacy hard-fails tasks that produce invalid output
-        # (success=False → _fail_task → retry or needs_human). Those never reach
+        # (success=False → _fail_task → retry or needs_context). Those never reach
         # _finish_research/graduation.
         #
         # In choreo: after validation+retry, if confidence is still 0 and no
@@ -2132,7 +2132,7 @@ async def _handle_auth_wall_retry_policy(
             existing_data["auth_blocked"] = True
             existing_data["reauth_required"] = True
             existing_data["auth_reauth_retry_exhausted"] = True
-            task.status = TaskStatus.NEEDS_HUMAN.value
+            task.status = TaskStatus.NEEDS_CONTEXT.value
             task.lease_id = None
             task.leased_by = None
             task.leased_at = None
@@ -2443,10 +2443,11 @@ async def _reset_stale_leases() -> int:
 
 async def _cleanup_tick_once() -> CleanupStats:
     """Run one cleanup tick for research queue lease hygiene + promotion."""
-    from sqlalchemy import update, and_, or_
+    from sqlalchemy import update, and_, or_, func
 
     promoted_events: list[tuple[str, str, int]] = []
     leases_reset = 0
+    exhausted_failed = 0
     events_emitted = 0
     try:
         async with get_async_session() as db:
@@ -2479,6 +2480,46 @@ async def _cleanup_tick_once() -> CleanupStats:
             leases_reset = int(result.rowcount or 0)
             if leases_reset > 0:
                 logger.info("Lease cleanup: cleared %s broken/expired leases", leases_reset)
+            await db.commit()
+
+            # Guardrail: terminalize tasks that have exhausted max attempts but are
+            # stuck in the queued leased state (status='leased' AND lease_id IS NULL).
+            #
+            # Without this, exhausted tasks remain visible in the Leased lane forever,
+            # but will never be picked up again because _load_task filters them out via
+            # Task.attempt_count < Task.max_attempts.
+            result = await db.execute(
+                update(Task)
+                .where(
+                    and_(
+                        Task.task_type == TaskType.BANK_TRANSACTION.value,
+                        Task.deleted_at.is_(None),
+                        Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+                        Task.lease_id.is_(None),
+                        Task.attempt_count >= Task.max_attempts,
+                    )
+                )
+                .values(
+                    status=TaskStatus.FAILED.value,
+                    completed_at=now,
+                    last_error=func.coalesce(
+                        Task.last_error,
+                        "max_attempts_exhausted: attempts exhausted in queue",
+                    ),
+                    last_error_at=func.coalesce(Task.last_error_at, now),
+                    last_error_step=func.coalesce(Task.last_error_step, "cleanup-exhausted"),
+                    # Ensure no lease residue remains.
+                    leased_by=None,
+                    leased_at=None,
+                    lease_expires_at=None,
+                )
+            )
+            exhausted_failed = int(result.rowcount or 0)
+            if exhausted_failed > 0:
+                logger.warning(
+                    "Lease cleanup: marked %s exhausted bank_transaction task(s) as FAILED",
+                    exhausted_failed,
+                )
             await db.commit()
 
             # Guardrail: ensure low-confidence bank_transaction tasks never get

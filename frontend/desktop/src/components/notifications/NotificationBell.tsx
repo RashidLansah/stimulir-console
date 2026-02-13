@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
 import { AgentInputForm } from '../context/AgentInputForm';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -104,6 +105,7 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const [showAgentInputModal, setShowAgentInputModal] = useState(false);
   const [selectedContextRequest, setSelectedContextRequest] = useState<ContextRequest | null>(null);
   const [loadingContextRequest, setLoadingContextRequest] = useState(false);
+  const { alert } = useAppDialog();
 
   // Close on click outside
   useEffect(() => {
@@ -286,11 +288,17 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
         } else {
           console.warn('No context request found for notification:', notification.id);
           // Show a message to the user
-          alert('This notification is from an older version. Please check the task directly.');
+          void alert({
+            title: 'Context request unavailable',
+            message: 'This notification is from an older version. Please check the task directly.',
+          });
         }
       } catch (error) {
         console.error('Failed to fetch context request:', error);
-        alert('Failed to load context request. Please try again.');
+        void alert({
+          title: 'Context request unavailable',
+          message: 'Failed to load context request. Please try again.',
+        });
       } finally {
         setLoadingContextRequest(false);
       }

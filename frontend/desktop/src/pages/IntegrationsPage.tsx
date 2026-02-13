@@ -21,6 +21,7 @@ import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 import { cn } from '@/lib/utils';
 import { 
   Provider, 
@@ -47,6 +48,7 @@ export function IntegrationsPage() {
   const { user } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
 
   // Fetch providers and integrations
   const fetchData = useCallback(async () => {
@@ -121,7 +123,13 @@ export function IntegrationsPage() {
 
   // Handle disconnect
   const handleDisconnect = async (integration: Integration) => {
-    if (!confirm(`Are you sure you want to disconnect ${integration.provider}? This will revoke access.`)) {
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Integration',
+      message: `Are you sure you want to disconnect ${integration.provider}? This will revoke access.`,
+      confirmText: 'Disconnect',
+      destructive: true,
+    });
+    if (!shouldDisconnect) {
       return;
     }
     
@@ -582,4 +590,3 @@ export function IntegrationsPage() {
     </div>
   );
 }
-

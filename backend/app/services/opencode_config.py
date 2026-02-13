@@ -30,12 +30,12 @@ CONFIG_DIR = Path(tempfile.gettempdir()) / "stimulir-opencode"
 # Nebius Token Factory configuration
 NEBIUS_PROVIDER_ID = "nebius-token-factory"
 # Nebius AI Studio API endpoint (OpenAI-compatible)
-NEBIUS_BASE_URL = "https://api.studio.nebius.ai/v1"
+NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
 
 # Available Nebius models (via Token Factory)
 NEBIUS_MODELS = {
-    "moonshotai/Kimi-K2-Instruct": {
-        "name": "Kimi K2 Instruct",
+    "moonshotai/Kimi-K2.5": {
+        "name": "Kimi K2.5",
         "limit": {
             "context": 131072,
             "output": 8192,
@@ -58,7 +58,7 @@ NEBIUS_MODELS = {
 }
 
 # Default model for analysis
-DEFAULT_NEBIUS_MODEL = "moonshotai/Kimi-K2-Instruct"
+DEFAULT_NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
 
 
 def get_config_dir() -> Path:

@@ -59,7 +59,7 @@ class TestTasksPydanticModels:
         
         expected_statuses = {
             "pending", "leased", "completed", "approved", "rejected",
-            "needs_context", "needs_human", "failed", "bookkeeping", "booked"
+            "needs_context", "failed", "bookkeeping", "booked"
         }
         actual_statuses = {s.value for s in TaskStatus}
         assert actual_statuses == expected_statuses

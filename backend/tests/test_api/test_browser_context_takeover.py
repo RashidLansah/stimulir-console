@@ -60,7 +60,7 @@ async def test_takeover_start_sets_waiting_state(monkeypatch):
 
     assert response.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
     assert context_request.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
-    assert task.status == "needs_human"
+    assert task.status == "needs_context"
     assert task.extracted_data["reauth_handoff_required"] is True
 
 
@@ -109,7 +109,7 @@ async def test_takeover_complete_persists_context_and_resumes(monkeypatch):
     task = SimpleNamespace(
         id=context_request.task_id,
         extracted_data={},
-        status="needs_human",
+        status="needs_context",
         task_type="bookkeeping",
         business_profile_id=context_request.business_profile_id,
         lease_id=None,
@@ -177,7 +177,7 @@ def test_worker_execution_includes_additive_auth_fields():
         task_id=str(uuid4()),
         task_type="bookkeeping",
         summary="Bookkeeper execution",
-        status="needs_human",
+        status="needs_context",
         confidence_score=75.0,
         is_executing=False,
         attempt_count=1,

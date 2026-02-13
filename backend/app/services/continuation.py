@@ -49,7 +49,7 @@ def _build_deep_link_path(task: Task) -> str:
 
 def _recommend_action(status: str) -> str:
     s = (status or "").lower().strip()
-    if s in {"pending", "needs_context", "needs_human"}:
+    if s in {"pending", "needs_context"}:
         return "review"
     if s in {"leased", "bookkeeping"}:
         return "wait"

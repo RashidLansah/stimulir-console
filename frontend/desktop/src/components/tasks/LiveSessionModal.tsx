@@ -22,10 +22,12 @@ import {
 import { cn } from '@/lib/utils';
 import { Task } from './TaskCard';
 import { useAuth } from '@/lib/auth/auth-context';
+import { ManagedAuthPopover } from './ManagedAuthPopover';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
 import { ResearchTimeline } from './ResearchTimeline';
 import { ScreenshotViewer } from './ScreenshotViewer';
+import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 
 interface ExecutionDetail {
   task_id: string;
@@ -122,12 +124,15 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const [selectedStep, setSelectedStep] = useState(0);
   const [takeoverLoading, setTakeoverLoading] = useState(false);
   const [takeoverStarted, setTakeoverStarted] = useState(false);
+  const [takeoverMessage, setTakeoverMessage] = useState<string | null>(null);
+  const [managedAuthOpen, setManagedAuthOpen] = useState(false);
+  const [managedAuthUrl, setManagedAuthUrl] = useState<string | null>(null);
   const resolvedTaskType = executionDetail?.task_type || task.type;
   const isBookkeeperTask = resolvedTaskType === 'bookkeeping' || resolvedTaskType === 'reconciliation';
   const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
 
   // Fetch execution details
-  const fetchExecutionDetail = async () => {
+  const fetchExecutionDetail = async (): Promise<ExecutionDetail | null> => {
     if (!session?.access_token || !task?.id) return;
 
     try {
@@ -149,11 +154,13 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       const data = await response.json();
       setExecutionDetail(data);
       setError(null);
+      return data;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error');
     } finally {
       setLoading(false);
     }
+    return null;
   };
 
   // Initial fetch and polling when executing
@@ -168,6 +175,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setSelectedStep(0);
       setTakeoverLoading(false);
       setTakeoverStarted(false);
+      setManagedAuthOpen(false);
+      setManagedAuthUrl(null);
       return;
     }
 
@@ -262,27 +271,34 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
   const authProfileState = executionDetail?.auth_profile_state || 'unknown';
   const authPolicy = executionDetail?.auth_policy || 'session_only';
-  const canTakeover = !!executionDetail?.browser_context_request_id;
+  // Even if the request id is temporarily missing, allow the CTA so we can refetch and resolve it.
+  const canTakeover = reauthRequired || !!executionDetail?.browser_context_request_id;
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
-    if (!session?.access_token || !executionDetail?.browser_context_request_id) return;
+    const current = executionDetail?.browser_context_request_id ? executionDetail : await fetchExecutionDetail();
+    const requestId = current?.browser_context_request_id;
+    if (!requestId) {
+      setError('No takeover request id available yet. Please retry in a moment.');
+      return;
+    }
     setTakeoverLoading(true);
+    setTakeoverMessage(action === 'start' ? 'Starting takeover…' : 'Resuming automation…');
     try {
-      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-      const endpoint =
-        action === 'start'
-          ? `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/start`
-          : `${API_URL}/api/v1/browser-context/${executionDetail.browser_context_request_id}/takeover/complete`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${session.access_token}`,
-          'Content-Type': 'application/json',
-        },
-        body: action === 'complete' ? JSON.stringify({ context_metadata: {} }) : undefined,
-      });
-      if (!response.ok) {
-        throw new Error(`Takeover ${action} failed`);
+      if (action === 'start') {
+        const resp = await startBrowserContextTakeover(requestId);
+        const viewerUrl: string | undefined =
+          (resp as any)?.data?.viewer_url || (resp as any)?.data?.viewerUrl || (resp as any)?.data?.viewer_url;
+        if (viewerUrl) {
+          setManagedAuthUrl(viewerUrl);
+          setManagedAuthOpen(true);
+          setTakeoverMessage('Takeover started. Complete login in the embedded session, then press Resume Automation.');
+        } else {
+          setTakeoverMessage('Takeover started. Open the managed auth session, then press Resume Automation.');
+        }
+      } else {
+        await completeBrowserContextTakeover(requestId, {});
+        setTakeoverMessage('Resume requested. Automation will re-queue if fresh session is detected.');
+        setManagedAuthOpen(false);
       }
       if (action === 'start') {
         setTakeoverStarted(true);
@@ -293,6 +309,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       await fetchExecutionDetail();
     } catch (err) {
       setError(err instanceof Error ? err.message : `Takeover ${action} failed`);
+      setTakeoverMessage(null);
     } finally {
       setTakeoverLoading(false);
     }
@@ -303,6 +320,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
       setViewMode('timeline');
     }
   }, [canUseBrowserViews, viewMode]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setTakeoverMessage(null);
+  }, [isOpen, task?.id]);
 
   // Use portal to render modal at document.body level, escaping any stacking context
   const modalContent = (
@@ -769,6 +791,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                           >
                             {takeoverLoading ? 'Resuming…' : 'Resume Automation'}
                           </button>
+                          {takeoverMessage && (
+                            <span className="text-[11px] text-muted-foreground bg-secondary/40 border border-border rounded-md px-2 py-1">
+                              {takeoverMessage}
+                            </span>
+                          )}
                           {typeof executionDetail?.context_quality_score === 'number' && (
                             <span className="text-[11px] text-amber-700">
                               Context quality: {executionDetail.context_quality_score}
@@ -945,5 +972,16 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   );
 
   // Render via portal to escape any stacking context from parent components
-  return createPortal(modalContent, document.body);
+  return createPortal(
+    <>
+      {modalContent}
+      <ManagedAuthPopover
+        isOpen={managedAuthOpen}
+        viewerUrl={managedAuthUrl}
+        onClose={() => setManagedAuthOpen(false)}
+        title="Stimulir Managed Auth"
+      />
+    </>,
+    document.body
+  );
 }

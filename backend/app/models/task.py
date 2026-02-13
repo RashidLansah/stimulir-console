@@ -13,7 +13,6 @@ class TaskStatus(str, enum.Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
     NEEDS_CONTEXT = "needs_context"
-    NEEDS_HUMAN = "needs_human"  # Exceeded max attempts, needs manual intervention
     FAILED = "failed"  # Terminal failure state
     BOOKKEEPING = "bookkeeping"  # Being processed by bookkeeper worker
     BOOKED = "booked"  # Bookkeeping completed successfully (terminal state)

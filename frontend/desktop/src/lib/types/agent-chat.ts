@@ -24,7 +24,8 @@ export type AttachmentType =
   | 'playbook' 
   | 'task'
   | 'artifact'
-  | 'screenshot';
+  | 'screenshot'
+  | 'developer_worker';
 
 // =============================================================================
 // MESSAGE TYPES

@@ -21,11 +21,15 @@ logger = logging.getLogger(__name__)
 MODEL_ALIASES: Dict[str, str] = {
     "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
     "minimaxai/minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
-    "kimi-k2": "MoonshotAI/Kimi-K2-Instruct",
-    "moonshotai/kimi-k2-instruct": "MoonshotAI/Kimi-K2-Instruct",
+    # Kimi (Nebius). Prefer K2.5 as the default; keep older aliases for compatibility.
+    "kimi-k2.5": "moonshotai/Kimi-K2.5",
+    "kimi-k2": "moonshotai/Kimi-K2.5",
+    "moonshotai/kimi-k2.5": "moonshotai/Kimi-K2.5",
     "glm-4.7": "THUDM/GLM-4.7",
     "thudm/glm-4.7": "THUDM/GLM-4.7",
 }
+
+DEFAULT_FALLBACK_MODEL = "MiniMaxAI/MiniMax-M2.1"
 
 
 class WorkerRuntimeConfig:
@@ -36,12 +40,15 @@ class WorkerRuntimeConfig:
         self.recordings_dir = Path("/tmp/recordings")
         self.nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
         self.model_base_url = os.getenv("AGENT_MODEL_BASE_URL", "https://api.studio.nebius.com/v1")
+        # Some Nebius models can be slower under load; keep this configurable.
+        self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
+        self.fallback_llm_model = self._resolve_model(os.getenv("FALLBACK_LLM_MODEL", DEFAULT_FALLBACK_MODEL))
 
         # Keep backward-compat defaults, but normalize alias to a Nebius-valid model id.
         requested_model = (
             os.getenv("LLM_MODEL")
             or os.getenv("DEFAULT_AGENT_MODEL")
-            or "MiniMaxAI/MiniMax-M2.1"
+            or "moonshotai/Kimi-K2.5"
         )
         self.llm_model = self._resolve_model(requested_model)
 
@@ -51,7 +58,7 @@ class WorkerRuntimeConfig:
     def _resolve_model(self, value: str) -> str:
         key = (value or "").strip()
         if not key:
-            return "MiniMaxAI/MiniMax-M2.1"
+            return "moonshotai/Kimi-K2.5"
         return MODEL_ALIASES.get(key.lower(), key)
 
     def resolve_model(self, override: Optional[str]) -> str:
@@ -157,7 +164,17 @@ class WorkerRuntime:
             "llm": llm,
             "browser": browser,
             "use_vision": False,
+            # Let browser-use control its own retry loop; avoid premature 75s timeouts.
+            "llm_timeout": int(self.config.llm_timeout_seconds),
         }
+        # MiniMax fallback (or any configured fallback) for transient provider errors/timeouts.
+        if self.config.fallback_llm_model and self.config.fallback_llm_model != self.config.llm_model:
+            kwargs["fallback_llm"] = ChatOpenAI(
+                model=self.config.fallback_llm_model,
+                api_key=self.config.nebius_api_key,
+                base_url=self.config.model_base_url,
+                timeout=self.config.llm_timeout_seconds,
+            )
         if Controller is not None:
             kwargs["controller"] = Controller()
 
@@ -166,6 +183,8 @@ class WorkerRuntime:
         except TypeError:
             kwargs.pop("controller", None)
             kwargs.pop("use_vision", None)
+            kwargs.pop("llm_timeout", None)
+            kwargs.pop("fallback_llm", None)
             return Agent(**kwargs)
 
     def build_llm(self, requested_model: Optional[str]) -> Any:
@@ -180,4 +199,5 @@ class WorkerRuntime:
             model=model,
             api_key=self.config.nebius_api_key,
             base_url=self.config.model_base_url,
+            timeout=self.config.llm_timeout_seconds,
         )

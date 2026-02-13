@@ -12,6 +12,7 @@ Provides endpoints for:
 """
 import json
 import logging
+import re
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -6201,6 +6202,32 @@ Be concise and helpful.""",
     return system_prompt
 
 
+def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
+    """Flatten recent chat history into a single prompt for the LLM."""
+    if not messages:
+        return ""
+
+    tail = messages[-14:]
+    role_labels = {"system": "System", "user": "User", "assistant": "Assistant"}
+    parts: List[str] = []
+
+    for msg in tail:
+        role = str(msg.role or "").lower().strip()
+        if role not in role_labels:
+            continue
+        content = str(msg.content or "").strip()
+        if not content:
+            continue
+        # Prevent artifact blocks from recursively bloating follow-up prompts.
+        content = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE).strip()
+        if not content:
+            continue
+        parts.append(f"{role_labels[role]}:\n{content}")
+
+    prompt = "\n\n".join(parts).strip()
+    return prompt[-20_000:] if len(prompt) > 20_000 else prompt
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat_completion(
     request: ChatRequest,
@@ -6222,6 +6249,7 @@ async def chat_completion(
         return ChatResponse(success=False, error="No user message provided")
     
     last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages) or last_user_message
     logger.info(f"User message: {last_user_message[:100]}...")
 
     # Check if LLM is configured
@@ -6242,7 +6270,7 @@ async def chat_completion(
     try:
         logger.info(f"Calling Nebius LLM...")
         result = await llm.generate(
-            prompt=last_user_message,
+            prompt=prompt,
             system_prompt=system_prompt,
             temperature=0.7,
             max_tokens=1024,
@@ -6297,6 +6325,7 @@ async def chat_completion_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream")
     
     last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages) or last_user_message
     logger.info(f"User message (stream): {last_user_message[:100]}...")
 
     # Check if LLM is configured
@@ -6316,20 +6345,83 @@ async def chat_completion_stream(
     system_prompt = get_chat_system_prompt(request.mode, request.context)
     
     async def generate_stream():
-        """Generator that yields SSE events."""
+        """Generator that yields SSE events with keepalive and timeouts."""
+        import asyncio
+        import time
+
+        keepalive_seconds = 10
+        first_token_timeout_seconds = 30
+        total_timeout_seconds = 180
+        started_at = time.monotonic()
+        saw_any_token = False
+
+        # First byte immediately.
+        yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+
+        queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+
+        async def _producer():
+            try:
+                async for chunk in llm.generate_stream(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.7,
+                    max_tokens=1024,
+                ):
+                    await queue.put(chunk)
+            finally:
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+
+        async def _cancel(reason: str):
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+            yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
         try:
-            async for chunk in llm.generate_stream(
-                prompt=last_user_message,
-                system_prompt=system_prompt,
-                temperature=0.7,
-                max_tokens=1024,
-            ):
-                # Format as SSE
+            while True:
+                now = time.monotonic()
+                if now - started_at > total_timeout_seconds:
+                    async for line in _cancel("Request timed out (server). Please retry."):
+                        yield line
+                    return
+
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                    if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
+                        async for line in _cancel("No response from AI service (timeout). Please retry."):
+                            yield line
+                        return
+                    continue
+
+                if item is None:
+                    break
+
+                chunk = item
+                if chunk.get("type") == "content" and chunk.get("content"):
+                    saw_any_token = True
                 yield f"data: {json.dumps(chunk)}\n\n"
         except Exception as e:
             logger.exception(f"Streaming error: {e}")
             yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
-    
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+            # Always terminate with a canonical done marker so clients can finalize UI state.
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
     return StreamingResponse(
         generate_stream(),
         media_type="text/event-stream",
@@ -7601,15 +7693,20 @@ async def list_code_models(
     return {
         "default": settings.DEFAULT_AGENT_MODEL,
         "models": {
+            "kimi-k2.5": {
+                "id": "moonshotai/Kimi-K2.5",
+                "name": "Kimi K2.5",
+                "description": "Default",
+            },
             "minimax-m2.1": {
                 "id": "MiniMaxAI/MiniMax-M2.1",
                 "name": "MiniMax M2.1",
-                "description": "Fast & efficient (default)",
+                "description": "Fallback (fast)",
             },
             "kimi-k2": {
-                "id": "moonshotai/Kimi-K2-Thinking",
-                "name": "Kimi K2",
-                "description": "Deep reasoning",
+                "id": "moonshotai/Kimi-K2.5",
+                "name": "Kimi K2 (alias)",
+                "description": "Alias for K2.5",
             },
             "glm-4.7": {
                 "id": "zai-org/GLM-4.7-FP8",

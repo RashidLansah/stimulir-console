@@ -84,6 +84,7 @@ class Config:
     SCREENSHOTS_DIR = Path("/tmp/research-screenshots")
     SESSIONS_DIR = Path("/tmp/research-browser-sessions")
     SESSION_TTL_HOURS = int(os.getenv("SESSION_TTL_HOURS", "24"))
+    LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
 
     # Retention policy for screenshots
     SCREENSHOT_RETENTION_DAYS = int(os.getenv("SCREENSHOT_RETENTION_DAYS", "90"))
@@ -91,8 +92,16 @@ class Config:
     # Database
     DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-    # Model
-    LLM_MODEL = os.getenv("LLM_MODEL", "MiniMaxAI/MiniMax-M2.1")
+    # Model (Nebius OpenAI-compatible)
+    # Prefer DEFAULT_AGENT_MODEL for consistency with other services; keep LLM_MODEL for override.
+    _raw_model = os.getenv("LLM_MODEL") or os.getenv("DEFAULT_AGENT_MODEL") or "moonshotai/Kimi-K2.5"
+    _model_aliases = {
+        "kimi-k2.5": "moonshotai/Kimi-K2.5",
+        "kimi-k2": "moonshotai/Kimi-K2.5",
+        "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
+        "glm-4.7": "THUDM/GLM-4.7",
+    }
+    LLM_MODEL = _model_aliases.get(str(_raw_model).strip().lower(), str(_raw_model).strip())
 
     # Recording
     RECORDING_ENABLED = os.getenv("RECORDING_ENABLED", "true").lower() == "true"
@@ -405,6 +414,7 @@ def build_agent(task: str, llm: Any, browser: Any) -> Any:
             llm=llm,
             browser=browser,
             use_vision=False,
+            llm_timeout=int(config.LLM_TIMEOUT_SECONDS),
         )
     except TypeError:
         agent_kwargs: Dict[str, Any] = {
@@ -561,6 +571,7 @@ async def execute_research_task(
             model=config.LLM_MODEL,
             api_key=config.NEBIUS_API_KEY,
             base_url="https://api.studio.nebius.com/v1",
+            timeout=config.LLM_TIMEOUT_SECONDS,
         )
 
         agent = build_agent(

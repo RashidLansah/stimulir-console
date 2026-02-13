@@ -1006,6 +1006,12 @@ async def finance_chat_completion(
         return ChatResponse(success=False, error="No user message provided")
 
     last_user_message = user_messages[-1].content
+    logger.info(
+        "finance_chat_stream start mode=%s message_count=%s context_domain=%s",
+        request.mode,
+        len(request.messages or []),
+        (request.context or {}).get("domain"),
+    )
     prompt = _build_prompt_from_messages(request.messages)
     require_artifact = _artifact_required(request.context, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
@@ -1109,6 +1115,9 @@ async def finance_chat_stream(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    import asyncio
+    import time
+
     user_messages = [m for m in request.messages if m.role == "user"]
     if not user_messages:
         async def error_stream():
@@ -1155,12 +1164,69 @@ async def finance_chat_stream(
         accumulated = ""
         streamed_visible = ""
         try:
-            async for chunk in llm.generate_stream(
-                prompt=prompt or last_user_message,
-                system_prompt=system_prompt,
-                temperature=0.7,
-                max_tokens=1400,
-            ):
+            # First byte immediately (prevents client/proxies from waiting silently).
+            yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+
+            keepalive_seconds = 10
+            first_token_timeout_seconds = 30
+            total_timeout_seconds = 180
+            started_at = time.monotonic()
+            saw_any_token = False
+
+            queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+
+            async def _producer():
+                try:
+                    async for chunk in llm.generate_stream(
+                        prompt=prompt or last_user_message,
+                        system_prompt=system_prompt,
+                        temperature=0.7,
+                        max_tokens=1400,
+                    ):
+                        await queue.put(chunk)
+                finally:
+                    await queue.put(None)
+
+            producer_task = asyncio.create_task(_producer())
+
+            async def _drain_and_cancel(reason: str):
+                if not producer_task.done():
+                    producer_task.cancel()
+                    try:
+                        await producer_task
+                    except Exception:
+                        pass
+                try:
+                    await trace.complete(success=False, error=reason)
+                except Exception:
+                    pass
+                yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
+            # Consume queued chunks with keepalive + timeouts.
+            while True:
+                now = time.monotonic()
+                if now - started_at > total_timeout_seconds:
+                    async for line in _drain_and_cancel("Request timed out (server). Please retry."):
+                        yield line
+                    return
+
+                # Keepalive: if no activity, emit ping and continue.
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
+                    if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
+                        async for line in _drain_and_cancel("No response from AI service (timeout). Please retry."):
+                            yield line
+                        return
+                    continue
+
+                if item is None:
+                    break
+
+                chunk = item
                 chunk_type = chunk.get("type")
 
                 if chunk_type == "content" and chunk.get("content"):
@@ -1173,12 +1239,18 @@ async def finance_chat_stream(
                     streamed_visible = visible
 
                     if delta:
+                        saw_any_token = True
                         yield f"data: {json.dumps({'type': 'content', 'content': delta})}\n\n"
                     continue
 
                 if chunk_type == "error":
                     yield f"data: {json.dumps({'type': 'error', 'error': chunk.get('error') or 'Streaming error'})}\n\n"
                     return
+            try:
+                if not producer_task.done():
+                    await producer_task
+            except Exception:
+                pass
 
             raw_artifacts = _extract_artifacts_from_text(accumulated)
             candidate = raw_artifacts[0] if raw_artifacts else None

@@ -177,7 +177,7 @@ class SandboxAgentService:
             "model": getattr(
                 settings,
                 "SANDBOX_AGENT_DEFAULT_MODEL",
-                "nebius-token-factory/MiniMaxAI/MiniMax-M2.1",
+                "nebius-token-factory/moonshotai/Kimi-K2.5",
             ),
         }
 
@@ -351,7 +351,7 @@ class SandboxAgentService:
                 "model": getattr(
                     settings,
                     "SANDBOX_AGENT_DEFAULT_MODEL",
-                    "nebius-token-factory/MiniMaxAI/MiniMax-M2.1",
+                    "nebius-token-factory/moonshotai/Kimi-K2.5",
                 ),
             },
             "agents": upstream.agents,
@@ -373,7 +373,9 @@ class SandboxAgentService:
         working_directory: Optional[str],
         execution_target: str = "cloud",
         permission_profile: str = "default",
-        permission_mode: str = "default",
+        # Default to permissive/bypass for cloud sessions. Local sessions
+        # explicitly map the permission profile to a stricter permission mode.
+        permission_mode: str = "bypass",
         client_platform: str = "desktop",
     ) -> Dict[str, Any]:
         return await self._session_runtime.create_session(
@@ -408,7 +410,7 @@ class SandboxAgentService:
             "model": getattr(
                 settings,
                 "SANDBOX_AGENT_DEFAULT_MODEL",
-                "nebius-token-factory/MiniMaxAI/MiniMax-M2.1",
+                "nebius-token-factory/moonshotai/Kimi-K2.5",
             ),
         }
         try:

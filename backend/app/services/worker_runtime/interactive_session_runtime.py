@@ -69,10 +69,10 @@ class InteractiveSessionRuntime:
         user_id: str,
         chat_session_id: str,
         cwd: str,
-        execution_target: str,
-        permission_profile: str,
-        permission_mode: str,
-        client_platform: str,
+        execution_target: str = "cloud",
+        permission_profile: str = "default",
+        permission_mode: str = "bypass",
+        client_platform: str = "desktop",
     ) -> Dict[str, Any]:
         session = await self._adapter.create_session(
             user_id=user_id,

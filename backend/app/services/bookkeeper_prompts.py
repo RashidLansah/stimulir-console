@@ -171,6 +171,39 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 {credential_section}
 """
 
+    # Xero reconciliation UI is easy for models to misinterpret (Create is a tab, not a submit CTA).
+    # Append deterministic UI notes so DB prompt versions can't drift into "click Create to submit".
+    xero_ui_notes = ""
+    if step_name == "bank_reconciliation":
+        vendor_name = (variables.get("vendor_name") or "").strip() or "the vendor"
+        currency = (variables.get("currency") or "GBP").strip()
+        amount = (variables.get("amount") or "").strip()
+        transaction_date = (variables.get("transaction_date") or "").strip()
+        account_code = (variables.get("account_code") or "").strip()
+        category = (variables.get("category") or "").strip()
+        xero_ui_notes = f"""
+
+== XERO UI NOTES (READ CAREFULLY) ==
+- "Create" is a TAB in the right panel. There is usually NO "Create" submit button.
+- After filling the Create form, the action that actually reconciles is the bottom button labeled "OK" or "OK Save" (or "Reconcile" on Match tab).
+- The "Add details" link is OPTIONAL (expands extra fields). It is NOT the reconcile/submit action.
+- Selecting the statement line should open the right-side panel with tabs (Match/Create/Transfer/Discuss). If you only tick a checkbox and the panel isn't visible, click the statement line itself.
+
+== FIND THE RIGHT LINE (ALLOW SMALL DATE DRIFT) ==
+- Prioritize matching {currency} {amount} and {vendor_name}.
+- The date can be off by +/- 1 day due to timezone/posting differences (target: {transaction_date}).
+
+== CREATE TAB: HOW TO FILL (NO SILENT FAILS) ==
+- Who: type "{vendor_name}" and select the suggested contact (not just free text).
+- What: click the account dropdown and SELECT an option.
+  - If account code "{account_code}" is not available, select the closest "Software" / "IT Software" / "{category}" expense account.
+- Why: "{variables.get("description") or ""}"
+- After clicking OK/OK Save, verify success by one of:
+  - the statement line disappears/marks reconciled, OR
+  - the reconcile item count decreases (e.g., "Reconcile 14 items" -> "Reconcile 13 items").
+- If nothing changes, look for validation errors (red-highlight fields / required markers) and fix them before retrying OK.
+"""
+
     output_contract = """
 
 == OUTPUT CONTRACT (FINAL RESPONSE JSON ONLY) ==
@@ -184,7 +217,7 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 }
 """
 
-    return f"{rendered_prompt.rstrip()}{guardrails}{output_contract}\n"
+    return f"{rendered_prompt.rstrip()}{guardrails}{xero_ui_notes}{output_contract}\n"
 
 
 def _get_default_prompt(step_name: str) -> str:
@@ -271,12 +304,14 @@ OPTION B (if Option A fails):{{/if}}
 
 == RECONCILE ==
 7. Check the "Match" tab first — if Xero found an existing match, select it and click "Reconcile"
-8. If no match, click "Create" tab and fill in:
+8. If no match, click the "Create" tab and fill in:
    - Who: "{{vendor_name}}"
    - What: Select "{{account_code}}" (or search "{{category}}")
    - Why: "{{description}}"
    - Tax Rate: Leave as default
-9. Click "OK" to reconcile
+9. IMPORTANT: "Create" is a TAB (not a submit button). After filling the form, click the bottom "OK" / "OK Save" button to reconcile.
+10. If you see an "Add details" link, it expands optional fields. It is NOT the reconcile/submit action.
+11. Verify success by checking the statement line is marked reconciled/disappears, or the "Reconcile X items" count decreases.
 
 == SPLIT TRANSACTIONS ==
 If the amount doesn't match a single item but matches multiple:

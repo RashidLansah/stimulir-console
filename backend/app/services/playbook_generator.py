@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 # Nebius AI Studio configuration
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2-Instruct"
+NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
 
 # Trace context type
 GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"

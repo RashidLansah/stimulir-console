@@ -91,10 +91,14 @@ class Settings(BaseSettings):
     BOOKKEEPER_BROWSER_SERVICE_URL: str = ""
     # Dedicated headless browser service for Research worker (bank transaction research)
     RESEARCH_BROWSER_SERVICE_URL: str = ""
+    # Managed auth overlay service (headed browser + noVNC) used for session refresh takeovers.
+    AGENT_AUTH_SERVICE_URL: str = "http://agent-auth-service:8888"
     # noVNC URL for Agent Browser (headed mode with live view)
     AGENT_NOVNC_URL: str = "http://localhost:6082/vnc_lite.html?autoconnect=true"
     # noVNC URL for Growth Engine browser view (headless - not typically used)
     GROWTH_NOVNC_URL: str = "http://localhost:6081/vnc_lite.html?autoconnect=true"
+    # Public URL for the managed auth overlay (host-reachable).
+    AGENT_AUTH_PUBLIC_URL: str = "http://localhost:8893"
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
     # Notion MCP server URL (if using self-hosted)
@@ -221,7 +225,7 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_BASE_URL: str = ""
     SANDBOX_AGENT_API_KEY: str = ""
     SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
-    SANDBOX_AGENT_DEFAULT_MODEL: str = "nebius-token-factory/MiniMaxAI/MiniMax-M2.1"
+    SANDBOX_AGENT_DEFAULT_MODEL: str = "nebius-token-factory/moonshotai/Kimi-K2.5"
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
@@ -242,8 +246,8 @@ class Settings(BaseSettings):
     # Unified Agent Container Configuration
     # ============================================
     # Default model for agent tasks (browser + code modes)
-    # Available: minimax-m2.1 (default), kimi-k2, glm-4.7
-    DEFAULT_AGENT_MODEL: str = "minimax-m2.1"
+    # Available: kimi-k2.5 (default), minimax-m2.1 (fallback), glm-4.7
+    DEFAULT_AGENT_MODEL: str = "kimi-k2.5"
     # All models accessed via Nebius AI Studio
     AGENT_MODEL_BASE_URL: str = "https://api.studio.nebius.com/v1"
     

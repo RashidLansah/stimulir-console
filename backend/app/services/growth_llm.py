@@ -22,14 +22,15 @@ logger = logging.getLogger(__name__)
 
 NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
 
-# Default model for chat (fast, 196K context, reasoning, tool calling)
-NEBIUS_MODEL = "MiniMaxAI/MiniMax-M2.1"
+# Default model for chat
+NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
 
 # Vision model for image processing
 NEBIUS_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 
 # Alternative models available on Nebius (as of Jan 2026):
-# - "MiniMaxAI/MiniMax-M2.1" - 196K context, tool calling, reasoning, 36.8 Tok/s (DEFAULT)
+# - "moonshotai/Kimi-K2.5" - Default
+# - "MiniMaxAI/MiniMax-M2.1" - Fallback (fast)
 # - "Qwen/Qwen2.5-VL-72B-Instruct" - Multimodal (vision + language), 32K context (VISION)
 # - "moonshotai/Kimi-K2-Thinking" - Deep reasoning, slower but more thoughtful
 # - "Qwen/Qwen3-Coder-480B-A35B-Instruct" - Best for code generation
@@ -45,7 +46,7 @@ class GrowthLLMClient:
     Uses Nebius AI Studio via OpenAI-compatible API.
     
     Supports two models:
-    - Default (MiniMax-M2.1): Fast chat with reasoning and tool calling
+    - Default (Kimi K2.5): General chat with reasoning and tool calling
     - Vision (Qwen2.5-VL): Image understanding and multimodal tasks
     """
     

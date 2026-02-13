@@ -18,6 +18,7 @@ from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.user import ProfileMember, User
+from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
 from datetime import datetime, timedelta
@@ -1773,6 +1774,96 @@ async def get_execution_detail(
             or extracted_data.get("context_request_id")
             or extracted_data.get("resume_context_request_id")
         )
+    # If the task needs reauth but didn't persist a request id into extracted_data, resolve it
+    # from the canonical BrowserContextRequest table so UI CTAs remain clickable.
+    if not browser_context_request_id and task.business_profile_id:
+        now = datetime.utcnow()
+        req_result = await db.execute(
+            select(BrowserContextRequest.id).where(
+                and_(
+                    BrowserContextRequest.task_id == task.id,
+                    BrowserContextRequest.business_profile_id == task.business_profile_id,
+                    BrowserContextRequest.status.in_(
+                        [
+                            BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                            BrowserContextRequestStatus.PENDING.value,
+                        ]
+                    ),
+                    or_(
+                        BrowserContextRequest.expires_at.is_(None),
+                        BrowserContextRequest.expires_at >= now,
+                    ),
+                )
+            ).order_by(BrowserContextRequest.created_at.desc()).limit(1)
+        )
+        browser_context_request_id = req_result.scalar_one_or_none()
+
+    # Fallback: if the task is in an auth-blocked state, return the latest request id even if
+    # it is already PROVIDED/EXPIRED. The takeover start endpoint can re-activate it.
+    if (
+        not browser_context_request_id
+        and task.business_profile_id
+        and (reauth_handoff_required or auth_state == "unauthenticated")
+    ):
+        req_result = await db.execute(
+            select(BrowserContextRequest.id)
+            .where(
+                and_(
+                    BrowserContextRequest.task_id == task.id,
+                    BrowserContextRequest.business_profile_id == task.business_profile_id,
+                )
+            )
+            .order_by(BrowserContextRequest.created_at.desc())
+            .limit(1)
+        )
+        browser_context_request_id = req_result.scalar_one_or_none()
+
+    # Last resort: if we still don't have a request id but the task is auth-blocked, create one.
+    # This avoids a UX dead-end where the UI cannot start takeover because no request row exists.
+    if (
+        not browser_context_request_id
+        and task.business_profile_id
+        and (reauth_handoff_required or auth_state == "unauthenticated")
+        and (task.task_type in {"bookkeeping", "reconciliation"})
+    ):
+        try:
+            from app.services.crypto import ContextCrypto
+            from app.services.browser_context_rules import get_required_domains, get_required_storage_types
+
+            now = datetime.utcnow()
+            ttl_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600) or 600)
+            expires_at = now + timedelta(seconds=max(300, ttl_seconds))
+            crypto = ContextCrypto()
+            domains = get_required_domains(task) or [".xero.com", "login.xero.com", "go.xero.com"]
+            storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
+
+            req = BrowserContextRequest(
+                task_id=task.id,
+                business_profile_id=task.business_profile_id,
+                domains=domains,
+                storage_types=storage_types,
+                public_key=crypto.public_key,
+                private_key_encrypted=crypto.encrypted_private_key,
+                status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                expires_at=expires_at,
+                context_metadata={
+                    "blocked_reason": blocked_reason or "login_wall",
+                    "reauth_requested_at": now.isoformat(),
+                    "created_by": "execution_detail_fallback",
+                },
+            )
+            db.add(req)
+            await db.flush()
+            browser_context_request_id = req.id
+
+            # Persist onto the task so future calls don't need to recreate.
+            if isinstance(extracted_data, dict):
+                extracted_data = dict(extracted_data)
+                extracted_data["browser_context_request_id"] = str(browser_context_request_id)
+                task.extracted_data = extracted_data
+                await db.commit()
+        except Exception:
+            logger.exception("execution_detail: failed to create BrowserContextRequest fallback for task %s", task.id)
 
     # Determine VNC URL for live view
     # Timeline-first task types (research/bookkeeping) should not auto-route to VNC.

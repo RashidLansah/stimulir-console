@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDown, ChevronsUp, GripVertical, Send, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { Beaker, ChevronsDown, ChevronsUp, GripVertical, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
@@ -46,16 +46,50 @@ export interface ContextStudioPinnedItem {
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 
+type DevWorkerPinnedPayload = {
+  tool: 'developer_worker';
+  executionTarget: 'cloud' | 'local_project';
+  permissionProfile: 'default' | 'full';
+  workspacePath?: string;
+  clientPlatform: 'desktop' | 'web' | 'mobile';
+};
+
 const TOOL_DESCRIPTORS: Array<{
   tool: ContextStudioTool;
   command: string;
   label: string;
   aliases?: string[];
+  description?: string;
+  icon?: 'radar' | 'experiment' | 'lead';
 }> = [
-  { tool: 'growth_radar', command: '@radar', label: 'Run Demand Radar', aliases: ['@demand-radar', '@growth_radar'] },
-  { tool: 'growth_experiment', command: '@experiment', label: 'Run Experiment', aliases: ['@market-sim', '@market-simulation', '@growth_experiment'] },
-  { tool: 'growth_apply_lead', command: '@apply-lead', label: 'Apply To Lead', aliases: ['@lead-apply', '@apply_lead'] },
+  {
+    tool: 'growth_radar',
+    command: '@radar',
+    label: 'Demand Radar',
+    description: 'Scan for fresh demand signals',
+    icon: 'radar',
+    aliases: ['@demand-radar', '@growth_radar'],
+  },
+  {
+    tool: 'growth_experiment',
+    command: '@experiment',
+    label: 'Experiment Lab',
+    description: 'Run a growth experiment',
+    icon: 'experiment',
+    aliases: ['@market-sim', '@market-simulation', '@growth_experiment'],
+  },
+  {
+    tool: 'growth_apply_lead',
+    command: '@lead',
+    label: 'Lead',
+    description: 'Apply current context to a pinned lead',
+    icon: 'lead',
+    aliases: ['@apply-lead', '@lead-apply', '@apply_lead'],
+  },
 ];
+
+const DEV_WORKER_PIN_ID = 'tool:developer-worker';
+const DEV_WORKER_MENTION_ALIASES = ['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'];
 
 function PinnedItemMini({
   item,
@@ -102,6 +136,9 @@ function ChatInputArea({
   setInput,
   handleSend,
   isLoading,
+  developerWorkerEnabled,
+  developerWorkerAttached,
+  onEnsureDeveloperWorker,
   availableTools,
   onInvokeTool,
   activeTool,
@@ -112,32 +149,119 @@ function ChatInputArea({
   pinnedTrayCollapsed: boolean;
   onTogglePinnedTray: () => void;
   input: string;
-  setInput: (v: string) => void;
+  setInput: Dispatch<SetStateAction<string>>;
   handleSend: () => void;
   isLoading: boolean;
+  developerWorkerEnabled?: boolean;
+  developerWorkerAttached?: boolean;
+  onEnsureDeveloperWorker?: () => void;
   availableTools?: ContextStudioTool[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
   activeTool?: ContextStudioTool | null;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
+  const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+
   const currentMention = useMemo(() => {
     const match = input.match(/(^|\\s)(@\\S*)$/);
     return match ? match[2] : '';
   }, [input]);
-  const toolSuggestions = useMemo(() => {
-    if (!availableTools || availableTools.length === 0) return [];
+
+  const insertSuggestion = useCallback((command: string) => {
+    setInput((prev) => prev.replace(/(^|\\s)@\\S*$/, `$1${command} `));
+  }, [setInput]);
+
+  const mentionSuggestions = useMemo(() => {
     if (!currentMention.startsWith('@')) return [];
     const needle = currentMention.toLowerCase();
-    return TOOL_DESCRIPTORS.filter((descriptor) => availableTools.includes(descriptor.tool)).filter((descriptor) => {
-      const candidates = [descriptor.command, ...(descriptor.aliases || [])];
-      return candidates.some((candidate) => candidate.toLowerCase().startsWith(needle));
-    });
-  }, [availableTools, currentMention]);
 
-  const insertSuggestion = (command: string) => {
-    const next = input.replace(/(^|\\s)@\\S*$/, `$1${command} `);
-    setInput(next);
-  };
+    const suggestions: Array<{
+      key: string;
+      command: string;
+      label: string;
+      description?: string;
+      icon?: ReactNode;
+      onSelect: () => void;
+    }> = [];
+
+    if (developerWorkerEnabled && onEnsureDeveloperWorker) {
+      const matches = DEV_WORKER_MENTION_ALIASES.some((candidate) => candidate.startsWith(needle));
+      if (matches) {
+        suggestions.push({
+          key: 'developer_worker',
+          command: '@developer',
+          label: 'Developer Worker',
+          description: developerWorkerAttached ? 'Already attached' : 'Attach terminal/files runtime',
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Terminal className="h-4 w-4" />
+            </span>
+          ),
+          onSelect: () => {
+            onEnsureDeveloperWorker();
+            setMentionDismissed(false);
+            insertSuggestion('@developer');
+          },
+        });
+      }
+    }
+
+    if (availableTools && availableTools.length > 0) {
+      for (const descriptor of TOOL_DESCRIPTORS) {
+        if (!availableTools.includes(descriptor.tool)) continue;
+        const candidates = [descriptor.command, ...(descriptor.aliases || [])];
+        if (!candidates.some((candidate) => candidate.toLowerCase().startsWith(needle))) continue;
+        const icon = descriptor.icon === 'radar'
+          ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Radar className="h-4 w-4" />
+            </span>
+          )
+          : descriptor.icon === 'experiment'
+          ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Beaker className="h-4 w-4" />
+            </span>
+          )
+          : (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <UserPlus className="h-4 w-4" />
+            </span>
+          );
+        suggestions.push({
+          key: descriptor.command,
+          command: descriptor.command,
+          label: descriptor.label,
+          description: descriptor.description,
+          icon,
+          onSelect: () => {
+            setMentionDismissed(false);
+            insertSuggestion(descriptor.command);
+          },
+        });
+      }
+    }
+
+    return suggestions;
+  }, [
+    availableTools,
+    currentMention,
+    developerWorkerAttached,
+    developerWorkerEnabled,
+    onEnsureDeveloperWorker,
+    setInput,
+    insertSuggestion,
+  ]);
+
+  useEffect(() => {
+    setMentionSelectedIndex(0);
+    // If the mention token changed, re-open suggestions.
+    if (mentionDismissed) setMentionDismissed(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentMention]);
+
+  const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
 
   return (
     <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
@@ -206,56 +330,126 @@ function ChatInputArea({
       )}
 
       <div className="mx-auto max-w-3xl">
-        <div className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]">
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                handleSend();
-              }
-            }}
-            rows={1}
-            placeholder="Message Stimulir..."
-            className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
-            style={{ fontFamily: 'var(--font-sans)' }}
-          />
-          <button
-            type="button"
-            onClick={handleSend}
-            disabled={isLoading || !input.trim()}
-            className={cn(
-              'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
-              input.trim()
-                ? 'bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0'
-                : 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed'
-            )}
-          >
-            {isLoading ? (
-              <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-            ) : (
-              <Send className="h-4 w-4" />
-            )}
-          </button>
-        </div>
-        {toolSuggestions.length > 0 ? (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {toolSuggestions.map((suggestion) => (
-              <button
-                key={suggestion.command}
-                type="button"
-                onClick={() => insertSuggestion(suggestion.command)}
-                className="rounded-md border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2 py-1 text-[11px] font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-              >
-                {suggestion.command} <span className="text-[hsl(var(--chat-muted,30_10%_55%))]">· {suggestion.label}</span>
-              </button>
-            ))}
+        <div className="relative">
+          {suggestionsOpen ? (
+            <div className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
+              <div className="px-3 py-2 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                Tools
+              </div>
+              <div className="max-h-[240px] overflow-auto">
+                {mentionSuggestions.map((suggestion, idx) => (
+                  <button
+                    key={suggestion.key}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()} // keep textarea focus
+                    onClick={() => {
+                      setMentionSelectedIndex(idx);
+                      suggestion.onSelect();
+                    }}
+                    className={cn(
+                      'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
+                      idx === mentionSelectedIndex
+                        ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                        : 'hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                    )}
+                  >
+                    <div className="flex-shrink-0">
+                      {suggestion.icon || (
+                        <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                          <Terminal className="h-4 w-4" />
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[12px] font-semibold text-foreground">{suggestion.label}</span>
+                        <span className="flex-shrink-0 font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                          {suggestion.command}
+                        </span>
+                      </div>
+                      {suggestion.description ? (
+                        <div className="mt-0.5 truncate text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                          {suggestion.description}
+                        </div>
+                      ) : null}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 text-[10px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+                Use ↑↓ to select, Enter to insert, Esc to close
+              </div>
+            </div>
+          ) : null}
+
+          <div className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]">
+            <textarea
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (mentionDismissed) setMentionDismissed(false);
+              }}
+              onKeyDown={(e) => {
+                if (suggestionsOpen) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setMentionSelectedIndex((prev) => (prev + 1) % mentionSuggestions.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionSelectedIndex((prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+                    return;
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    mentionSuggestions[mentionSelectedIndex]?.onSelect();
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setMentionDismissed(true);
+                    return;
+                  }
+                }
+
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
+              rows={1}
+              placeholder="Message Stimulir..."
+              className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent py-1 text-[15px] leading-relaxed text-foreground outline-none placeholder:text-[hsl(var(--chat-muted,30_10%_55%))]/50"
+              style={{ fontFamily: 'var(--font-sans)' }}
+            />
+            <button
+              type="button"
+              onClick={handleSend}
+              disabled={isLoading || !input.trim()}
+              className={cn(
+                'inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl transition-all',
+                input.trim()
+                  ? 'bg-[hsl(var(--chat-accent,27_55%_63%))] text-white shadow-[var(--chat-shadow-sm)] hover:shadow-[var(--chat-shadow-md)] hover:-translate-y-px active:translate-y-0'
+                  : 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]/40 cursor-not-allowed'
+              )}
+            >
+              {isLoading ? (
+                <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+            </button>
           </div>
-        ) : null}
+        </div>
+
         {availableTools && availableTools.length > 0 ? (
           <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-            Tip: use <code>@radar</code>, <code>@experiment</code>, or <code>@apply-lead</code>.
+            Tip: type <code>@developer</code> to attach Developer Worker. Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
+          </p>
+        ) : developerWorkerEnabled ? (
+          <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+            Tip: type <code>@developer</code> to attach Developer Worker.
           </p>
         ) : null}
         <p className="mt-2 text-center text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/40">
@@ -309,12 +503,22 @@ export function ContextStudio({
 }: ContextStudioProps) {
   const { user } = useAuth();
   const [input, setInput] = useState(chat.initialPrompt || '');
+  const [localError, setLocalError] = useState<string | null>(null);
   const seededOnceRef = useRef(false);
   const [lastParsedMessageIds, setLastParsedMessageIds] = useState<Set<string>>(new Set());
   const [artifactMenuOpen, setArtifactMenuOpen] = useState(false);
   const [activeTool, setActiveTool] = useState<ContextStudioTool | null>(null);
   const artifactMenuRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const clientPlatform = useMemo<'desktop' | 'web' | 'mobile'>(() => {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+    if (ua.includes('electron')) return 'desktop';
+    if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('android') || ua.includes('mobile')) return 'mobile';
+    return 'web';
+  }, []);
+  const localModeAllowed = clientPlatform === 'desktop';
+  const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>([]);
+  const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>([]);
 
   const {
     mode,
@@ -335,6 +539,134 @@ export function ContextStudio({
   const artifacts = getArtifactsForScope(scopeKey);
   const openArtifactRecord = getOpenArtifactForScope(scopeKey);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
+  const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
+
+  const mergedPinnedItems = useMemo(() => {
+    const base = pinnedContext?.items || [];
+    const all = [...runtimePinnedItems, ...base];
+    const seen = new Set<string>();
+    const deduped: ContextStudioPinnedItem[] = [];
+    for (const item of all) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      deduped.push(item);
+    }
+    return deduped;
+  }, [pinnedContext?.items, runtimePinnedItems]);
+
+  const mergedPinnedAttachments = useMemo(() => {
+    const base = chat.pinnedAttachments || [];
+    const all = [...runtimePinnedAttachments, ...base];
+    const seen = new Set<string>();
+    const deduped: ChatAttachment[] = [];
+    for (const att of all) {
+      const key = `${att.type}:${att.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(att);
+    }
+    return deduped;
+  }, [chat.pinnedAttachments, runtimePinnedAttachments]);
+
+  const buildDeveloperWorkerPin = useCallback((): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
+    const fallback = {
+      executionTarget: 'cloud' as const,
+      permissionProfile: 'default' as const,
+      workspacePath: '/workspace',
+    };
+
+    let executionTarget: 'cloud' | 'local_project' = fallback.executionTarget;
+    let permissionProfile: 'default' | 'full' = fallback.permissionProfile;
+    let workspacePath = fallback.workspacePath;
+
+    if (localModeAllowed) {
+      try {
+        const raw = localStorage.getItem('stimulir_dev_worker_prefs_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            executionTarget?: 'cloud' | 'local_project';
+            permissionProfile?: 'default' | 'full';
+            workspacePath?: string;
+          };
+          if (parsed.executionTarget === 'cloud' || parsed.executionTarget === 'local_project') {
+            executionTarget = parsed.executionTarget;
+          }
+          if (parsed.permissionProfile === 'default' || parsed.permissionProfile === 'full') {
+            permissionProfile = parsed.permissionProfile;
+          }
+          if (typeof parsed.workspacePath === 'string' && parsed.workspacePath.trim()) {
+            workspacePath = parsed.workspacePath.trim();
+          }
+        }
+      } catch {
+        // Ignore malformed preference payloads.
+      }
+    } else {
+      // Web/mobile clients are cloud-only in v1.
+      executionTarget = 'cloud';
+      permissionProfile = 'default';
+      workspacePath = '/workspace';
+    }
+
+    const payload: DevWorkerPinnedPayload = {
+      tool: 'developer_worker',
+      executionTarget,
+      permissionProfile,
+      workspacePath,
+      clientPlatform,
+    };
+
+    const subtitle = `${executionTarget === 'local_project' ? 'Local runtime' : 'Cloud runtime'} · ${
+      permissionProfile === 'full' ? 'Full access' : 'Partial access'
+    }`;
+
+    const pinnedItem: ContextStudioPinnedItem = {
+      id: DEV_WORKER_PIN_ID,
+      title: 'Developer Worker',
+      subtitle,
+      json: payload,
+    };
+
+    const attachment: ChatAttachment = {
+      id: DEV_WORKER_PIN_ID,
+      type: 'developer_worker',
+      name: 'Developer Worker',
+      content: JSON.stringify(payload),
+      metadata: {
+        executionTarget,
+        permissionProfile,
+        workspacePath,
+        clientPlatform,
+      },
+    };
+
+    return { pinnedItem, attachment };
+  }, [clientPlatform, localModeAllowed]);
+
+  const ensureDeveloperWorkerPinned = useCallback(() => {
+    const pin = buildDeveloperWorkerPin();
+    setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
+    setRuntimePinnedAttachments((prev) => [pin.attachment, ...prev.filter((att) => `${att.type}:${att.id}` !== `${pin.attachment.type}:${pin.attachment.id}`)]);
+    return pin;
+  }, [buildDeveloperWorkerPin]);
+
+  const handleRemovePinnedItem = useCallback(
+    (id: string) => {
+      if (id === DEV_WORKER_PIN_ID) {
+        setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
+        setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
+        return;
+      }
+      pinnedContext?.onRemoveItem?.(id);
+    },
+    [pinnedContext?.onRemoveItem]
+  );
+
+  const handleClearPinnedItems = useCallback(() => {
+    pinnedContext?.onClear?.();
+    setRuntimePinnedItems([]);
+    setRuntimePinnedAttachments([]);
+  }, [pinnedContext?.onClear]);
 
   useEffect(() => {
     if (!artifactMenuOpen) return;
@@ -412,6 +744,7 @@ export function ContextStudio({
     messages,
     isLoading,
     isStreaming,
+    error,
     sendMessage,
     createSession,
     loadSession,
@@ -489,6 +822,24 @@ export function ContextStudio({
     }
   }, [messages, handleArtifactComplete, lastParsedMessageIds]);
 
+  const handleInvokeTool = useCallback(
+    async (tool: ContextStudioTool) => {
+      if (!chat.onInvokeTool) return;
+      if (activeTool) return;
+      setActiveTool(tool);
+      try {
+        await chat.onInvokeTool(tool, {
+          scopeKey,
+          sessionId: session?.id,
+          pinnedItems: mergedPinnedItems,
+        });
+      } finally {
+        setActiveTool(null);
+      }
+    },
+    [activeTool, chat, mergedPinnedItems, scopeKey, session?.id]
+  );
+
   const openSplit = mode === 'split_artifact' && !!openArtifactId && !!openArtifactRecord;
 
   useEffect(() => {
@@ -499,58 +850,108 @@ export function ContextStudio({
     closeArtifact();
   }, [closeArtifact, mode, openArtifactId, openArtifactRecord, scopeKey]);
 
-  const handleSend = async () => {
-    if (!input.trim()) return;
-
-    const tryRunToolsFromInput = async (text: string): Promise<string> => {
-      const allowed = new Set(chat.availableTools || []);
-      if (allowed.size === 0) return text;
-
+  const processMentionsAndTools = useCallback(
+    async (text: string): Promise<{ text: string; extraPinnedAttachments: ChatAttachment[] }> => {
       const tokens = text.match(/@\S+/g) || [];
-      const requested: ContextStudioTool[] = [];
-      for (const token of tokens) {
-        const t = token.toLowerCase();
-        if (['@radar', '@demand-radar', '@growth_radar'].includes(t) && allowed.has('growth_radar')) {
-          requested.push('growth_radar');
-        } else if (['@experiment', '@market-sim', '@market-simulation', '@growth_experiment'].includes(t) && allowed.has('growth_experiment')) {
-          requested.push('growth_experiment');
-        } else if (['@apply-lead', '@lead-apply', '@apply_lead'].includes(t) && allowed.has('growth_apply_lead')) {
-          requested.push('growth_apply_lead');
+      const normalized = tokens.map((t) => t.toLowerCase());
+      const extraPinnedAttachments: ChatAttachment[] = [];
+
+      if (normalized.some((t) => DEV_WORKER_MENTION_ALIASES.includes(t))) {
+        const pin = ensureDeveloperWorkerPinned();
+        extraPinnedAttachments.push(pin.attachment);
+      }
+
+      const allowed = new Set(chat.availableTools || []);
+      if (allowed.size > 0) {
+        const requested: ContextStudioTool[] = [];
+        for (const token of normalized) {
+          if (['@radar', '@demand-radar', '@growth_radar'].includes(token) && allowed.has('growth_radar')) {
+            requested.push('growth_radar');
+          } else if (
+            ['@experiment', '@market-sim', '@market-simulation', '@growth_experiment'].includes(token) &&
+            allowed.has('growth_experiment')
+          ) {
+            requested.push('growth_experiment');
+          } else if (
+            ['@lead', '@apply-lead', '@lead-apply', '@apply_lead'].includes(token) &&
+            allowed.has('growth_apply_lead')
+          ) {
+            requested.push('growth_apply_lead');
+          }
+        }
+        const uniqueRequested = Array.from(new Set(requested));
+        for (const tool of uniqueRequested) {
+          await handleInvokeTool(tool);
         }
       }
-      const uniqueRequested = Array.from(new Set(requested));
-      for (const tool of uniqueRequested) {
-        await handleInvokeTool(tool);
-      }
 
-      return text
-        .replace(/@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@apply-lead|@lead-apply|@apply_lead/gi, '')
+      const cleaned = text
+        .replace(
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead/gi,
+          ''
+        )
         .replace(/\s{2,}/g, ' ')
         .trim();
-    };
 
-    if (!session) {
-      const created = await createSession('chat', {
-        topicId: chat.sessionTopicId,
-        metadata: {
-          ...chat.sessionMetadata,
+      return { text: cleaned, extraPinnedAttachments };
+    },
+    [chat.availableTools, ensureDeveloperWorkerPinned, handleInvokeTool]
+  );
+
+  const buildPinnedAttachmentsForSend = useCallback(
+    (extra: ChatAttachment[] = []) => {
+      const all = [...extra, ...mergedPinnedAttachments];
+      const seen = new Set<string>();
+      const deduped: ChatAttachment[] = [];
+      for (const att of all) {
+        const key = `${att.type}:${att.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        deduped.push(att);
+      }
+      return deduped;
+    },
+    [mergedPinnedAttachments]
+  );
+
+  const handleSend = async () => {
+    if (!input.trim()) return;
+    setLocalError(null);
+
+    try {
+      if (!session) {
+        const created = await createSession('chat', {
           topicId: chat.sessionTopicId,
-          scopeKey,
-        },
-      });
-      chat.onSessionCreated?.(created.id);
-    }
+          metadata: {
+            ...chat.sessionMetadata,
+            topicId: chat.sessionTopicId,
+            scopeKey,
+          },
+        });
+        chat.onSessionCreated?.(created.id);
+      }
 
-    const text = await tryRunToolsFromInput(input);
-    if (!text) {
+      const processed = await processMentionsAndTools(input);
+      const text = processed.text;
+      if (!text) {
+        setInput('');
+        return;
+      }
       setInput('');
-      return;
+      await sendMessage(text, buildPinnedAttachmentsForSend(processed.extraPinnedAttachments), {
+        attachmentsMode: 'pinned',
+        systemPreamble: messages.length === 0 ? chat.systemPreamble : undefined,
+      });
+    } catch (sendErr: any) {
+      const msg = sendErr?.message || 'Failed to send message from Context Studio';
+      console.error('[ContextStudio] handleSend failed', {
+        scopeKey,
+        sessionId: session?.id,
+        transport: chat.transport,
+        message: msg,
+      });
+      setLocalError(msg);
     }
-    setInput('');
-    await sendMessage(text, chat.pinnedAttachments, {
-      attachmentsMode: 'pinned',
-      systemPreamble: messages.length === 0 ? chat.systemPreamble : undefined,
-    });
   };
 
   useEffect(() => {
@@ -572,54 +973,57 @@ export function ContextStudio({
         });
         chat.onSessionCreated?.(created.id);
       }
-      await sendMessage(chat.initialPrompt!, chat.pinnedAttachments, { attachmentsMode: 'pinned', systemPreamble: chat.systemPreamble });
+      const processed = await processMentionsAndTools(chat.initialPrompt!);
+      if (!processed.text) return;
+      await sendMessage(processed.text, buildPinnedAttachmentsForSend(processed.extraPinnedAttachments), {
+        attachmentsMode: 'pinned',
+        systemPreamble: chat.systemPreamble,
+      });
       setInput('');
     };
 
-    run().catch(() => {
+    run().catch((err) => {
+      const msg = err?.message || 'Failed to auto-send initial prompt';
+      console.error('[ContextStudio] auto prompt failed', {
+        scopeKey,
+        sessionId: session?.id,
+        transport: chat.transport,
+        message: msg,
+      });
+      setLocalError(msg);
       seededOnceRef.current = false;
     });
   }, [
     chat.autoSendInitialPrompt,
     chat.initialPrompt,
-    chat.pinnedAttachments,
     chat.sessionMetadata,
     chat.sessionTopicId,
     chat.systemPreamble,
+    buildPinnedAttachmentsForSend,
     createSession,
     isLoading,
     isStreaming,
     messages.length,
+    processMentionsAndTools,
     scopeKey,
     sendMessage,
     session,
   ]);
 
+  const chatError = localError || error || null;
+
   const handleInlineOpenArtifact = (payload: ParsedArtifactPayload) => {
     handleArtifactComplete(payload);
   };
 
-  const handleInvokeTool = useCallback(
-    async (tool: ContextStudioTool) => {
-      if (!chat.onInvokeTool) return;
-      if (activeTool) return;
-      setActiveTool(tool);
-      try {
-        await chat.onInvokeTool(tool, {
-          scopeKey,
-          sessionId: session?.id,
-          pinnedItems: pinnedContext?.items || [],
-        });
-      } finally {
-        setActiveTool(null);
-      }
-    },
-    [activeTool, chat, pinnedContext?.items, scopeKey, session?.id]
-  );
-
   /* Chat messages list (shared between split and chat-only) */
   const chatMessages = (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[hsl(var(--chat-bg,30_25%_98%))]">
+      {chatError ? (
+        <div className="mx-auto mt-4 max-w-3xl rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          {chatError}
+        </div>
+      ) : null}
       {messages.map((msg, index) => (
         <ChatMessage
           key={msg.id}
@@ -764,15 +1168,18 @@ export function ContextStudio({
                 <div className="flex h-full min-h-0 flex-col">
                   {chatMessages}
                   <ChatInputArea
-                    pinnedItems={pinnedContext?.items || []}
-                    onRemovePinnedItem={pinnedContext?.onRemoveItem}
-                    onClearPinnedItems={pinnedContext?.onClear}
+                    pinnedItems={mergedPinnedItems}
+                    onRemovePinnedItem={handleRemovePinnedItem}
+                    onClearPinnedItems={handleClearPinnedItems}
                     pinnedTrayCollapsed={pinnedTrayCollapsed}
                     onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                     input={input}
                     setInput={setInput}
                     handleSend={handleSend}
                     isLoading={isLoading}
+                    developerWorkerEnabled
+                    developerWorkerAttached={developerWorkerAttached}
+                    onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
                     availableTools={chat.availableTools}
                     onInvokeTool={handleInvokeTool}
                     activeTool={activeTool}
@@ -797,15 +1204,18 @@ export function ContextStudio({
             <div className="flex h-full min-h-0 flex-col">
               {chatMessages}
               <ChatInputArea
-                pinnedItems={pinnedContext?.items || []}
-                onRemovePinnedItem={pinnedContext?.onRemoveItem}
-                onClearPinnedItems={pinnedContext?.onClear}
+                pinnedItems={mergedPinnedItems}
+                onRemovePinnedItem={handleRemovePinnedItem}
+                onClearPinnedItems={handleClearPinnedItems}
                 pinnedTrayCollapsed={pinnedTrayCollapsed}
                 onTogglePinnedTray={() => setPinnedTrayCollapsed(!pinnedTrayCollapsed)}
                 input={input}
                 setInput={setInput}
                 handleSend={handleSend}
                 isLoading={isLoading}
+                developerWorkerEnabled
+                developerWorkerAttached={developerWorkerAttached}
+                onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
                 availableTools={chat.availableTools}
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}

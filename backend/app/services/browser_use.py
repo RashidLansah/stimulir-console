@@ -5,7 +5,7 @@ Self-hosted browser-use with storage_state injection for executing browser mode 
 
 Key features:
 - Uses browser-use library for browser automation
-- Uses Nebius AI Studio with MiniMax-M2.1 model (fast, efficient - same as growth worker)
+- Uses Nebius AI Studio with Kimi K2.5 model (default)
 - Injects storage_state (cookies + localStorage) from extension
 - Runs headed browser with Xvfb for noVNC live view
 - Disables highlight elements for cleaner UX
@@ -20,7 +20,7 @@ Reference:
 
 # Nebius AI Studio configuration
 NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "MiniMaxAI/MiniMax-M2.1"
+NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
 
 # Agent GUI Protocol: System prompt for dynamic input requests
 # The agent can request user input by outputting a special JSON structure
