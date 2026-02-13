@@ -202,6 +202,19 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
   - the statement line disappears/marks reconciled, OR
   - the reconcile item count decreases (e.g., "Reconcile 14 items" -> "Reconcile 13 items").
 - If nothing changes, look for validation errors (red-highlight fields / required markers) and fix them before retrying OK.
+
+== IF THE TARGET LINE IS NOT IN THE RECONCILE LIST ==
+- It may already be reconciled (for example, manually or by a previous run).
+- Click "View all Reconciled" (or open the "Reconciled transactions" list) and use the search box to find the transaction by:
+  - Payee: "{vendor_name}"
+  - Amount: {currency} {amount}
+  - Date: near {transaction_date}
+- If you find a reconciled row matching the vendor + amount (and close date), treat the task as SUCCESS and return:
+  - "reconciled": true
+  - "method": "already_reconciled"
+  - Fill "vendor_entered"/"account_code_entered" from what you can read in the reconciled row (account code is often visible there).
+  - "amount_reconciled" should be the reconciled amount shown (must match {amount}).
+  - Put in "notes" that the line was already reconciled and include whether it looked "Manual" vs "Match/Create" if visible.
 """
 
     output_contract = """
@@ -325,7 +338,7 @@ If only a partial match exists:
 Return a single JSON object as your final response:
 {
   "reconciled": true/false,
-  "method": "match|create|split|find_and_match",
+  "method": "match|create|split|find_and_match|already_reconciled",
   "vendor_entered": "vendor name typed or selected",
   "account_code_entered": "account code selected",
   "amount_reconciled": "exact amount reconciled",
