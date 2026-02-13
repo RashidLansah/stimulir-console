@@ -459,11 +459,12 @@ def _render_takeover_page(session_id: str) -> str:
       const mfaBox = document.getElementById('mfaBox');
       const mfaHint = document.getElementById('mfaHint');
 
-      // noVNC is a fallback surface: only connect when needed (MFA / UI drift).
-      function ensureRemoteOpen() {{
-        if (vnc.src) return;
-        vnc.src = `http://${{baseHost}}:{NOVNC_PUBLIC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${{baseHost}}&port={NOVNC_PUBLIC_PORT}`;
-      }}
+	      // noVNC is a fallback surface: only connect when needed (MFA / UI drift).
+	      function ensureRemoteOpen() {{
+	        if (vnc.src) return;
+	        const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+	        vnc.src = `${{proto}}//${{baseHost}}:{NOVNC_PUBLIC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${{baseHost}}&port={NOVNC_PUBLIC_PORT}`;
+	      }}
 
       async function refreshStatus() {{
         try {{
@@ -600,11 +601,12 @@ def _render_takeover_page(session_id: str) -> str:
         }}
       }}
 
-      function refreshStreamStatus() {{
-        const wsUrl = `ws://${{baseHost}}:{NOVNC_PUBLIC_PORT}/websockify`;
-        try {{
-          const ws = new WebSocket(wsUrl);
-          const startedAt = Date.now();
+	      function refreshStreamStatus() {{
+	        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+	        const wsUrl = `${{wsProto}}//${{baseHost}}:{NOVNC_PUBLIC_PORT}/websockify`;
+	        try {{
+	          const ws = new WebSocket(wsUrl);
+	          const startedAt = Date.now();
           ws.onopen = () => {{
             // We intentionally close immediately; this is a reachability probe.
 	            ws.close();
@@ -824,7 +826,8 @@ def _render_takeover_page_v2(session_id: str) -> str:
 
       function ensureRemoteOpen() {
         if (vnc.src) return;
-        vnc.src = `http://${baseHost}:${NOVNC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${baseHost}&port=${NOVNC_PORT}`;
+        const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+        vnc.src = `${proto}//${baseHost}:${NOVNC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${baseHost}&port=${NOVNC_PORT}`;
       }
 
       async function refreshStatus() {
@@ -963,7 +966,8 @@ def _render_takeover_page_v2(session_id: str) -> str:
       }
 
       function refreshStreamStatus() {
-        const wsUrl = `ws://${baseHost}:${NOVNC_PORT}/websockify`;
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${wsProto}//${baseHost}:${NOVNC_PORT}/websockify`;
         try {
           const ws = new WebSocket(wsUrl);
           const startedAt = Date.now();

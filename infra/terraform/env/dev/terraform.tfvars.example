@@ -33,6 +33,7 @@ scheduler_desired_count         = 1
 sandbox_agent_desired_count     = 1
 choreo_desired_count            = 1
 agent_ping_desired_count        = 1
+agent_auth_desired_count        = 1
 growth_browser_service_desired_count     = 1
 agent_browser_service_desired_count      = 1
 bookkeeper_browser_service_desired_count = 1

@@ -64,11 +64,12 @@ jobs:
           build_and_push "stimulir-worker-bookkeeper" backend backend/Dockerfile
           build_and_push "stimulir-worker-growth" backend backend/Dockerfile
           build_and_push "stimulir-scheduler" backend backend/Dockerfile
-	          build_and_push "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
-	
-	          # Choreo is a separate upstream image; mirror it into ECR so ECS can pull without GHCR dependencies.
-	          # We tag it with the same release tag so Terraform's `image_tag` stays consistent across services.
-	          # The upstream Choreo image is multi-arch. If we `docker push` the manifest list without all
+          build_and_push "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
+          build_and_push "stimulir-agent-auth-service" docker/agent-auth-service docker/agent-auth-service/Dockerfile
+
+          # Choreo is a separate upstream image; mirror it into ECR so ECS can pull without GHCR dependencies.
+          # We tag it with the same release tag so Terraform's `image_tag` stays consistent across services.
+          # The upstream Choreo image is multi-arch. If we `docker push` the manifest list without all
 	          # referenced platform digests present locally, the push can fail. ECS in prod is linux/amd64,
 	          # so mirror only that architecture.
 	          docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"

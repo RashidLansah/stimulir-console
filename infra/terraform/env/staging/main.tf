@@ -33,6 +33,7 @@ locals {
   agent_browser_internal_url      = "http://stimulir-agent-browser-service.${local.service_discovery_namespace}:8888"
   bookkeeper_browser_internal_url = "http://stimulir-bookkeeper-browser-service.${local.service_discovery_namespace}:8888"
   research_browser_internal_url   = "http://stimulir-research-browser-service.${local.service_discovery_namespace}:8888"
+  agent_auth_internal_url         = "http://stimulir-agent-auth-service.${local.service_discovery_namespace}:8888"
 
   repositories = [
     "stimulir-api",
@@ -47,6 +48,7 @@ locals {
     "stimulir-agent-browser-service",
     "stimulir-bookkeeper-browser-service",
     "stimulir-research-browser-service",
+    "stimulir-agent-auth-service",
   ]
 
   runtime_secret_arns = [
@@ -57,6 +59,7 @@ locals {
   ]
   choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${module.ecr.repository_urls["stimulir-choreo"]}:${var.image_tag}"
   agent_ping_image_effective = trimspace(var.agent_ping_image) != "" ? trimspace(var.agent_ping_image) : "ghcr.io/tosi-n/agent-ping:0.1.0"
+  agent_auth_public_url      = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
 
   runtime_env_base = {
     AWS_REGION                                    = var.aws_region
@@ -77,6 +80,8 @@ locals {
     AGENT_BROWSER_SERVICE_URL                     = local.agent_browser_internal_url
     BOOKKEEPER_BROWSER_SERVICE_URL                = local.bookkeeper_browser_internal_url
     RESEARCH_BROWSER_SERVICE_URL                  = local.research_browser_internal_url
+    AGENT_AUTH_SERVICE_URL                        = local.agent_auth_internal_url
+    AGENT_AUTH_PUBLIC_URL                         = local.agent_auth_public_url
     NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK = "true"
   }
 
@@ -191,6 +196,31 @@ locals {
         AGENT_PING_BACKEND_MEDIA_UPLOAD_URL = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
         AGENT_PING_BACKEND_TOKEN            = var.agent_ping_token
       }
+    }
+    "stimulir-agent-auth-service" = {
+      image                             = "${module.ecr.repository_urls["stimulir-agent-auth-service"]}:${var.image_tag}"
+      cpu                               = 1024
+      memory                            = 2048
+      port                              = 8888
+      desired_count                     = var.agent_auth_desired_count
+      health_check_grace_period_seconds = 120
+      environment = {
+        DISPLAY                  = ":99"
+        VNC_PASSWORD             = "none"
+        NOVNC_PUBLIC_PORT        = "6083"
+        PUBLIC_BASE_URL          = local.agent_auth_public_url
+        AUTH_SESSION_TTL_SECONDS = "1800"
+        NO_COLOR                 = "1"
+      }
+      port_mappings = [
+        { containerPort = 8888, protocol = "tcp" },
+        { containerPort = 6080, protocol = "tcp" },
+        { containerPort = 5900, protocol = "tcp" },
+      ]
+      load_balancers = [
+        { target_group_arn = aws_lb_target_group.agent_auth_ui.arn, container_port = 8888 },
+        { target_group_arn = aws_lb_target_group.agent_auth_novnc.arn, container_port = 6080 },
+      ]
     }
     "stimulir-growth-browser-service" = {
       image         = "${module.ecr.repository_urls["stimulir-growth-browser-service"]}:${var.image_tag}"
@@ -337,6 +367,98 @@ module "alb" {
   tags              = local.tags
 }
 
+resource "aws_lb_target_group" "agent_auth_ui" {
+  name        = "${local.name_prefix}-agent-auth-ui"
+  port        = 8888
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = module.vpc.vpc_id
+
+  health_check {
+    enabled             = true
+    path                = "/health"
+    matcher             = "200"
+    interval            = 30
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+
+  tags = merge(local.tags, { Name = "${local.name_prefix}-agent-auth-ui-tg" })
+}
+
+resource "aws_lb_target_group" "agent_auth_novnc" {
+  name        = "${local.name_prefix}-agent-auth-novnc"
+  port        = 6080
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = module.vpc.vpc_id
+
+  health_check {
+    enabled             = true
+    path                = "/vnc.html"
+    matcher             = "200"
+    interval            = 30
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+
+  tags = merge(local.tags, { Name = "${local.name_prefix}-agent-auth-novnc-tg" })
+}
+
+resource "aws_lb_listener" "agent_auth_ui_https" {
+  count             = local.api_listener_certificate_arn == "" ? 0 : 1
+  load_balancer_arn = module.alb.alb_arn
+  port              = 8893
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = local.api_listener_certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.agent_auth_ui.arn
+  }
+}
+
+resource "aws_lb_listener" "agent_auth_ui_http" {
+  count             = local.api_listener_certificate_arn == "" ? 1 : 0
+  load_balancer_arn = module.alb.alb_arn
+  port              = 8893
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.agent_auth_ui.arn
+  }
+}
+
+resource "aws_lb_listener" "agent_auth_novnc_https" {
+  count             = local.api_listener_certificate_arn == "" ? 0 : 1
+  load_balancer_arn = module.alb.alb_arn
+  port              = 6083
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = local.api_listener_certificate_arn
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.agent_auth_novnc.arn
+  }
+}
+
+resource "aws_lb_listener" "agent_auth_novnc_http" {
+  count             = local.api_listener_certificate_arn == "" ? 1 : 0
+  load_balancer_arn = module.alb.alb_arn
+  port              = 6083
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.agent_auth_novnc.arn
+  }
+}
+
 resource "aws_s3_bucket" "web" {
   bucket        = "${local.name_prefix}-${data.aws_caller_identity.current.account_id}-web"
   force_destroy = false
@@ -470,6 +592,46 @@ resource "aws_security_group_rule" "alb_to_api_ecs" {
   protocol                 = "tcp"
   security_group_id        = module.ecs.service_security_group_id
   source_security_group_id = module.alb.alb_security_group_id
+}
+
+resource "aws_security_group_rule" "alb_to_agent_auth_ecs_ui" {
+  type                     = "ingress"
+  description              = "Allow ALB to reach agent-auth-service UI on port 8888"
+  from_port                = 8888
+  to_port                  = 8888
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.alb.alb_security_group_id
+}
+
+resource "aws_security_group_rule" "alb_to_agent_auth_ecs_novnc" {
+  type                     = "ingress"
+  description              = "Allow ALB to reach agent-auth-service noVNC on port 6080"
+  from_port                = 6080
+  to_port                  = 6080
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.alb.alb_security_group_id
+}
+
+resource "aws_security_group_rule" "internet_to_alb_agent_auth_ui" {
+  type              = "ingress"
+  description       = "Allow internet access to ALB managed-auth UI listener (8893)"
+  from_port         = 8893
+  to_port           = 8893
+  protocol          = "tcp"
+  security_group_id = module.alb.alb_security_group_id
+  cidr_blocks       = ["0.0.0.0/0"]
+}
+
+resource "aws_security_group_rule" "internet_to_alb_agent_auth_novnc" {
+  type              = "ingress"
+  description       = "Allow internet access to ALB managed-auth noVNC listener (6083)"
+  from_port         = 6083
+  to_port           = 6083
+  protocol          = "tcp"
+  security_group_id = module.alb.alb_security_group_id
+  cidr_blocks       = ["0.0.0.0/0"]
 }
 
 module "route53" {
