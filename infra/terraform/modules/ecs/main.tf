@@ -90,10 +90,15 @@ resource "aws_ecs_task_definition" "service" {
         name  = k
         value = v
       }]
-      secrets = [for k, v in lookup(each.value, "secrets", {}) : {
-        name      = k
-        valueFrom = v
-      }]
+      # Drop empty secrets to support incremental imports/migrations where not all
+      # Secrets Manager resources have been imported into state yet.
+      secrets = [
+        for k, v in lookup(each.value, "secrets", {}) : {
+          name      = k
+          valueFrom = v
+        }
+        if v != null && trimspace(tostring(v)) != ""
+      ]
       # Allow single-port services (port) and multi-port services (port_mappings/ports).
       portMappings = (
         lookup(each.value, "port_mappings", null) != null ? each.value.port_mappings : (

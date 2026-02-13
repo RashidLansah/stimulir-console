@@ -51,13 +51,15 @@ locals {
     "stimulir-agent-auth-service",
   ]
 
-  runtime_secret_arns = [
-    module.secrets_manager.secret_arns["backend/supabase"],
-    module.secrets_manager.secret_arns["backend/nango"],
-    module.secrets_manager.secret_arns["backend/nebius"],
-    module.secrets_manager.secret_arns["backend/notification"],
-  ]
-  choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${module.ecr.repository_urls["stimulir-choreo"]}:${var.image_tag}"
+  # Use try()+compact() so initial state imports can proceed even when the
+  # Secrets Manager resources haven't all been imported yet.
+  runtime_secret_arns = compact([
+    try(module.secrets_manager.secret_arns["backend/supabase"], null),
+    try(module.secrets_manager.secret_arns["backend/nango"], null),
+    try(module.secrets_manager.secret_arns["backend/nebius"], null),
+    try(module.secrets_manager.secret_arns["backend/notification"], null),
+  ])
+  choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_ping_image_effective = trimspace(var.agent_ping_image) != "" ? trimspace(var.agent_ping_image) : "ghcr.io/tosi-n/agent-ping:0.1.0"
   agent_auth_public_url      = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
 
@@ -108,7 +110,7 @@ locals {
 
   service_definitions = {
     "stimulir-api" = {
-      image                             = "${module.ecr.repository_urls["stimulir-api"]}:${var.image_tag}"
+      image                             = "${try(module.ecr.repository_urls["stimulir-api"], "")}:${var.image_tag}"
       cpu                               = 1024
       memory                            = 2048
       port                              = 8000
@@ -121,7 +123,7 @@ locals {
       })
     }
     "stimulir-worker-research" = {
-      image         = "${module.ecr.repository_urls["stimulir-worker-research"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-worker-research"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       desired_count = var.worker_research_desired_count
@@ -130,7 +132,7 @@ locals {
       })
     }
     "stimulir-worker-bookkeeper" = {
-      image         = "${module.ecr.repository_urls["stimulir-worker-bookkeeper"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-worker-bookkeeper"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       desired_count = var.worker_bookkeeper_desired_count
@@ -139,7 +141,7 @@ locals {
       })
     }
     "stimulir-worker-growth" = {
-      image         = "${module.ecr.repository_urls["stimulir-worker-growth"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-worker-growth"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       desired_count = var.worker_growth_desired_count
@@ -148,7 +150,7 @@ locals {
       })
     }
     "stimulir-scheduler" = {
-      image         = "${module.ecr.repository_urls["stimulir-scheduler"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-scheduler"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       desired_count = var.scheduler_desired_count
@@ -158,7 +160,7 @@ locals {
       })
     }
     "stimulir-sandbox-agent" = {
-      image         = "${module.ecr.repository_urls["stimulir-sandbox-agent"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-sandbox-agent"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 2468
@@ -167,7 +169,7 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        SANDBOX_AGENT_API_KEY = "${module.secrets_manager.secret_arns["backend/notification"]}:SANDBOX_AGENT_API_KEY::"
+        SANDBOX_AGENT_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
     }
     "stimulir-choreo" = {
@@ -198,7 +200,7 @@ locals {
       }
     }
     "stimulir-agent-auth-service" = {
-      image                             = "${module.ecr.repository_urls["stimulir-agent-auth-service"]}:${var.image_tag}"
+      image                             = "${try(module.ecr.repository_urls["stimulir-agent-auth-service"], "")}:${var.image_tag}"
       cpu                               = 1024
       memory                            = 2048
       port                              = 8888
@@ -223,7 +225,7 @@ locals {
       ]
     }
     "stimulir-growth-browser-service" = {
-      image         = "${module.ecr.repository_urls["stimulir-growth-browser-service"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-growth-browser-service"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 8888
@@ -241,11 +243,11 @@ locals {
         THUMBNAIL_HEIGHT    = "90"
       }
       secrets = {
-        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
       }
     }
     "stimulir-agent-browser-service" = {
-      image         = "${module.ecr.repository_urls["stimulir-agent-browser-service"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-agent-browser-service"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 8888
@@ -258,11 +260,11 @@ locals {
         DEFAULT_AGENT_MODEL = "minimax-m2.1"
       }
       secrets = {
-        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
       }
     }
     "stimulir-bookkeeper-browser-service" = {
-      image         = "${module.ecr.repository_urls["stimulir-bookkeeper-browser-service"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-bookkeeper-browser-service"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 8888
@@ -275,11 +277,11 @@ locals {
         DEFAULT_AGENT_MODEL = "minimax-m2.1"
       }
       secrets = {
-        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
       }
     }
     "stimulir-research-browser-service" = {
-      image         = "${module.ecr.repository_urls["stimulir-research-browser-service"]}:${var.image_tag}"
+      image         = "${try(module.ecr.repository_urls["stimulir-research-browser-service"], "")}:${var.image_tag}"
       cpu           = 1024
       memory        = 2048
       port          = 8888
@@ -294,10 +296,10 @@ locals {
         SCREENSHOT_RETENTION_DAYS = "90"
       }
       secrets = {
-        DATABASE_URL   = "${module.secrets_manager.secret_arns["backend/supabase"]}:DATABASE_URL::"
-        SUPABASE_URL   = "${module.secrets_manager.secret_arns["backend/supabase"]}:SUPABASE_URL::"
-        SUPABASE_KEY   = "${module.secrets_manager.secret_arns["backend/supabase"]}:SUPABASE_SERVICE_ROLE_KEY::"
-        NEBIUS_API_KEY = "${module.secrets_manager.secret_arns["backend/nebius"]}:NEBIUS_API_KEY::"
+        DATABASE_URL   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        SUPABASE_URL   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:SUPABASE_URL::"
+        SUPABASE_KEY   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:SUPABASE_SERVICE_ROLE_KEY::"
+        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
       }
     }
   }
