@@ -14,6 +14,21 @@ function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
 }
 
+function computeContextKey(input: {
+  domain: string;
+  taskId: string;
+  monthKey: string;
+  pinnedTaskIds: string[];
+  seed?: string;
+}): string {
+  const ids = [...(input.pinnedTaskIds || [])]
+    .map((id) => String(id))
+    .filter(Boolean)
+    .sort();
+  const seed = (input.seed || '').trim();
+  return [input.domain, input.taskId, input.monthKey, ids.join(','), seed].join('|');
+}
+
 interface ContextStudioProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
 }
@@ -69,6 +84,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   }, [monthKey, searchParams, setSearchParams]);
 
   const [frozenContext, setFrozenContext] = useState<ContextPack | null>(() => {
+    if (sessionRef) return null; // prefer session-stored context pack when resuming
     if (!ctxRef) {
       try {
         const raw = localStorage.getItem(contextPersistKey);
@@ -77,8 +93,14 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
         return null;
       }
     }
-    if (sessionRef) return null; // prefer session-stored context pack when resuming
-    return readContextPack(ctxRef);
+    const pack = readContextPack(ctxRef);
+    if (pack) return pack;
+    try {
+      const raw = localStorage.getItem(contextPersistKey);
+      return raw ? (JSON.parse(raw) as ContextPack) : null;
+    } catch {
+      return null;
+    }
   });
 
   // Apply ctxRef when present and not resuming an existing session.
@@ -86,8 +108,17 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     if (!ctxRef) return;
     if (sessionRef) return;
     const pack = readContextPack(ctxRef);
-    if (pack) setFrozenContext(pack);
-  }, [ctxRef, sessionRef]);
+    if (pack) {
+      setFrozenContext(pack);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(contextPersistKey);
+      setFrozenContext(raw ? (JSON.parse(raw) as ContextPack) : null);
+    } catch {
+      setFrozenContext(null);
+    }
+  }, [contextPersistKey, ctxRef, sessionRef]);
 
   useEffect(() => {
     if (ctxRef || sessionRef) return;
@@ -115,6 +146,18 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     }
   }, [contextPersistKey, frozenContext]);
 
+  const pinnedTasks = frozenContext?.tasks || [];
+
+  const contextKey = useMemo(() => {
+    return computeContextKey({
+      domain: frozenContext?.domain || domainTag,
+      taskId,
+      monthKey,
+      pinnedTaskIds: pinnedTasks.map((t) => t.id),
+      seed,
+    });
+  }, [domainTag, frozenContext?.domain, monthKey, pinnedTasks, seed, taskId]);
+
   // Auto-resume most recent matching session (same logic as legacy ContextStudio).
   const autoResumeSessionId = useMemo(() => {
     if (sessionRef) return '';
@@ -122,17 +165,34 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     try {
       const raw = localStorage.getItem('stimulir_chat_sessions');
       const sessions = raw ? (JSON.parse(raw) as any[]) : [];
+
+      const sessionContextKey = (s: any): string => {
+        if (typeof s?.metadata?.contextKey === 'string' && s.metadata.contextKey) {
+          return s.metadata.contextKey;
+        }
+        const pack = s?.metadata?.contextPack;
+        if (!pack || !Array.isArray(pack.tasks)) return '';
+        return computeContextKey({
+          domain: pack.domain || s?.metadata?.domain || domainTag,
+          taskId: s?.metadata?.topicId || taskId,
+          monthKey: pack.monthKey || s?.metadata?.monthKey || monthKey,
+          pinnedTaskIds: pack.tasks.map((t: any) => t?.id).filter(Boolean),
+          seed: pack.seed,
+        });
+      };
+
       const matches = sessions
         .filter((s) => s?.id && typeof s.id === 'string')
         .filter((s) => s?.metadata?.domain === domainTag)
         .filter((s) => s?.metadata?.topicId === taskId)
         .filter((s) => s?.metadata?.monthKey === monthKey)
+        .filter((s) => (ctxRef ? sessionContextKey(s) === contextKey : true))
         .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
       return matches[0]?.id || '';
     } catch {
       return '';
     }
-  }, [domainTag, monthKey, prompt, sessionRef, taskId]);
+  }, [contextKey, ctxRef, domainTag, monthKey, prompt, sessionRef, taskId]);
 
   useEffect(() => {
     if (sessionRef) return;
@@ -153,6 +213,15 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
         ...sessions[idx],
         metadata: {
           ...(sessions[idx].metadata || {}),
+          contextKey: pack
+            ? computeContextKey({
+                domain: pack.domain || sessions[idx]?.metadata?.domain || domainTag,
+                taskId: sessions[idx]?.metadata?.topicId || taskId,
+                monthKey: pack.monthKey || sessions[idx]?.metadata?.monthKey || monthKey,
+                pinnedTaskIds: pack.tasks.map((t) => t.id),
+                seed: pack.seed,
+              })
+            : undefined,
           contextPack: pack || undefined,
           taskCount: pack ? pack.tasks.length : 0,
         },
@@ -162,9 +231,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     } catch {
       // noop
     }
-  }, []);
-
-  const pinnedTasks = frozenContext?.tasks || [];
+  }, [domainTag, monthKey, taskId]);
 
   const pinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
     return pinnedTasks.map((t) => ({
@@ -231,7 +298,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           leadFromPins?.json?.extractedData?.growth_entity_id ||
           null;
         if (!leadId) {
-          addToast('Pin a lead first before using @apply-lead.', 'info');
+          addToast('Pin a lead first before using @lead.', 'info');
           return;
         }
         await leadsApi.assign(String(leadId), {
@@ -283,6 +350,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
             (opsDomain === 'engineering' ? 'engineering_delivery' : opsDomain === 'growth' ? 'growth_ops' : 'month_end_close'),
           modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
           monthKey,
+          contextKey,
           taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
           businessProfileId: activeProfile?.id,
           contextPack: frozenContext || undefined,

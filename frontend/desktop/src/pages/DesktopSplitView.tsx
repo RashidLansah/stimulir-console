@@ -36,9 +36,7 @@ import { computeNextSelection } from '@/lib/tasks/selection';
 import { isSelectAllShortcut } from '@/lib/tasks/keyboard-shortcuts';
 import { buildContextPack, saveContextPack } from '@/lib/agent-chat/context-pack';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
-import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
-import type { ChatAttachment } from '@/lib/types/agent-chat';
-import { experimentsApi, growthOpsApi, leadsApi, signalsApi } from '@/lib/api/growth';
+import { leadsApi, signalsApi } from '@/lib/api/growth';
 import {
   buildGrowthBoardCards,
   mapGrowthBoardCardToTask,
@@ -390,13 +388,16 @@ const getKanbanStatus = (task: Task): KanbanStatus | null => {
   if (task.status === 'leased') return 'leased';
 
   const needsContextTag = task.tags?.includes('needs_context');
-  if (task.status === 'needs_context' || needsContextTag) return 'needs_context';
+  const needsReauthTag = task.tags?.includes('needs_reauth');
+  // For board semantics and notifications, keep all human intervention under Needs Context.
+  if (task.status === 'needs_context' || needsContextTag || needsReauthTag) {
+    return 'needs_context';
+  }
 
   if (task.status === 'approved') return 'approved';
   if (task.status === 'rejected') return 'rejected';
 
-  // Map needs_human to pending (requires human review)
-  if (task.status === 'pending' || task.status === 'needs_human') {
+  if (task.status === 'pending') {
     return 'pending';
   }
 
@@ -510,76 +511,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       : opsDomain === 'growth'
       ? GROWTH_QUICK_FILTERS
       : FINANCE_QUICK_FILTERS;
-
-  const growthDockKey = useMemo(() => {
-    const profileKey = activeProfile?.id || 'no-profile';
-    return `stimulir_growthops_dock:${profileKey}`;
-  }, [activeProfile?.id]);
-  const growthPinnedContextKey = useMemo(() => {
-    const profileKey = activeProfile?.id || 'no-profile';
-    return `stimulir_growthops_pins:${profileKey}:${monthKey}`;
-  }, [activeProfile?.id, monthKey]);
-  const [isGrowthDockOpen, setIsGrowthDockOpen] = useState<boolean>(false);
-  const [growthPinnedItems, setGrowthPinnedItems] = useState<ContextStudioPinnedItem[]>([]);
-  const [growthPinnedAttachments, setGrowthPinnedAttachments] = useState<ChatAttachment[]>([]);
-  const growthPinsHydratedRef = useRef(false);
-  useEffect(() => {
-    if (opsDomain !== 'growth') return;
-    try {
-      const v = localStorage.getItem(growthDockKey);
-      if (v === null) return;
-      setIsGrowthDockOpen(v === 'true');
-    } catch {
-      // noop
-    }
-  }, [growthDockKey, opsDomain]);
-  useEffect(() => {
-    if (opsDomain !== 'growth') return;
-    try {
-      localStorage.setItem(growthDockKey, String(isGrowthDockOpen));
-    } catch {
-      // noop
-    }
-  }, [growthDockKey, isGrowthDockOpen, opsDomain]);
-  useEffect(() => {
-    if (opsDomain !== 'growth') return;
-    growthPinsHydratedRef.current = false;
-    try {
-      const raw = localStorage.getItem(growthPinnedContextKey);
-      if (!raw) {
-        setGrowthPinnedItems([]);
-        setGrowthPinnedAttachments([]);
-        growthPinsHydratedRef.current = true;
-        return;
-      }
-      const parsed = JSON.parse(raw) as {
-        pinnedItems?: ContextStudioPinnedItem[];
-        pinnedAttachments?: ChatAttachment[];
-      };
-      setGrowthPinnedItems(Array.isArray(parsed?.pinnedItems) ? parsed.pinnedItems.slice(0, 8) : []);
-      setGrowthPinnedAttachments(Array.isArray(parsed?.pinnedAttachments) ? parsed.pinnedAttachments.slice(0, 8) : []);
-      growthPinsHydratedRef.current = true;
-    } catch {
-      setGrowthPinnedItems([]);
-      setGrowthPinnedAttachments([]);
-      growthPinsHydratedRef.current = true;
-    }
-  }, [growthPinnedContextKey, opsDomain]);
-  useEffect(() => {
-    if (opsDomain !== 'growth') return;
-    if (!growthPinsHydratedRef.current) return;
-    try {
-      localStorage.setItem(
-        growthPinnedContextKey,
-        JSON.stringify({
-          pinnedItems: growthPinnedItems.slice(0, 8),
-          pinnedAttachments: growthPinnedAttachments.slice(0, 8),
-        })
-      );
-    } catch {
-      // noop
-    }
-  }, [growthPinnedAttachments, growthPinnedContextKey, growthPinnedItems, opsDomain]);
 
   useEffect(() => {
     // Ensure portals (e.g. LiveSessionModal) inherit the Finance Ops theme variables.
@@ -733,59 +664,26 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     [monthScope.month, monthScope.year, navigate, viewMode, contextDomain, contextPathBase]
   );
 
-  const openGrowthContextDock = useCallback((selection: GrowthContextSelection) => {
-    setIsGrowthDockOpen(true);
-    const entityId = selection.entityId || selection.id;
-    const itemId = `${selection.entityType}:${entityId}`;
-    const pinnedItem: ContextStudioPinnedItem = {
-      id: itemId,
-      title: selection.title,
-      subtitle: `${selection.sourceWorker}${selection.stage ? ` · ${selection.stage}` : ''}`,
-      json: selection,
-    };
-    const attachmentType: ChatAttachment['type'] =
-      selection.entityType === 'signal'
-        ? 'signal'
-        : selection.entityType === 'lead'
-        ? 'lead'
-        : selection.entityType === 'experiment'
-        ? 'artifact'
-        : 'task';
-    const attachment: ChatAttachment = {
-      id: itemId,
-      type: attachmentType,
-      name: selection.title,
-      content: JSON.stringify(selection),
-      metadata: {
-        entityType: selection.entityType,
-        entityId,
-        sourceWorker: selection.sourceWorker,
-        stage: selection.stage,
-        timestamp: selection.timestamp,
-        ...(selection.metadata || {}),
-      },
-    };
-    setGrowthPinnedItems((prev) => {
-      const next = [pinnedItem, ...prev.filter((it) => it.id !== pinnedItem.id)];
-      return next.slice(0, 8);
-    });
-    setGrowthPinnedAttachments((prev) => {
-      const next = [attachment, ...prev.filter((it) => it.id !== attachment.id)];
-      return next.slice(0, 8);
-    });
-  }, []);
-
-  const pinGrowthContextItem = useCallback((pinnedItem: ContextStudioPinnedItem, attachment: ChatAttachment) => {
-    setIsGrowthDockOpen(true);
-    setGrowthPinnedItems((prev) => {
-      const next = [pinnedItem, ...prev.filter((it) => it.id !== pinnedItem.id)];
-      return next.slice(0, 8);
-    });
-    setGrowthPinnedAttachments((prev) => {
-      const next = [attachment, ...prev.filter((it) => it.id !== attachment.id)];
-      return next.slice(0, 8);
-    });
-  }, []);
+  const handleGrowthWorkerSelect = useCallback(
+    (selection: GrowthContextSelection) => {
+      // No right dock in GrowthOps. Select the matching card and open the bottom Context bar.
+      if (opsDomain !== 'growth') return;
+      const entityId = String(selection.entityId || selection.id || '');
+      const entityType = String(selection.entityType || '');
+      const match =
+        allTasks.find((t) => {
+          const extracted = (t.extractedData || {}) as Record<string, any>;
+          return String(extracted.growth_entity_type || '') === entityType && String(extracted.growth_entity_id || '') === entityId;
+        }) || null;
+      if (match) {
+        setSelectedTask(match);
+        setIsPanelOpen(true);
+      }
+      setIsValidationChatOpen(true);
+      addToast(match ? `Focused: ${selection.title}` : 'Open Context to discuss worker item', 'info', 2000);
+    },
+    [addToast, allTasks, opsDomain]
+  );
 
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
     if (isManualRefresh) setIsRefreshing(true);
@@ -981,19 +879,17 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         target.isContentEditable
       );
 
-      if (isTypingTarget) return;
+      const isEscape = e.key === 'Escape' || e.key === 'Esc';
 
-      if (isValidationChatOpen && e.key === 'Escape') {
+      if (isValidationChatOpen && isEscape) {
         e.preventDefault();
         setIsValidationChatOpen(false);
         return;
       }
 
-      if (opsDomain === 'growth' && isGrowthDockOpen && e.key === 'Escape') {
-        e.preventDefault();
-        setIsGrowthDockOpen(false);
-        return;
-      }
+      // If we're typing in an input/textarea, do not trigger global shortcuts.
+      // Escape is handled above so users can always exit the chat bar.
+      if (isTypingTarget) return;
 
       if (viewMode === 'list' && isSelectAllShortcut({ key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey })) {
         e.preventDefault();
@@ -1009,11 +905,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         if (!selectedTask && tasks[0]) {
           setSelectedTask(tasks[0]);
         }
-        if (opsDomain === 'growth') {
-          setIsGrowthDockOpen(true);
-        } else {
-          setIsValidationChatOpen(true);
-        }
+        // "Context" should behave consistently across ops domains:
+        // open the bottom validation chat bar, and only transition to full Context Studio on send.
+        setIsValidationChatOpen(true);
         return;
       }
 
@@ -1051,7 +945,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, isGrowthDockOpen, opsDomain]);
+  }, [tasks, allTasks.length, viewMode, isValidationChatOpen, selectedTask, opsDomain]);
 
   useEffect(() => {
     if (!session) return;
@@ -2146,6 +2040,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           {/* Validation Chat Bar (replaces swipe actions after Context click) */}
           {isValidationChatOpen && (
             <TaskValidationChatBar
+              opsDomain={opsDomain}
               viewMode={viewMode}
               currentTask={currentTask || null}
               selectedTask={selectedTask}
@@ -2238,31 +2133,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           )}
         </AnimatePresence>
 
-        {/* GrowthOps Docked Context Studio */}
-        <AnimatePresence>
-          {opsDomain === 'growth' && isGrowthDockOpen && !isNarrowViewport && (
-            <motion.div
-              key="growth-context-dock"
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: 760, opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-              className="overflow-hidden flex-shrink-0 border-l border-border bg-[hsl(var(--chat-bg,30_25%_98%))]"
-            >
-              <GrowthOpsContextDock
-                monthKey={monthKey}
-                activeProfileId={activeProfile?.id || ''}
-                activeProfileName={activeProfile?.name || 'Stimulir'}
-                selectedTasks={actionTasks}
-                pinnedItems={growthPinnedItems}
-                pinnedAttachments={growthPinnedAttachments}
-                onPinContextItem={pinGrowthContextItem}
-                onClose={() => setIsGrowthDockOpen(false)}
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
-
         {/* Mobile Drawer - Details */}
         <AnimatePresence>
           {isPanelOpen && isNarrowViewport && (
@@ -2324,40 +2194,6 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           )}
         </AnimatePresence>
 
-        {/* Mobile Drawer - Growth Context Dock */}
-        <AnimatePresence>
-          {opsDomain === 'growth' && isGrowthDockOpen && isNarrowViewport && (
-            <>
-              <motion.div
-                key="growth-context-backdrop"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="fixed inset-0 z-40 bg-black/20"
-                onClick={() => setIsGrowthDockOpen(false)}
-              />
-              <motion.div
-                key="growth-context-drawer"
-                initial={{ x: '100%', opacity: 0 }}
-                animate={{ x: 0, opacity: 1 }}
-                exit={{ x: '100%', opacity: 0 }}
-                transition={{ type: 'spring', stiffness: 340, damping: 34 }}
-                className="fixed inset-y-0 right-0 z-50 w-full overflow-hidden shadow-2xl border-l border-border bg-[hsl(var(--chat-bg,30_25%_98%))]"
-              >
-                <GrowthOpsContextDock
-                  monthKey={monthKey}
-                  activeProfileId={activeProfile?.id || ''}
-                  activeProfileName={activeProfile?.name || 'Stimulir'}
-                  selectedTasks={actionTasks}
-                  pinnedItems={growthPinnedItems}
-                  pinnedAttachments={growthPinnedAttachments}
-                  onPinContextItem={pinGrowthContextItem}
-                  onClose={() => setIsGrowthDockOpen(false)}
-                />
-              </motion.div>
-            </>
-          )}
-        </AnimatePresence>
       </div>
 
       {/* Bottom Stats Bar */}
@@ -2388,257 +2224,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         isOpen={showLivePopover}
         onClose={() => setShowLivePopover(false)}
         opsDomain={opsDomain}
-        onGrowthItemSelect={openGrowthContextDock}
+        onGrowthItemSelect={handleGrowthWorkerSelect}
         engineeringSnapshot={engineeringSnapshot}
       />
 
 
     </div>
-  );
-}
-
-function GrowthOpsContextDock({
-  monthKey,
-  activeProfileId,
-  activeProfileName,
-  selectedTasks,
-  pinnedItems,
-  pinnedAttachments,
-  onPinContextItem,
-  onClose,
-}: {
-  monthKey: string;
-  activeProfileId: string;
-  activeProfileName: string;
-  selectedTasks: Task[];
-  pinnedItems: ContextStudioPinnedItem[];
-  pinnedAttachments: ChatAttachment[];
-  onPinContextItem: (item: ContextStudioPinnedItem, attachment: ChatAttachment) => void;
-  onClose: () => void;
-}) {
-  const { addToast } = useToast();
-  const { session } = useAuth();
-  const scopeKey = useMemo(() => `growth_ops:${activeProfileId || 'no-profile'}:${monthKey}`, [activeProfileId, monthKey]);
-  const taskPinnedItems: ContextStudioPinnedItem[] = useMemo(() => {
-    const items: ContextStudioPinnedItem[] = [];
-    for (const t of selectedTasks) {
-      items.push({
-        id: t.id,
-        title: t.summary,
-        subtitle: `${t.status || 'unknown'}${t.type ? ` · ${t.type}` : ''}`,
-        json: t,
-      });
-    }
-    // Keep unique by id, most-recent first.
-    const seen = new Set<string>();
-    return items.filter((it) => {
-      if (seen.has(it.id)) return false;
-      seen.add(it.id);
-      return true;
-    }).slice(0, 8);
-  }, [selectedTasks]);
-
-  const taskPinnedAttachments: ChatAttachment[] = useMemo(() => {
-    const attachments: ChatAttachment[] = [];
-    for (const t of selectedTasks) {
-      attachments.push({
-        id: t.id,
-        type: 'task',
-        name: t.summary,
-        content: JSON.stringify(t),
-        metadata: { status: t.status, taskType: t.type },
-      });
-    }
-    return attachments;
-  }, [selectedTasks]);
-
-  const mergedPinnedItems = useMemo(() => {
-    const all = [...pinnedItems, ...taskPinnedItems];
-    const seen = new Set<string>();
-    return all.filter((it) => {
-      if (seen.has(it.id)) return false;
-      seen.add(it.id);
-      return true;
-    }).slice(0, 8);
-  }, [pinnedItems, taskPinnedItems]);
-
-  const mergedPinnedAttachments = useMemo(() => {
-    const all = [...pinnedAttachments, ...taskPinnedAttachments];
-    const seen = new Set<string>();
-    return all.filter((it) => {
-      if (seen.has(it.id)) return false;
-      seen.add(it.id);
-      return true;
-    }).slice(0, 8);
-  }, [pinnedAttachments, taskPinnedAttachments]);
-
-  const sessionTopicId = useMemo(() => {
-    return activeProfileId ? `growth_ops:${activeProfileId}:${monthKey}` : `growth_ops:${monthKey}`;
-  }, [activeProfileId, monthKey]);
-
-  const systemPreamble = useMemo(() => {
-    return [
-      'You are Growth Ops.',
-      'When you generate an artifact, ALWAYS output it inside <antArtifact> markup so it can be opened in the Artifact Pane.',
-      'Use pinned context to generate ICPs, qualify leads, draft playbooks, and produce artifacts.',
-      'Available tools: growth_radar and growth_experiment. Use them when the user asks to run scan/simulation.',
-      'If a pinned item came from a worker, treat its metadata as execution context.',
-      'Prefer concise, practical outputs.',
-      'If the user pinned context, treat it as the source of truth.',
-    ].join('\\n');
-  }, []);
-
-  const pinnedLead = useMemo(() => {
-    return mergedPinnedAttachments.find((attachment) => attachment.type === 'lead');
-  }, [mergedPinnedAttachments]);
-
-  const applyPinnedContextToLead = useCallback(async () => {
-    const leadId = pinnedLead?.metadata?.entityId || pinnedLead?.id;
-    if (!leadId) {
-      addToast('Pin a lead first before applying ICP/playbook context', 'info');
-      return;
-    }
-    try {
-      await leadsApi.assign(String(leadId), {
-        assigned_to: ['growth_ops_context'],
-        assigned_by: session?.user?.email || session?.user?.id || 'console',
-      });
-      addToast('Applied current context to lead assignment', 'success');
-    } catch (error) {
-      console.error('Failed to apply context to lead:', error);
-      addToast('Failed to apply context to lead', 'error');
-    }
-  }, [addToast, pinnedLead, session?.user?.email, session?.user?.id]);
-
-  const handleInvokeGrowthTool = useCallback(
-    async (
-      tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead',
-      payload: { scopeKey: string; sessionId?: string; pinnedItems: ContextStudioPinnedItem[] }
-    ) => {
-      if (tool === 'growth_apply_lead') {
-        const leadFromPins = payload.pinnedItems.find(
-          (item) => item.json?.entityType === 'lead' || item.json?.extractedData?.growth_entity_type === 'lead'
-        );
-        const leadId =
-          leadFromPins?.json?.entityId ||
-          leadFromPins?.json?.extractedData?.growth_entity_id ||
-          pinnedLead?.metadata?.entityId ||
-          pinnedLead?.id;
-        if (!leadId) {
-          addToast('Pin a lead first before using @apply-lead.', 'info');
-          return;
-        }
-        await leadsApi.assign(String(leadId), {
-          assigned_to: ['growth_ops_context'],
-          assigned_by: session?.user?.email || session?.user?.id || 'console',
-        });
-        addToast('Applied current context to lead assignment', 'success');
-        return;
-      }
-
-      if (tool === 'growth_radar') {
-        const topicIds = payload.pinnedItems
-          .filter((item) => item.json?.sourceWorker === 'radar' && item.json?.metadata?.topicId)
-          .map((item) => String(item.json.metadata.topicId));
-        await growthOpsApi.runRadar({ topic_ids: topicIds.length > 0 ? topicIds : undefined });
-        addToast('Demand Radar triggered', 'success');
-        return;
-      }
-
-      const experimentFromPins = payload.pinnedItems.find((item) => item.json?.entityType === 'experiment');
-      const experimentId = experimentFromPins?.json?.entityId || experimentFromPins?.json?.metadata?.experimentId;
-      if (experimentId) {
-        await experimentsApi.run(String(experimentId));
-        addToast('Experiment run triggered', 'success');
-        return;
-      }
-
-      const experiments = await experimentsApi.list('draft');
-      const fallback = experiments[0];
-      if (!fallback) {
-        addToast('No draft experiment found to run', 'warning');
-        return;
-      }
-      await experimentsApi.run(fallback.id);
-      addToast(`Experiment run triggered: ${fallback.name}`, 'success');
-    },
-    [addToast]
-  );
-
-  const growthRightControls = (
-    <button
-      type="button"
-      onClick={applyPinnedContextToLead}
-      className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
-      title="Apply generated ICP/playbook context to pinned lead"
-    >
-      Apply To Lead
-    </button>
-  );
-
-  const handlePinArtifactToContext = useCallback(
-    (artifact: { id: string; title: string; type: string; content: string; version: number; updatedAt: string }) => {
-      const itemId = `artifact:${artifact.id}`;
-      onPinContextItem(
-        {
-          id: itemId,
-          title: artifact.title,
-          subtitle: `${artifact.type} · v${artifact.version}`,
-          json: {
-            artifactId: artifact.id,
-            artifactType: artifact.type,
-            updatedAt: artifact.updatedAt,
-          },
-        },
-        {
-          id: itemId,
-          type: 'artifact',
-          name: artifact.title,
-          content: artifact.content,
-          metadata: {
-            artifactId: artifact.id,
-            artifactType: artifact.type,
-            updatedAt: artifact.updatedAt,
-            source: 'context_studio_artifact',
-          },
-        }
-      );
-      addToast('Artifact pinned to context', 'success');
-    },
-    [addToast, onPinContextItem]
-  );
-
-  return (
-    <WorkspaceContextStudio
-      workspace={{
-        scopeKey,
-        title: 'GrowthOps Agent',
-        subtitle: activeProfileName,
-        rightControls: growthRightControls,
-        onExit: onClose,
-      }}
-      chat={{
-        transport: 'growth',
-        sessionTopicId,
-        sessionMetadata: {
-          domain: 'growth_ops',
-          threadType: 'growth_ops_workspace',
-          operationType: 'growth_ops',
-          monthKey,
-          businessProfileId: activeProfileId || undefined,
-        },
-        pinnedAttachments: mergedPinnedAttachments,
-        systemPreamble,
-        autoResume: true,
-        availableTools: ['growth_radar', 'growth_experiment', 'growth_apply_lead'],
-        onInvokeTool: handleInvokeGrowthTool,
-      }}
-      pinnedContext={{
-        items: mergedPinnedItems,
-      }}
-      onPinArtifactToContext={handlePinArtifactToContext}
-      layout={{ variant: 'dock', defaultMode: 'split_artifact' }}
-    />
   );
 }
 
