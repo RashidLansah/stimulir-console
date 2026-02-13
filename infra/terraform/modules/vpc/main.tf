@@ -57,9 +57,11 @@ resource "aws_route_table" "public" {
 }
 
 resource "aws_route_table_association" "public" {
-  for_each = aws_subnet.public
+  # Use stable, plan-time keys derived from input variables (not resource objects).
+  # This prevents "Invalid for_each argument" during initial imports/migrations.
+  for_each = { for idx, _cidr in var.public_subnet_cidrs : tostring(idx) => true }
 
-  subnet_id      = each.value.id
+  subnet_id      = aws_subnet.public[each.key].id
   route_table_id = aws_route_table.public.id
 }
 
@@ -102,8 +104,9 @@ resource "aws_route_table" "private" {
 }
 
 resource "aws_route_table_association" "private" {
-  for_each = var.enable_nat_gateway ? aws_subnet.private : {}
+  # Use stable, plan-time keys derived from input variables (not resource objects).
+  for_each = var.enable_nat_gateway ? { for idx, _cidr in var.private_subnet_cidrs : tostring(idx) => true } : {}
 
-  subnet_id      = each.value.id
+  subnet_id      = aws_subnet.private[each.key].id
   route_table_id = aws_route_table.private[0].id
 }
