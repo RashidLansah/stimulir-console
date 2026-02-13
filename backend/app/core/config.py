@@ -144,7 +144,9 @@ class Settings(BaseSettings):
     CHOREO_OUTBOX_SENDING_TIMEOUT_SECONDS: int = 60
     # Research function runtime controls
     CHOREO_RESEARCH_RETRIES: int = 3
-    CHOREO_RESEARCH_CONCURRENCY: int = 1
+    # Allow parallel research runs across business profiles.
+    # Per-profile single-flight is enforced in choreo_worker via a Postgres advisory lock.
+    CHOREO_RESEARCH_CONCURRENCY: int = 5
     # Reconciliation status gating threshold (0-1 scale)
     GRADUATION_CONFIDENCE_THRESHOLD: float = 0.6
     # Worker runtime kit feature flags
