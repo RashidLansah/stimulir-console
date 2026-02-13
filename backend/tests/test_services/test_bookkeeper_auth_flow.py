@@ -114,11 +114,24 @@ def test_session_only_authenticated_probe_disallows_login():
     assert blocked_reason is None
 
 
-def test_session_only_unauthenticated_probe_requires_takeover():
+def test_session_only_unauthenticated_probe_goes_to_runtime():
     auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
         auth_mode="session_only",
         probe_authenticated=False,
         probe_blocked_reason=None,
+        login_attempted=False,
+    )
+    assert auth_state == "unauthenticated"
+    assert allow_login is False
+    assert requires_handoff is False
+    assert blocked_reason is None
+
+
+def test_session_only_unauthenticated_probe_explicit_block_reqs_handoff():
+    auth_state, allow_login, requires_handoff, blocked_reason = decide_xero_login_policy(
+        auth_mode="session_only",
+        probe_authenticated=False,
+        probe_blocked_reason="login_wall",
         login_attempted=False,
     )
     assert auth_state == "unauthenticated"

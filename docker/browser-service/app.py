@@ -15,6 +15,7 @@ import logging
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -104,6 +105,38 @@ def _history_contains_login_xero(history: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _is_xero_auth_success_callback(final_url: str | None) -> bool:
+    """Treat explicit OIDC callback URLs as authenticated progress indicators."""
+    if not final_url:
+        return False
+
+    lower = final_url.lower()
+    if "login.xero.com" not in lower and "go.xero.com" not in lower and "app.xero.com" not in lower:
+        return False
+
+    parsed = urlparse(final_url)
+    query = parse_qs((parsed.query or "").lower())
+    callback_path = (parsed.path or "").lower()
+
+    has_callback_path = (
+        "/identity/connect/authorize/callback" in lower
+        or "/signin-oidc" in lower
+        or callback_path.endswith("/callback")
+    )
+    if not has_callback_path:
+        return False
+
+    has_auth_code = bool(query.get("code")) or bool(query.get("id_token")) or bool(query.get("access_token"))
+    if has_auth_code:
+        return True
+
+    # Some providers only provide state+nonce before final token exchange.
+    if "state" in query and "nonce" in query and "client_id" in query:
+        return True
+
+    return False
+
+
 def _is_xero_authenticated(final_url: str | None) -> bool:
     if not final_url:
         return False
@@ -112,6 +145,8 @@ def _is_xero_authenticated(final_url: str | None) -> bool:
         return False
     if "/identity/user/login" in url:
         return False
+    if _is_xero_auth_success_callback(final_url):
+        return True
     # go.xero.com (and app.xero.com) are acceptable authenticated landing pages.
     if "go.xero.com" in url or "app.xero.com" in url:
         return True
