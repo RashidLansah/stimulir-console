@@ -20,9 +20,11 @@ croniter>=2.0.1
 playwright>=1.40.0
 
 # OASIS - Multi-agent social simulation (optional)
-# Install with: pip install camel-oasis
+# Optional dependency: keep it out of the default (Docker/CI) install to avoid
+# pulling heavyweight ML stacks (torch + CUDA wheels) into the production image.
+# Install manually when needed:
+#   pip install -r requirements-oasis.txt
 # Requires Python >=3.10,<3.12
-camel-oasis>=0.1.0; python_version < "3.12"
 
 # Choreo - Durable workflow orchestration (enable with CHOREO_ENABLED=true)
 # Local dev override: pip install -e ../../choreo/sdks/python
