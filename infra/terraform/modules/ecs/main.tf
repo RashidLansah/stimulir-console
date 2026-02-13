@@ -94,12 +94,24 @@ resource "aws_ecs_task_definition" "service" {
         name      = k
         valueFrom = v
       }]
-      portMappings = lookup(each.value, "port", null) == null ? [] : [
-        {
-          containerPort = each.value.port
-          protocol      = "tcp"
-        }
-      ]
+      # Allow single-port services (port) and multi-port services (port_mappings/ports).
+      portMappings = (
+        lookup(each.value, "port_mappings", null) != null ? each.value.port_mappings : (
+          lookup(each.value, "ports", null) != null ? [
+            for p in each.value.ports : {
+              containerPort = p
+              protocol      = "tcp"
+            }
+            ] : (
+            lookup(each.value, "port", null) == null ? [] : [
+              {
+                containerPort = each.value.port
+                protocol      = "tcp"
+              }
+            ]
+          )
+        )
+      )
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -145,16 +157,23 @@ resource "aws_ecs_service" "service" {
   deployment_minimum_healthy_percent = lookup(
     each.value,
     "deployment_minimum_healthy_percent",
-    lookup(each.value, "target_group_arn", null) == null ? 50 : 100
+    lookup(each.value, "target_group_arn", null) == null && lookup(each.value, "load_balancers", null) == null ? 50 : 100
   )
   deployment_maximum_percent = lookup(each.value, "deployment_maximum_percent", 200)
 
   dynamic "load_balancer" {
-    for_each = lookup(each.value, "target_group_arn", null) == null ? [] : [1]
+    for_each = lookup(each.value, "load_balancers", null) != null ? each.value.load_balancers : (
+      lookup(each.value, "target_group_arn", null) == null ? [] : [
+        {
+          target_group_arn = each.value.target_group_arn
+          container_port   = lookup(each.value, "container_port", each.value.port)
+        }
+      ]
+    )
     content {
-      target_group_arn = each.value.target_group_arn
+      target_group_arn = load_balancer.value.target_group_arn
       container_name   = each.key
-      container_port   = lookup(each.value, "container_port", each.value.port)
+      container_port   = load_balancer.value.container_port
     }
   }
 

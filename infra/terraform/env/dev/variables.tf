@@ -133,6 +133,11 @@ variable "agent_ping_desired_count" {
   default = 1
 }
 
+variable "agent_auth_desired_count" {
+  type    = number
+  default = 1
+}
+
 variable "growth_browser_service_desired_count" {
   type    = number
   default = 1
