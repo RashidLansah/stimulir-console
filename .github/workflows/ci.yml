@@ -40,7 +40,7 @@ jobs:
           CONTEXT_ENCRYPTION_KEY: "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
         run: |
           source venv/bin/activate
-          pytest tests/ -v --tb=short --no-cov
+          pytest tests/ -v --tb=short
 
       - name: Generate coverage report
         working-directory: backend
@@ -53,7 +53,7 @@ jobs:
           CONTEXT_ENCRYPTION_KEY: "dGVzdC1lbmNyeXB0aW9uLWtleS0zMi1ieXRlcw=="
         run: |
           source venv/bin/activate
-          coverage run --source=app -m pytest tests/ --no-cov -q
+          coverage run --source=app -m pytest tests/ -q
           coverage report --include='app/core/config.py,app/core/auth.py,app/core/database.py,app/models/task.py,app/models/user.py,app/services/crypto.py,app/services/intent_router.py' --fail-under=88 --show-missing
 
       - name: Run Python linting
