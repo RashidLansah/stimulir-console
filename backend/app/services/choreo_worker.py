@@ -23,7 +23,7 @@ import uuid
 from app.services.choreo_runtime import choreo
 
 from app.core.config import settings
-from app.core.database import get_async_session, engine, is_sqlite
+from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
@@ -32,63 +32,6 @@ from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueR
 # Outbox removed - using direct Choreo event sending
 
 logger = logging.getLogger(__name__)
-
-
-def _uuid_to_pg_advisory_int32_pair(value: str) -> tuple[int, int]:
-    """Map a UUID string to two signed int32 keys for pg_advisory_lock(int4, int4)."""
-    u = uuid.UUID(str(value))
-    b = u.bytes
-    k1 = int.from_bytes(b[0:4], "big", signed=False)
-    k2 = int.from_bytes(b[4:8], "big", signed=False)
-    # Convert to signed int32 range for Postgres int4
-    if k1 >= 2**31:
-        k1 -= 2**32
-    if k2 >= 2**31:
-        k2 -= 2**32
-    return k1, k2
-
-
-async def _try_acquire_business_profile_lock(business_profile_id: str):
-    """Single-flight guard per business_profile_id using a dedicated DB connection.
-
-    Returns an open AsyncConnection if acquired, else None.
-    """
-    if not business_profile_id or is_sqlite:
-        return None
-
-    from sqlalchemy import text
-
-    k1, k2 = _uuid_to_pg_advisory_int32_pair(business_profile_id)
-    conn = await engine.connect()
-    try:
-        res = await conn.execute(
-            text("SELECT pg_try_advisory_lock(:k1, :k2)"),
-            {"k1": k1, "k2": k2},
-        )
-        acquired = bool(res.scalar())
-        if not acquired:
-            await conn.close()
-            return None
-        return conn
-    except Exception:
-        await conn.close()
-        raise
-
-
-async def _release_business_profile_lock(conn, business_profile_id: str) -> None:
-    if not conn:
-        return
-    if not business_profile_id or is_sqlite:
-        await conn.close()
-        return
-
-    from sqlalchemy import text
-
-    k1, k2 = _uuid_to_pg_advisory_int32_pair(business_profile_id)
-    try:
-        await conn.execute(text("SELECT pg_advisory_unlock(:k1, :k2)"), {"k1": k1, "k2": k2})
-    finally:
-        await conn.close()
 
 # Choreo configuration
 CHOREO_SERVER_URL = settings.CHOREO_SERVER_URL if hasattr(settings, "CHOREO_SERVER_URL") else "http://localhost:8080"
@@ -394,8 +337,6 @@ async def research_bank_transaction(ctx, step):
     requested_task_id = task_id
     leased_task_id: Optional[str] = None
     current_step: Optional[str] = None
-    profile_lock_conn = None
-    locked_business_profile_id: Optional[str] = None
 
     logger.info(f"Starting research for bank transaction task {task_id}")
 
@@ -433,24 +374,6 @@ async def research_bank_transaction(ctx, step):
             )
         task_id = task_data.get("id") or task_id
         business_profile_id = task_data.get("business_profile_id") or business_profile_id
-
-        # Enforce single-flight per business profile: parallelize across profiles,
-        # but never run concurrent research for the same profile/session context.
-        locked_business_profile_id = business_profile_id
-        profile_lock_conn = await _try_acquire_business_profile_lock(business_profile_id)
-        if not profile_lock_conn:
-            # Don't burn attempts for lock contention; put the task back into the queue.
-            await _rollback_load_task_attempt(
-                task_id,
-                error="profile_lock_contention",
-                run_id=getattr(ctx, "run_id", None),
-            )
-            logger.info(
-                "profile_lock_busy task_id=%s business_profile_id=%s retry_owner=choreo",
-                task_id,
-                business_profile_id,
-            )
-            raise RuntimeError(f"Task {task_id}: business_profile lock busy; retry later")
 
         # Start lease heartbeat while executing
         heartbeat_task = _start_task_lease_heartbeat(task_id, "choreo-worker")
@@ -725,15 +648,6 @@ async def research_bank_transaction(ctx, step):
             await _fail_task(failed_task_id, str(e), trace=trace, run_id=run_id, step_id=current_step)
         raise
     finally:
-        try:
-            await _release_business_profile_lock(profile_lock_conn, locked_business_profile_id or "")
-        except Exception as e:
-            logger.warning(
-                "profile_lock_release_failed task_id=%s business_profile_id=%s error=%s",
-                task_id,
-                locked_business_profile_id,
-                e,
-            )
         if heartbeat_task:
             heartbeat_task.cancel()
             try:
@@ -862,38 +776,6 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                 logger.info(
                     "Promoted %s pending bank_transaction task(s) -> queued leased (load_task guardrail)",
                     promoted.rowcount,
-                )
-
-            # Cleanup: tasks that have exhausted attempts but are still sitting in the
-            # queued-for-agent state (LEASED + lease_id is NULL) will never be picked
-            # again due to the attempt_count < max_attempts filter. Mark them FAILED
-            # deterministically here so they don't appear "stuck in leased" forever.
-            exhausted = await db.execute(
-                update(Task)
-                .where(
-                    and_(
-                        Task.task_type == TaskType.BANK_TRANSACTION.value,
-                        Task.status == TaskStatus.LEASED.value,
-                        Task.lease_id.is_(None),  # queued semantics
-                        Task.attempt_count >= Task.max_attempts,
-                        Task.deleted_at.is_(None),
-                    )
-                )
-                .values(
-                    status=TaskStatus.FAILED.value,
-                    leased_by=None,
-                    leased_at=None,
-                    lease_expires_at=None,
-                    completed_at=now,
-                    last_error=Task.last_error.op("coalesce")("max_attempts_exhausted: attempts exhausted in queue"),
-                    last_error_at=Task.last_error_at.op("coalesce")(now),
-                    last_error_step=Task.last_error_step.op("coalesce")("cleanup-exhausted"),
-                )
-            )
-            if exhausted.rowcount:
-                logger.warning(
-                    "Marked %s exhausted bank_transaction task(s) FAILED (cleanup-exhausted)",
-                    exhausted.rowcount,
                 )
 
             # Step 1: Find and claim task
