@@ -1,0 +1,12 @@
+# Optional OASIS dependencies (not installed by default)
+#
+# Why separate:
+# - `camel-oasis` pulls a heavyweight ML stack (torch + CUDA wheels) that can
+#   exceed GitHub Actions runner disk limits during Docker builds.
+# - The app already gracefully degrades when OASIS is unavailable.
+#
+# Install when you explicitly need Experiment Lab simulations:
+#   pip install -r requirements-oasis.txt
+
+camel-oasis>=0.1.0; python_version < "3.12"
+
