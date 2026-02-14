@@ -109,7 +109,7 @@ jobs:
           # so mirror only that architecture.
           docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
           docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
-          docker push --platform linux/amd64 "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
 
           build_and_push "stimulir-growth-browser-service" docker/browser-service docker/browser-service/Dockerfile
           build_and_push "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
