@@ -183,9 +183,26 @@ export async function simpleChatStream(params: {
     // RN fetch streaming support varies; gracefully fall back.
     const reader = (response as any).body?.getReader?.();
     if (!reader) {
-      // Fallback: collect full text
-      const full = await response.text();
-      params.onChunk(full);
+      // Reliable fallback: use non-streaming endpoint and simulate typing.
+      const res = await simpleChat(params.request);
+      if (!res?.success) {
+        params.onError(res?.error || 'Chat request failed');
+        return;
+      }
+
+      const full = String(res.content || '');
+      const chunkSize = 160;
+      for (let i = 0; i < full.length; i += chunkSize) {
+        if (params.signal?.aborted) {
+          const err: any = new Error('Aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+        params.onChunk(full.slice(i, i + chunkSize));
+        // Keep UI responsive but fast.
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((r) => setTimeout(r, 12));
+      }
       params.onDone();
       return;
     }
