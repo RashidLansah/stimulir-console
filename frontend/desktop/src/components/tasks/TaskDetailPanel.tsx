@@ -195,7 +195,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   }, [task?.id]);
 
   const fetchExecutionDetail = async (): Promise<ExecutionDetailResponse | null> => {
-    if (!task || !session?.access_token) return;
+    if (!task || !session?.access_token) return null;
     setLoadingExecution(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';

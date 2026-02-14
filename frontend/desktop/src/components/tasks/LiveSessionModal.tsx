@@ -136,7 +136,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
   // Fetch execution details
   const fetchExecutionDetail = async (): Promise<ExecutionDetail | null> => {
-    if (!session?.access_token || !task?.id) return;
+    if (!session?.access_token || !task?.id) return null;
 
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
