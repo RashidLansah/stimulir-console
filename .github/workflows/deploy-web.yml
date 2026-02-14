@@ -90,4 +90,25 @@ jobs:
         env:
           DISTRIBUTION_ID: ${{ secrets.WEB_CLOUDFRONT_DISTRIBUTION_ID }}
         run: |
-          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+          set -euo pipefail
+
+          # Invalidation is best-effort. The deploy should still succeed even if invalidation
+          # fails (assets are already uploaded; index.html is uploaded with no-cache headers).
+          if [ -z "${DISTRIBUTION_ID:-}" ]; then
+            if [ "${TARGET_ENV}" = "prod" ]; then
+              # Try to resolve by alias for prod.
+              DISTRIBUTION_ID="$(aws cloudfront list-distributions --query 'DistributionList.Items[?Aliases.Items[0]==`console.stimulir.com`].Id | [0]' --output text 2>/dev/null || true)"
+            fi
+          fi
+
+          if [ -z "${DISTRIBUTION_ID:-}" ] || [ "${DISTRIBUTION_ID}" = "None" ]; then
+            echo "WARN: No CloudFront distribution id configured; skipping invalidation"
+            exit 0
+          fi
+
+          if ! aws cloudfront get-distribution --id "$DISTRIBUTION_ID" >/dev/null 2>&1; then
+            echo "WARN: CloudFront distribution id not found ($DISTRIBUTION_ID); skipping invalidation"
+            exit 0
+          fi
+
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" || true
