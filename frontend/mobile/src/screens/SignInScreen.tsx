@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 
 import { useAuth } from '../state/auth';
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../lib/config';
 
 export function SignInScreen() {
   const { signIn } = useAuth();
@@ -21,6 +22,7 @@ export function SignInScreen() {
   const [error, setError] = useState<string | null>(null);
 
   const canSubmit = useMemo(() => Boolean(email.trim()) && Boolean(password), [email, password]);
+  const missingConfig = !SUPABASE_URL || !SUPABASE_ANON_KEY;
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -35,6 +37,12 @@ export function SignInScreen() {
         </View>
 
         <View style={styles.card}>
+          {missingConfig ? (
+            <Text style={styles.configWarning}>
+              Missing Supabase config. Set `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY` for builds.
+            </Text>
+          ) : null}
+
           <Text style={styles.label}>Email</Text>
           <TextInput
             autoCapitalize="none"
@@ -59,7 +67,7 @@ export function SignInScreen() {
           <TouchableOpacity
             accessibilityRole="button"
             style={[styles.button, !canSubmit && styles.buttonDisabled]}
-            disabled={!canSubmit || loading}
+            disabled={missingConfig || !canSubmit || loading}
             onPress={async () => {
               setLoading(true);
               setError(null);
@@ -105,6 +113,12 @@ const styles = StyleSheet.create({
     padding: 16,
     borderColor: '#334155',
     borderWidth: 1,
+  },
+  configWarning: {
+    color: '#fbbf24',
+    fontWeight: '700',
+    lineHeight: 18,
+    marginBottom: 12,
   },
   label: { color: '#e2e8f0', fontSize: 12, fontWeight: '700', letterSpacing: 0.6, textTransform: 'uppercase' },
   input: {
