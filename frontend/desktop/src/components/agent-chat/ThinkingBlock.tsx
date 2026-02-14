@@ -6,7 +6,6 @@
 
 import React, { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { useAuth } from '@/lib/auth/auth-context';
 import {
   ChevronDown,
   ChevronRight,
@@ -64,8 +63,6 @@ export function ThinkingBlock({
   isExecuting = false,
 }: ThinkingBlockProps) {
   const [isExpanded, setIsExpanded] = useState(false);
-  const { user } = useAuth();
-  const isOverlord = Boolean((user as any)?.is_superadmin);
 
   const hasContent = thinking || (steps && steps.length > 0);
   if (!hasContent && !isExecuting) return null;
@@ -214,7 +211,7 @@ export function ThinkingBlock({
           )}
 
           {/* Trace Link */}
-          {traceId && isOverlord && (
+          {traceId && (
             <a
               href={`/admin/traces?id=${traceId}`}
               className="inline-flex items-center gap-1 text-xs text-[hsl(var(--chat-accent,27_55%_63%))] hover:underline"
