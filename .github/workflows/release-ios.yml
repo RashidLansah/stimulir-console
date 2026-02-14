@@ -45,6 +45,14 @@ jobs:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
 
+      - name: Ensure EAS project is initialized
+        working-directory: frontend/mobile
+        run: |
+          set -euo pipefail
+          # Required for non-interactive EAS commands (secrets/env + builds).
+          # This will link or create the EAS project based on app.json (slug/bundle id).
+          eas init --non-interactive --force
+
       - name: Sync Expo public config (API + Supabase) into EAS secrets
         working-directory: frontend/mobile
         run: |
@@ -64,6 +72,7 @@ jobs:
             exit 1
           fi
 
+          # Deprecated in EAS CLI but still supported; keep until we migrate to eas env.*.
           eas secret:create --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --non-interactive
           eas secret:create --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --non-interactive
           eas secret:create --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --non-interactive
