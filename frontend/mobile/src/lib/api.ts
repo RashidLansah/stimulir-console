@@ -10,6 +10,26 @@ export type MeResponse = {
   is_superadmin: boolean;
 };
 
+export type ChatRole = 'user' | 'assistant' | 'system';
+
+export type SimpleChatMessage = {
+  role: ChatRole;
+  content: string;
+};
+
+export type SimpleChatRequest = {
+  messages: SimpleChatMessage[];
+  mode: 'chat' | 'browser' | 'code' | 'auto' | 'channels';
+  context?: Record<string, any>;
+};
+
+export type SimpleChatResponse = {
+  success: boolean;
+  content?: string;
+  error?: string;
+  model?: string;
+};
+
 async function getAccessToken(): Promise<string> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
@@ -88,6 +108,19 @@ export async function syncUser(): Promise<MeResponse> {
 
 export async function fetchMe(): Promise<MeResponse> {
   return authFetch('/api/v1/users/me');
+}
+
+export async function simpleChat(request: SimpleChatRequest): Promise<SimpleChatResponse> {
+  const domain = String(request?.context?.domain || request?.context?.metadata?.domain || '').toLowerCase().trim();
+  const base = domain === 'growth_ops'
+    ? '/api/v1/growth'
+    : domain === 'engineering_ops'
+    ? '/api/v1/engineering-chat'
+    : '/api/v1/finance-chat';
+  return authFetch(`${base}/chat`, {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
 }
 
 export async function registerNotificationEndpoint(params: {

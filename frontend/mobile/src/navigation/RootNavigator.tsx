@@ -7,6 +7,7 @@ import { SignInScreen } from '../screens/SignInScreen';
 import { MainTabs } from './MainTabs';
 import { TaskDetailScreen } from '../screens/TaskDetailScreen';
 import { LoadingScreen } from '../screens/LoadingScreen';
+import { ContextStudioScreen } from '../screens/ContextStudioScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -28,6 +29,11 @@ export function RootNavigator() {
             name="TaskDetail"
             component={TaskDetailScreen}
             options={{ headerShown: true, title: 'Task' }}
+          />
+          <Stack.Screen
+            name="ContextStudio"
+            component={ContextStudioScreen}
+            options={{ headerShown: true, title: 'Context Studio' }}
           />
         </>
       )}

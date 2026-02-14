@@ -14,12 +14,17 @@ import { useRoute } from '@react-navigation/native';
 import type { RootStackParamList } from '../navigation/types';
 import type { Task } from '../types/api';
 import { fetchTasks } from '../lib/api';
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 type R = RouteProp<RootStackParamList, 'TaskDetail'>;
 
 export function TaskDetailScreen() {
   const route = useRoute<R>();
   const { taskId } = route.params;
+  const navigation = useNavigation<Nav>();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -83,8 +88,15 @@ export function TaskDetailScreen() {
 
                 <View style={styles.divider} />
                 <Text style={styles.note}>
-                  Context Studio, chat, and artifacts will land here next (native parity work in progress).
+                  Use Context Studio to ask follow-ups and pin this task in chat.
                 </Text>
+
+                <TouchableOpacity
+                  style={styles.primaryButton}
+                  onPress={() => navigation.navigate('ContextStudio', { taskId })}
+                >
+                  <Text style={styles.primaryButtonText}>Open Context Studio</Text>
+                </TouchableOpacity>
               </View>
             ) : null}
 
@@ -116,6 +128,14 @@ const styles = StyleSheet.create({
   value: { color: '#e2e8f0', fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right' },
   divider: { height: 1, backgroundColor: 'rgba(51,65,85,0.6)', marginVertical: 12 },
   note: { color: '#cbd5e1', lineHeight: 18 },
+  primaryButton: {
+    marginTop: 14,
+    backgroundColor: '#FFC800',
+    borderRadius: 14,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  primaryButtonText: { color: '#0f172a', fontWeight: '900' },
   secondaryButton: {
     borderColor: '#475569',
     borderWidth: 1,
