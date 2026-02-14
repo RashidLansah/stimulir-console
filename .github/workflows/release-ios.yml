@@ -127,4 +127,6 @@ jobs:
           export FASTLANE_USER="$APPLE_ID"
           export FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD="$APPLE_APP_SPECIFIC_PASSWORD"
 
-          eas submit --platform ios --profile production --non-interactive
+          # CI doesn't have an interactive prompt to select the archive;
+          # submit the latest iOS build produced for this project.
+          eas submit --platform ios --profile production --non-interactive --latest
