@@ -721,6 +721,10 @@ def _render_takeover_page_v2(session_id: str) -> str:
       #tagBlocked { max-width: 220px; }
       #tagPolicy { max-width: 200px; }
       .warn { border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.10); color: rgba(146,64,14,1); }
+      .ok { border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.10); color: rgba(21,128,61,1); }
+      .success-box { margin-top: 14px; padding: 16px; border-radius: 12px; border: 1px solid rgba(34,197,94,0.25); background: rgba(34,197,94,0.06); }
+      .success-box .success-title { font-weight: 700; font-size: 14px; color: rgba(21,128,61,1); }
+      .success-box .success-sub { font-size: 12px; color: var(--st-muted); margin-top: 4px; }
       .hide { display:none; }
       @media (max-width: 980px) {
         .main { grid-template-columns: 1fr; }
@@ -761,31 +765,38 @@ def _render_takeover_page_v2(session_id: str) -> str:
             </div>
             <div style="margin-top: 6px;" class="status" id="status"></div>
 
-            <div class="field">
-              <label for="email">Email</label>
-              <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
-            </div>
-            <div class="field">
-              <label for="password">Password</label>
-              <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
-            </div>
-            <div class="row">
-              <button class="btn primary" id="btnAssistLogin">Sign in</button>
-              <button class="btn" id="btnKeyboard">Keyboard test</button>
-              <button class="btn" id="btnBack">Back to Xero</button>
+            <div id="successBox" class="success-box hide">
+              <div class="success-title">Signed in to Xero</div>
+              <div class="success-sub">Session is authenticated. Click <strong>Snapshot session</strong> above to save cookies and return to automation.</div>
             </div>
 
-            <div id="mfaBox" class="hide" style="margin-top: 12px;">
-              <div class="pill warn" id="mfaHint">MFA required</div>
+            <div id="loginForm">
               <div class="field">
-                <label for="mfaCode">Verification code</label>
-                <input id="mfaCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"/>
+                <label for="email">Email</label>
+                <input id="email" type="email" autocomplete="username" placeholder="you@company.com"/>
+              </div>
+              <div class="field">
+                <label for="password">Password</label>
+                <input id="password" type="password" autocomplete="current-password" placeholder="••••••••"/>
               </div>
               <div class="row">
-                <button class="btn primary" id="btnAssistMfa">Submit code</button>
-                <button class="btn" id="btnMfaRefresh">I approved push, recheck</button>
+                <button class="btn primary" id="btnAssistLogin">Sign in</button>
+                <button class="btn" id="btnKeyboard">Keyboard test</button>
+                <button class="btn" id="btnBack">Back to Xero</button>
               </div>
-              <div class="muted" style="margin-top: 8px;">If assisted fill doesn’t match what you see, use the remote browser.</div>
+
+              <div id="mfaBox" class="hide" style="margin-top: 12px;">
+                <div class="pill warn" id="mfaHint">MFA required</div>
+                <div class="field">
+                  <label for="mfaCode">Verification code</label>
+                  <input id="mfaCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"/>
+                </div>
+                <div class="row">
+                  <button class="btn primary" id="btnAssistMfa">Submit code</button>
+                  <button class="btn" id="btnMfaRefresh">I approved push, recheck</button>
+                </div>
+                <div class="muted" style="margin-top: 8px;">If assisted fill doesn't match what you see, use the remote browser.</div>
+              </div>
             </div>
           </div>
         </div>
@@ -814,13 +825,26 @@ def _render_takeover_page_v2(session_id: str) -> str:
       const baseHost = window.location.hostname;
       const mfaBox = document.getElementById('mfaBox');
       const mfaHint = document.getElementById('mfaHint');
+      const loginForm = document.getElementById('loginForm');
+      const successBox = document.getElementById('successBox');
 
       function setAuthTags(authenticated, blockedReason) {
-        if (tagAuthEl) tagAuthEl.textContent = authenticated ? 'Auth: authenticated' : 'Auth: unauthenticated';
+        if (tagAuthEl) {
+          tagAuthEl.textContent = authenticated ? 'Auth: authenticated' : 'Auth: unauthenticated';
+          tagAuthEl.classList.toggle('ok', authenticated);
+        }
         if (tagBlockedEl) {
           const reason = (blockedReason || '').trim();
           tagBlockedEl.textContent = reason ? `Blocked: ${reason}` : 'Blocked: -';
           tagBlockedEl.classList.toggle('warn', !!reason);
+        }
+        // Toggle login form vs success state
+        if (authenticated) {
+          if (loginForm) loginForm.classList.add('hide');
+          if (successBox) successBox.classList.remove('hide');
+        } else {
+          if (loginForm) loginForm.classList.remove('hide');
+          if (successBox) successBox.classList.add('hide');
         }
       }
 

@@ -131,6 +131,9 @@ interface ExecutionDetailResponse {
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
+  bookkeeper_evidence?: Record<string, unknown> | null;
+  completion_gate?: 'json' | 'evidence' | 'none';
+  completion_gate_reason?: string | null;
 }
 
 export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
@@ -251,6 +254,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   const isBookkeeperFinalized =
     task?.status === 'approved' &&
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
+  const bookkeeperGate =
+    (executionDetail?.completion_gate as any) ||
+    String((task?.extractedData as any)?.bookkeeper_completion_gate || '');
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
     // The worker may set reauth flags before the BrowserContextRequest row is created.
@@ -361,7 +367,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                 </span>
                 {isBookkeeperFinalized && (
                   <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
-                    Auto-booked by Bookkeeper Worker (finalized)
+                    {String(bookkeeperGate).toLowerCase() === 'evidence'
+                      ? 'Finalized (Evidence)'
+                      : 'Finalized (JSON)'}
                   </span>
                 )}
                 <span className="flex items-center gap-1">

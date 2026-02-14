@@ -47,6 +47,87 @@ _XERO_CREDENTIALS_CACHED = False
 _XERO_LOGIN_EMAIL: str = ""
 _XERO_LOGIN_PASSWORD: str = ""
 
+
+def _extract_last_url(history: List[Dict[str, Any]], output: Any) -> Optional[str]:
+    """Best-effort URL anchor for resume determinism."""
+    # Prefer output.final_url (added by browser-service).
+    if isinstance(output, dict):
+        final_url = output.get("final_url")
+        if isinstance(final_url, str) and final_url.strip():
+            return final_url.strip()
+
+    # Fall back to last non-empty history.url.
+    for step in reversed(history or []):
+        if not isinstance(step, dict):
+            continue
+        url = step.get("url")
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    return None
+
+
+def _infer_resume_milestone(history: List[Dict[str, Any]]) -> str:
+    """Coarse milestone mapping from history descriptions for resume cursor."""
+    text = " ".join(
+        str(step.get("description", "") or "")
+        for step in (history or [])
+        if isinstance(step, dict)
+    ).lower()
+    if "view all reconciled" in text or "reconciled transactions" in text:
+        return "verify_reconciled_list"
+    if "clicked a \"ok\"" in text or "clicked ok" in text:
+        return "clicked_ok"
+    if "typed \"database subscription" in text or "description" in text:
+        return "filled_description"
+    if "selected '463" in text or "it software" in text or "account dropdown" in text:
+        return "selected_account"
+    if "typed \"supabase\"" in text:
+        return "entered_vendor"
+    if "found the supabase transaction" in text or "statement line" in text:
+        return "found_statement_line"
+    if "bank rec page" in text or "reconcile" in text:
+        return "opened_bank_rec"
+    if "dashboard" in text:
+        return "on_dashboard"
+    return "unknown"
+
+
+async def _store_bookkeeper_resume_cursor(
+    task_id: str,
+    *,
+    task_data: Dict[str, Any],
+    history: List[Dict[str, Any]],
+    output: Any,
+) -> None:
+    """Persist a minimal resume cursor into extracted_data for deterministic continuation."""
+    from sqlalchemy import select
+
+    extracted = task_data.get("extracted_data") if isinstance(task_data, dict) else {}
+    if not isinstance(extracted, dict):
+        extracted = {}
+
+    resume = {
+        "last_url": _extract_last_url(history or [], output),
+        "milestone": _infer_resume_milestone(history or []),
+        "last_step_number": (history[-1].get("step_number") if history and isinstance(history[-1], dict) else None),
+        "updated_at": datetime.utcnow().isoformat(),
+        # Include stable identifiers for resume verification.
+        "vendor": extracted.get("vendor_name") or extracted.get("contact_name") or extracted.get("description"),
+        "amount": extracted.get("amount"),
+        "currency": extracted.get("currency", "GBP"),
+        "transaction_date": extracted.get("transaction_date") or extracted.get("date"),
+    }
+
+    async with get_async_session() as db:
+        res = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = res.scalar_one_or_none()
+        if not task:
+            return
+        existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        existing["bookkeeper_resume"] = resume
+        task.extracted_data = existing
+        await db.commit()
+
 def _ensure_xero_credentials():
     """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
     global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
@@ -91,6 +172,8 @@ def _sanitize_cookies(cookies: list) -> list:
 
 def _classify_blocked_reason(text: str) -> str:
     lowered = (text or "").lower()
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
     if "credentials not configured" in lowered or "missing_credentials" in lowered:
         return "missing_credentials"
     if (
@@ -275,7 +358,11 @@ async def bookkeep_reconciliation(ctx, step):
     heartbeat_task: Optional[asyncio.Task] = None
     try:
         # Step 1: Load and lease task (atomically with advisory lock)
-        task_data = await step.run("load-task", lambda: _load_bookkeeper_task(task_id))
+        task_data = await step.run(
+            "load-task",
+            lambda: _load_bookkeeper_task(task_id),
+            timeout=float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 20) or 20),
+        )
         if not task_data:
             logger.info(f"Task {task_id} not loadable — skipping")
             return {"outcome": "skipped", "reason": "task_not_loadable"}
@@ -295,12 +382,20 @@ async def bookkeep_reconciliation(ctx, step):
         })
         reconciliation_result = await step.run(
             "bank-reconciliation",
-            lambda: _execute_browser_step(task_data, "bank_reconciliation")
+            lambda: _execute_browser_step(task_data, "bank_reconciliation"),
+            timeout=float(getattr(settings, "BOOKKEEPER_BROWSER_EXEC_TIMEOUT_SECONDS", 600) or 600),
         )
         
         # Store execution history in extracted_data for frontend timeline
         if reconciliation_result.get("history"):
             await _store_execution_timeline(task_id, reconciliation_result["history"])
+            # Also store a resume cursor so follow-up runs can start from an anchored URL/milestone.
+            await _store_bookkeeper_resume_cursor(
+                task_id,
+                task_data=task_data,
+                history=reconciliation_result.get("history") or [],
+                output=reconciliation_result.get("output"),
+            )
         
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "bank-reconciliation",
@@ -309,6 +404,13 @@ async def bookkeep_reconciliation(ctx, step):
 
         blocked_reason = str(reconciliation_result.get("blocked_reason") or "")
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            # Persist resume cursor even on auth-wall exits (useful after takeover).
+            await _store_bookkeeper_resume_cursor(
+                task_id,
+                task_data=task_data,
+                history=reconciliation_result.get("history") or [],
+                output=reconciliation_result.get("output"),
+            )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.TAKEOVER_REQUIRED, {
                 "reason": blocked_reason,
                 "auth_state": reconciliation_result.get("auth_state", "unauthenticated"),
@@ -333,27 +435,85 @@ async def bookkeep_reconciliation(ctx, step):
         if reconciliation_result.get("error"):
             raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
         
-        # Step 4: Verify reconciliation entry
+        # Step 4: Verify reconciliation entry (primary JSON contract gate)
         verification = await step.run(
             "verify-reconciliation",
-            lambda: _verify_reconciliation(task_data, reconciliation_result)
+            lambda: _verify_reconciliation(task_data, reconciliation_result),
+            timeout=float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 20) or 20),
         )
-        
+
+        completion_gate = "none"
+        completion_gate_reason = None
+
+        if verification.get("verified"):
+            completion_gate = "json"
+            completion_gate_reason = "json_contract_verified"
+            await _emit_trace(
+                task_id,
+                ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED,
+                {
+                    "gate": "json",
+                    "amount_ok": True,
+                    "vendor_ok": bool(reconciliation_result.get("vendor_entered") or reconciliation_result.get("account_code_entered")),
+                    "final_url": (reconciliation_result.get("evidence") or {}).get("final_url") if isinstance(reconciliation_result.get("evidence"), dict) else None,
+                },
+            )
+        else:
+            # Step 4b: Evidence-based approval fallback (deterministic, no LLM)
+            evidence_verification = await step.run(
+                "verify-reconciliation-evidence",
+                lambda: _verify_reconciliation_evidence(task_data, reconciliation_result),
+                timeout=float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 20) or 20),
+            )
+            if evidence_verification.get("verified"):
+                completion_gate = "evidence"
+                completion_gate_reason = evidence_verification.get("reason") or "evidence_verified"
+                # Stamp canonical fields so _complete_task and downstream audit behave consistently.
+                reconciliation_result.setdefault("reconciled", True)
+                reconciliation_result.setdefault("success", True)
+                reconciliation_result["method"] = "inferred_success_missing_output"
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED,
+                    {
+                        "gate": "evidence",
+                        "amount_ok": bool(evidence_verification.get("amount_ok", True)),
+                        "vendor_ok": bool(evidence_verification.get("vendor_ok", True)),
+                        "final_url": evidence_verification.get("final_url"),
+                    },
+                )
+            else:
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.RECONCILIATION_GATE_FAILED,
+                    {
+                        "reason": evidence_verification.get("reason") or "missing_json",
+                        "amount_ok": bool(evidence_verification.get("amount_ok", False)),
+                        "vendor_ok": bool(evidence_verification.get("vendor_ok", False)),
+                        "final_url": evidence_verification.get("final_url"),
+                    },
+                )
+
         # Step 5: Capture recording
         recording_data = await step.run(
             "capture-recording",
-            lambda: _capture_recording(reconciliation_result)
+            lambda: _capture_recording(reconciliation_result),
+            timeout=float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 20) or 20),
         )
-        
+
         # Step 6: Complete or fail task
-        if verification.get("verified"):
+        if completion_gate in {"json", "evidence"}:
+            reconciliation_result["completion_gate"] = completion_gate
+            reconciliation_result["completion_gate_reason"] = completion_gate_reason
             await step.run(
                 "finish-bookkeeping",
-                lambda: _complete_task(task_id, reconciliation_result, recording_data)
+                lambda: _complete_task(task_id, reconciliation_result, recording_data),
+                timeout=float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 20) or 20),
             )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
                 "outcome": "approved",
                 "task_id": task_id,
+                "completion_gate": completion_gate,
             })
             logger.info(f"Task {task_id} completed successfully — marked as APPROVED")
             return {
@@ -363,7 +523,9 @@ async def bookkeep_reconciliation(ctx, step):
             }
         else:
             # Verification failed — will trigger Choreo retry
-            raise RuntimeError(f"Reconciliation verification failed: {verification.get('error', 'Unknown error')}")
+            raise RuntimeError(
+                f"Reconciliation verification failed: {verification.get('error', 'Unknown error')}"
+            )
     
     except Exception as e:
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
@@ -874,7 +1036,11 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         }
 
         # Deterministic auth probe (LLM-free), always run (session-first policy).
-        probe = await bookkeeper_browser_agent.probe_auth(task_id=task_id, storage_state=storage_state)
+        probe_timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 20) or 20)
+        probe = await asyncio.wait_for(
+            bookkeeper_browser_agent.probe_auth(task_id=task_id, storage_state=storage_state),
+            timeout=probe_timeout_s,
+        )
         probe_authenticated = bool(probe.get("authenticated"))
         probe_final_url = probe.get("final_url")
         probe_blocked_reason = probe.get("blocked_reason")
@@ -1037,27 +1203,54 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
         logger.info(f"Task {task_id}: executing step '{step_name}' with bookkeeper_browser_agent")
 
-        result = await bookkeeper_browser_agent.execute(
-            task=prompt,
-            credentials={
-                "email": _XERO_LOGIN_EMAIL,
-                "password": _XERO_LOGIN_PASSWORD,
-            },
-            task_id=task_id,
-            storage_state=storage_state,  # Pass stored cookies to bypass bot detection
-            auth_state=auth_state,
-            allow_login=allow_login,
-            record_session=True,
+        extracted_for_expected = task_data.get("extracted_data") if isinstance(task_data.get("extracted_data"), dict) else {}
+        expected = {
+            "vendor": (
+                extracted_for_expected.get("contact_name")
+                or extracted_for_expected.get("vendor_name")
+                or extracted_for_expected.get("vendor")
+                or extracted_for_expected.get("payee")
+            ),
+            "amount": extracted_for_expected.get("amount"),
+            "currency": extracted_for_expected.get("currency"),
+        }
+
+        exec_timeout_s = float(getattr(settings, "BOOKKEEPER_BROWSER_EXEC_TIMEOUT_SECONDS", 600) or 600)
+        result = await asyncio.wait_for(
+            bookkeeper_browser_agent.execute(
+                task=prompt,
+                credentials={
+                    "email": _XERO_LOGIN_EMAIL,
+                    "password": _XERO_LOGIN_PASSWORD,
+                },
+                task_id=task_id,
+                storage_state=storage_state,  # Pass stored cookies to bypass bot detection
+                auth_state=auth_state,
+                allow_login=allow_login,
+                expected=expected,
+                record_session=True,
+            ),
+            timeout=exec_timeout_s,
         )
 
         if result.get("success"):
+            # Normalize shape: canonical output fields live at top-level.
+            # Never compute/override blocked_reason on a successful browser run.
             task_result = result.get("result") or {}
             if not isinstance(task_result, dict):
                 task_result = {"output": task_result}
-            # History is at top level of response, not inside result
+
+            raw_output = result.get("output")
+            if isinstance(raw_output, dict):
+                for k, v in raw_output.items():
+                    task_result.setdefault(k, v)
+            elif raw_output is not None:
+                task_result.setdefault("output", raw_output)
+
+            task_result["success"] = True
             task_result["history"] = result.get("history", [])
-            if result.get("output") is not None:
-                task_result["output"] = result.get("output")
+            if isinstance(result.get("evidence"), dict):
+                task_result["evidence"] = result.get("evidence")
             task_result["auth_state"] = auth_state
             task_result["context_quality_score"] = context_quality_score
             task_result["context_freshness_seconds"] = int(context_age_seconds) if context_age_seconds is not None else None
@@ -1127,6 +1320,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "error": error_message or "Unknown error",
                 "matched": False,
                 "history": result.get("history", []),
+                "evidence": result.get("evidence") if isinstance(result.get("evidence"), dict) else None,
                 "blocked_reason": blocked_reason,
                 "auth_state": auth_state,
                 "context_quality_score": context_quality_score,
@@ -1139,6 +1333,10 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "reauth_requested_at": reauth_requested_at if blocked_reason in AUTH_WALL_BLOCK_REASONS else None,
             }
 
+    except asyncio.TimeoutError:
+        # Ensure the outer choreo function records STEP_FAILED + clears lease.
+        logger.error("Task %s: browser step %s timed out", task_id, step_name)
+        return {"error": f"timeout: step={step_name}", "matched": False, "blocked_reason": "timeout"}
     except Exception as e:
         logger.error(f"Browser step {step_name} failed for task {task_id}: {e}")
         return {"error": str(e), "matched": False}
@@ -1150,7 +1348,8 @@ async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, An
     Checks:
     1. Agent reported reconciled: true
     2. Reconciled amount matches expected amount (within 0.01 tolerance)
-    3. Agent entered a vendor or account code (not blank)
+    3. For "create" method: vendor or account code must be non-blank
+       For "match"/"already_reconciled"/"find_and_match": these fields are optional
     """
     reconciled = result.get("reconciled", result.get("matched", False))
     if not reconciled:
@@ -1173,14 +1372,101 @@ async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, An
         except (ValueError, TypeError):
             pass  # Non-numeric amounts, skip check
 
-    # Must have entered a vendor or account code
-    if not result.get("vendor_entered") and not result.get("account_code_entered"):
-        return {
-            "verified": False,
-            "error": "No vendor or account code reported by agent",
-        }
+    # For create/split methods, the agent must have entered vendor or account code.
+    # For match/find_and_match/already_reconciled, these fields are optional since
+    # the agent selects a pre-existing match rather than filling a form.
+    method = str(result.get("method", "")).strip().lower()
+    methods_without_manual_entry = {"match", "find_and_match", "already_reconciled", "inferred_success_missing_output"}
+    if method not in methods_without_manual_entry:
+        if not result.get("vendor_entered") and not result.get("account_code_entered"):
+            return {
+                "verified": False,
+                "error": "No vendor or account code reported by agent",
+            }
 
     return {"verified": True, "method": result.get("method", "unknown")}
+
+
+def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep evidence small + non-PII. This is stored in extracted_data for audit/debug."""
+    return {
+        "final_url": evidence.get("final_url"),
+        "reconcile_count_before": evidence.get("reconcile_count_before"),
+        "reconcile_count_after": evidence.get("reconcile_count_after"),
+        "reconciled_list_url": evidence.get("reconciled_list_url"),
+        "verified_in_reconciled_list": evidence.get("verified_in_reconciled_list"),
+        "verified_amount": evidence.get("verified_amount"),
+        "verified_vendor": evidence.get("verified_vendor"),
+        "policy_login_xero_observed": evidence.get("policy_login_xero_observed"),
+        "policy_urls": (evidence.get("policy_urls") or [])[:3] if isinstance(evidence.get("policy_urls"), list) else None,
+    }
+
+
+async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    """Evidence-based approval fallback (deterministic, no LLM).
+
+    Accept if:
+    - evidence.verified_in_reconciled_list == true
+    - evidence.verified_amount matches expected amount (±0.01)
+    - evidence.final_url is go.xero.com OR evidence.reconciled_list_url is present
+    """
+    evidence = result.get("evidence")
+    if not isinstance(evidence, dict):
+        return {"verified": False, "reason": "missing_evidence", "amount_ok": False, "vendor_ok": False, "final_url": None}
+
+    expected_amount_raw = (task_data.get("extracted_data") or {}).get("amount")
+    expected_amount = None
+    try:
+        expected_amount = float(expected_amount_raw) if expected_amount_raw is not None else None
+    except (TypeError, ValueError):
+        expected_amount = None
+
+    verified_amount_raw = evidence.get("verified_amount")
+    verified_amount = None
+    try:
+        verified_amount = float(verified_amount_raw) if verified_amount_raw is not None else None
+    except (TypeError, ValueError):
+        verified_amount = None
+
+    amount_ok = True
+    if expected_amount is not None and verified_amount is not None:
+        amount_ok = abs(expected_amount - verified_amount) <= 0.01
+    elif expected_amount is not None and verified_amount is None:
+        amount_ok = False
+
+    vendor_ok = bool(evidence.get("verified_vendor"))
+    in_reconciled = bool(evidence.get("verified_in_reconciled_list"))
+
+    final_url = str(evidence.get("final_url") or "") or None
+    reconciled_list_url = str(evidence.get("reconciled_list_url") or "") or None
+    url_ok = bool((final_url and "go.xero.com" in final_url) or reconciled_list_url)
+
+    if in_reconciled and amount_ok and url_ok:
+        return {
+            "verified": True,
+            "reason": "reconciled_list_verified",
+            "amount_ok": amount_ok,
+            "vendor_ok": vendor_ok,
+            "final_url": final_url,
+        }
+
+    # Enumerate a deterministic failure reason for durable traces.
+    if not in_reconciled:
+        reason = "not_in_reconciled_list"
+    elif not amount_ok:
+        reason = "amount_mismatch"
+    elif not url_ok:
+        reason = "missing_final_url"
+    else:
+        reason = "unknown"
+
+    return {
+        "verified": False,
+        "reason": reason,
+        "amount_ok": amount_ok,
+        "vendor_ok": vendor_ok,
+        "final_url": final_url,
+    }
 
 
 def _capture_recording(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1227,6 +1513,15 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
         existing_data["bookkeeper_processed_at"] = datetime.utcnow().isoformat()
         existing_data["bookkeeper_success"] = True
         existing_data["bookkeeper_terminal_state"] = "approved_reconciliation"
+        # Deterministic completion gate diagnostics (json vs evidence).
+        completion_gate = str(result.get("completion_gate") or "").strip().lower() or "json"
+        if completion_gate not in {"json", "evidence"}:
+            completion_gate = "json"
+        existing_data["bookkeeper_completion_gate"] = completion_gate
+        if result.get("completion_gate_reason"):
+            existing_data["bookkeeper_completion_gate_reason"] = str(result.get("completion_gate_reason"))[:200]
+        if isinstance(result.get("evidence"), dict):
+            existing_data["bookkeeper_evidence_summary"] = _summarize_evidence(result["evidence"])
         existing_data["auth_policy"] = _get_auth_mode()
         existing_data["auth_profile_state"] = "healthy"
         existing_data["reauth_handoff_required"] = False
@@ -1513,6 +1808,239 @@ async def _reset_stale_leases() -> int:
         )
         await db.commit()
         return result.rowcount
+
+
+# =============================================================================
+# Lease Watchdog (Stuck-Run Immunity)
+# =============================================================================
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    except Exception:
+        return default
+    return default
+
+
+async def _get_last_durable_event_at(db, *, session_id: UUID) -> Optional[datetime]:
+    """Best-effort: latest durable session event timestamp for a task."""
+    from sqlalchemy import select, func
+    from app.models.durable_session import DurableSessionEvent
+
+    res = await db.execute(
+        select(func.max(DurableSessionEvent.created_at)).where(
+            DurableSessionEvent.session_id == session_id
+        )
+    )
+    return res.scalar_one_or_none()
+
+
+async def _watchdog_promote_pending_bookkeeping(db) -> int:
+    """Fix bookkeeping tasks accidentally left in legacy PENDING state."""
+    from sqlalchemy import update, and_
+
+    res = await db.execute(
+        update(Task)
+        .where(
+            and_(
+                Task.task_type == TaskType.BOOKKEEPING.value,
+                Task.status == TaskStatus.PENDING.value,
+                Task.deleted_at.is_(None),
+            )
+        )
+        .values(status=TaskStatus.BOOKKEEPING.value)
+    )
+    return int(res.rowcount or 0)
+
+
+async def _bookkeeper_watchdog_tick_once() -> None:
+    """Reclaim expired/stalled bookkeeper leases and re-enqueue safely."""
+    from sqlalchemy import select, and_
+
+    now = datetime.utcnow()
+    stall_seconds = int(getattr(settings, "BOOKKEEPER_STALL_SECONDS", 300) or 300)
+    stall_max_resets = int(getattr(settings, "BOOKKEEPER_STALL_MAX_RESETS", 2) or 2)
+
+    to_requeue: list[tuple[str, Optional[str], int]] = []
+    trace_events: list[tuple[str, str, dict]] = []
+
+    async with get_async_session() as db:
+        # 0) Promote bookkeeping tasks that are stuck as PENDING (should be BOOKKEEPING).
+        promoted = await _watchdog_promote_pending_bookkeeping(db)
+        if promoted:
+            logger.warning("Bookkeeper watchdog: promoted %s bookkeeping task(s) pending->bookkeeping", promoted)
+
+        # 1) Scan leased bookkeeping tasks (bounded) and detect expired/stalled.
+        res = await db.execute(
+            select(Task)
+            .where(
+                and_(
+                    Task.task_type == TaskType.BOOKKEEPING.value,
+                    Task.status == TaskStatus.LEASED.value,
+                    Task.lease_id.is_not(None),
+                    Task.deleted_at.is_(None),
+                )
+            )
+            .order_by(Task.leased_at.asc().nullsfirst())
+            .limit(50)
+        )
+        leased_tasks = list(res.scalars().all())
+
+        for task in leased_tasks:
+            task_id = str(task.id)
+            lease_expires_at = task.lease_expires_at
+            leased_at = task.leased_at
+            lease_age_seconds = int((now - leased_at).total_seconds()) if leased_at else None
+
+            expired = bool(lease_expires_at and lease_expires_at < now)
+            if not expired:
+                # Stall detection requires "no durable events recently".
+                last_event_at = await _get_last_durable_event_at(db, session_id=task.id)
+                last_progress_at = last_event_at or leased_at
+                stalled = bool(last_progress_at and (now - last_progress_at).total_seconds() > stall_seconds)
+            else:
+                stalled = False
+                last_event_at = await _get_last_durable_event_at(db, session_id=task.id)
+
+            if not expired and not stalled:
+                continue
+
+            # If attempts exhausted, terminalize as FAILED to avoid infinite leased blocks.
+            if (task.attempt_count or 0) >= (task.max_attempts or 3):
+                task.status = TaskStatus.FAILED.value
+                task.lease_id = None
+                task.leased_by = None
+                task.leased_at = None
+                task.lease_expires_at = None
+                extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+                extracted["bookkeeper_error"] = "max_attempts_exhausted: watchdog terminalized stalled lease"
+                extracted["bookkeeper_error_meta"] = {
+                    "blocked_reason": "timeout" if stalled else "unknown",
+                    "attempt_count": task.attempt_count,
+                    "retryable": False,
+                    "captured_at": now.isoformat(),
+                }
+                task.extracted_data = extracted
+                trace_events.append(
+                    (
+                        task_id,
+                        ds.DurableSessionEventTypes.STEP_FAILED,
+                        {
+                            "error": "watchdog_terminalized: attempts exhausted",
+                            "blocked_reason": "timeout" if stalled else "unknown",
+                            "attempt_count": task.attempt_count,
+                            "retryable": False,
+                        },
+                    )
+                )
+                continue
+
+            extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+            seq = _coerce_int(extracted.get("bookkeeping_enqueue_seq"), 0) + 1
+            extracted["bookkeeping_enqueue_seq"] = seq
+
+            if stalled:
+                stall_count = _coerce_int(extracted.get("bookkeeper_stall_count"), 0) + 1
+                extracted["bookkeeper_stall_count"] = stall_count
+                extracted["bookkeeper_stall_detected_at"] = now.isoformat()
+
+                if stall_count > stall_max_resets:
+                    # Stop burning retries; require manual attention.
+                    prev_lease_id = str(task.lease_id) if task.lease_id else None
+                    prev_leased_by = task.leased_by
+                    task.status = TaskStatus.NEEDS_CONTEXT.value
+                    extracted["needs_context_reason"] = (
+                        "Bookkeeper execution stalled repeatedly. "
+                        "Start takeover or release the lease and retry."
+                    )
+                    extracted["reauth_handoff_required"] = False
+                    # Clear lease fields
+                    task.lease_id = None
+                    task.leased_by = None
+                    task.leased_at = None
+                    task.lease_expires_at = None
+                    task.extracted_data = extracted
+                    trace_events.append(
+                        (
+                            task_id,
+                            ds.DurableSessionEventTypes.LEASE_STALLED_RESET,
+                            {
+                                "previous_lease_id": prev_lease_id,
+                                "previous_leased_by": prev_leased_by,
+                                "lease_age_seconds": lease_age_seconds,
+                                "last_event_at": last_event_at.isoformat() if last_event_at else None,
+                                "stall_count": stall_count,
+                                "action": "needs_context",
+                            },
+                        )
+                    )
+                    continue
+
+                reset_event_type = ds.DurableSessionEventTypes.LEASE_STALLED_RESET
+            else:
+                reset_event_type = ds.DurableSessionEventTypes.LEASE_EXPIRED_RESET
+
+            # Reclaim lease back to BOOKKEEPING and re-enqueue.
+            prev_lease_id = str(task.lease_id) if task.lease_id else None
+            prev_leased_by = task.leased_by
+
+            task.status = TaskStatus.BOOKKEEPING.value
+            task.lease_id = None
+            task.leased_by = None
+            task.leased_at = None
+            task.lease_expires_at = None
+            task.extracted_data = extracted
+
+            to_requeue.append(
+                (task_id, str(task.business_profile_id) if task.business_profile_id else None, seq)
+            )
+            trace_events.append(
+                (
+                    task_id,
+                    reset_event_type,
+                    {
+                        "previous_lease_id": prev_lease_id,
+                        "previous_leased_by": prev_leased_by,
+                        "lease_age_seconds": lease_age_seconds,
+                        "last_event_at": last_event_at.isoformat() if last_event_at else None,
+                        "enqueue_seq": seq,
+                        "action": "requeue",
+                    },
+                )
+            )
+
+        await db.commit()
+
+    # Emit durable events (best-effort) + re-enqueue after DB commit.
+    for task_id, event_type, payload in trace_events:
+        await _emit_trace(task_id, event_type, payload)
+
+    for task_id, business_profile_id, seq in to_requeue:
+        try:
+            await emit_bookkeeping_event(task_id=task_id, business_profile_id=business_profile_id, enqueue_seq=seq)
+        except Exception as e:
+            logger.warning("Bookkeeper watchdog: failed to re-enqueue task %s: %s", task_id, e)
+
+
+async def start_bookkeeper_lease_watchdog() -> None:
+    """Background loop: reclaim expired/stalled bookkeeper leases and requeue."""
+    interval_s = int(getattr(settings, "BOOKKEEPER_LEASE_WATCHDOG_INTERVAL_SECONDS", 30) or 30)
+    logger.info("Starting bookkeeper lease watchdog (interval=%ss)", interval_s)
+    while True:
+        try:
+            await _bookkeeper_watchdog_tick_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Bookkeeper lease watchdog tick failed: %s", e)
+        await asyncio.sleep(interval_s)
 
 
 # =============================================================================

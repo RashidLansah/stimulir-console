@@ -39,6 +39,7 @@ class RuntimeTasks:
     growth_worker_task: Optional[asyncio.Task] = None
     experiment_scheduler_task: Optional[asyncio.Task] = None
     bookkeeper_worker_task: Optional[asyncio.Task] = None
+    bookkeeper_watchdog_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
 
@@ -50,6 +51,7 @@ class RuntimeTasks:
             self.growth_worker_task,
             self.experiment_scheduler_task,
             self.bookkeeper_worker_task,
+            self.bookkeeper_watchdog_task,
             self.notification_dispatcher_task,
             self.linear_ingestion_task,
         ):
@@ -88,10 +90,15 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
     if run_research:
         if settings.CHOREO_ENABLED:
             from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
+            from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
 
             if not getattr(settings, "WORKER_RUNTIME_DURABLE_ENABLED", False):
                 tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
             tasks.choreo_worker_task = asyncio.create_task(start_choreo_worker())
+            # Bookkeeper runs share the same Choreo worker loop in CHOREO mode.
+            # Start a lease watchdog so bookkeeping leases are reclaimed even if the worker wedges.
+            if getattr(settings, "BOOKKEEPER_ENABLED", False) and tasks.bookkeeper_watchdog_task is None:
+                tasks.bookkeeper_watchdog_task = asyncio.create_task(start_bookkeeper_lease_watchdog())
             if tasks.lease_cleanup_task:
                 logger.info("Started choreo research worker and lease cleanup worker")
             else:
@@ -107,6 +114,7 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
         if settings.CHOREO_ENABLED:
             from app.services import bookkeeper_worker  # noqa: F401
             from app.services.choreo_worker import start_choreo_worker, start_lease_cleanup_worker
+            from app.services.bookkeeper_worker import start_bookkeeper_lease_watchdog
 
             # In choreo mode, bookkeeper functions are served by the shared choreo worker.
             # Ensure the worker is running even if this process is dedicated to bookkeeper.
@@ -114,6 +122,8 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
                 tasks.lease_cleanup_task = asyncio.create_task(start_lease_cleanup_worker())
             if tasks.choreo_worker_task is None:
                 tasks.choreo_worker_task = asyncio.create_task(start_choreo_worker())
+            if tasks.bookkeeper_watchdog_task is None:
+                tasks.bookkeeper_watchdog_task = asyncio.create_task(start_bookkeeper_lease_watchdog())
             if tasks.lease_cleanup_task:
                 logger.info("Registered bookkeeper functions on shared choreo worker")
             else:

@@ -85,6 +85,9 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
         matched_inv = extracted_data.get("matched_invoice", {})
         line_items = extracted_data.get("line_items", [])
         first_line = line_items[0] if line_items else {}
+        resume = extracted_data.get("bookkeeper_resume", {}) if isinstance(extracted_data, dict) else {}
+        if not isinstance(resume, dict):
+            resume = {}
 
         variables = {
             "vendor_name": (
@@ -120,6 +123,9 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
             "has_stored_cookies": extracted_data.get("has_stored_cookies", ""),
             "auth_state": extracted_data.get("auth_state", "unknown"),
             "allow_login": extracted_data.get("allow_login", "true"),
+            "resume_last_url": resume.get("last_url", ""),
+            "resume_milestone": resume.get("milestone", ""),
+            "resume_at": resume.get("updated_at", ""),
         }
 
         logger.debug(f"Rendering prompt for {step_name} with xero_email={_XERO_LOGIN_EMAIL[:5]}... has_stored_cookies={variables.get('has_stored_cookies', 'NOT_SET')}")
@@ -171,66 +177,20 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 {credential_section}
 """
 
-    # Xero reconciliation UI is easy for models to misinterpret (Create is a tab, not a submit CTA).
-    # Append deterministic UI notes so DB prompt versions can't drift into "click Create to submit".
-    xero_ui_notes = ""
+    resume_hint = ""
     if step_name == "bank_reconciliation":
-        vendor_name = (variables.get("vendor_name") or "").strip() or "the vendor"
-        currency = (variables.get("currency") or "GBP").strip()
-        amount = (variables.get("amount") or "").strip()
-        transaction_date = (variables.get("transaction_date") or "").strip()
-        account_code = (variables.get("account_code") or "").strip()
-        category = (variables.get("category") or "").strip()
-        xero_ui_notes = f"""
+        resume_url = (variables.get("resume_last_url") or "").strip()
+        resume_milestone = (variables.get("resume_milestone") or "").strip()
+        if resume_url or resume_milestone:
+            resume_hint = f"""
 
-== XERO UI NOTES (READ CAREFULLY) ==
-- "Create" is a TAB in the right panel. There is usually NO "Create" submit button.
-- After filling the Create form, the action that actually reconciles is the bottom button labeled "OK" or "OK Save" (or "Reconcile" on Match tab).
-- The "Add details" link is OPTIONAL (expands extra fields). It is NOT the reconcile/submit action.
-- Selecting the statement line should open the right-side panel with tabs (Match/Create/Transfer/Discuss). If you only tick a checkbox and the panel isn't visible, click the statement line itself.
-
-== FIND THE RIGHT LINE (ALLOW SMALL DATE DRIFT) ==
-- Prioritize matching {currency} {amount} and {vendor_name}.
-- The date can be off by +/- 1 day due to timezone/posting differences (target: {transaction_date}).
-
-== CREATE TAB: HOW TO FILL (NO SILENT FAILS) ==
-- Who: type "{vendor_name}" and select the suggested contact (not just free text).
-- What: click the account dropdown and SELECT an option.
-  - If account code "{account_code}" is not available, select the closest "Software" / "IT Software" / "{category}" expense account.
-- Why: "{variables.get("description") or ""}"
-- After clicking OK/OK Save, verify success by one of:
-  - the statement line disappears/marks reconciled, OR
-  - the reconcile item count decreases (e.g., "Reconcile 14 items" -> "Reconcile 13 items").
-- If nothing changes, look for validation errors (red-highlight fields / required markers) and fix them before retrying OK.
-
-== IF THE TARGET LINE IS NOT IN THE RECONCILE LIST ==
-- It may already be reconciled (for example, manually or by a previous run).
-- Click "View all Reconciled" (or open the "Reconciled transactions" list) and use the search box to find the transaction by:
-  - Payee: "{vendor_name}"
-  - Amount: {currency} {amount}
-  - Date: near {transaction_date}
-- If you find a reconciled row matching the vendor + amount (and close date), treat the task as SUCCESS and return:
-  - "reconciled": true
-  - "method": "already_reconciled"
-  - Fill "vendor_entered"/"account_code_entered" from what you can read in the reconciled row (account code is often visible there).
-  - "amount_reconciled" should be the reconciled amount shown (must match {amount}).
-  - Put in "notes" that the line was already reconciled and include whether it looked "Manual" vs "Match/Create" if visible.
+== RESUME HINT ==
+- Previous checkpoint: {resume_milestone or "unknown"}
+- Last URL: {resume_url or "unknown"}
+- First check if the line is already reconciled before re-reconciling.
 """
 
-    output_contract = """
-
-== OUTPUT CONTRACT (FINAL RESPONSE JSON ONLY) ==
-- Your final response MUST be a single JSON object (no markdown, no surrounding text).
-- If blocked by auth, return:
-{
-  "reconciled": false,
-  "reauth_required": true,
-  "blocked_reason": "login_wall|waf_block|missing_credentials",
-  "notes": "short reason"
-}
-"""
-
-    return f"{rendered_prompt.rstrip()}{guardrails}{xero_ui_notes}{output_contract}\n"
+    return f"{rendered_prompt.rstrip()}{guardrails}{resume_hint}\n"
 
 
 def _get_default_prompt(step_name: str) -> str:
@@ -283,69 +243,62 @@ Return a single JSON object as your final response:
   "notes": "Any observations"
 }""",
 
-        "bank_reconciliation": """Reconcile a bank transaction in Xero for the "Mettle" account.
+        "bank_reconciliation": """Reconcile a bank transaction in Xero.
 
-{{#if has_stored_cookies}}== STORED SESSION COOKIES AVAILABLE ==
-You have stored Xero session cookies. You should already be logged in.{{/if}}
+== TARGET TRANSACTION ==
+Vendor: {{vendor_name}}
+Amount: {{currency}} {{amount}}
+Date: {{transaction_date}} (allow +/-1 day drift)
+Description: {{description}}
+{{#if account_code}}Account: {{account_code}}{{/if}}
+{{#if category}}Category: {{category}}{{/if}}
+{{#if matched_invoice}}Matched Invoice: {{invoice_reference}}{{/if}}
 
-== TRANSACTION TO RECONCILE ==
-- Vendor/Payee: {{vendor_name}}
-- Amount: {{currency}} {{amount}}
-- Date: {{transaction_date}}
-- Description: {{description}}
-- Category: {{category}}
-{{#if matched_invoice}}- Matched Invoice: {{invoice_reference}}{{/if}}
-{{#if account_code}}- Suggested Account: {{account_code}}{{/if}}
+== STEPS (follow in order, stop if stuck after 3 retries on any step) ==
 
-== NAVIGATION ==
-{{#if has_stored_cookies}}OPTION A (Direct access with cookies - TRY FIRST):
-1. Navigate directly to https://go.xero.com/Bank/BankAccounts.aspx (Bank accounts page)
-2. If you see the bank accounts page, proceed to step 3 below
-3. If redirected to login, go to Option B
+1. Navigate to https://go.xero.com/ — you have stored session cookies.
+   If redirected to login, STOP and return {"reconciled": false, "reauth_required": true, "blocked_reason": "login_wall"}.
 
-OPTION B (if Option A fails):{{/if}}
-1. Navigate to Xero login at https://login.xero.com/ or via the Xero homepage
-2. Log in with the provided credentials
-3. Navigate to Xero Banking section (look for "Business" menu then "Bank accounts")
-4. Find the "Mettle" bank account card
-5. Click the "Reconcile X items" button on the Mettle card
+2. Go to Business > Bank accounts. Find the "Mettle" account card and click "Reconcile N items".
 
-== FIND THE TRANSACTION ==
-4. You'll see a two-panel view: bank statement lines on LEFT, matching options on RIGHT
-5. Find the line matching amount {{currency}} {{amount}} near date {{transaction_date}}
-6. If not visible, use get_dom() to see page content or scroll down
+3. On the reconciliation page you see bank statement lines on the LEFT.
+   Find the line matching {{currency}} {{amount}} from {{vendor_name}} near {{transaction_date}}.
+   If not visible, scroll down or use the search/filter. Use get_dom() to inspect page content.
 
-== RECONCILE ==
-7. Check the "Match" tab first — if Xero found an existing match, select it and click "Reconcile"
-8. If no match, click the "Create" tab and fill in:
-   - Who: "{{vendor_name}}"
-   - What: Select "{{account_code}}" (or search "{{category}}")
-   - Why: "{{description}}"
-   - Tax Rate: Leave as default
-9. IMPORTANT: "Create" is a TAB (not a submit button). After filling the form, click the bottom "OK" / "OK Save" button to reconcile.
-10. If you see an "Add details" link, it expands optional fields. It is NOT the reconcile/submit action.
-11. Verify success by checking the statement line is marked reconciled/disappears, or the "Reconcile X items" count decreases.
+4. Click the statement line row itself (not just the checkbox) to open the right-side panel with tabs: Match / Create / Transfer / Discuss.
 
-== SPLIT TRANSACTIONS ==
-If the amount doesn't match a single item but matches multiple:
-- Click "Options" above the statement line, select "Split"
-- Allocate portions across account codes
+5. CHECK MATCH TAB FIRST: If Xero found an existing invoice/bill match, tick it and click "Reconcile" at the bottom. Skip to step 8.
 
-== PARTIAL MATCHES ==
-If only a partial match exists:
-- Use "Find & Match" tab, search for vendor or amount, select closest match
+6. If no match, click the "Create" TAB (it is a tab selector, NOT a submit button) and fill:
+   - Who: type "{{vendor_name}}" and select from dropdown suggestions
+   - What: click the account dropdown and SELECT "{{account_code}}"{{#if category}} (or search "{{category}}"){{/if}}
+   - Why: type "{{description}}"
+   - Tax: leave default
 
-Return a single JSON object as your final response:
+7. Click the "OK" button at the bottom of the panel. This is the actual reconcile/submit action.
+   "Add details" is NOT the submit — it just expands optional fields. Ignore it.
+
+8. VERIFY: confirm success by checking ONE of:
+   - The statement line disappears from the list
+   - The "Reconcile N items" counter decreased
+   - A success banner appears
+   If validation errors appear (red highlights), fix them and click OK again.
+
+9. IF THE LINE IS MISSING from the reconcile list, it may already be reconciled.
+   Click "View all Reconciled" and search for {{vendor_name}} + {{currency}} {{amount}}.
+   If found, return success with method "already_reconciled".
+
+Return ONLY a JSON object (no markdown, no extra text):
 {
-  "reconciled": true/false,
-  "method": "match|create|split|find_and_match|already_reconciled",
-  "vendor_entered": "vendor name typed or selected",
-  "account_code_entered": "account code selected",
-  "amount_reconciled": "exact amount reconciled",
-  "description_entered": "description typed",
-  "xero_transaction_url": "current URL",
-  "items_remaining": "number in Reconcile X items after, if visible",
-  "notes": "Any observations"
+  "reconciled": true,
+  "method": "match|create|already_reconciled",
+  "vendor_entered": "vendor name or null if match method",
+  "account_code_entered": "account code or null if match method",
+  "amount_reconciled": "{{amount}}",
+  "description_entered": "description or null",
+  "xero_transaction_url": "current page URL",
+  "items_remaining": "N or null",
+  "notes": "brief observation"
 }""",
     }
 

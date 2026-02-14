@@ -20,8 +20,7 @@ logger = logging.getLogger(__name__)
 # NEBIUS AI STUDIO CONFIGURATION
 # =============================================================================
 
-# NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1/"
+NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
 
 # Default model for chat
 NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
