@@ -27,6 +27,7 @@ import {
 import { useToast } from '@/components/ui/toaster';
 import { Link } from 'react-router-dom';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { useAuth } from '@/lib/auth/auth-context';
 
 // Fallback prompt templates (used if no templates exist in Overlord)
 const FALLBACK_PROMPT_TEMPLATES = [
@@ -65,6 +66,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   const [viewMode, setViewMode] = useState<'active' | 'archived'>('active');
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+  const { user } = useAuth();
+  const isOverlord = Boolean((user as any)?.is_superadmin);
 
   // New playbook form state
   const [newPlaybook, setNewPlaybook] = useState({
@@ -404,14 +407,16 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
               <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className="text-sm font-medium">Prompt Template (optional)</label>
-                  <Link 
-                    to="/admin?tab=prompts" 
-                    className="flex items-center gap-1 text-xs text-primary hover:underline"
-                  >
-                    <ScrollText className="w-3 h-3" />
-                    Manage Templates
-                    <ExternalLink className="w-3 h-3" />
-                  </Link>
+                  {isOverlord ? (
+                    <Link
+                      to="/admin?tab=prompts"
+                      className="flex items-center gap-1 text-xs text-primary hover:underline"
+                    >
+                      <ScrollText className="w-3 h-3" />
+                      Manage Templates
+                      <ExternalLink className="w-3 h-3" />
+                    </Link>
+                  ) : null}
                 </div>
                 <select
                   value={generateForm.selectedTemplateKey}

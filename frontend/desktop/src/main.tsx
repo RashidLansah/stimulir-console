@@ -7,10 +7,13 @@ import { DesktopSplitView } from './pages/DesktopSplitView'
 import { SessionReplay } from './pages/SessionReplay'
 import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
+import { SignupStatus } from './pages/SignupStatus'
 import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
 import { IntegrationsCallback } from './pages/IntegrationsCallback'
+import { SignupRequests } from './pages/admin/SignupRequests'
+import { ConsoleUsers } from './pages/admin/ConsoleUsers'
 import { AuthProvider } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
@@ -39,13 +42,17 @@ function GrowthOpsContextRoute() {
 }
 
 const router = createBrowserRouter([
-  {
-    path: "/login",
-    element: <Login />,
-  },
-  {
-    path: "/auth/callback",
-    element: <AuthCallback />,
+      {
+        path: "/login",
+        element: <Login />,
+      },
+      {
+        path: "/signup/status",
+        element: <RequireAuth><SignupStatus /></RequireAuth>,
+      },
+      {
+        path: "/auth/callback",
+        element: <AuthCallback />,
   },
   {
     // OAuth callback for Nango integrations (opened in popup)
@@ -131,8 +138,22 @@ const router = createBrowserRouter([
         element: <RequireAuth><BusinessProfiles /></RequireAuth>,
       },
       {
+        path: "admin/signup-requests",
+        element: <RequireAuth><RequireOverlord><SignupRequests /></RequireOverlord></RequireAuth>,
+      },
+      {
+        path: "admin/console-users",
+        element: <RequireAuth><RequireOverlord><ConsoleUsers /></RequireOverlord></RequireAuth>,
+      },
+      {
         path: "admin/:tab?",
-        element: <RequireAuth><AdminDashboard /></RequireAuth>,
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <AdminDashboard />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
       },
       {
         path: "context/:taskId",
