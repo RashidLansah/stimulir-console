@@ -99,15 +99,6 @@ jobs:
           REPO_PREFIX="stimulir-${TARGET_ENV}"
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
 
-          # Tag strategy:
-          # - Always push immutable tag (IMAGE_TAG) for Terraform deployments.
-          # - Also push an env alias tag (dev/staging/prod) for fast rollbacks or manual testing.
-          # - For prod, also update :latest to keep legacy task defs from failing (best-effort).
-          EXTRA_TAGS=("${TARGET_ENV}")
-          if [ "${TARGET_ENV}" = "prod" ]; then
-            EXTRA_TAGS+=("latest")
-          fi
-
           build_and_push_one() {
             local service_name="$1"
             local context_path="$2"
@@ -117,9 +108,6 @@ jobs:
             echo "Building and pushing $primary_uri from $dockerfile_path"
 
             local tag_args=("--tag" "$primary_uri")
-            for extra_tag in "${EXTRA_TAGS[@]}"; do
-              tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$extra_tag")
-            done
 
             docker buildx build \
               --platform linux/amd64 \
@@ -139,9 +127,6 @@ jobs:
             local tag_args=()
             for service_name in "$@"; do
               tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG")
-              for extra_tag in "${EXTRA_TAGS[@]}"; do
-                tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$extra_tag")
-              done
             done
 
             echo "Building once and pushing to: $*"
@@ -174,10 +159,6 @@ jobs:
           docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
           docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
           docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
-          for extra_tag in "${EXTRA_TAGS[@]}"; do
-            docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$extra_tag"
-            docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$extra_tag"
-          done
 
           # Browser service: same base image reused by multiple services; build once and multi-tag.
           build_and_push_multi docker/browser-service docker/browser-service/Dockerfile \
