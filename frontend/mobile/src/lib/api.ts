@@ -96,6 +96,10 @@ export async function updateTaskStatus(params: {
   });
 }
 
+export async function fetchTaskContinuation(taskId: string): Promise<any> {
+  return authFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}/continuation`);
+}
+
 export async function fetchNotifications(): Promise<NotificationItem[]> {
   const response = await authFetch('/api/v1/notifications?limit=30');
   return response.notifications || [];

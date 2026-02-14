@@ -18,9 +18,17 @@ import { WebView } from 'react-native-webview';
 
 import type { RootStackParamList } from '../navigation/types';
 import type { Task } from '../types/api';
-import { fetchTaskById, fetchTasks, fetchTasksForProfile, simpleChatStream, type SimpleChatMessage } from '../lib/api';
+import {
+  fetchTaskById,
+  fetchTaskContinuation,
+  fetchTasks,
+  fetchTasksForProfile,
+  simpleChatStream,
+  type SimpleChatMessage,
+} from '../lib/api';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useProfiles } from '../state/profile';
+import type { PinnedItem } from '../types/pinned';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -60,12 +68,22 @@ export function ContextStudioScreen() {
 
   const [domain, setDomain] = useState<'finance_ops' | 'engineering_ops' | 'growth_ops'>('finance_ops');
 
+  const [pinnedItems, setPinnedItems] = useState<PinnedItem[]>([]);
+  const [openPinned, setOpenPinned] = useState<PinnedItem | null>(null);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteText, setNoteText] = useState('');
+
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
   const scrollRef = useRef<ScrollView | null>(null);
 
   const storageKey = useMemo(() => {
     const profile = selectedProfileId || 'all';
     return `stimulir:context_studio_v1:${profile}:${taskId}:${domain}`;
+  }, [domain, selectedProfileId, taskId]);
+
+  const pinnedKey = useMemo(() => {
+    const profile = selectedProfileId || 'all';
+    return `stimulir:pinned_items_v1:${profile}:${taskId}:${domain}`;
   }, [domain, selectedProfileId, taskId]);
 
   const pinnedSummary = useMemo(() => {
@@ -115,6 +133,30 @@ export function ContextStudioScreen() {
     }
   }, [storageKey]);
 
+  const loadPinned = useCallback(async () => {
+    try {
+      const raw = await AsyncStorage.getItem(pinnedKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { items?: PinnedItem[] };
+      if (parsed.items && Array.isArray(parsed.items)) {
+        setPinnedItems(parsed.items);
+      }
+    } catch {
+      // ignore
+    }
+  }, [pinnedKey]);
+
+  const persistPinned = useCallback(
+    async (items: PinnedItem[]) => {
+      try {
+        await AsyncStorage.setItem(pinnedKey, JSON.stringify({ items }));
+      } catch {
+        // ignore
+      }
+    },
+    [pinnedKey]
+  );
+
   useEffect(() => {
     (async () => {
       setLoadingTask(true);
@@ -126,6 +168,57 @@ export function ContextStudioScreen() {
   useEffect(() => {
     void loadConversation();
   }, [loadConversation]);
+
+  useEffect(() => {
+    void loadPinned();
+  }, [loadPinned]);
+
+  const seedPinnedDefaults = useCallback(async () => {
+    if (!task) return;
+
+    const taskItem: PinnedItem = {
+      id: `task:${task.id}`,
+      type: 'task',
+      title: task.summary || task.task_type,
+      subtitle: `${task.status}`,
+      json: task,
+      created_at: new Date().toISOString(),
+    };
+
+    setPinnedItems((cur) => {
+      const rest = cur.filter((x) => x.id !== taskItem.id);
+      const next = [taskItem, ...rest].slice(0, 10);
+      void persistPinned(next);
+      return next;
+    });
+
+    try {
+      const continuation = await fetchTaskContinuation(task.id);
+      const contItem: PinnedItem = {
+        id: `continuation:${task.id}`,
+        type: 'continuation',
+        title: 'Continuation Context',
+        subtitle: continuation?.next_recommended_action || continuation?.ops_domain || null,
+        json: continuation,
+        created_at: new Date().toISOString(),
+      };
+
+      setPinnedItems((cur) => {
+        const keepTask = cur.find((x) => x.id === taskItem.id) || taskItem;
+        const rest = cur.filter((x) => x.id !== keepTask.id && x.id !== contItem.id);
+        const next = [keepTask, contItem, ...rest].slice(0, 10);
+        void persistPinned(next);
+        return next;
+      });
+    } catch {
+      // optional
+    }
+  }, [persistPinned, task]);
+
+  useEffect(() => {
+    if (!task) return;
+    void seedPinnedDefaults();
+  }, [seedPinnedDefaults, task]);
 
   const send = useCallback(async () => {
     const text = input.trim();
@@ -152,18 +245,19 @@ export function ContextStudioScreen() {
       }));
 
       let streamed = '';
-      await simpleChatStream({
-        request: {
-          mode: 'chat',
-          messages: payloadMessages,
-          context: {
-            domain,
-            pinnedTask: task || { id: taskId },
-            pinnedSummary,
-            businessProfileId: selectedProfileId,
-            platform: 'mobile',
+        await simpleChatStream({
+          request: {
+            mode: 'chat',
+            messages: payloadMessages,
+            context: {
+              domain,
+              pinnedTask: task || { id: taskId },
+              pinnedSummary,
+              businessProfileId: selectedProfileId,
+              platform: 'mobile',
+              pinnedItems,
+            },
           },
-        },
         onChunk: (c) => {
           streamed += c;
           setMessages((cur) => {
@@ -202,7 +296,7 @@ export function ContextStudioScreen() {
     } finally {
       setSending(false);
     }
-  }, [domain, input, messages, persistConversation, pinnedSummary, selectedProfileId, sending, task, taskId]);
+  }, [domain, input, messages, persistConversation, pinnedItems, pinnedSummary, selectedProfileId, sending, task, taskId]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -264,6 +358,40 @@ export function ContextStudioScreen() {
               </TouchableOpacity>
             );
           })}
+        </View>
+
+        <View style={styles.pinsRow}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pinsScroller}>
+            {pinnedItems.map((p) => (
+              <TouchableOpacity
+                key={p.id}
+                style={styles.pinPill}
+                onPress={() => setOpenPinned(p)}
+              >
+                <Text style={styles.pinTitle} numberOfLines={1}>
+                  {p.title}
+                </Text>
+                {p.subtitle ? (
+                  <Text style={styles.pinSubtitle} numberOfLines={1}>
+                    {p.subtitle}
+                  </Text>
+                ) : null}
+              </TouchableOpacity>
+            ))}
+            <TouchableOpacity
+              style={[styles.pinPill, styles.pinPillSecondary]}
+              onPress={() => {
+                setNoteText('');
+                setNoteOpen(true);
+              }}
+              disabled={sending}
+            >
+              <Text style={styles.pinTitle}>+ Note</Text>
+              <Text style={styles.pinSubtitle} numberOfLines={1}>
+                Pin a reminder
+              </Text>
+            </TouchableOpacity>
+          </ScrollView>
         </View>
 
         <ScrollView
@@ -345,8 +473,105 @@ export function ContextStudioScreen() {
           )}
         </SafeAreaView>
       </Modal>
+
+      <Modal visible={Boolean(openPinned)} animationType="slide" onRequestClose={() => setOpenPinned(null)}>
+        <SafeAreaView style={styles.modalSafe}>
+          <View style={styles.modalHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.modalTitle} numberOfLines={1}>
+                {openPinned?.title || 'Pinned'}
+              </Text>
+              <Text style={styles.modalMeta} numberOfLines={1}>
+                {openPinned?.type || ''}
+              </Text>
+            </View>
+            <TouchableOpacity style={styles.modalClose} onPress={() => setOpenPinned(null)}>
+              <Text style={styles.modalCloseText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          <ScrollView contentContainerStyle={styles.modalBody}>
+            <Text style={styles.modalContent} selectable>
+              {openPinned?.text ? openPinned.text : safeJson(openPinned?.json)}
+            </Text>
+          </ScrollView>
+          {openPinned && openPinned.type !== 'task' ? (
+            <View style={styles.pinnedActions}>
+              <TouchableOpacity
+                style={styles.pinnedRemove}
+                onPress={() => {
+                  const id = openPinned.id;
+                  setOpenPinned(null);
+                  setPinnedItems((cur) => {
+                    const next = cur.filter((x) => x.id !== id);
+                    void persistPinned(next);
+                    return next;
+                  });
+                }}
+              >
+                <Text style={styles.pinnedRemoveText}>Remove Pin</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
+        </SafeAreaView>
+      </Modal>
+
+      <Modal visible={noteOpen} animationType="slide" onRequestClose={() => setNoteOpen(false)}>
+        <SafeAreaView style={styles.modalSafe}>
+          <View style={styles.modalHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.modalTitle}>Pinned Note</Text>
+              <Text style={styles.modalMeta}>note</Text>
+            </View>
+            <TouchableOpacity style={styles.modalClose} onPress={() => setNoteOpen(false)}>
+              <Text style={styles.modalCloseText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.modalBody}>
+            <TextInput
+              value={noteText}
+              onChangeText={setNoteText}
+              placeholder="Type a note to pin..."
+              placeholderTextColor="#64748b"
+              style={styles.noteInput}
+              multiline
+            />
+            <TouchableOpacity
+              style={[styles.send, (!noteText.trim()) && styles.sendDisabled]}
+              onPress={() => {
+                const text = noteText.trim();
+                if (!text) return;
+                const item: PinnedItem = {
+                  id: `note:${Date.now()}`,
+                  type: 'note',
+                  title: 'Note',
+                  subtitle: text.slice(0, 60),
+                  text,
+                  created_at: new Date().toISOString(),
+                };
+                setPinnedItems((cur) => {
+                  const next = [item, ...cur].slice(0, 10);
+                  void persistPinned(next);
+                  return next;
+                });
+                setNoteOpen(false);
+              }}
+            >
+              <Text style={styles.sendText}>Pin Note</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
+}
+
+function safeJson(value: unknown): string {
+  try {
+    const s = JSON.stringify(value, null, 2) || '';
+    return s.length > 20000 ? `${s.slice(0, 20000)}\n…` : s;
+  } catch {
+    return String(value || '');
+  }
 }
 
 const styles = StyleSheet.create({
@@ -365,6 +590,21 @@ const styles = StyleSheet.create({
   pinnedKicker: { color: '#FFC800', fontWeight: '900', fontSize: 11, letterSpacing: 1.2 },
   pinnedTitle: { color: '#f8fafc', fontWeight: '900', fontSize: 15, marginTop: 8 },
   pinnedMeta: { color: '#94a3b8', marginTop: 6, fontSize: 12 },
+  pinsRow: { marginTop: 10 },
+  pinsScroller: { gap: 10, paddingRight: 12 },
+  pinPill: {
+    minWidth: 180,
+    maxWidth: 260,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(51, 65, 85, 0.9)',
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  pinPillSecondary: { borderColor: 'rgba(255,200,0,0.25)', backgroundColor: 'rgba(255,200,0,0.08)' },
+  pinTitle: { color: '#f8fafc', fontWeight: '900', fontSize: 12 },
+  pinSubtitle: { color: '#94a3b8', marginTop: 4, fontSize: 12 },
   domainRow: { flexDirection: 'row', gap: 10 },
   domainPill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
   domainPillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
@@ -413,6 +653,25 @@ const styles = StyleSheet.create({
   modalCloseText: { color: '#FFC800', fontWeight: '900' },
   modalBody: { padding: 14 },
   modalContent: { color: '#e2e8f0', lineHeight: 18, fontFamily: 'Courier' },
+  pinnedActions: { padding: 14, paddingTop: 0 },
+  pinnedRemove: {
+    borderWidth: 1,
+    borderColor: 'rgba(248, 113, 113, 0.5)',
+    borderRadius: 14,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  pinnedRemoveText: { color: '#f87171', fontWeight: '900' },
+  noteInput: {
+    borderWidth: 1,
+    borderColor: 'rgba(51, 65, 85, 0.9)',
+    borderRadius: 16,
+    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+    color: '#f8fafc',
+    padding: 12,
+    minHeight: 140,
+    textAlignVertical: 'top',
+  },
 });
 
 const markdownStyles = {
