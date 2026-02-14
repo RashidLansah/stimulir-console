@@ -9,6 +9,10 @@ import { ContextStudio as WorkspaceContextStudio, type ContextStudioPinnedItem }
 import { experimentsApi, growthOpsApi, leadsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
+import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
+import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
+import { cn } from '@/lib/utils';
+import { X, Wrench } from 'lucide-react';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -147,6 +151,38 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   }, [contextPersistKey, frozenContext]);
 
   const pinnedTasks = frozenContext?.tasks || [];
+  const [devWorkerOpen, setDevWorkerOpen] = useState(false);
+  const [devWorkerHandoff, setDevWorkerHandoff] = useState<TaskHandoffPayload | null>(null);
+  const [devWorkerNonce, setDevWorkerNonce] = useState(0);
+
+  const devWorkerChatSessionId = useMemo(() => {
+    const userId = session?.user?.id || 'anonymous';
+    const profileId = activeProfile?.id || 'no-profile';
+    return `engineering-dev:${userId}:${profileId}:${taskId}`;
+  }, [activeProfile?.id, session?.user?.id, taskId]);
+
+  const triggerDevWorkerHandoff = useCallback(() => {
+    if (opsDomain !== 'engineering') return;
+    const primary =
+      pinnedTasks.find((t) => t.id === taskId) ||
+      pinnedTasks[0] ||
+      null;
+    const summary = primary?.summary || `Engineering task ${taskId}`;
+    const status = (primary?.status || 'pending') as any;
+    const taskType = (primary?.type || 'engineering_linear_issue') as any;
+
+    setDevWorkerHandoff({
+      task_id: taskId,
+      summary,
+      status,
+      lane: 'executing',
+      business_profile_id: activeProfile?.id || undefined,
+      task_type: taskType,
+    });
+    setDevWorkerNonce((v) => v + 1);
+    setDevWorkerOpen(true);
+    addToast('Sent task context to Developer Worker', 'success', 2000);
+  }, [activeProfile?.id, addToast, opsDomain, pinnedTasks, taskId]);
 
   const contextKey = useMemo(() => {
     return computeContextKey({
@@ -325,55 +361,106 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   );
 
   return (
-    <WorkspaceContextStudio
-      workspace={{
-        scopeKey,
-        title: activeProfile?.name || 'Stimulir',
-        subtitle: monthKey,
-        rightControls: <MonthYearSelector />,
-        onExit: handleExitStudio,
-      }}
-      chat={{
-        transport: opsDomain === 'growth' ? 'growth' : 'finance',
-        sessionId: sessionRef || undefined,
-        onSessionCreated: (sessionId) => {
-          const next = new URLSearchParams(searchParams);
-          next.set('session', sessionId);
-          setSearchParams(next, { replace: true });
-        },
-        sessionTopicId: taskId,
-        sessionMetadata: {
-          domain: frozenContext?.domain || domainTag,
-          threadType: frozenContext?.threadType || 'task_thread',
-          operationType:
-            frozenContext?.operationType ||
-            (opsDomain === 'engineering' ? 'engineering_delivery' : opsDomain === 'growth' ? 'growth_ops' : 'month_end_close'),
-          modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
-          monthKey,
-          contextKey,
-          taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
-          businessProfileId: activeProfile?.id,
-          contextPack: frozenContext || undefined,
-        },
-        autoResume: false, // wrapper manages resume via URL param for stability
-        pinnedAttachments,
-        systemPreamble: seed || undefined,
-        initialPrompt: prompt || undefined,
-        autoSendInitialPrompt: !!prompt,
-        availableTools: opsDomain === 'growth' ? ['growth_radar', 'growth_experiment', 'growth_apply_lead'] : undefined,
-        onInvokeTool:
-          opsDomain === 'growth'
-            ? async (tool, payload) => {
-                await handleInvokeGrowthTool(tool, { pinnedItems: payload.pinnedItems });
-              }
-            : undefined,
-      }}
-      pinnedContext={{
-        items: pinnedItems,
-        onRemoveItem: frozenContext ? handleRemovePinnedTask : undefined,
-        onClear: frozenContext ? handleClearPinnedTasks : undefined,
-      }}
-      layout={{ variant: 'fullpage', defaultMode: 'chat_only' }}
-    />
+    <>
+      <WorkspaceContextStudio
+        workspace={{
+          scopeKey,
+          title: activeProfile?.name || 'Stimulir',
+          subtitle: monthKey,
+          rightControls: (
+            <div className="flex items-center gap-2">
+              <MonthYearSelector />
+              {opsDomain === 'engineering' ? (
+                <button
+                  type="button"
+                  onClick={triggerDevWorkerHandoff}
+                  className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-foreground transition-colors hover:bg-secondary/60"
+                  title="Send this context into the Developer Worker and start execution"
+                >
+                  <Wrench className="h-4 w-4 text-primary" />
+                  <span>Handoff</span>
+                </button>
+              ) : null}
+            </div>
+          ),
+          onExit: handleExitStudio,
+        }}
+        chat={{
+          transport: opsDomain === 'growth' ? 'growth' : 'finance',
+          sessionId: sessionRef || undefined,
+          onSessionCreated: (sessionId) => {
+            const next = new URLSearchParams(searchParams);
+            next.set('session', sessionId);
+            setSearchParams(next, { replace: true });
+          },
+          sessionTopicId: taskId,
+          sessionMetadata: {
+            domain: frozenContext?.domain || domainTag,
+            threadType: frozenContext?.threadType || 'task_thread',
+            operationType:
+              frozenContext?.operationType ||
+              (opsDomain === 'engineering' ? 'engineering_delivery' : opsDomain === 'growth' ? 'growth_ops' : 'month_end_close'),
+            modeContext: frozenContext?.mode || (opsDomain === 'engineering' ? 'kanban' : 'swipe'),
+            monthKey,
+            contextKey,
+            taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
+            businessProfileId: activeProfile?.id,
+            contextPack: frozenContext || undefined,
+          },
+          autoResume: false, // wrapper manages resume via URL param for stability
+          pinnedAttachments,
+          systemPreamble: seed || undefined,
+          initialPrompt: prompt || undefined,
+          autoSendInitialPrompt: !!prompt,
+          availableTools: opsDomain === 'growth' ? ['growth_radar', 'growth_experiment', 'growth_apply_lead'] : undefined,
+          onInvokeTool:
+            opsDomain === 'growth'
+              ? async (tool, payload) => {
+                  await handleInvokeGrowthTool(tool, { pinnedItems: payload.pinnedItems });
+                }
+              : undefined,
+        }}
+        pinnedContext={{
+          items: pinnedItems,
+          onRemoveItem: frozenContext ? handleRemovePinnedTask : undefined,
+          onClear: frozenContext ? handleClearPinnedTasks : undefined,
+        }}
+        layout={{ variant: 'fullpage', defaultMode: 'chat_only' }}
+      />
+
+      {opsDomain === 'engineering' && devWorkerOpen ? (
+        <div className="fixed inset-0 z-[80] bg-black/40 backdrop-blur-sm">
+          <div className="absolute inset-y-4 right-4 left-4 flex flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl">
+            <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-foreground">Developer Worker</p>
+                <p className="text-xs text-muted-foreground truncate">{devWorkerHandoff?.summary || taskId}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDevWorkerOpen(false)}
+                className={cn(
+                  "inline-flex items-center justify-center rounded-lg border border-border bg-card p-2 text-muted-foreground",
+                  "transition-colors hover:bg-secondary hover:text-foreground"
+                )}
+                aria-label="Close Developer Worker"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 p-3">
+              <DeveloperWorker
+                chatSessionId={devWorkerChatSessionId}
+                embedded
+                autoStart
+                isOpen
+                handoffTask={devWorkerHandoff}
+                handoffNonce={devWorkerNonce}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }
