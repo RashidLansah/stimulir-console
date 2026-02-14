@@ -118,7 +118,7 @@ jobs:
 
           aws s3 cp "s3://$DESKTOP_BUCKET/latest-mac.yml" downloads-site/.tmp/latest-mac.yml >/dev/null 2>&1 || true
 
-          DMG_KEY="$(python -c "import re, pathlib; p=pathlib.Path('downloads-site/.tmp/latest-mac.yml'); s=p.read_text(encoding='utf-8') if p.exists() else ''; m=re.search(r'^path:\\s*(.+)\\s*$', s, re.M); print((m.group(1).strip().strip('\\\"\\\'')) if m else '', end='')")"
+          DMG_KEY="$(awk -F':' '/^path:/{sub(/^ /, "", $2); print $2; exit}' downloads-site/.tmp/latest-mac.yml | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
 
           if [ -n "${DMG_KEY:-}" ]; then
             aws s3api head-object --bucket "$DESKTOP_BUCKET" --key "$DMG_KEY" --output json > downloads-site/.tmp/head-object.json
