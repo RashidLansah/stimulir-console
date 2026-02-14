@@ -88,4 +88,19 @@ jobs:
 
       - name: Submit to TestFlight
         working-directory: frontend/mobile
-        run: eas submit --platform ios --profile production --non-interactive
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [[ "${APPLE_ID}" != *"@"* ]]; then
+            echo "APPLE_ID must be a valid email address (App Store Connect login)." >&2
+            exit 1
+          fi
+          if [ -z "${ASC_APP_ID:-}" ] || ! [[ "${ASC_APP_ID}" =~ ^[0-9]+$ ]]; then
+            echo "ASC_APP_ID must be the numeric App Store Connect app id (digits only)." >&2
+            exit 1
+          fi
+          if [ -z "${APPLE_TEAM_ID:-}" ] || ! [[ "${APPLE_TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "APPLE_TEAM_ID must be 10 uppercase letters/digits (e.g. 95Q55G3U42)." >&2
+            exit 1
+          fi
+
+          eas submit --platform ios --profile production --non-interactive
