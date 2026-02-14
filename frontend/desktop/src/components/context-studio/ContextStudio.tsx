@@ -540,6 +540,14 @@ export function ContextStudio({
   const openArtifactRecord = getOpenArtifactForScope(scopeKey);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
+  const toolTags = useMemo(() => {
+    const raw = (chat.sessionMetadata as any)?.toolsIntended;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+      .slice(0, 12);
+  }, [chat.sessionMetadata]);
 
   const mergedPinnedItems = useMemo(() => {
     const base = pinnedContext?.items || [];
@@ -1055,6 +1063,19 @@ export function ContextStudio({
                 <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
                   {workspace.subtitle}
                 </p>
+              )}
+              {toolTags.length > 0 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {toolTags.map((tag) => (
+                    <span
+                      key={tag}
+                      className="inline-flex items-center rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-2 py-0.5 text-[10px] font-semibold text-[hsl(var(--chat-accent,27_55%_63%))]"
+                      title="Intended tool for this workspace"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
               )}
             </div>
           </div>

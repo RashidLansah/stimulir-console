@@ -60,6 +60,15 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
 
   const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
   const opsBasePath = opsDomain === 'engineering' ? '/ops/engineering' : opsDomain === 'growth' ? '/ops/growth' : '/ops/finance';
+  const toolsIntended = useMemo(() => {
+    if (opsDomain === 'engineering') {
+      return ['linear', 'github', 'notion', 'developer_worker'];
+    }
+    if (opsDomain === 'growth') {
+      return ['radar', 'leads', 'experiment_lab', 'notion', 'developer_worker'];
+    }
+    return ['notion', 'developer_worker'];
+  }, [opsDomain]);
 
   // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {
@@ -405,6 +414,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
             contextKey,
             taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
             businessProfileId: activeProfile?.id,
+            toolsIntended,
             contextPack: frozenContext || undefined,
           },
           autoResume: false, // wrapper manages resume via URL param for stability
