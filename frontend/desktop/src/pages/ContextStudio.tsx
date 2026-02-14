@@ -13,6 +13,7 @@ import { DeveloperWorker } from '@/components/developer-worker/DeveloperWorker';
 import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { cn } from '@/lib/utils';
 import { X, Wrench } from 'lucide-react';
+import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -60,15 +61,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
 
   const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
   const opsBasePath = opsDomain === 'engineering' ? '/ops/engineering' : opsDomain === 'growth' ? '/ops/growth' : '/ops/finance';
-  const toolsIntended = useMemo(() => {
-    if (opsDomain === 'engineering') {
-      return ['linear', 'github', 'notion', 'developer_worker'];
-    }
-    if (opsDomain === 'growth') {
-      return ['radar', 'leads', 'experiment_lab', 'notion', 'developer_worker'];
-    }
-    return ['notion', 'developer_worker'];
-  }, [opsDomain]);
+  const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(opsDomain), [opsDomain]);
 
   // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {
