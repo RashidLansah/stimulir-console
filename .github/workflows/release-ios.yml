@@ -103,4 +103,28 @@ jobs:
             exit 1
           fi
 
+          # Note: EAS CLI does not reliably expand ${VAR} placeholders inside the `submit` section
+          # of eas.json. Patch values in-place for this run (do NOT commit these changes).
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const easPath = path.join(process.cwd(), 'eas.json');
+          const cfg = JSON.parse(fs.readFileSync(easPath, 'utf8'));
+
+          cfg.submit = cfg.submit || {};
+          cfg.submit.production = cfg.submit.production || {};
+          cfg.submit.production.ios = cfg.submit.production.ios || {};
+
+          cfg.submit.production.ios.appleId = (process.env.APPLE_ID || '').trim();
+          cfg.submit.production.ios.ascAppId = (process.env.ASC_APP_ID || '').trim();
+          cfg.submit.production.ios.appleTeamId = (process.env.APPLE_TEAM_ID || '').trim();
+
+          fs.writeFileSync(easPath, JSON.stringify(cfg, null, 2) + '\n');
+          NODE
+
+          # Help fastlane auth if EAS falls back to env vars.
+          export FASTLANE_USER="$APPLE_ID"
+          export FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD="$APPLE_APP_SPECIFIC_PASSWORD"
+
           eas submit --platform ios --profile production --non-interactive
