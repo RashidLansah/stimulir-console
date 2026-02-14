@@ -123,6 +123,94 @@ export async function simpleChat(request: SimpleChatRequest): Promise<SimpleChat
   });
 }
 
+export async function simpleChatStream(params: {
+  request: SimpleChatRequest;
+  onChunk: (content: string) => void;
+  onDone: () => void;
+  onError: (error: string) => void;
+  onEvent?: (event: Record<string, any>) => void;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const domain = String(params.request?.context?.domain || params.request?.context?.metadata?.domain || '').toLowerCase().trim();
+  const base = domain === 'growth_ops'
+    ? '/api/v1/growth'
+    : domain === 'engineering_ops'
+    ? '/api/v1/engineering-chat'
+    : '/api/v1/finance-chat';
+  const url = `${API_URL}${base}/chat/stream`;
+
+  try {
+    const token = await getAccessToken();
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params.request),
+      signal: params.signal,
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      params.onError(`HTTP ${response.status}: ${errorText}`);
+      return;
+    }
+
+    // RN fetch streaming support varies; gracefully fall back.
+    const reader = (response as any).body?.getReader?.();
+    if (!reader) {
+      // Fallback: collect full text
+      const full = await response.text();
+      params.onChunk(full);
+      params.onDone();
+      return;
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        params.onDone();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const dataStr = line.slice(6);
+        if (dataStr.trim() === '[DONE]') {
+          params.onDone();
+          return;
+        }
+        try {
+          const data = JSON.parse(dataStr);
+          if (data.type === 'content' && data.content) {
+            params.onChunk(String(data.content));
+          } else if (data.type === 'done') {
+            params.onDone();
+            return;
+          } else if (data.type === 'error') {
+            params.onError(String(data.error || 'Unknown streaming error'));
+            return;
+          } else {
+            params.onEvent?.(data);
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError') throw err;
+    params.onError(err?.message || 'Streaming request failed');
+  }
+}
+
 export async function registerNotificationEndpoint(params: {
   token: string;
   platform: 'ios' | 'macos' | 'web';

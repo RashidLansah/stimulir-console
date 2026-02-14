@@ -24,6 +24,11 @@ function extractTaskId(deepLinkPath: string): string | null {
   return m ? m[1] : null;
 }
 
+function shouldOpenContext(deepLinkPath: string): boolean {
+  const p = String(deepLinkPath || '').toLowerCase();
+  return p.includes('/context/');
+}
+
 export function NotificationsScreen() {
   const navigation = useNavigation<Nav>();
   const [loading, setLoading] = useState(true);
@@ -82,7 +87,11 @@ export function NotificationsScreen() {
                   const res = await openNotification(item.id);
                   const taskId = extractTaskId(res.deep_link_path) || item.task_id || null;
                   if (taskId) {
-                    navigation.navigate('TaskDetail', { taskId });
+                    if (shouldOpenContext(res.deep_link_path)) {
+                      navigation.navigate('ContextStudio', { taskId });
+                    } else {
+                      navigation.navigate('TaskDetail', { taskId });
+                    }
                   }
                 } catch {
                   // ignore

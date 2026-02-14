@@ -12,11 +12,15 @@ import {
 } from 'react-native';
 import { useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import Markdown from 'react-native-markdown-display';
+import { WebView } from 'react-native-webview';
 
 import type { RootStackParamList } from '../navigation/types';
 import type { Task } from '../types/api';
-import { fetchTasks, simpleChat, type SimpleChatMessage } from '../lib/api';
+import { fetchTasks, fetchTasksForProfile, simpleChatStream, type SimpleChatMessage } from '../lib/api';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
+import { useProfiles } from '../state/profile';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -34,6 +38,7 @@ function makeId(prefix: string) {
 export function ContextStudioScreen() {
   const route = useRoute<R>();
   const { taskId } = route.params;
+  const { selectedProfileId } = useProfiles();
 
   const [loadingTask, setLoadingTask] = useState(true);
   const [task, setTask] = useState<Task | null>(null);
@@ -53,8 +58,15 @@ export function ContextStudioScreen() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [domain, setDomain] = useState<'finance_ops' | 'engineering_ops' | 'growth_ops'>('finance_ops');
+
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
   const scrollRef = useRef<ScrollView | null>(null);
+
+  const storageKey = useMemo(() => {
+    const profile = selectedProfileId || 'all';
+    return `stimulir:context_studio_v1:${profile}:${taskId}:${domain}`;
+  }, [domain, selectedProfileId, taskId]);
 
   const pinnedSummary = useMemo(() => {
     if (!task) return '';
@@ -64,7 +76,9 @@ export function ContextStudioScreen() {
   const loadTask = useCallback(async () => {
     setTaskError(null);
     try {
-      const rows = await fetchTasks();
+      const rows = selectedProfileId
+        ? await fetchTasksForProfile(selectedProfileId)
+        : await fetchTasks();
       const found = rows.find((t) => t.id === taskId) || null;
       setTask(found);
       if (!found) setTaskError('Task not found in current feed (try refreshing Tasks, then reopen).');
@@ -72,7 +86,28 @@ export function ContextStudioScreen() {
       setTask(null);
       setTaskError(err?.message || 'Failed to load task');
     }
-  }, [taskId]);
+  }, [selectedProfileId, taskId]);
+
+  const loadConversation = useCallback(async () => {
+    try {
+      const raw = await AsyncStorage.getItem(storageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { messages?: UiMessage[] };
+      if (parsed.messages && Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+        setMessages(parsed.messages);
+      }
+    } catch {
+      // ignore
+    }
+  }, [storageKey]);
+
+  const persistConversation = useCallback(async (next: UiMessage[]) => {
+    try {
+      await AsyncStorage.setItem(storageKey, JSON.stringify({ messages: next }));
+    } catch {
+      // ignore
+    }
+  }, [storageKey]);
 
   useEffect(() => {
     (async () => {
@@ -81,6 +116,10 @@ export function ContextStudioScreen() {
       setLoadingTask(false);
     })();
   }, [loadTask]);
+
+  useEffect(() => {
+    void loadConversation();
+  }, [loadConversation]);
 
   const send = useCallback(async () => {
     const text = input.trim();
@@ -91,7 +130,14 @@ export function ContextStudioScreen() {
     setInput('');
 
     const userMsg: UiMessage = { id: makeId('user'), role: 'user', content: text };
-    setMessages((cur) => [...cur, userMsg]);
+    const assistantId = makeId('assistant');
+    const assistantPlaceholder: UiMessage = { id: assistantId, role: 'assistant', content: '' };
+
+    setMessages((cur) => {
+      const next = [...cur, userMsg, assistantPlaceholder];
+      void persistConversation(next);
+      return next;
+    });
 
     try {
       const payloadMessages: SimpleChatMessage[] = [...messages, userMsg].map((m) => ({
@@ -99,45 +145,83 @@ export function ContextStudioScreen() {
         content: m.content,
       }));
 
-      const res = await simpleChat({
-        mode: 'chat',
-        messages: payloadMessages,
-        context: {
-          domain: 'finance_ops',
-          pinnedTask: task || { id: taskId },
-          pinnedSummary,
-          platform: 'mobile',
+      let streamed = '';
+      await simpleChatStream({
+        request: {
+          mode: 'chat',
+          messages: payloadMessages,
+          context: {
+            domain,
+            pinnedTask: task || { id: taskId },
+            pinnedSummary,
+            businessProfileId: selectedProfileId,
+            platform: 'mobile',
+          },
+        },
+        onChunk: (c) => {
+          streamed += c;
+          setMessages((cur) => {
+            const next = cur.map((m) => (m.id === assistantId ? { ...m, content: streamed } : m));
+            void persistConversation(next);
+            return next;
+          });
+        },
+        onDone: () => {
+          const parsed = parseArtifactsFromText(streamed);
+          setMessages((cur) => {
+            const next = cur.map((m) =>
+              m.id === assistantId
+                ? { ...m, content: parsed.visibleText || streamed, artifacts: parsed.artifacts }
+                : m
+            );
+            void persistConversation(next);
+            return next;
+          });
+        },
+        onError: (e) => {
+          throw new Error(e);
         },
       });
 
-      if (!res?.success) {
-        throw new Error(res?.error || 'Chat request failed');
-      }
-
-      const raw = String(res.content || '');
-      const parsed = parseArtifactsFromText(raw);
-      const assistant: UiMessage = {
-        id: makeId('assistant'),
-        role: 'assistant',
-        content: parsed.visibleText || raw,
-        artifacts: parsed.artifacts,
-      };
-      setMessages((cur) => [...cur, assistant]);
       requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
     } catch (err: any) {
       setError(err?.message || 'Failed to send');
       // restore input so user can retry
       setInput(text);
+      setMessages((cur) => {
+        const next = cur.filter((m) => m.id !== assistantId);
+        void persistConversation(next);
+        return next;
+      });
     } finally {
       setSending(false);
     }
-  }, [input, messages, pinnedSummary, sending, task, taskId]);
+  }, [domain, input, messages, persistConversation, pinnedSummary, selectedProfileId, sending, task, taskId]);
 
   return (
     <SafeAreaView style={styles.safe}>
       <View style={styles.container}>
         <View style={styles.pinnedCard}>
-          <Text style={styles.pinnedKicker}>PINNED TASK</Text>
+          <View style={styles.pinnedTopRow}>
+            <Text style={styles.pinnedKicker}>PINNED TASK</Text>
+            <TouchableOpacity
+              style={styles.clearButton}
+              onPress={async () => {
+                const reset: UiMessage[] = [
+                  {
+                    id: makeId('system'),
+                    role: 'system',
+                    content:
+                      'Pinned context: this chat is scoped to the selected task. Ask for missing details and propose next actions.',
+                  },
+                ];
+                setMessages(reset);
+                await persistConversation(reset);
+              }}
+            >
+              <Text style={styles.clearButtonText}>Clear</Text>
+            </TouchableOpacity>
+          </View>
           {loadingTask ? (
             <View style={{ paddingVertical: 10 }}>
               <ActivityIndicator color="#FFB700" />
@@ -154,6 +238,26 @@ export function ContextStudioScreen() {
           ) : (
             <Text style={styles.errorText}>{taskError || 'No task loaded'}</Text>
           )}
+        </View>
+
+        <View style={styles.domainRow}>
+          {([
+            { key: 'finance_ops', label: 'Finance' },
+            { key: 'engineering_ops', label: 'Engineering' },
+            { key: 'growth_ops', label: 'Growth' },
+          ] as const).map((d) => {
+            const active = d.key === domain;
+            return (
+              <TouchableOpacity
+                key={d.key}
+                style={[styles.domainPill, !active && styles.domainPillInactive]}
+                onPress={() => setDomain(d.key)}
+                disabled={sending}
+              >
+                <Text style={[styles.domainText, !active && styles.domainTextInactive]}>{d.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
         <ScrollView
@@ -218,9 +322,21 @@ export function ContextStudioScreen() {
               <Text style={styles.modalCloseText}>Close</Text>
             </TouchableOpacity>
           </View>
-          <ScrollView contentContainerStyle={styles.modalBody}>
-            <Text style={styles.modalContent}>{openArtifact?.content || ''}</Text>
-          </ScrollView>
+          {openArtifact?.type === 'text/markdown' ? (
+            <ScrollView contentContainerStyle={styles.modalBody}>
+              <Markdown style={markdownStyles}>{openArtifact?.content || ''}</Markdown>
+            </ScrollView>
+          ) : openArtifact?.type === 'text/html' ? (
+            <WebView
+              style={{ flex: 1, backgroundColor: '#0f172a' }}
+              originWhitelist={["*"]}
+              source={{ html: openArtifact?.content || '' }}
+            />
+          ) : (
+            <ScrollView contentContainerStyle={styles.modalBody}>
+              <Text style={styles.modalContent}>{openArtifact?.content || ''}</Text>
+            </ScrollView>
+          )}
         </SafeAreaView>
       </Modal>
     </SafeAreaView>
@@ -237,9 +353,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(51, 65, 85, 0.9)',
   },
+  pinnedTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  clearButton: { borderWidth: 1, borderColor: 'rgba(255,200,0,0.35)', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 6 },
+  clearButtonText: { color: '#FFC800', fontWeight: '900', fontSize: 12 },
   pinnedKicker: { color: '#FFC800', fontWeight: '900', fontSize: 11, letterSpacing: 1.2 },
   pinnedTitle: { color: '#f8fafc', fontWeight: '900', fontSize: 15, marginTop: 8 },
   pinnedMeta: { color: '#94a3b8', marginTop: 6, fontSize: 12 },
+  domainRow: { flexDirection: 'row', gap: 10 },
+  domainPill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
+  domainPillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
+  domainText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
+  domainTextInactive: { color: '#e2e8f0' },
   chat: { paddingBottom: 12, gap: 10 },
   bubble: {
     borderRadius: 18,
@@ -284,3 +408,26 @@ const styles = StyleSheet.create({
   modalBody: { padding: 14 },
   modalContent: { color: '#e2e8f0', lineHeight: 18, fontFamily: 'Courier' },
 });
+
+const markdownStyles = {
+  body: { color: '#e2e8f0', lineHeight: 18 },
+  heading1: { color: '#f8fafc' },
+  heading2: { color: '#f8fafc' },
+  heading3: { color: '#f8fafc' },
+  strong: { color: '#f8fafc' },
+  code_inline: {
+    backgroundColor: 'rgba(255,200,0,0.12)',
+    color: '#f8fafc',
+    borderRadius: 8,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  fence: {
+    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+    borderColor: 'rgba(51,65,85,0.9)',
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 10,
+    color: '#e2e8f0',
+  },
+};
