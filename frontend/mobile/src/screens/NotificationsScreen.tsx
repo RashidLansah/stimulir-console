@@ -6,13 +6,26 @@ import {
   SafeAreaView,
   StyleSheet,
   Text,
+  TouchableOpacity,
   View,
 } from 'react-native';
 
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+
 import type { NotificationItem } from '../types/api';
-import { fetchNotifications } from '../lib/api';
+import { fetchNotifications, markNotificationRead, openNotification } from '../lib/api';
+import type { RootStackParamList } from '../navigation/types';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+function extractTaskId(deepLinkPath: string): string | null {
+  const m = String(deepLinkPath || '').match(/\/context\/([0-9a-fA-F-]{36})/);
+  return m ? m[1] : null;
+}
 
 export function NotificationsScreen() {
+  const navigation = useNavigation<Nav>();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,7 +75,29 @@ export function NotificationsScreen() {
           contentContainerStyle={styles.list}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FFB700" />}
           renderItem={({ item }) => (
-            <View style={[styles.card, item.is_read ? styles.cardRead : null]}>
+            <TouchableOpacity
+              style={[styles.card, item.is_read ? styles.cardRead : null]}
+              onPress={async () => {
+                try {
+                  const res = await openNotification(item.id);
+                  const taskId = extractTaskId(res.deep_link_path) || item.task_id || null;
+                  if (taskId) {
+                    navigation.navigate('TaskDetail', { taskId });
+                  }
+                } catch {
+                  // ignore
+                } finally {
+                  if (!item.is_read) {
+                    try {
+                      await markNotificationRead(item.id);
+                      setItems((cur) => cur.map((n) => (n.id === item.id ? { ...n, is_read: true } : n)));
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }
+              }}
+            >
               <Text style={styles.cardTitle} numberOfLines={2}>
                 {item.title}
               </Text>
@@ -70,7 +105,7 @@ export function NotificationsScreen() {
                 {item.message || item.type}
               </Text>
               <Text style={styles.cardMeta}>{new Date(item.created_at).toISOString().slice(0, 10)}</Text>
-            </View>
+            </TouchableOpacity>
           )}
           ListEmptyComponent={
             <View style={styles.empty}>

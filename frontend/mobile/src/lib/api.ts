@@ -1,6 +1,6 @@
 import { API_URL } from './config';
 import { supabase } from './supabase';
-import type { NotificationItem, Task } from '../types/api';
+import type { BusinessProfile, NotificationItem, Task } from '../types/api';
 
 export type MeResponse = {
   id: string;
@@ -52,9 +52,32 @@ export async function fetchTasks(): Promise<Task[]> {
   return authFetch('/api/v1/tasks?limit=30');
 }
 
+export async function fetchTasksForProfile(businessProfileId: string): Promise<Task[]> {
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId, limit: '30' });
+  return authFetch(`/api/v1/tasks?${qs.toString()}`);
+}
+
 export async function fetchNotifications(): Promise<NotificationItem[]> {
   const response = await authFetch('/api/v1/notifications?limit=30');
   return response.notifications || [];
+}
+
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  await authFetch(`/api/v1/notifications/${notificationId}/read`, {
+    method: 'POST',
+  });
+}
+
+export async function openNotification(
+  notificationId: string
+): Promise<{ deep_link_path: string; continuation_context: any }> {
+  return authFetch(`/api/v1/notifications/${notificationId}/open`, {
+    method: 'POST',
+  });
+}
+
+export async function fetchBusinessProfiles(): Promise<BusinessProfile[]> {
+  return authFetch('/api/v1/business-profiles?limit=100');
 }
 
 export async function syncUser(): Promise<MeResponse> {

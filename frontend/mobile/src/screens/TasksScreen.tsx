@@ -4,6 +4,7 @@ import {
   FlatList,
   RefreshControl,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -13,9 +14,10 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import type { Task } from '../types/api';
-import { fetchTasks } from '../lib/api';
+import { fetchTasks, fetchTasksForProfile } from '../lib/api';
 import type { RootStackParamList } from '../navigation/types';
 import { useAuth } from '../state/auth';
+import { useProfiles } from '../state/profile';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -27,6 +29,7 @@ function formatPercent(score: number | null | undefined) {
 export function TasksScreen() {
   const navigation = useNavigation<Nav>();
   const { push } = useAuth();
+  const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -43,12 +46,14 @@ export function TasksScreen() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const rows = await fetchTasks();
+      const rows = selectedProfileId
+        ? await fetchTasksForProfile(selectedProfileId)
+        : await fetchTasks();
       setTasks(rows);
     } catch (err: any) {
       setError(err?.message || 'Failed to load tasks');
     }
-  }, []);
+  }, [selectedProfileId]);
 
   useEffect(() => {
     (async () => {
@@ -74,6 +79,37 @@ export function TasksScreen() {
         <View style={styles.chip}>
           <Text style={styles.chipText}>{unreadChip}</Text>
         </View>
+      </View>
+
+      <View style={styles.profileRow}>
+        <Text style={styles.profileLabel}>Business</Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.profileScroller}>
+          {profilesLoading && profiles.length === 0 ? (
+            <View style={[styles.profilePill, styles.profilePillInactive]}>
+              <Text style={styles.profilePillText}>Loading…</Text>
+            </View>
+          ) : null}
+          {profiles.map((p) => {
+            const active = p.id === selectedProfileId;
+            return (
+              <TouchableOpacity
+                key={p.id}
+                style={[styles.profilePill, !active && styles.profilePillInactive]}
+                onPress={() => setSelectedProfileId(p.id)}
+              >
+                <Text style={[styles.profilePillText, !active && styles.profilePillTextInactive]} numberOfLines={1}>
+                  {p.name}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+          <TouchableOpacity
+            style={[styles.profilePill, styles.profilePillInactive]}
+            onPress={() => setSelectedProfileId(null)}
+          >
+            <Text style={[styles.profilePillText, styles.profilePillTextInactive]}>All</Text>
+          </TouchableOpacity>
+        </ScrollView>
       </View>
 
       {push.error ? <Text style={styles.inlineError}>{push.error}</Text> : null}
@@ -134,6 +170,19 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   chipText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
+  profileRow: { paddingHorizontal: 16, paddingBottom: 8 },
+  profileLabel: { color: '#94a3b8', fontSize: 12, fontWeight: '800', marginBottom: 8, letterSpacing: 0.6, textTransform: 'uppercase' },
+  profileScroller: { gap: 10, paddingRight: 16 },
+  profilePill: {
+    backgroundColor: '#FFC800',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    maxWidth: 200,
+  },
+  profilePillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
+  profilePillText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
+  profilePillTextInactive: { color: '#e2e8f0' },
   inlineError: { color: '#fda4af', paddingHorizontal: 16, paddingBottom: 6 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   list: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 24, gap: 10 },
