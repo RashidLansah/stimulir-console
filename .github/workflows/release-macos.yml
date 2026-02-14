@@ -1,6 +1,12 @@
 name: Release macOS
 
 on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       environment:

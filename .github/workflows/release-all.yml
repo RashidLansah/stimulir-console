@@ -1,0 +1,51 @@
+name: Release All
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+      deploy_web:
+        description: "Deploy web (console.stimulir.com)"
+        required: true
+        type: boolean
+        default: true
+      release_macos:
+        description: "Release macOS desktop (signed + notarized)"
+        required: true
+        type: boolean
+        default: true
+      release_ios:
+        description: "Release iOS (EAS build + submit)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  deploy-web:
+    if: ${{ inputs.deploy_web }}
+    uses: ./.github/workflows/deploy-web.yml
+    with:
+      environment: ${{ inputs.environment }}
+    secrets: inherit
+
+  release-macos:
+    if: ${{ inputs.release_macos }}
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      environment: ${{ inputs.environment }}
+    secrets: inherit
+
+  release-ios:
+    if: ${{ inputs.release_ios }}
+    uses: ./.github/workflows/release-ios.yml
+    with:
+      environment: ${{ inputs.environment }}
+    secrets: inherit
