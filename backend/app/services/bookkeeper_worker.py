@@ -47,6 +47,87 @@ _XERO_CREDENTIALS_CACHED = False
 _XERO_LOGIN_EMAIL: str = ""
 _XERO_LOGIN_PASSWORD: str = ""
 
+
+def _extract_last_url(history: List[Dict[str, Any]], output: Any) -> Optional[str]:
+    """Best-effort URL anchor for resume determinism."""
+    # Prefer output.final_url (added by browser-service).
+    if isinstance(output, dict):
+        final_url = output.get("final_url")
+        if isinstance(final_url, str) and final_url.strip():
+            return final_url.strip()
+
+    # Fall back to last non-empty history.url.
+    for step in reversed(history or []):
+        if not isinstance(step, dict):
+            continue
+        url = step.get("url")
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    return None
+
+
+def _infer_resume_milestone(history: List[Dict[str, Any]]) -> str:
+    """Coarse milestone mapping from history descriptions for resume cursor."""
+    text = " ".join(
+        str(step.get("description", "") or "")
+        for step in (history or [])
+        if isinstance(step, dict)
+    ).lower()
+    if "view all reconciled" in text or "reconciled transactions" in text:
+        return "verify_reconciled_list"
+    if "clicked a \"ok\"" in text or "clicked ok" in text:
+        return "clicked_ok"
+    if "typed \"database subscription" in text or "description" in text:
+        return "filled_description"
+    if "selected '463" in text or "it software" in text or "account dropdown" in text:
+        return "selected_account"
+    if "typed \"supabase\"" in text:
+        return "entered_vendor"
+    if "found the supabase transaction" in text or "statement line" in text:
+        return "found_statement_line"
+    if "bank rec page" in text or "reconcile" in text:
+        return "opened_bank_rec"
+    if "dashboard" in text:
+        return "on_dashboard"
+    return "unknown"
+
+
+async def _store_bookkeeper_resume_cursor(
+    task_id: str,
+    *,
+    task_data: Dict[str, Any],
+    history: List[Dict[str, Any]],
+    output: Any,
+) -> None:
+    """Persist a minimal resume cursor into extracted_data for deterministic continuation."""
+    from sqlalchemy import select
+
+    extracted = task_data.get("extracted_data") if isinstance(task_data, dict) else {}
+    if not isinstance(extracted, dict):
+        extracted = {}
+
+    resume = {
+        "last_url": _extract_last_url(history or [], output),
+        "milestone": _infer_resume_milestone(history or []),
+        "last_step_number": (history[-1].get("step_number") if history and isinstance(history[-1], dict) else None),
+        "updated_at": datetime.utcnow().isoformat(),
+        # Include stable identifiers for resume verification.
+        "vendor": extracted.get("vendor_name") or extracted.get("contact_name") or extracted.get("description"),
+        "amount": extracted.get("amount"),
+        "currency": extracted.get("currency", "GBP"),
+        "transaction_date": extracted.get("transaction_date") or extracted.get("date"),
+    }
+
+    async with get_async_session() as db:
+        res = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = res.scalar_one_or_none()
+        if not task:
+            return
+        existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        existing["bookkeeper_resume"] = resume
+        task.extracted_data = existing
+        await db.commit()
+
 def _ensure_xero_credentials():
     """Ensure Xero credentials are cached. Handles pydantic-settings reload edge cases."""
     global _XERO_CREDENTIALS_CACHED, _XERO_LOGIN_EMAIL, _XERO_LOGIN_PASSWORD
@@ -301,6 +382,13 @@ async def bookkeep_reconciliation(ctx, step):
         # Store execution history in extracted_data for frontend timeline
         if reconciliation_result.get("history"):
             await _store_execution_timeline(task_id, reconciliation_result["history"])
+            # Also store a resume cursor so follow-up runs can start from an anchored URL/milestone.
+            await _store_bookkeeper_resume_cursor(
+                task_id,
+                task_data=task_data,
+                history=reconciliation_result.get("history") or [],
+                output=reconciliation_result.get("output"),
+            )
         
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "bank-reconciliation",
@@ -309,6 +397,13 @@ async def bookkeep_reconciliation(ctx, step):
 
         blocked_reason = str(reconciliation_result.get("blocked_reason") or "")
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            # Persist resume cursor even on auth-wall exits (useful after takeover).
+            await _store_bookkeeper_resume_cursor(
+                task_id,
+                task_data=task_data,
+                history=reconciliation_result.get("history") or [],
+                output=reconciliation_result.get("output"),
+            )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.TAKEOVER_REQUIRED, {
                 "reason": blocked_reason,
                 "auth_state": reconciliation_result.get("auth_state", "unauthenticated"),
@@ -1150,7 +1245,8 @@ async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, An
     Checks:
     1. Agent reported reconciled: true
     2. Reconciled amount matches expected amount (within 0.01 tolerance)
-    3. Agent entered a vendor or account code (not blank)
+    3. For "create" method: vendor or account code must be non-blank
+       For "match"/"already_reconciled"/"find_and_match": these fields are optional
     """
     reconciled = result.get("reconciled", result.get("matched", False))
     if not reconciled:
@@ -1173,12 +1269,17 @@ async def _verify_reconciliation(task_data: Dict[str, Any], result: Dict[str, An
         except (ValueError, TypeError):
             pass  # Non-numeric amounts, skip check
 
-    # Must have entered a vendor or account code
-    if not result.get("vendor_entered") and not result.get("account_code_entered"):
-        return {
-            "verified": False,
-            "error": "No vendor or account code reported by agent",
-        }
+    # For create/split methods, the agent must have entered vendor or account code.
+    # For match/find_and_match/already_reconciled, these fields are optional since
+    # the agent selects a pre-existing match rather than filling a form.
+    method = str(result.get("method", "")).strip().lower()
+    methods_without_manual_entry = {"match", "find_and_match", "already_reconciled", "inferred_success_missing_output"}
+    if method not in methods_without_manual_entry:
+        if not result.get("vendor_entered") and not result.get("account_code_entered"):
+            return {
+                "verified": False,
+                "error": "No vendor or account code reported by agent",
+            }
 
     return {"verified": True, "method": result.get("method", "unknown")}
 

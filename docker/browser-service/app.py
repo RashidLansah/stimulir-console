@@ -86,12 +86,24 @@ def _normalize_history(result: Any) -> list[dict[str, Any]]:
     if not steps:
         return history
 
+    def _extract_url(text: str) -> str | None:
+        """Extract the first URL-like token from text without regex (robust across junk)."""
+        if not text:
+            return None
+        for token in text.split():
+            if token.startswith("http://") or token.startswith("https://"):
+                # Strip trailing punctuation/brackets commonly included in logs.
+                return token.rstrip(".,;:)]}\"'>")
+        return None
+
     for idx, step in enumerate(steps):
+        desc = str(step) if step else f"Step {idx + 1}"
         history.append(
             {
                 "type": "action",
-                "description": str(step) if step else f"Step {idx + 1}",
+                "description": desc,
                 "step_number": idx + 1,
+                "url": _extract_url(desc),
             }
         )
     return history
@@ -99,8 +111,25 @@ def _normalize_history(result: Any) -> list[dict[str, Any]]:
 
 def _history_contains_login_xero(history: list[dict[str, Any]]) -> bool:
     for step in history:
-        text = f"{step.get('description', '')} {step.get('url', '')}".lower()
-        if "login.xero.com" in text:
+        desc = str(step.get("description") or "").lower()
+        url = str(step.get("url") or "").lower()
+        text = f"{desc} {url}"
+
+        if "login.xero.com" not in text:
+            continue
+
+        # Xero can hit login.xero.com for silent refresh / OIDC callbacks even while authenticated.
+        # Only treat explicit "user/login" navigations as policy violations.
+        candidate_url = url or text
+        if _is_xero_auth_success_callback(candidate_url):
+            continue
+
+        is_login_page = "/identity/user/login" in candidate_url or "identity/user/login" in text
+        if not is_login_page:
+            continue
+
+        # Only treat explicit navigation attempts as policy violations.
+        if url or ("navigate" in desc or "goto" in desc or "nav" in desc):
             return True
     return False
 
@@ -201,6 +230,81 @@ def _infer_success_from_output(output: Any) -> bool:
         return True
 
     return True
+
+
+def _looks_like_bookkeeper_contract(task_description: str) -> bool:
+    lowered = (task_description or "").lower()
+    return (
+        "xero" in lowered
+        and "reconcil" in lowered
+        and '"reconciled"' in lowered
+        and "return json" in lowered
+    )
+
+
+def _infer_bookkeeper_reconciled_from_history(history: list[dict[str, Any]]) -> bool:
+    text = " ".join(str(step.get("description", "") or "") for step in (history or []))
+    lowered = text.lower()
+    if "clicked ok" in lowered and ("reconciled" in lowered or "reconcile" in lowered):
+        return True
+    if "reconcile count" in lowered and "decreas" in lowered:
+        return True
+    if "successfully reconciled" in lowered:
+        return True
+    return False
+
+
+async def _infer_bookkeeper_reconciled_from_page(page: Any) -> bool:
+    try:
+        content = await page.content()
+    except Exception:
+        return False
+    lowered = (content or "").lower()
+    return (
+        "statement line reconciled" in lowered
+        or "reconciled transactions" in lowered
+        or "view all reconciled" in lowered
+    )
+
+
+async def _synthesize_bookkeeper_missing_output(
+    *,
+    task_description: str,
+    history: list[dict[str, Any]],
+    page: Any | None,
+) -> dict[str, Any] | None:
+    """If the model returned empty output, try to synthesize the required JSON contract.
+
+    This is a deterministic reliability guardrail for the bookkeeper worker: the UI action
+    may have succeeded, but the model can still call `done` with empty text.
+    """
+    if not _looks_like_bookkeeper_contract(task_description):
+        return None
+
+    reconciled = _infer_bookkeeper_reconciled_from_history(history)
+    if not reconciled and page is not None:
+        reconciled = await _infer_bookkeeper_reconciled_from_page(page)
+    if not reconciled:
+        return None
+
+    final_url = None
+    try:
+        if page is not None:
+            final_url = str(getattr(page, "url", None) or "") or None
+    except Exception:
+        final_url = None
+
+    return {
+        "reconciled": True,
+        "method": "inferred_success_missing_output",
+        "vendor_entered": None,
+        "account_code_entered": None,
+        "amount_reconciled": None,
+        "description_entered": None,
+        "xero_transaction_url": final_url,
+        "items_remaining": None,
+        "notes": "Reconciliation inferred from trajectory/page, but model returned empty JSON output.",
+    }
 
 
 async def _classify_xero_probe_page(page: Any) -> tuple[bool, str | None, str | None]:
@@ -460,23 +564,27 @@ async def execute_task(request: ExecuteRequest):
                         if "login.xero.com" in url.lower():
                             policy_login_blocked["hit"] = True
                             policy_login_blocked["urls"].append(url)
-                            # Only abort *navigation/document* requests. Allow subresources so we
-                            # don't break the app and we don't incorrectly force takeover.
+                            # Only abort TOP-LEVEL navigation requests.
+                            # Xero often performs silent auth refresh in iframes under login.xero.com
+                            # even while authenticated; aborting those causes false positives.
                             is_nav = False
                             try:
                                 is_nav_fn = getattr(req, "is_navigation_request", None)
                                 if callable(is_nav_fn):
                                     is_nav = bool(is_nav_fn())
                             except Exception:
-                                pass
+                                is_nav = False
 
-                            resource_type = ""
+                            is_main_frame = False
                             try:
-                                resource_type = str(getattr(req, "resource_type", "") or "")
+                                frame = getattr(req, "frame", None)
+                                main_frame_fn = getattr(page, "main_frame", None)
+                                if callable(main_frame_fn) and frame is not None:
+                                    is_main_frame = frame == main_frame_fn()
                             except Exception:
-                                resource_type = ""
+                                is_main_frame = False
 
-                            if is_nav or resource_type.lower() == "document":
+                            if is_nav and is_main_frame:
                                 policy_login_blocked["hit_navigation"] = True
                                 await route.abort()
                                 return
@@ -503,7 +611,7 @@ async def execute_task(request: ExecuteRequest):
             llm=llm,
             browser=browser,
         )
-        result = await agent.run(max_steps=30)
+        result = await agent.run(max_steps=20)
         history = _normalize_history(result)
 
         # Enforce policy even if history doesn't contain URLs (route guard is preferred).
@@ -520,17 +628,23 @@ async def execute_task(request: ExecuteRequest):
                 message="policy_login_blocked",
             )
 
-        # If the model actually navigated to the login page (captured in history), treat it as auth blocked.
-        if policy_block_login_xero and _history_contains_login_xero(history):
-            return ExecuteResponse(
-                success=False,
-                output={"reauth_required": True, "blocked_reason": "policy_login_blocked"},
-                history=history,
-                task_id=task_id,
-                message="policy_login_blocked",
-            )
-
         output = result.final_result() if hasattr(result, "final_result") else str(result)
+
+        # Bookkeeper reliability guardrail: synthesize missing JSON output.
+        if config.service_name.lower().startswith("bookkeeper") and isinstance(output, str) and not output.strip():
+            synthesized = await _synthesize_bookkeeper_missing_output(
+                task_description=task_description,
+                history=history,
+                page=page,
+            )
+            if synthesized is not None:
+                output = synthesized
+            else:
+                output = {
+                    "blocked_reason": "missing_output",
+                    "error": "Model returned empty output; required JSON contract missing.",
+                }
+
         # Prefer explicit result.success when present; otherwise infer from output shape.
         success_attr = getattr(result, "success", None)
         success = bool(success_attr) if isinstance(success_attr, bool) else _infer_success_from_output(output)
@@ -544,6 +658,12 @@ async def execute_task(request: ExecuteRequest):
         # If we saw *non-navigation* login.xero.com requests, attach them for debugging, but do not
         # override the agent result or force takeover.
         coerced = _coerce_json(output)
+        # Attach final URL for temporal awareness/resume determinism (additive).
+        if isinstance(coerced, dict) and page is not None:
+            try:
+                coerced.setdefault("final_url", str(getattr(page, "url", None) or "") or None)
+            except Exception:
+                pass
         if (
             policy_block_login_xero
             and policy_login_blocked["hit"]
@@ -551,6 +671,44 @@ async def execute_task(request: ExecuteRequest):
             and isinstance(coerced, dict)
         ):
             coerced.setdefault("policy_urls", policy_login_blocked["urls"][:3])
+
+        # If the model navigated to the Xero login page, treat it as auth-blocked.
+        #
+        # Important: we only terminalize if we (a) have no clear success signal or (b) the final URL
+        # is also the login page. Xero may transiently touch login.xero.com for silent refresh even
+        # during an authenticated run, and we do not want to throw away a successful reconciliation.
+        if policy_block_login_xero and _history_contains_login_xero(history):
+            final_url_hint = ""
+            if isinstance(coerced, dict):
+                final_url_hint = str(
+                    coerced.get("final_url")
+                    or coerced.get("xero_transaction_url")
+                    or coerced.get("finalUrl")
+                    or ""
+                )
+            final_url_lower = final_url_hint.lower()
+
+            landed_on_login = (
+                "login.xero.com" in final_url_lower
+                and ("/identity/user/login" in final_url_lower or "identity/user/login" in final_url_lower)
+            )
+
+            # If we succeeded and didn't land on login, keep success and attach debug metadata.
+            if success and not landed_on_login and isinstance(coerced, dict):
+                coerced.setdefault("policy_urls", policy_login_blocked["urls"][:3])
+                coerced.setdefault("policy_login_xero_observed", True)
+            else:
+                return ExecuteResponse(
+                    success=False,
+                    output={
+                        "reauth_required": True,
+                        "blocked_reason": "policy_login_blocked",
+                        "final_url": final_url_hint or None,
+                    },
+                    history=history,
+                    task_id=task_id,
+                    message="policy_login_blocked",
+                )
 
         return ExecuteResponse(
             success=success,
