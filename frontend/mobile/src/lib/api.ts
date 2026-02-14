@@ -2,6 +2,14 @@ import { API_URL } from './config';
 import { supabase } from './supabase';
 import type { NotificationItem, Task } from '../types/api';
 
+export type MeResponse = {
+  id: string;
+  email: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  is_superadmin: boolean;
+};
+
 async function getAccessToken(): Promise<string> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
@@ -47,6 +55,16 @@ export async function fetchTasks(): Promise<Task[]> {
 export async function fetchNotifications(): Promise<NotificationItem[]> {
   const response = await authFetch('/api/v1/notifications?limit=30');
   return response.notifications || [];
+}
+
+export async function syncUser(): Promise<MeResponse> {
+  return authFetch('/api/v1/users/sync', {
+    method: 'POST',
+  });
+}
+
+export async function fetchMe(): Promise<MeResponse> {
+  return authFetch('/api/v1/users/me');
 }
 
 export async function registerNotificationEndpoint(params: {

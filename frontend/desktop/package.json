@@ -35,7 +35,6 @@
       "gatekeeperAssess": false,
       "entitlements": "electron/entitlements.mac.plist",
       "entitlementsInherit": "electron/entitlements.mac.plist",
-      "identity": null,
       "notarize": true
     },
     "publish": [

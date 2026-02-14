@@ -1,0 +1,36 @@
+import React from 'react';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+
+import { useAuth } from '../state/auth';
+import type { RootStackParamList } from './types';
+import { SignInScreen } from '../screens/SignInScreen';
+import { MainTabs } from './MainTabs';
+import { TaskDetailScreen } from '../screens/TaskDetailScreen';
+import { LoadingScreen } from '../screens/LoadingScreen';
+
+const Stack = createNativeStackNavigator<RootStackParamList>();
+
+export function RootNavigator() {
+  const { ready, isAuthenticated } = useAuth();
+
+  if (!ready) {
+    return <LoadingScreen />;
+  }
+
+  return (
+    <Stack.Navigator screenOptions={{ headerShown: false }}>
+      {!isAuthenticated ? (
+        <Stack.Screen name="SignIn" component={SignInScreen} />
+      ) : (
+        <>
+          <Stack.Screen name="Main" component={MainTabs} />
+          <Stack.Screen
+            name="TaskDetail"
+            component={TaskDetailScreen}
+            options={{ headerShown: true, title: 'Task' }}
+          />
+        </>
+      )}
+    </Stack.Navigator>
+  );
+}
