@@ -7,6 +7,19 @@ on:
         description: "Target environment"
         required: true
         type: string
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+      VITE_API_URL:
+        required: false
+      VITE_WS_URL:
+        required: false
+      VITE_SUPABASE_URL:
+        required: false
+      VITE_SUPABASE_ANON_KEY:
+        required: false
+      VITE_ENABLE_GROWTH_OPS:
+        required: false
   workflow_dispatch:
     inputs:
       environment:

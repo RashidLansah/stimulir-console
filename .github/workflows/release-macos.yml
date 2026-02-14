@@ -7,6 +7,23 @@ on:
         description: "Target environment"
         required: true
         type: string
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+      APPLE_CSC_LINK:
+        required: true
+      APPLE_CSC_KEY_PASSWORD:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_APP_SPECIFIC_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      VITE_API_URL:
+        required: false
+      DOWNLOADS_CLOUDFRONT_DISTRIBUTION_ID:
+        required: false
   workflow_dispatch:
     inputs:
       environment:

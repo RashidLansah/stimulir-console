@@ -7,6 +7,21 @@ on:
         description: "Target environment"
         required: true
         type: string
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+      EXPO_TOKEN:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      ASC_APP_ID:
+        required: true
+      APPLE_APP_SPECIFIC_PASSWORD:
+        required: true
+      EXPO_PUBLIC_API_URL:
+        required: false
   workflow_dispatch:
     inputs:
       environment:
