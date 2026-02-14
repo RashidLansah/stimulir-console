@@ -530,7 +530,7 @@ module "cloudfront_downloads" {
   aliases                         = local.cloudfront_downloads_aliases
   certificate_arn                 = local.cloudfront_viewer_certificate_arn
   web_bucket_regional_domain_name = aws_s3_bucket.downloads.bucket_regional_domain_name
-  default_root_object             = null
+  default_root_object             = "index.html"
   spa_fallback                    = false
   tags                            = local.tags
 }
