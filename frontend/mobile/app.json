@@ -5,29 +5,17 @@
     "scheme": "stimulir",
     "version": "0.1.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.stimulir.console",
       "infoPlist": {
-        "UIBackgroundModes": [
-          "remote-notification"
-        ]
-      }
-    },
-    "android": {
-      "adaptiveIcon": {
-        "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#fff7ed"
+        "UIBackgroundModes": ["remote-notification"]
       }
     },
     "extra": {
       "apiUrl": "http://localhost:8000",
       "supabaseUrl": "",
-      "supabaseAnonKey": "",
-      "eas": {
-        "projectId": "f7a6ad52-6a4b-47c9-9ff8-09b4ca4a3ccb"
-      }
+      "supabaseAnonKey": ""
     }
   }
 }
