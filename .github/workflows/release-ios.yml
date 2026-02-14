@@ -72,10 +72,10 @@ jobs:
             exit 1
           fi
 
-          # Deprecated in EAS CLI but still supported; keep until we migrate to eas env.*.
-          eas secret:create --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --non-interactive
-          eas secret:create --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --non-interactive
-          eas secret:create --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --non-interactive
+          # EAS environment variables for remote builds.
+          eas env:create production --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --type string --visibility plaintext --scope project --non-interactive
+          eas env:create production --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --type string --visibility sensitive --scope project --non-interactive
+          eas env:create production --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --type string --visibility secret --scope project --non-interactive
 
       - name: Install mobile dependencies
         working-directory: frontend/mobile
