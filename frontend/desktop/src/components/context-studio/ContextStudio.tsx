@@ -516,6 +516,7 @@ export function ContextStudio({
     if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('android') || ua.includes('mobile')) return 'mobile';
     return 'web';
   }, []);
+  const isMobilePlatform = clientPlatform === 'mobile';
   const localModeAllowed = clientPlatform === 'desktop';
   const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>([]);
   const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>([]);
@@ -840,7 +841,7 @@ export function ContextStudio({
     [activeTool, chat, mergedPinnedItems, scopeKey, session?.id]
   );
 
-  const openSplit = mode === 'split_artifact' && !!openArtifactId && !!openArtifactRecord;
+  const openSplit = !isMobilePlatform && mode === 'split_artifact' && !!openArtifactId && !!openArtifactRecord;
 
   useEffect(() => {
     // Avoid "split mode" with stale openArtifactId when the scope changes.
@@ -1090,6 +1091,9 @@ export function ContextStudio({
                             type="button"
                             onClick={() => {
                               openArtifact(artifact.id);
+                              if (isMobilePlatform) {
+                                setMode('artifact_fullscreen');
+                              }
                               setArtifactMenuOpen(false);
                             }}
                             className="w-full text-left"
@@ -1145,7 +1149,7 @@ export function ContextStudio({
           {mode === 'artifact_fullscreen' && openArtifactRecord ? (
             <ArtifactFullscreen
               artifact={openArtifactRecord}
-              onExit={() => setMode('split_artifact')}
+              onExit={() => setMode(isMobilePlatform ? 'chat_only' : 'split_artifact')}
               onClose={closeArtifact}
             />
           ) : openSplit ? (

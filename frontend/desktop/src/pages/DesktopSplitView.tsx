@@ -1090,8 +1090,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       return;
     }
 
-    // For "down" (Context), open inline validation chat in this workspace (or Growth dock).
+    // For "down" (Context):
+    // - If the task is already blocked (needs_context), jump straight into Context Studio and pin the task.
+    // - Otherwise, open the inline validation chat bar.
     if (direction === "down") {
+      if (task.status === 'needs_context' || (task.tags || []).includes('needs_context')) {
+        openContextStudio(task.id, undefined, undefined, [task]);
+        return;
+      }
       setSelectedTask(task);
       setIsValidationChatOpen(true);
       return;
@@ -1159,7 +1165,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [tasks, addToast, opsDomain]);
+  }, [addToast, openContextStudio, opsDomain, tasks]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
