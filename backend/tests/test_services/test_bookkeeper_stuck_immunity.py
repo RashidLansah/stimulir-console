@@ -1,0 +1,199 @@
+import asyncio
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.models.task import TaskStatus, TaskType
+from app.services import bookkeeper_worker as bw
+
+
+class _SessionCtx:
+    def __init__(self, session):
+        self._session = session
+
+    async def __aenter__(self):
+        return self._session
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _ScalarResult:
+    def __init__(self, items):
+        self._items = items
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._items)
+
+
+def _make_bookkeeping_task(
+    *,
+    status: str,
+    attempt_count: int = 1,
+    max_attempts: int = 3,
+    expired: bool = False,
+    leased_seconds_ago: int = 600,
+    extracted_data: dict | None = None,
+):
+    now = datetime.utcnow()
+    leased_at = now - timedelta(seconds=leased_seconds_ago)
+    lease_expires_at = now - timedelta(seconds=10) if expired else now + timedelta(seconds=600)
+    return SimpleNamespace(
+        id=uuid4(),
+        business_profile_id=uuid4(),
+        task_type=TaskType.BOOKKEEPING.value,
+        status=status,
+        lease_id=uuid4(),
+        leased_by="bookkeeper-worker",
+        leased_at=leased_at,
+        lease_expires_at=lease_expires_at,
+        attempt_count=attempt_count,
+        max_attempts=max_attempts,
+        deleted_at=None,
+        extracted_data=extracted_data or {},
+    )
+
+
+@pytest.mark.asyncio
+async def test_execute_browser_step_probe_timeout_returns_timeout_blocked_reason(monkeypatch):
+    # Make probe_auth hang and keep the timeout tiny.
+    monkeypatch.setattr(bw, "_ensure_xero_credentials", lambda: None)
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 0.01)
+
+    async def _hang(*args, **kwargs):
+        await asyncio.sleep(5)
+        return {"authenticated": False, "final_url": "https://login.xero.com/"}
+
+    from app.services import bookkeeper_browser_agent as bba
+    monkeypatch.setattr(bba.bookkeeper_browser_agent, "probe_auth", _hang)
+
+    async def _fake_ctx(*args, **kwargs):
+        return {"cookies": [{"domain": ".xero.com", "name": "a", "value": "b"}], "context_age_seconds": 1.0}
+
+    monkeypatch.setattr(bw, "_get_browser_context", _fake_ctx)
+
+    out = await bw._execute_browser_step(
+        {"id": "task-1", "extracted_data": {}, "business_profile_id": str(uuid4())},
+        "bank-reconciliation",
+    )
+    assert out.get("blocked_reason") == "timeout"
+    assert "timeout" in (out.get("error") or "")
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reclaims_expired_lease_and_reenqueues(monkeypatch):
+    task = _make_bookkeeping_task(status=TaskStatus.LEASED.value, expired=True, extracted_data={})
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "_watchdog_promote_pending_bookkeeping", AsyncMock(return_value=0))
+    monkeypatch.setattr(bw, "_get_last_durable_event_at", AsyncMock(return_value=None))
+
+    emitted = []
+    reenqueued = []
+
+    async def _emit(task_id, event_type, payload=None):
+        emitted.append((task_id, event_type, payload or {}))
+
+    async def _requeue(*, task_id, business_profile_id, enqueue_seq, **kwargs):
+        reenqueued.append((task_id, business_profile_id, enqueue_seq))
+
+    monkeypatch.setattr(bw, "_emit_trace", _emit)
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", _requeue)
+
+    await bw._bookkeeper_watchdog_tick_once()
+
+    assert task.status == TaskStatus.BOOKKEEPING.value
+    assert task.lease_id is None
+    assert task.leased_by is None
+    assert task.leased_at is None
+    assert task.lease_expires_at is None
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 1
+
+    assert len(reenqueued) == 1
+    assert reenqueued[0][2] == 1
+    assert any(e[1] == "LEASE_EXPIRED_RESET" for e in emitted)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_marks_failed_when_attempts_exhausted(monkeypatch):
+    task = _make_bookkeeping_task(
+        status=TaskStatus.LEASED.value,
+        expired=True,
+        attempt_count=3,
+        max_attempts=3,
+        extracted_data={},
+    )
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "_watchdog_promote_pending_bookkeeping", AsyncMock(return_value=0))
+    monkeypatch.setattr(bw, "_get_last_durable_event_at", AsyncMock(return_value=None))
+
+    emitted = []
+
+    async def _emit(task_id, event_type, payload=None):
+        emitted.append((task_id, event_type, payload or {}))
+
+    monkeypatch.setattr(bw, "_emit_trace", _emit)
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    await bw._bookkeeper_watchdog_tick_once()
+
+    assert task.status == TaskStatus.FAILED.value
+    assert task.lease_id is None
+    assert any(e[1] == "STEP_FAILED" for e in emitted)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reclaims_stalled_lease_without_expiry(monkeypatch):
+    # Lease not expired, but no durable progress for longer than stall threshold.
+    task = _make_bookkeeping_task(
+        status=TaskStatus.LEASED.value,
+        expired=False,
+        leased_seconds_ago=999,
+        extracted_data={},
+    )
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "_watchdog_promote_pending_bookkeeping", AsyncMock(return_value=0))
+    monkeypatch.setattr(bw.settings, "BOOKKEEPER_STALL_SECONDS", 1)
+
+    last_event = datetime.utcnow() - timedelta(seconds=5)
+    monkeypatch.setattr(bw, "_get_last_durable_event_at", AsyncMock(return_value=last_event))
+
+    emitted = []
+    reenqueued = []
+
+    async def _emit(task_id, event_type, payload=None):
+        emitted.append((task_id, event_type, payload or {}))
+
+    async def _requeue(*, task_id, business_profile_id, enqueue_seq, **kwargs):
+        reenqueued.append((task_id, business_profile_id, enqueue_seq))
+
+    monkeypatch.setattr(bw, "_emit_trace", _emit)
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", _requeue)
+
+    await bw._bookkeeper_watchdog_tick_once()
+
+    assert task.status == TaskStatus.BOOKKEEPING.value
+    assert int(task.extracted_data.get("bookkeeper_stall_count") or 0) == 1
+    assert len(reenqueued) == 1
+    assert any(e[1] == "LEASE_STALLED_RESET" for e in emitted)
+
