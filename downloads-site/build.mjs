@@ -45,6 +45,11 @@ function toIso(ts) {
 
 function parseLatestMacPath(latestMacYml) {
   if (!latestMacYml) return '';
+  // Prefer DMG from files list if present (latest-mac.yml often sets `path` to the zip).
+  const dmg = String(latestMacYml).match(/^\s*-\s*url:\s*(.+\.dmg)\s*$/mi);
+  if (dmg) {
+    return dmg[1].trim().replace(/^['"]|['"]$/g, '');
+  }
   const m = String(latestMacYml).match(/^path:\s*(.+)\s*$/m);
   if (!m) return '';
   return m[1].trim().replace(/^['"]|['"]$/g, '');
