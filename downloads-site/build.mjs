@@ -50,6 +50,20 @@ function parseLatestMacPath(latestMacYml) {
   return m[1].trim().replace(/^['"]|['"]$/g, '');
 }
 
+function normalizeLatestMeta(input) {
+  if (!input || typeof input !== 'object') return null;
+  const key = String(input.key || input.Key || '').trim();
+  const sizeRaw = input.size ?? input.Size ?? input.ContentLength ?? input.Content_Length;
+  const lastModified = String(input.lastModified || input.LastModified || '').trim();
+  const size = typeof sizeRaw === 'number' ? sizeRaw : Number(sizeRaw || 0);
+  if (!key) return null;
+  return {
+    key,
+    size: Number.isFinite(size) ? size : 0,
+    lastModified,
+  };
+}
+
 function pickLatestDmg(objects, preferredKey) {
   const dmgs = objects
     .filter((o) => typeof o.key === 'string' && o.key.toLowerCase().endsWith('.dmg'))
@@ -75,7 +89,6 @@ function inferMacBuildFlavor(key) {
 
 function buildHtml(params) {
   const {
-    objects,
     latestDmg,
     release,
     repo,
@@ -85,23 +98,6 @@ function buildHtml(params) {
   const releaseUrl = release?.html_url || (repo ? `https://github.com/${repo}/releases` : '');
   const releaseBody = typeof release?.body === 'string' ? release.body.trim() : '';
   const releasePublishedAt = release?.published_at ? toIso(release.published_at) : '';
-
-  const sorted = [...objects]
-    .filter((o) => o.key && !o.key.endsWith('/'))
-    .filter((o) => !['index.html', 'icon-128.png'].includes(o.key))
-    .sort((a, b) => (b.lastModified || '').localeCompare(a.lastModified || ''));
-
-  const filesRows = sorted.map((o) => {
-    const key = escapeHtml(o.key);
-    const size = escapeHtml(formatBytes(o.size));
-    const lastModified = escapeHtml(o.lastModified ? toIso(o.lastModified) : '');
-    const href = escapeHtml(encodeURI(`/${o.key}`));
-    return `
-      <a class="file" href="${href}">
-        <div class="file__name">${key}</div>
-        <div class="file__meta">${size}${lastModified ? ` &middot; ${lastModified.slice(0, 10)}` : ''}</div>
-      </a>`;
-  }).join('\n');
 
   const dmgCta = latestDmg
     ? `<a class="cta" href="${escapeHtml(encodeURI(`/${latestDmg.key}`))}" download>
@@ -294,34 +290,6 @@ function buildHtml(params) {
       }
       .link { color: rgba(15,23,42,0.70); font-size: 13px; }
       .link:hover { text-decoration: underline; }
-      .files {
-        display: grid;
-        gap: 10px;
-      }
-      .file {
-        display: flex;
-        align-items: baseline;
-        justify-content: space-between;
-        gap: 12px;
-        padding: 12px 12px;
-        border-radius: 14px;
-        border: 1px solid rgba(15,23,42,0.10);
-        background: rgba(255,255,255,0.6);
-      }
-      .file:hover { border-color: rgba(15,23,42,0.18); background: rgba(255,255,255,0.72); }
-      .file__name {
-        font-weight: 700;
-        font-size: 13px;
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .file__meta {
-        font-size: 12px;
-        color: var(--muted);
-        white-space: nowrap;
-      }
       .release__title {
         font-weight: 800;
         margin-bottom: 4px;
@@ -369,7 +337,7 @@ function buildHtml(params) {
         <div class="pill">
           <span>macOS desktop</span>
           <span aria-hidden="true">&middot;</span>
-          <a class="link" href="#files">All files</a>
+          <a class="link" href="${repo ? `https://github.com/${escapeHtml(repo)}/releases` : escapeHtml(releaseUrl)}" target="_blank" rel="noreferrer">Releases</a>
         </div>
       </header>
 
@@ -385,16 +353,7 @@ function buildHtml(params) {
           </footer>
         </section>
 
-        <div class="cards">
-          ${changelogBlock}
-          <section class="card" id="files">
-            <div class="card__header">
-              <h2>All files</h2>
-              ${repo ? `<a class="link" href="https://github.com/${escapeHtml(repo)}/releases" target="_blank" rel="noreferrer">GitHub Releases</a>` : ''}
-            </div>
-            <div class="files">${filesRows || '<div class="release__empty">No artifacts found.</div>'}</div>
-          </section>
-        </div>
+        <div class="cards">${changelogBlock}</div>
       </div>
     </div>
   </body>
@@ -403,23 +362,26 @@ function buildHtml(params) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const objectsPath = args.objects;
   const latestMacPath = args.latestMac;
+  const latestMetaPath = args.latestMeta;
   const releasePath = args.release;
   const outPath = args.out;
   const repo = args.repo || '';
 
-  if (!objectsPath || !outPath) {
-    throw new Error('Usage: node downloads-site/build.mjs --objects <objects.json> --out <index.html> [--latestMac <latest-mac.yml>] [--release <release.json>] [--repo owner/repo]');
+  if (!outPath) {
+    throw new Error('Usage: node downloads-site/build.mjs --out <index.html> [--latestMeta <latest-meta.json>] [--latestMac <latest-mac.yml>] [--objects <objects.json>] [--release <release.json>] [--repo owner/repo]');
   }
 
-  const rawObjects = JSON.parse(await fs.readFile(objectsPath, 'utf8'));
-  const contents = Array.isArray(rawObjects?.Contents) ? rawObjects.Contents : [];
-  const objects = contents.map((o) => ({
-    key: String(o.Key || ''),
-    size: typeof o.Size === 'number' ? o.Size : Number(o.Size || 0),
-    lastModified: typeof o.LastModified === 'string' ? o.LastModified : '',
-  })).filter((o) => o.key);
+  let objects = [];
+  if (args.objects) {
+    const rawObjects = JSON.parse(await fs.readFile(args.objects, 'utf8'));
+    const contents = Array.isArray(rawObjects?.Contents) ? rawObjects.Contents : [];
+    objects = contents.map((o) => ({
+      key: String(o.Key || ''),
+      size: typeof o.Size === 'number' ? o.Size : Number(o.Size || 0),
+      lastModified: typeof o.LastModified === 'string' ? o.LastModified : '',
+    })).filter((o) => o.key);
+  }
 
   let latestMacYml = '';
   if (latestMacPath) {
@@ -427,6 +389,15 @@ async function main() {
       latestMacYml = await fs.readFile(latestMacPath, 'utf8');
     } catch {
       latestMacYml = '';
+    }
+  }
+
+  let latestMeta = null;
+  if (latestMetaPath) {
+    try {
+      latestMeta = normalizeLatestMeta(JSON.parse(await fs.readFile(latestMetaPath, 'utf8')));
+    } catch {
+      latestMeta = null;
     }
   }
 
@@ -440,9 +411,9 @@ async function main() {
   }
 
   const preferredDmgKey = parseLatestMacPath(latestMacYml);
-  const latestDmg = pickLatestDmg(objects, preferredDmgKey);
+  const latestDmg = latestMeta || pickLatestDmg(objects, preferredDmgKey);
 
-  const html = buildHtml({ objects, latestDmg, release, repo });
+  const html = buildHtml({ latestDmg, release, repo });
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, html, 'utf8');
 }

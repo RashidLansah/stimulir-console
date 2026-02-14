@@ -11,8 +11,8 @@ Design goals:
 ## How it works
 
 CI (see `.github/workflows/release-macos.yml`) generates `index.html` by:
-- Listing the downloads S3 bucket via `aws s3api list-objects-v2` (captures authoritative `Size`).
-- Downloading `latest-mac.yml` (if present) to pick the preferred DMG for the CTA.
+- Downloading `latest-mac.yml` to pick the preferred DMG for the CTA.
+- Using `aws s3api head-object` on the DMG key to fetch authoritative size + last-modified.
 - Fetching the latest GitHub Release via `gh api` to populate the changelog section.
 
 Then CI uploads:
@@ -23,8 +23,7 @@ Then CI uploads:
 
 ```bash
 node downloads-site/build.mjs \
-  --objects /path/to/objects.json \
-  --latestMac /path/to/latest-mac.yml \
+  --latestMeta /path/to/latest-meta.json \
   --release /path/to/release.json \
   --repo owner/repo \
   --out /tmp/index.html

@@ -116,13 +116,50 @@ jobs:
 
           mkdir -p downloads-site/.tmp downloads-site/dist
 
-          aws s3api list-objects-v2 --bucket "$DESKTOP_BUCKET" --output json > downloads-site/.tmp/objects.json
           aws s3 cp "s3://$DESKTOP_BUCKET/latest-mac.yml" downloads-site/.tmp/latest-mac.yml >/dev/null 2>&1 || true
+          python - <<'PY'
+import json
+import pathlib
+
+p = pathlib.Path('downloads-site/.tmp/latest-mac.yml')
+key = ''
+if p.exists():
+  for line in p.read_text(encoding='utf-8').splitlines():
+    if line.startswith('path:'):
+      key = line.split(':', 1)[1].strip().strip('"\'')
+      break
+
+pathlib.Path('downloads-site/.tmp/dmg-key.txt').write_text(key, encoding='utf-8')
+PY
+
+          DMG_KEY="$(cat downloads-site/.tmp/dmg-key.txt | tr -d '\r' || true)"
+          if [ -n "${DMG_KEY:-}" ]; then
+            aws s3api head-object --bucket "$DESKTOP_BUCKET" --key "$DMG_KEY" --output json > downloads-site/.tmp/latest-meta.json
+            python - <<'PY'
+import json
+import pathlib
+
+meta_path = pathlib.Path('downloads-site/.tmp/latest-meta.json')
+meta = json.loads(meta_path.read_text(encoding='utf-8'))
+key = pathlib.Path('downloads-site/.tmp/dmg-key.txt').read_text(encoding='utf-8').strip()
+
+out = {
+  'key': key,
+  'size': int(meta.get('ContentLength') or 0),
+  'lastModified': meta.get('LastModified') or '',
+}
+
+meta_path.write_text(json.dumps(out), encoding='utf-8')
+PY
+          else
+            printf '{"key":"","size":0,"lastModified":""}' > downloads-site/.tmp/latest-meta.json
+          fi
+
           gh api "repos/${GITHUB_REPOSITORY}/releases/latest" > downloads-site/.tmp/release.json 2>/dev/null || printf '{"name":"","body":"","html_url":"https://github.com/%s/releases"}' "$GITHUB_REPOSITORY" > downloads-site/.tmp/release.json
 
           node downloads-site/build.mjs \
-            --objects downloads-site/.tmp/objects.json \
             --latestMac downloads-site/.tmp/latest-mac.yml \
+            --latestMeta downloads-site/.tmp/latest-meta.json \
             --release downloads-site/.tmp/release.json \
             --repo "$GITHUB_REPOSITORY" \
             --out downloads-site/dist/index.html
