@@ -11,7 +11,8 @@
       "ios": {
         "appleId": "${APPLE_ID}",
         "ascAppId": "${ASC_APP_ID}",
-        "appleTeamId": "${APPLE_TEAM_ID}"
+        "appleTeamId": "${APPLE_TEAM_ID}",
+        "appleAppSpecificPassword": "${APPLE_APP_SPECIFIC_PASSWORD}"
       }
     }
   }
