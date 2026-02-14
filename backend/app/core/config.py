@@ -105,6 +105,32 @@ class Settings(BaseSettings):
     NOTION_MCP_URL: str = "https://mcp.notion.com"
     # Notion integration token (for API access)
     NOTION_INTEGRATION_TOKEN: str = ""
+
+    # ============================================
+    # Console Public Origin (OAuth callbacks)
+    # ============================================
+    # Used to redirect OAuth provider callbacks back into the desktop/web app.
+    # In production this should be https://console.stimulir.com (or equivalent).
+    CONSOLE_PUBLIC_ORIGIN: str = "http://localhost:5174"
+
+    # ============================================
+    # EngineeringOps OAuth (Pattern A)
+    # ============================================
+    ENGINEERING_OAUTH_STATE_TTL_SECONDS: int = 900
+
+    # GitHub OAuth App (for github_mcp token acquisition)
+    GITHUB_OAUTH_CLIENT_ID: str = ""
+    GITHUB_OAUTH_CLIENT_SECRET: str = ""
+    GITHUB_OAUTH_SCOPES: str = "repo,read:org"
+
+    # Linear OAuth App (for linear_mcp token acquisition)
+    LINEAR_OAUTH_CLIENT_ID: str = ""
+    LINEAR_OAUTH_CLIENT_SECRET: str = ""
+    LINEAR_OAUTH_SCOPES: str = "read,write"
+
+    # Notion OAuth App (for notion_mcp token acquisition)
+    NOTION_OAUTH_CLIENT_ID: str = ""
+    NOTION_OAUTH_CLIENT_SECRET: str = ""
     # Default experiment configuration
     GROWTH_EXPERIMENT_DEFAULT_PERSONAS: int = 50
     GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5

@@ -115,6 +115,22 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   }, [activeTab, profile, isCreating, isOverlord]);
 
+  useEffect(() => {
+    if (!isOverlord) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      if (data.type === 'ENGINEERING_OAUTH_SUCCESS') {
+        void fetchEngineeringMcp();
+        addToast(`Connected ${String(data.provider || 'integration')}`, 'success');
+      } else if (data.type === 'ENGINEERING_OAUTH_ERROR') {
+        addToast(String(data.error || 'Engineering OAuth failed'), 'error');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [addToast, fetchEngineeringMcp, isOverlord]);
+
   const fetchEngineeringMcp = async () => {
     if (!profile) return;
     setLoadingEngineeringMcp(true);
@@ -198,6 +214,25 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       token: '',
       configJson: JSON.stringify(existing?.config || {}, null, 2) || '{}',
     });
+  };
+
+  const connectEngineeringOAuth = async (provider: EngineeringMcpProvider) => {
+    if (!profile) return;
+    try {
+      const res = await apiClient.post(`/api/v1/engineering-oauth/${profile.id}/${provider}/start`);
+      const auth_url = res.data?.auth_url as string | undefined;
+      if (!auth_url) {
+        addToast('No auth URL returned', 'error');
+        return;
+      }
+      const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=800');
+      if (!oauthWindow) {
+        addToast('Popup blocked. Please allow popups and retry.', 'error');
+      }
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || 'Failed to start OAuth';
+      addToast(String(detail), 'error');
+    }
   };
 
   const saveEngineeringModal = async () => {
@@ -1024,8 +1059,17 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                               </button>
                               <button
                                 type="button"
+                                onClick={() => connectEngineeringOAuth(item.key)}
+                                disabled={loadingEngineeringMcp || !profile || isCreating}
+                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
+                                title="Connect via OAuth (no API key paste)"
+                              >
+                                Connect
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => validateEngineering(item.key)}
-                                disabled={loadingEngineeringMcp || !row?.has_token}
+                                disabled={loadingEngineeringMcp || (!row?.has_token && !(row?.config as any)?.installation_id)}
                                 className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors disabled:opacity-50"
                               >
                                 Test

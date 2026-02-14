@@ -39,6 +39,7 @@ from app.models.engineering_ops import (
     EngineeringOpsLink,
     EngineeringSandboxSession,
 )
+from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (
     NotificationChannel,

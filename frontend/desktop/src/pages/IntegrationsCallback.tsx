@@ -22,8 +22,44 @@ export function IntegrationsCallback() {
       
       // Nango passes these parameters after OAuth
       const connectionId = params.get('connection_id');
+      // Engineering OAuth callback (Pattern A) uses provider/status params.
+      const provider = params.get('provider');
+      const statusParam = params.get('status');
       const error = params.get('error');
       const errorDescription = params.get('error_description');
+
+      if (provider && statusParam) {
+        const ok = statusParam === 'success';
+        if (ok) {
+          setStatus('success');
+          setMessage('Connection successful! This window will close automatically.');
+          if (window.opener) {
+            window.opener.postMessage(
+              {
+                type: 'ENGINEERING_OAUTH_SUCCESS',
+                provider,
+              },
+              window.location.origin
+            );
+            setTimeout(() => window.close(), 1500);
+          }
+          return;
+        }
+
+        setStatus('error');
+        setMessage(error || errorDescription || 'Authorization failed');
+        if (window.opener) {
+          window.opener.postMessage(
+            {
+              type: 'ENGINEERING_OAUTH_ERROR',
+              provider,
+              error: errorDescription || error || 'Authorization failed',
+            },
+            window.location.origin
+          );
+        }
+        return;
+      }
       
       if (error) {
         // OAuth failed
@@ -134,4 +170,3 @@ export function IntegrationsCallback() {
     </div>
   );
 }
-

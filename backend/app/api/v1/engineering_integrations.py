@@ -19,6 +19,7 @@ from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_
 from app.services.linear_api import validate_linear_token
 from app.services.notion_mcp import NotionMCPClient
 from app.services.github_app import get_installation_token
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -45,6 +46,7 @@ class EngineeringIntegrationUpsertIn(BaseModel):
     enabled: Optional[bool] = None
     token: Optional[str] = Field(default=None, description="Plaintext token. Set null to clear token.")
     config: Optional[Dict[str, Any]] = None
+    auth_type: Optional[str] = Field(default=None, description="token | oauth (informational)")
 
 
 class EngineeringIntegrationValidateOut(BaseModel):
@@ -163,6 +165,8 @@ async def upsert_engineering_integration(
         row.enabled = bool(payload.enabled)
     if payload.config is not None:
         row.config = payload.config or {}
+    if payload.auth_type is not None:
+        row.auth_type = str(payload.auth_type or "token").strip() or "token"
 
     # token semantics:
     # - omitted: keep existing
@@ -206,6 +210,22 @@ async def _validate_github_pat(token: str) -> Dict[str, Any]:
     return {"login": user.get("login"), "id": user.get("id")}
 
 
+async def _validate_github_installation_token(token: str) -> Dict[str, Any]:
+    headers = {
+        "Authorization": token if token.lower().startswith("bearer ") else f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "stimulir-console",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://api.github.com/installation/repositories", headers=headers)
+    if resp.status_code >= 400:
+        raise ValueError(f"GitHub installation token invalid: HTTP {resp.status_code}: {resp.text[:300]}")
+    data = resp.json()
+    repos = data.get("repositories") if isinstance(data, dict) else None
+    return {"repository_count": len(repos) if isinstance(repos, list) else None}
+
+
 @router.post("/{business_profile_id}/{provider}/validate", response_model=EngineeringIntegrationValidateOut)
 async def validate_engineering_integration(
     business_profile_id: UUID,
@@ -225,12 +245,12 @@ async def validate_engineering_integration(
         )
     )
     row = result.scalar_one_or_none()
-    if not row or not row.token_encrypted:
-        raise HTTPException(status_code=400, detail="Integration token not configured")
+    if not row:
+        raise HTTPException(status_code=400, detail="Integration not configured")
     if not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
 
-    token = decrypt_secret(row.token_encrypted)
+    token = decrypt_secret(row.token_encrypted) if row.token_encrypted else ""
     ok = False
     details: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
@@ -238,19 +258,27 @@ async def validate_engineering_integration(
 
     try:
         if provider == "linear_mcp":
+            if not token:
+                raise ValueError("Linear token not configured")
             details = await validate_linear_token(token)
             ok = bool(details.get("ok"))
         elif provider == "github_mcp":
             github_token = token
             if isinstance(row.config, dict) and row.config.get("installation_id"):
-                try:
-                    tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
-                    github_token = str(tok.get("token") or "").strip() or github_token
-                except Exception:
-                    pass
-            details = {"ok": True, "user": await _validate_github_pat(github_token)}
-            ok = True
+                tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
+                github_token = str(tok.get("token") or "").strip() or ""
+                if not github_token:
+                    raise ValueError("GitHub App installation token unavailable")
+                details = {"ok": True, "installation": await _validate_github_installation_token(github_token)}
+                ok = True
+            else:
+                if not github_token:
+                    raise ValueError("GitHub token not configured")
+                details = {"ok": True, "user": await _validate_github_pat(github_token)}
+                ok = True
         elif provider == "notion_mcp":
+            if not token:
+                raise ValueError("Notion token not configured")
             client = NotionMCPClient(integration_token=token)
             # Use a trivial search; this validates token + MCP connectivity.
             results = await client.search("stimulir")

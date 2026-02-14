@@ -9,6 +9,7 @@ from app.api.v1 import (
     developer_worker,
     engineering_chat,
     engineering_integrations,
+    engineering_oauth,
     finance_chat,
     growth,
     integrations,
@@ -43,3 +44,4 @@ api_router.include_router(finance_chat.router, prefix="/finance-chat", tags=["fi
 api_router.include_router(developer_worker.router, prefix="/developer-worker", tags=["developer-worker"])
 api_router.include_router(engineering_integrations.router, prefix="/engineering-integrations", tags=["engineering-integrations"])
 api_router.include_router(engineering_chat.router, prefix="/engineering-chat", tags=["engineering-chat"])
+api_router.include_router(engineering_oauth.router, prefix="/engineering-oauth", tags=["engineering-oauth"])

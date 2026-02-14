@@ -72,7 +72,16 @@ async def bootstrap_engineering_ops_mcp_files(
         select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.business_profile_id == business_profile_id)
     )
     rows = result.scalars().all()
-    enabled = [r for r in rows if r.enabled and r.token_encrypted]
+    enabled = []
+    for r in rows:
+        if not r.enabled:
+            continue
+        # GitHub can be configured via App installation id (no stored token required).
+        if r.provider == "github_mcp" and isinstance(r.config, dict) and r.config.get("installation_id"):
+            enabled.append(r)
+            continue
+        if r.token_encrypted:
+            enabled.append(r)
     if not enabled:
         return
 
@@ -167,4 +176,3 @@ def try_extract_business_profile_id_from_engineering_dev_chat_session_id(chat_se
         return UUID(parts[2])
     except Exception:
         return None
-
