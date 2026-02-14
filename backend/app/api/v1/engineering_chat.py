@@ -20,6 +20,7 @@ from app.models.task import BusinessProfile
 from app.models.user import ProfileMember
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.sandbox_agent_service import sandbox_agent_service
+from app.services.github_app import get_installation_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -143,10 +144,21 @@ async def _bootstrap_mcp_files(
 
     servers: Dict[str, Any] = {}
     for row in enabled:
-        try:
-            token = decrypt_secret(row.token_encrypted)
-        except Exception:
-            continue
+        token: Optional[str] = None
+        # GitHub App path: derive a short-lived installation token from the app credentials.
+        if row.provider == "github_mcp" and isinstance(row.config, dict) and row.config.get("installation_id"):
+            try:
+                tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
+                token = str(tok.get("token") or "").strip() or None
+            except Exception:
+                token = None
+
+        # Token path (PAT / Linear API key / Notion token).
+        if not token:
+            try:
+                token = decrypt_secret(row.token_encrypted)
+            except Exception:
+                continue
 
         if row.provider == "github_mcp":
             servers["github"] = {
@@ -164,7 +176,7 @@ async def _bootstrap_mcp_files(
             servers["notion"] = {
                 "command": "node",
                 "args": ["notion-mcp-wrapper.js"],
-                "env": {"NOTION_TOKEN": token},
+                "env": {"NOTION_TOKEN": token, "NOTION_MCP_URL": getattr(settings, "NOTION_MCP_URL", "https://mcp.notion.com")},
             }
 
     if not servers:

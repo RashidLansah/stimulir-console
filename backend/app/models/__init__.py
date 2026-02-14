@@ -49,6 +49,7 @@ from app.models.notification_delivery import (
     NotificationOutboxStatus,
     NotificationPreference,
 )
+from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 
 # Durable session (append-only session log + forks)
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent

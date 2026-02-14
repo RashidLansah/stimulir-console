@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -216,8 +217,28 @@ async def _ensure_task_for_issue(
     )
     link = link_result.scalar_one_or_none()
 
+    def _compact_excerpt(value: Optional[str], limit: int = 420) -> Optional[str]:
+        if not value:
+            return None
+        text = re.sub(r"\s+", " ", str(value)).strip()
+        if not text:
+            return None
+        return (text[:limit] + "…") if len(text) > limit else text
+
+    extracted_updated_at = issue.updated_at_remote.isoformat() if issue.updated_at_remote else None
     extracted = {
+        # Shared domain key used by the Ops workspace UI to route tasks.
         "domain": "engineering_ops",
+        "ops_domain": "engineering_ops",
+        # Normalized root fields used by the existing TaskCard component.
+        # These names intentionally match what TaskCard.tsx reads today.
+        "vendor": issue.identifier,
+        "category": issue.state or issue.state_type,
+        "date": extracted_updated_at,
+        "description": _compact_excerpt(issue.description) or issue.title,
+        "external_url": issue.url,
+        "external_url_label": "Open Linear issue",
+        # Full structured payload for agents and deeper panels.
         "linear": {
             "issue_id": issue.linear_issue_id,
             "identifier": issue.identifier,
@@ -230,6 +251,8 @@ async def _ensure_task_for_issue(
             "assignee": {"id": issue.assignee_id, "name": issue.assignee_name},
             "pm": {"id": issue.pm_id, "name": issue.pm_name},
             "labels": issue.labels or [],
+            "updated_at": extracted_updated_at,
+            "created_at": issue.created_at_remote.isoformat() if issue.created_at_remote else None,
         },
     }
 
@@ -397,4 +420,3 @@ async def run_loop() -> None:
         except Exception as exc:
             logger.error("Linear ingestion worker error: %s", exc, exc_info=True)
         await asyncio.sleep(poll)
-

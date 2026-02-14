@@ -1,5 +1,5 @@
 import React from 'react';
-import { Banknote, FileText, Receipt, RefreshCw, Radar, UserRound } from 'lucide-react';
+import { Banknote, FileText, Receipt, RefreshCw, Radar, UserRound, Wrench } from 'lucide-react';
 
 export type TaskType =
   | 'invoice'
@@ -9,7 +9,9 @@ export type TaskType =
   | 'bookkeeping'
   | 'growth_signal'
   | 'growth_lead'
-  | 'growth_task';
+  | 'growth_task'
+  | 'engineering_linear_issue'
+  | 'developer_task';
 
 export type ConfidenceColor = { bg: string; text: string; border: string };
 
@@ -37,6 +39,9 @@ export function getTypeIcon(type: TaskType, className: string = 'w-5 h-5') {
       return <UserRound className={className} />;
     case 'growth_task':
       return <RefreshCw className={className} />;
+    case 'engineering_linear_issue':
+    case 'developer_task':
+      return <Wrench className={className} />;
     default:
       return <FileText className={className} />;
   }
@@ -58,6 +63,9 @@ export function getTypeColor(type: TaskType): string {
       return 'bg-cyan-100 text-cyan-700';
     case 'growth_task':
       return 'bg-indigo-100 text-indigo-700';
+    case 'engineering_linear_issue':
+    case 'developer_task':
+      return 'bg-slate-100 text-slate-700';
     default:
       return 'bg-gray-100 text-gray-700';
   }

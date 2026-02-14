@@ -18,6 +18,7 @@ from app.models.task import BusinessProfile
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.linear_api import validate_linear_token
 from app.services.notion_mcp import NotionMCPClient
+from app.services.github_app import get_installation_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -240,7 +241,14 @@ async def validate_engineering_integration(
             details = await validate_linear_token(token)
             ok = bool(details.get("ok"))
         elif provider == "github_mcp":
-            details = {"ok": True, "user": await _validate_github_pat(token)}
+            github_token = token
+            if isinstance(row.config, dict) and row.config.get("installation_id"):
+                try:
+                    tok = await get_installation_token(installation_id=str(row.config.get("installation_id")))
+                    github_token = str(tok.get("token") or "").strip() or github_token
+                except Exception:
+                    pass
+            details = {"ok": True, "user": await _validate_github_pat(github_token)}
             ok = True
         elif provider == "notion_mcp":
             client = NotionMCPClient(integration_token=token)
@@ -272,4 +280,3 @@ async def validate_engineering_integration(
         details=details if ok else None,
         error=error if not ok else None,
     )
-

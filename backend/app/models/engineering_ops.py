@@ -110,10 +110,12 @@ class EngineeringOpsLink(Base):
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
 
-    provider = Column(String(32), nullable=False)  # linear
+    provider = Column(String(32), nullable=False)  # linear | github
     external_id = Column(String(256), nullable=False)
+    external_type = Column(String(32), nullable=True)  # issue | pr | comment | unknown
     external_url = Column(Text, nullable=True)
     external_updated_at = Column(DateTime, nullable=True)
+    metadata = Column(JSONB, default=dict, nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
@@ -145,4 +147,3 @@ class EngineeringSandboxSession(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "business_profile_id", "chat_session_id", name="uq_engineering_sandbox_session_user_business_chat"),
     )
-

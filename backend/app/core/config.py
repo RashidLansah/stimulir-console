@@ -232,6 +232,10 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
 
+    # GitHub App (EngineeringOps write access)
+    GITHUB_APP_ID: str = ""
+    GITHUB_APP_PRIVATE_KEY_BASE64: str = ""
+
     # ============================================
     # Engineering Ops Integrations (MCP) + Ingestion
     # ============================================
@@ -243,6 +247,14 @@ class Settings(BaseSettings):
     # Enable/disable the Linear ingestion worker loop (scheduler role).
     LINEAR_INGESTION_ENABLED: bool = False
     LINEAR_INGESTION_POLL_INTERVAL_SECONDS: int = 300
+
+    # ============================================
+    # Ops Outbox (EngineeringOps sync-back)
+    # ============================================
+    OPS_OUTBOX_DISPATCHER_ENABLED: bool = False
+    OPS_OUTBOX_POLL_INTERVAL_SECONDS: int = 5
+    OPS_OUTBOX_MAX_ATTEMPTS: int = 8
+    OPS_OUTBOX_RETRY_BASE_SECONDS: int = 5
 
     # ============================================
     # Unified Agent Container Configuration
