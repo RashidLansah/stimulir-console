@@ -16,6 +16,7 @@
   "build": {
     "appId": "com.stimulir.console",
     "productName": "Stimulir Console",
+    "icon": "electron/icon.icns",
     "directories": {
       "output": "release"
     },
@@ -26,6 +27,7 @@
       "package.json"
     ],
     "mac": {
+      "icon": "electron/icon.icns",
       "category": "public.app-category.business",
       "target": [
         "dmg",
