@@ -24,6 +24,14 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 type ViewMode = 'queue' | 'swipe';
 
+type UndoState = {
+  taskId: string;
+  prevStatus: string;
+  nextStatus: string;
+  label: string;
+  swipeIndexBefore?: number;
+};
+
 function formatPercent(score: number | null | undefined) {
   const v = typeof score === 'number' ? Math.round(score) : 0;
   return `${Math.max(0, Math.min(100, v))}%`;
@@ -47,6 +55,8 @@ export function OpsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [undo, setUndo] = useState<UndoState | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -104,18 +114,68 @@ export function OpsScreen() {
 
   const currentSwipeTask = swipeQueue[swipeIndex] || null;
 
-  const mutateStatus = useCallback(async (task: Task, nextStatus: string) => {
-    const prev = task;
-    setTasks((cur) => cur.map((t) => (t.id === task.id ? { ...t, status: nextStatus } : t)));
-    try {
-      const verifiedAt = nextStatus === 'approved' || nextStatus === 'rejected' ? new Date().toISOString() : nextStatus === 'pending' ? null : undefined;
-      const updated = await updateTaskStatus({ taskId: task.id, status: nextStatus, verifiedAt });
-      setTasks((cur) => cur.map((t) => (t.id === task.id ? updated : t)));
-    } catch (err: any) {
-      setTasks((cur) => cur.map((t) => (t.id === task.id ? prev : t)));
-      setError(err?.message || 'Failed to update task');
+  const clearUndo = useCallback(() => {
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
     }
+    setUndo(null);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showUndo = useCallback((next: UndoState) => {
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setUndo(next);
+    undoTimerRef.current = setTimeout(() => {
+      setUndo(null);
+      undoTimerRef.current = null;
+    }, 5500);
+  }, []);
+
+  const mutateStatus = useCallback(
+    async (task: Task, nextStatus: string, opts?: { showUndo?: boolean; swipeIndexBefore?: number }): Promise<boolean> => {
+      const prev = task;
+      setTasks((cur) => cur.map((t) => (t.id === task.id ? { ...t, status: nextStatus } : t)));
+      try {
+        const verifiedAt =
+          nextStatus === 'approved' || nextStatus === 'rejected'
+            ? new Date().toISOString()
+            : nextStatus === 'pending'
+              ? null
+              : undefined;
+        const updated = await updateTaskStatus({ taskId: task.id, status: nextStatus, verifiedAt });
+        setTasks((cur) => cur.map((t) => (t.id === task.id ? updated : t)));
+
+        if (opts?.showUndo) {
+          const label = nextStatus === 'approved' ? 'Approved' : nextStatus === 'rejected' ? 'Rejected' : 'Updated';
+          showUndo({
+            taskId: task.id,
+            prevStatus: String(prev.status || 'pending'),
+            nextStatus,
+            label,
+            swipeIndexBefore: opts.swipeIndexBefore,
+          });
+        }
+
+        return true;
+      } catch (err: any) {
+        setTasks((cur) => cur.map((t) => (t.id === task.id ? prev : t)));
+        setError(err?.message || 'Failed to update task');
+        return false;
+      }
+    },
+    [showUndo]
+  );
 
   // --- Swipe gesture ---
   const pan = useRef(new Animated.ValueXY()).current;
@@ -148,12 +208,35 @@ export function OpsScreen() {
       }
 
       const nextStatus = direction === 'right' ? 'approved' : 'rejected';
-      await mutateStatus(t, nextStatus);
+      const ok = await mutateStatus(t, nextStatus, { showUndo: true, swipeIndexBefore: swipeIndex });
+      if (!ok) {
+        resetCard();
+        return;
+      }
       setSwipeIndex((i) => Math.min(i + 1, Math.max(0, swipeQueue.length - 1)));
       resetCard();
     },
-    [currentSwipeTask, mutateStatus, navigation, resetCard, swipeQueue.length]
+    [currentSwipeTask, mutateStatus, navigation, resetCard, swipeIndex, swipeQueue.length]
   );
+
+  const handleUndo = useCallback(async () => {
+    if (!undo) return;
+    const t = tasks.find((x) => x.id === undo.taskId) || null;
+    const fallback: Task =
+      t ||
+      ({
+        id: undo.taskId,
+        summary: '',
+        status: undo.nextStatus,
+        task_type: 'task',
+        confidence_score: null,
+      } as any);
+    clearUndo();
+    await mutateStatus(fallback, undo.prevStatus, { showUndo: false });
+    if (typeof undo.swipeIndexBefore === 'number') {
+      setSwipeIndex(Math.max(0, undo.swipeIndexBefore));
+    }
+  }, [clearUndo, mutateStatus, tasks, undo]);
 
   const panResponder = useMemo(() => {
     return PanResponder.create({
@@ -300,10 +383,10 @@ export function OpsScreen() {
                 </TouchableOpacity>
 
                 <View style={styles.actionRow}>
-                  <TouchableOpacity style={[styles.actionBtn, styles.btnApprove]} onPress={() => mutateStatus(item, 'approved')}>
+                  <TouchableOpacity style={[styles.actionBtn, styles.btnApprove]} onPress={() => mutateStatus(item, 'approved', { showUndo: true })}>
                     <Text style={styles.btnTextDark}>Approve</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity style={[styles.actionBtn, styles.btnReject]} onPress={() => mutateStatus(item, 'rejected')}>
+                  <TouchableOpacity style={[styles.actionBtn, styles.btnReject]} onPress={() => mutateStatus(item, 'rejected', { showUndo: true })}>
                     <Text style={styles.btnTextLight}>Reject</Text>
                   </TouchableOpacity>
                   <TouchableOpacity style={[styles.actionBtn, styles.btnContext]} onPress={() => navigation.navigate('ContextStudio', { taskId: item.id })}>
@@ -372,6 +455,20 @@ export function OpsScreen() {
           )}
         </View>
       )}
+
+      {undo ? (
+        <View style={styles.undoBar}>
+          <Text style={styles.undoText} numberOfLines={1}>
+            {undo.label}
+          </Text>
+          <TouchableOpacity style={styles.undoButton} onPress={handleUndo}>
+            <Text style={styles.undoButtonText}>Undo</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.undoDismiss} onPress={clearUndo}>
+            <Text style={styles.undoDismissText}>Dismiss</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
     </SafeAreaView>
   );
 }
@@ -426,4 +523,24 @@ const styles = StyleSheet.create({
   openBtn: { marginTop: 16, backgroundColor: '#FFC800', borderRadius: 14, paddingVertical: 12, alignItems: 'center' },
   openBtnText: { color: '#0f172a', fontWeight: '900' },
   swipeCount: { paddingVertical: 12, alignItems: 'center' },
+  undoBar: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    bottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(17, 24, 39, 0.98)',
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(51, 65, 85, 0.9)',
+  },
+  undoText: { flex: 1, color: '#e2e8f0', fontWeight: '800' },
+  undoButton: { backgroundColor: '#FFC800', borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8 },
+  undoButtonText: { color: '#0f172a', fontWeight: '900' },
+  undoDismiss: { borderWidth: 1, borderColor: 'rgba(148, 163, 184, 0.35)', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8 },
+  undoDismissText: { color: '#cbd5e1', fontWeight: '800' },
 });

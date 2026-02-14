@@ -106,6 +106,28 @@ export function TaskDetailScreen() {
                   <Text style={styles.value}>{Math.round(task.confidence_score || 0)}%</Text>
                 </View>
 
+                {task.created_at ? (
+                  <View style={styles.row}>
+                    <Text style={styles.label}>Created</Text>
+                    <Text style={styles.value}>{String(task.created_at).slice(0, 19)}</Text>
+                  </View>
+                ) : null}
+                {task.verified_at ? (
+                  <View style={styles.row}>
+                    <Text style={styles.label}>Verified</Text>
+                    <Text style={styles.value}>{String(task.verified_at).slice(0, 19)}</Text>
+                  </View>
+                ) : null}
+                {task.tags && task.tags.length ? (
+                  <View style={styles.tagsRow}>
+                    {task.tags.slice(0, 8).map((t) => (
+                      <View key={t} style={styles.tagPill}>
+                        <Text style={styles.tagText}>{t}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
                 <View style={styles.divider} />
                 <Text style={styles.note}>
                   Use Context Studio to ask follow-ups and pin this task in chat.
@@ -151,6 +173,18 @@ export function TaskDetailScreen() {
                 >
                   <Text style={styles.primaryButtonText}>Open Context Studio</Text>
                 </TouchableOpacity>
+
+                {task.extracted_data ? (
+                  <>
+                    <View style={styles.divider} />
+                    <Text style={styles.sectionTitle}>Extracted Data</Text>
+                    <View style={styles.codeBox}>
+                      <Text style={styles.codeText} selectable>
+                        {safeJson(task.extracted_data)}
+                      </Text>
+                    </View>
+                  </>
+                ) : null}
               </View>
             ) : null}
 
@@ -162,6 +196,15 @@ export function TaskDetailScreen() {
       </ScrollView>
     </SafeAreaView>
   );
+}
+
+function safeJson(value: unknown): string {
+  try {
+    const s = JSON.stringify(value, null, 2) || '';
+    return s.length > 12000 ? `${s.slice(0, 12000)}\n…` : s;
+  } catch {
+    return String(value || '');
+  }
 }
 
 const styles = StyleSheet.create({
@@ -182,6 +225,26 @@ const styles = StyleSheet.create({
   value: { color: '#e2e8f0', fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right' },
   divider: { height: 1, backgroundColor: 'rgba(51,65,85,0.6)', marginVertical: 12 },
   note: { color: '#cbd5e1', lineHeight: 18 },
+  sectionTitle: { marginTop: 4, color: '#e2e8f0', fontWeight: '900', letterSpacing: 0.6, textTransform: 'uppercase', fontSize: 12 },
+  codeBox: {
+    marginTop: 10,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(51, 65, 85, 0.9)',
+    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+    padding: 12,
+  },
+  codeText: { color: '#e2e8f0', fontFamily: 'Courier', fontSize: 12, lineHeight: 16 },
+  tagsRow: { marginTop: 10, flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  tagPill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255,200,0,0.25)',
+    backgroundColor: 'rgba(255,200,0,0.10)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  tagText: { color: '#FFC800', fontWeight: '900', fontSize: 11 },
   actionsRow: { marginTop: 12, flexDirection: 'row', gap: 10 },
   actionButton: { flex: 1, borderRadius: 14, paddingVertical: 12, alignItems: 'center', borderWidth: 1 },
   actionApprove: { backgroundColor: '#FFC800', borderColor: 'rgba(255,200,0,0.7)' },
