@@ -162,6 +162,29 @@ export async function simpleChatStream(params: {
     : '/api/v1/finance-chat';
   const url = `${API_URL}${base}/chat/stream`;
 
+  const nonStreamingFallback = async () => {
+    const res = await simpleChat(params.request);
+    if (!res?.success) {
+      params.onError(res?.error || 'Chat request failed');
+      return;
+    }
+
+    const full = String(res.content || '');
+    const chunkSize = 160;
+    for (let i = 0; i < full.length; i += chunkSize) {
+      if (params.signal?.aborted) {
+        const err: any = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      params.onChunk(full.slice(i, i + chunkSize));
+      // Keep UI responsive but fast.
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 12));
+    }
+    params.onDone();
+  };
+
   try {
     const token = await getAccessToken();
     const response = await fetch(url, {
@@ -183,67 +206,53 @@ export async function simpleChatStream(params: {
     // RN fetch streaming support varies; gracefully fall back.
     const reader = (response as any).body?.getReader?.();
     if (!reader) {
-      // Reliable fallback: use non-streaming endpoint and simulate typing.
-      const res = await simpleChat(params.request);
-      if (!res?.success) {
-        params.onError(res?.error || 'Chat request failed');
-        return;
-      }
-
-      const full = String(res.content || '');
-      const chunkSize = 160;
-      for (let i = 0; i < full.length; i += chunkSize) {
-        if (params.signal?.aborted) {
-          const err: any = new Error('Aborted');
-          err.name = 'AbortError';
-          throw err;
-        }
-        params.onChunk(full.slice(i, i + chunkSize));
-        // Keep UI responsive but fast.
-        // eslint-disable-next-line no-await-in-loop
-        await new Promise((r) => setTimeout(r, 12));
-      }
-      params.onDone();
+      await nonStreamingFallback();
       return;
     }
 
     const decoder = new TextDecoder();
     let buffer = '';
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        params.onDone();
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const dataStr = line.slice(6);
-        if (dataStr.trim() === '[DONE]') {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
           params.onDone();
-          return;
+          break;
         }
-        try {
-          const data = JSON.parse(dataStr);
-          if (data.type === 'content' && data.content) {
-            params.onChunk(String(data.content));
-          } else if (data.type === 'done') {
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const dataStr = line.slice(6);
+          if (dataStr.trim() === '[DONE]') {
             params.onDone();
             return;
-          } else if (data.type === 'error') {
-            params.onError(String(data.error || 'Unknown streaming error'));
-            return;
-          } else {
-            params.onEvent?.(data);
           }
-        } catch {
-          // ignore malformed JSON
+          try {
+            const data = JSON.parse(dataStr);
+            if (data.type === 'content' && data.content) {
+              params.onChunk(String(data.content));
+            } else if (data.type === 'done') {
+              params.onDone();
+              return;
+            } else if (data.type === 'error') {
+              params.onError(String(data.error || 'Unknown streaming error'));
+              return;
+            } else {
+              params.onEvent?.(data);
+            }
+          } catch {
+            // ignore malformed JSON
+          }
         }
       }
+    } catch (err: any) {
+      // If streaming breaks on-device, fall back to non-streaming.
+      if (err?.name === 'AbortError') throw err;
+      await nonStreamingFallback();
     }
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err;

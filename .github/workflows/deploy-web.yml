@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
-          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text)"
+          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
           SECRET_SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
           SECRET_SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
 
