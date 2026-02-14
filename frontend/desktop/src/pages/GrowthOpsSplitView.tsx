@@ -179,7 +179,7 @@ export function GrowthOpsSplitView() {
   return (
     <div className="finance-ops-theme h-screen flex flex-col bg-background text-foreground overflow-hidden">
       <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
-        <div className="flex justify-between items-center gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:items-center">
           <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
               <StimulirLogo size={22} />
@@ -187,7 +187,7 @@ export function GrowthOpsSplitView() {
             <BusinessSwitcher variant="header" subtitle={monthKey} />
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0 w-full sm:w-auto overflow-x-auto sm:overflow-visible pb-1 sm:pb-0 scrollbar-hide">
             <div className="hidden sm:block">
               <MonthYearSelector />
             </div>
@@ -223,8 +223,8 @@ export function GrowthOpsSplitView() {
         </div>
       </header>
 
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        <aside className="w-[340px] shrink-0 border-r border-border bg-card/50 p-3 overflow-y-auto">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        <aside className="w-full lg:w-[340px] shrink-0 border-r border-border bg-card/50 p-3 overflow-y-auto max-h-[40vh] lg:max-h-none">
           <div className="mb-3 rounded-xl border border-border bg-card p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-sm font-semibold">Growth Worker</div>
@@ -356,7 +356,7 @@ export function GrowthOpsSplitView() {
           </div>
         </aside>
 
-        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-6">
+        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 sm:p-6">
           {module === 'artifacts' ? (
             <div>
               <div className="flex items-center justify-between gap-3 mb-4">
@@ -486,7 +486,7 @@ export function GrowthOpsSplitView() {
           )}
         </main>
 
-        <aside className="w-[520px] max-w-[42vw] shrink-0 border-l border-border bg-background overflow-hidden">
+        <aside className="w-full lg:w-[520px] lg:max-w-[42vw] shrink-0 border-l border-border bg-background overflow-hidden max-h-[55vh] lg:max-h-none">
           <div className="h-full">
             <ContextStudio
               workspace={{

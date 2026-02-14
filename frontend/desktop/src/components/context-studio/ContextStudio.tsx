@@ -1043,7 +1043,7 @@ export function ContextStudio({
     <div className={cn('context-studio bg-[hsl(var(--chat-bg,30_25%_98%))]', layout.variant === 'fullpage' ? 'h-screen' : 'h-full')}>
       <div className="flex h-full flex-col">
         {/* Header */}
-        <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-5 py-3 shadow-[var(--chat-shadow-sm)]">
+        <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 sm:px-5 py-3 shadow-[var(--chat-shadow-sm)]">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]">
               <StimulirLogo size={22} />
@@ -1071,7 +1071,7 @@ export function ContextStudio({
                   Artifacts ({artifacts.length})
                 </button>
                 {artifactMenuOpen && (
-                  <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[320px] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
+                  <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
                     <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-2.5">
                       <p className="text-xs font-semibold text-foreground">Artifacts</p>
                       <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">

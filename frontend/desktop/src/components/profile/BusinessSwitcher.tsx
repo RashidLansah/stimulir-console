@@ -136,7 +136,7 @@ export function BusinessSwitcher({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.95 }}
             transition={{ duration: 0.1 }}
-            className="absolute left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+            className="absolute left-0 mt-2 w-[min(16rem,calc(100vw-24px))] bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
           >
             <div className="p-2 border-b border-border bg-secondary/30">
               <p className="text-[10px] font-bold text-muted-foreground px-2 py-1 uppercase tracking-wider">
