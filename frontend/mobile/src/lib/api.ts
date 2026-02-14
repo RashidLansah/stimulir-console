@@ -72,9 +72,28 @@ export async function fetchTasks(): Promise<Task[]> {
   return authFetch('/api/v1/tasks?limit=30');
 }
 
+export async function fetchTaskById(taskId: string): Promise<Task> {
+  return authFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+}
+
 export async function fetchTasksForProfile(businessProfileId: string): Promise<Task[]> {
   const qs = new URLSearchParams({ business_profile_id: businessProfileId, limit: '30' });
   return authFetch(`/api/v1/tasks?${qs.toString()}`);
+}
+
+export async function updateTaskStatus(params: {
+  taskId: string;
+  status: string;
+  verifiedAt?: string | null;
+}): Promise<Task> {
+  const payload: any = { status: params.status };
+  if (typeof params.verifiedAt !== 'undefined') {
+    payload.verified_at = params.verifiedAt;
+  }
+  return authFetch(`/api/v1/tasks/${encodeURIComponent(params.taskId)}` , {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchNotifications(): Promise<NotificationItem[]> {

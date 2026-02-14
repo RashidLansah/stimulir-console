@@ -13,7 +13,7 @@ import { useRoute } from '@react-navigation/native';
 
 import type { RootStackParamList } from '../navigation/types';
 import type { Task } from '../types/api';
-import { fetchTasks } from '../lib/api';
+import { fetchTaskById, updateTaskStatus } from '../lib/api';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
@@ -29,18 +29,16 @@ export function TaskDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [task, setTask] = useState<Task | null>(null);
+  const [mutating, setMutating] = useState(false);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const rows = await fetchTasks();
-      const found = rows.find((t) => t.id === taskId) || null;
+      const found = await fetchTaskById(taskId);
       setTask(found);
-      if (!found) {
-        setError('Task not found (try refreshing).');
-      }
     } catch (err: any) {
       setError(err?.message || 'Failed to load task');
+      setTask(null);
     }
   }, [taskId]);
 
@@ -56,6 +54,28 @@ export function TaskDetailScreen() {
     if (!task) return 'Task';
     return task.summary || task.task_type;
   }, [task]);
+
+  const mutateStatus = useCallback(
+    async (status: string) => {
+      if (!task) return;
+      if (mutating) return;
+      setMutating(true);
+      setError(null);
+      const prev = task;
+      const verifiedAt = status === 'approved' || status === 'rejected' ? new Date().toISOString() : status === 'pending' ? null : undefined;
+      setTask({ ...task, status });
+      try {
+        const updated = await updateTaskStatus({ taskId: task.id, status, verifiedAt });
+        setTask(updated);
+      } catch (err: any) {
+        setTask(prev);
+        setError(err?.message || 'Failed to update task');
+      } finally {
+        setMutating(false);
+      }
+    },
+    [mutating, task]
+  );
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -90,6 +110,40 @@ export function TaskDetailScreen() {
                 <Text style={styles.note}>
                   Use Context Studio to ask follow-ups and pin this task in chat.
                 </Text>
+
+                <View style={styles.actionsRow}>
+                  <TouchableOpacity
+                    style={[styles.actionButton, styles.actionApprove, mutating && styles.actionDisabled]}
+                    onPress={() => mutateStatus('approved')}
+                    disabled={mutating}
+                  >
+                    <Text style={styles.actionTextDark}>Approve</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.actionButton, styles.actionReject, mutating && styles.actionDisabled]}
+                    onPress={() => mutateStatus('rejected')}
+                    disabled={mutating}
+                  >
+                    <Text style={styles.actionTextLight}>Reject</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.actionsRow}>
+                  <TouchableOpacity
+                    style={[styles.actionButton, styles.actionContext, mutating && styles.actionDisabled]}
+                    onPress={() => mutateStatus('needs_context')}
+                    disabled={mutating}
+                  >
+                    <Text style={styles.actionTextLight}>Needs Context</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.actionButton, styles.actionPending, mutating && styles.actionDisabled]}
+                    onPress={() => mutateStatus('pending')}
+                    disabled={mutating}
+                  >
+                    <Text style={styles.actionTextLight}>Re-Queue</Text>
+                  </TouchableOpacity>
+                </View>
 
                 <TouchableOpacity
                   style={styles.primaryButton}
@@ -128,6 +182,15 @@ const styles = StyleSheet.create({
   value: { color: '#e2e8f0', fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right' },
   divider: { height: 1, backgroundColor: 'rgba(51,65,85,0.6)', marginVertical: 12 },
   note: { color: '#cbd5e1', lineHeight: 18 },
+  actionsRow: { marginTop: 12, flexDirection: 'row', gap: 10 },
+  actionButton: { flex: 1, borderRadius: 14, paddingVertical: 12, alignItems: 'center', borderWidth: 1 },
+  actionApprove: { backgroundColor: '#FFC800', borderColor: 'rgba(255,200,0,0.7)' },
+  actionReject: { backgroundColor: 'rgba(248, 113, 113, 0.15)', borderColor: 'rgba(248, 113, 113, 0.5)' },
+  actionContext: { backgroundColor: 'rgba(59, 130, 246, 0.15)', borderColor: 'rgba(59, 130, 246, 0.5)' },
+  actionPending: { backgroundColor: 'rgba(148, 163, 184, 0.12)', borderColor: 'rgba(148, 163, 184, 0.4)' },
+  actionDisabled: { opacity: 0.55 },
+  actionTextDark: { color: '#0f172a', fontWeight: '900' },
+  actionTextLight: { color: '#e2e8f0', fontWeight: '900' },
   primaryButton: {
     marginTop: 14,
     backgroundColor: '#FFC800',

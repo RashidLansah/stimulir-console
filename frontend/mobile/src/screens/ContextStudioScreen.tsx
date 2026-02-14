@@ -18,7 +18,7 @@ import { WebView } from 'react-native-webview';
 
 import type { RootStackParamList } from '../navigation/types';
 import type { Task } from '../types/api';
-import { fetchTasks, fetchTasksForProfile, simpleChatStream, type SimpleChatMessage } from '../lib/api';
+import { fetchTaskById, fetchTasks, fetchTasksForProfile, simpleChatStream, type SimpleChatMessage } from '../lib/api';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useProfiles } from '../state/profile';
 
@@ -76,15 +76,21 @@ export function ContextStudioScreen() {
   const loadTask = useCallback(async () => {
     setTaskError(null);
     try {
-      const rows = selectedProfileId
-        ? await fetchTasksForProfile(selectedProfileId)
-        : await fetchTasks();
-      const found = rows.find((t) => t.id === taskId) || null;
+      const found = await fetchTaskById(taskId);
       setTask(found);
-      if (!found) setTaskError('Task not found in current feed (try refreshing Tasks, then reopen).');
     } catch (err: any) {
-      setTask(null);
-      setTaskError(err?.message || 'Failed to load task');
+      // Fallback: if /tasks/{id} is not available for some reason, try from feed.
+      try {
+        const rows = selectedProfileId
+          ? await fetchTasksForProfile(selectedProfileId)
+          : await fetchTasks();
+        const found = rows.find((t) => t.id === taskId) || null;
+        setTask(found);
+        if (!found) setTaskError('Task not found in current feed (try refreshing Tasks, then reopen).');
+      } catch (inner: any) {
+        setTask(null);
+        setTaskError(inner?.message || err?.message || 'Failed to load task');
+      }
     }
   }, [selectedProfileId, taskId]);
 
