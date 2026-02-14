@@ -50,6 +50,18 @@ class BookkeeperBrowserAgent:
             self._service_url = settings.BOOKKEEPER_BROWSER_SERVICE_URL or "http://bookkeeper-browser-service:8888"
         return self._service_url.rstrip("/")
 
+    def _timeout(self, total_seconds: float) -> httpx.Timeout:
+        # Keep connect/write bounded so a wedged socket doesn't hang the worker.
+        # Read timeout is the main budget for long-running browser tasks.
+        total_seconds = float(total_seconds or 60.0)
+        return httpx.Timeout(
+            timeout=total_seconds,
+            connect=min(10.0, total_seconds),
+            read=total_seconds,
+            write=min(30.0, total_seconds),
+            pool=min(10.0, total_seconds),
+        )
+
     async def execute(
         self,
         task: str,
@@ -58,6 +70,7 @@ class BookkeeperBrowserAgent:
         storage_state: Dict[str, Any] = None,
         auth_state: str = "unknown",
         allow_login: bool = True,
+        expected: Dict[str, Any] | None = None,
         record_session: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -81,13 +94,16 @@ class BookkeeperBrowserAgent:
         service_url = self._get_service_url()
         execute_url = f"{service_url}/execute"
         health_url = f"{service_url}/health"
+        exec_timeout_s = float(getattr(settings, "BOOKKEEPER_BROWSER_EXEC_TIMEOUT_SECONDS", 600) or 600)
+        # Health checks should never consume the full exec budget.
+        health_timeout_s = min(5.0, exec_timeout_s)
 
         for attempt in range(self._max_retries + 1):
             try:
                 # Xero reconciliation can legitimately take >5 minutes when the UI is slow.
                 # Keep a generous timeout to avoid client-side timeouts while the browser-service
                 # is still making progress.
-                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+                async with httpx.AsyncClient(timeout=self._timeout(health_timeout_s)) as client:
                     health_response = await client.get(health_url)
                     if health_response.status_code != 200:
                         logger.error(f"Bookkeeper browser-service unhealthy: {health_response.status_code}")
@@ -115,6 +131,10 @@ class BookkeeperBrowserAgent:
                     "auth_state": auth_state,
                     "allow_login": allow_login,
                     "policy_block_login_xero": auth_state == "authenticated" and not allow_login,
+                    # Deterministic evidence extraction hints (no LLM involvement).
+                    "expected_vendor": (expected or {}).get("vendor"),
+                    "expected_amount": (expected or {}).get("amount"),
+                    "expected_currency": (expected or {}).get("currency"),
                 },
                 "task_id": task_id,
                 "record_session": record_session,
@@ -122,7 +142,7 @@ class BookkeeperBrowserAgent:
             }
 
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+                async with httpx.AsyncClient(timeout=self._timeout(exec_timeout_s)) as client:
                     logger.info(f"Calling bookkeeper browser service: {execute_url} (attempt {attempt + 1})")
                     response = await client.post(execute_url, json=payload)
 
@@ -191,13 +211,16 @@ class BookkeeperBrowserAgent:
         service_url = self._get_service_url()
         probe_url = f"{service_url}/probe-auth"
         health_url = f"{service_url}/health"
+        probe_timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 20) or 20)
+        health_timeout_s = min(5.0, probe_timeout_s)
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+            async with httpx.AsyncClient(timeout=self._timeout(health_timeout_s)) as client:
                 health = await client.get(health_url)
                 if health.status_code != 200:
                     return {"authenticated": False, "final_url": None, "error": "browser_service_unhealthy"}
 
+            async with httpx.AsyncClient(timeout=self._timeout(probe_timeout_s)) as client:
                 res = await client.post(
                     probe_url,
                     json={"provider": "xero", "task_id": task_id, "storage_state": storage_state},
@@ -219,6 +242,7 @@ class BookkeeperBrowserAgent:
         success = response.get("success", False)
         raw_result = response.get("result")
         raw_output = response.get("output")
+        evidence = response.get("evidence") if isinstance(response.get("evidence"), dict) else None
         if raw_result is None:
             # Unified browser-service returns `output`; keep backward compatibility.
             raw_result = raw_output
@@ -252,6 +276,7 @@ class BookkeeperBrowserAgent:
             "result": raw_result,
             "output": raw_output,
             "history": self._extract_history(response),
+            "evidence": evidence,
             "error": None if success else (error_text or "Unknown error"),
             "message": None if success else (error_text or "Unknown error"),
             "blocked_reason": blocked_reason,

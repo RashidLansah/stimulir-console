@@ -209,6 +209,17 @@ class Settings(BaseSettings):
     # Auth-wall handling: avoid retry loops, hand off to human quickly
     BOOKKEEPER_AUTH_WALL_MAX_RETRIES: int = 0
     BOOKKEEPER_SESSION_WARMUP_ENABLED: bool = True
+
+    # Stuck-run immunity / deterministic timeouts
+    BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS: int = 20
+    BOOKKEEPER_BROWSER_EXEC_TIMEOUT_SECONDS: int = 600
+    BOOKKEEPER_VERIFY_TIMEOUT_SECONDS: int = 20
+    BOOKKEEPER_TOTAL_RUN_TIMEOUT_SECONDS: int = 900
+
+    # Lease watchdog: reclaim expired/stalled leases even if the worker is wedged.
+    BOOKKEEPER_LEASE_WATCHDOG_INTERVAL_SECONDS: int = 30
+    BOOKKEEPER_STALL_SECONDS: int = 300
+    BOOKKEEPER_STALL_MAX_RESETS: int = 2
     
     # ============================================
     # OpenCode Execution Configuration

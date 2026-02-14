@@ -103,6 +103,9 @@ interface ExecutionDetail {
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
+  bookkeeper_evidence?: Record<string, unknown> | null;
+  completion_gate?: 'json' | 'evidence' | 'none';
+  completion_gate_reason?: string | null;
 }
 
 interface LiveSessionModalProps {
@@ -527,6 +530,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     {executionDetail?.graduation_reason && (
                       <span className="text-[10px] px-2 py-0.5 rounded bg-secondary text-muted-foreground capitalize">
                         {executionDetail.graduation_reason.replace('_', ' ')}
+                      </span>
+                    )}
+                    {executionDetail?.status === 'approved' && executionDetail?.completion_gate && executionDetail.completion_gate !== 'none' && (
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 font-medium">
+                        {executionDetail.completion_gate === 'evidence' ? 'Finalized (Evidence)' : 'Finalized (JSON)'}
                       </span>
                     )}
                   </div>

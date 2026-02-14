@@ -27,6 +27,7 @@ from runtime import WorkerRuntime, WorkerRuntimeConfig
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+import re
 
 
 app = FastAPI(title="Browser Service", version="2.1.0")
@@ -62,6 +63,7 @@ class ExecuteResponse(BaseModel):
     success: bool
     output: Any | None = None
     history: list = []
+    evidence: dict | None = None
     task_id: str | None = None
     message: str | None = None
 
@@ -265,6 +267,117 @@ async def _infer_bookkeeper_reconciled_from_page(page: Any) -> bool:
         or "reconciled transactions" in lowered
         or "view all reconciled" in lowered
     )
+
+
+def _extract_reconcile_counts_from_history(history: list[dict[str, Any]]) -> tuple[int | None, int | None]:
+    """Best-effort extraction of reconcile count before/after from agent trajectory text."""
+    if not history:
+        return None, None
+
+    text = " ".join(str(step.get("description", "") or "") for step in history)
+    lowered = text.lower()
+
+    # Pattern 1: "reconcile count decreased from 14 to 13"
+    m = re.search(r"reconcile\\s+count\\s+decreas\\w*\\s+from\\s+(\\d+)\\s+to\\s+(\\d+)", lowered)
+    if m:
+        try:
+            return int(m.group(1)), int(m.group(2))
+        except Exception:
+            pass
+
+    # Pattern 2: "Reconcile (14)" and later "Reconcile (13)"
+    counts: list[int] = []
+    for m2 in re.finditer(r"reconcile\\s*\\((\\d+)\\)", lowered):
+        try:
+            counts.append(int(m2.group(1)))
+        except Exception:
+            continue
+    if len(counts) >= 2:
+        first = counts[0]
+        last = counts[-1]
+        if first != last:
+            return first, last
+
+    return None, None
+
+
+def _format_amount_token(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        amt = float(value)
+        return f"{amt:.2f}"
+    except Exception:
+        s = str(value).strip()
+        return s or None
+
+
+async def _build_bookkeeper_evidence(
+    *,
+    history: list[dict[str, Any]],
+    page: Any | None,
+    output: Any,
+    extension_context: dict | None,
+    policy_login_blocked: dict[str, Any],
+) -> dict:
+    evidence: dict[str, Any] = {}
+
+    final_url = None
+    try:
+        if page is not None:
+            final_url = str(getattr(page, "url", None) or "") or None
+    except Exception:
+        final_url = None
+    evidence["final_url"] = final_url
+
+    before, after = _extract_reconcile_counts_from_history(history or [])
+    evidence["reconcile_count_before"] = before
+    evidence["reconcile_count_after"] = after
+
+    reconciled_list_url = None
+    if isinstance(final_url, str) and "reconciled-transactions" in final_url:
+        reconciled_list_url = final_url
+    evidence["reconciled_list_url"] = reconciled_list_url
+
+    # Expected values can be provided by caller (backend) or inferred from output.
+    expected_vendor = None
+    expected_amount = None
+    if isinstance(extension_context, dict):
+        expected_vendor = extension_context.get("expected_vendor")
+        expected_amount = extension_context.get("expected_amount")
+    if expected_vendor is None and isinstance(output, dict):
+        expected_vendor = output.get("vendor_entered") or output.get("contact_name")
+    if expected_amount is None and isinstance(output, dict):
+        expected_amount = output.get("amount_reconciled") or output.get("amount")
+
+    vendor_token = str(expected_vendor).strip() if expected_vendor else None
+    amount_token = _format_amount_token(expected_amount)
+
+    verified_in_reconciled_list = False
+    if page is not None and reconciled_list_url and (vendor_token or amount_token):
+        try:
+            content = (await page.content()) or ""
+            lower = content.lower()
+            vendor_ok = True
+            amount_ok = True
+            if vendor_token:
+                vendor_ok = vendor_token.lower() in lower
+            if amount_token:
+                amount_ok = amount_token.lower() in lower
+            verified_in_reconciled_list = bool(vendor_ok and amount_ok)
+        except Exception:
+            verified_in_reconciled_list = False
+
+    evidence["verified_in_reconciled_list"] = verified_in_reconciled_list
+    evidence["verified_amount"] = amount_token
+    evidence["verified_vendor"] = vendor_token
+
+    # Policy debug (never required for success).
+    evidence["policy_login_xero_observed"] = bool(policy_login_blocked.get("hit"))
+    urls = policy_login_blocked.get("urls") if isinstance(policy_login_blocked.get("urls"), list) else []
+    evidence["policy_urls"] = urls[:5]
+
+    return evidence
 
 
 async def _synthesize_bookkeeper_missing_output(
@@ -710,10 +823,24 @@ async def execute_task(request: ExecuteRequest):
                     message="policy_login_blocked",
                 )
 
+        evidence = None
+        if config.service_name.lower().startswith("bookkeeper"):
+            try:
+                evidence = await _build_bookkeeper_evidence(
+                    history=history,
+                    page=page,
+                    output=coerced,
+                    extension_context=request.extension_context if isinstance(request.extension_context, dict) else None,
+                    policy_login_blocked=policy_login_blocked,
+                )
+            except Exception:
+                evidence = None
+
         return ExecuteResponse(
             success=success,
             output=coerced,
             history=history,
+            evidence=evidence,
             task_id=task_id,
         )
     except Exception as e:
