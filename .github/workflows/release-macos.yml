@@ -67,6 +67,12 @@ jobs:
             echo "VITE_API_URL=$VITE_API_URL"
             echo "VITE_SUPABASE_URL=$SECRET_SUPABASE_URL"
             echo "VITE_SUPABASE_ANON_KEY=$SECRET_SUPABASE_ANON_KEY"
+            # Keep desktop app feature flags aligned with web build defaults.
+            if [ "${TARGET_ENV}" = "prod" ] || [ "${TARGET_ENV}" = "staging" ]; then
+              echo "VITE_ENABLE_GROWTH_OPS=true"
+            else
+              echo "VITE_ENABLE_GROWTH_OPS=false"
+            fi
           } >> "$GITHUB_ENV"
 
       - name: Build web bundle
@@ -86,3 +92,59 @@ jobs:
           # Stable artifacts: cache forever; metadata: no-cache so clients see updates quickly.
           aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete --exclude "*.yml" --exclude "*.yaml" --cache-control "public,max-age=31536000,immutable"
           aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete --exclude "*" --include "*.yml" --include "*.yaml" --cache-control "no-cache,no-store,must-revalidate"
+
+      - name: Build downloads landing page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          DESKTOP_BUCKET="stimulir-${TARGET_ENV}-${ACCOUNT_ID}-downloads"
+
+          mkdir -p downloads-site/.tmp downloads-site/dist
+
+          aws s3api list-objects-v2 --bucket "$DESKTOP_BUCKET" --output json > downloads-site/.tmp/objects.json
+          aws s3 cp "s3://$DESKTOP_BUCKET/latest-mac.yml" downloads-site/.tmp/latest-mac.yml >/dev/null 2>&1 || true
+          gh api "repos/${GITHUB_REPOSITORY}/releases/latest" > downloads-site/.tmp/release.json 2>/dev/null || printf '{"name":"","body":"","html_url":"https://github.com/%s/releases"}' "$GITHUB_REPOSITORY" > downloads-site/.tmp/release.json
+
+          node downloads-site/build.mjs \
+            --objects downloads-site/.tmp/objects.json \
+            --latestMac downloads-site/.tmp/latest-mac.yml \
+            --release downloads-site/.tmp/release.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --out downloads-site/dist/index.html
+
+          cp frontend/desktop/public/icon-128.png downloads-site/dist/icon-128.png
+
+          aws s3 cp downloads-site/dist/index.html "s3://$DESKTOP_BUCKET/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" \
+            --content-type "text/html; charset=utf-8"
+
+          aws s3 cp downloads-site/dist/icon-128.png "s3://$DESKTOP_BUCKET/icon-128.png" \
+            --cache-control "public,max-age=31536000,immutable" \
+            --content-type "image/png"
+
+      - name: Invalidate downloads CloudFront cache
+        env:
+          DOWNLOADS_DISTRIBUTION_ID: ${{ secrets.DOWNLOADS_CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          set -euo pipefail
+
+          DISTRIBUTION_ID="$DOWNLOADS_DISTRIBUTION_ID"
+          if [ -z "${DISTRIBUTION_ID:-}" ]; then
+            if [ "${TARGET_ENV}" = "prod" ]; then
+              DISTRIBUTION_ID="$(aws cloudfront list-distributions --query 'DistributionList.Items[?Aliases.Items[0]==`downloads.stimulir.com`].Id | [0]' --output text 2>/dev/null || true)"
+            fi
+          fi
+
+          if [ -z "${DISTRIBUTION_ID:-}" ] || [ "${DISTRIBUTION_ID}" = "None" ]; then
+            echo "WARN: No CloudFront distribution id configured; skipping invalidation"
+            exit 0
+          fi
+
+          if ! aws cloudfront get-distribution --id "$DISTRIBUTION_ID" >/dev/null 2>&1; then
+            echo "WARN: CloudFront distribution id not found ($DISTRIBUTION_ID); skipping invalidation"
+            exit 0
+          fi
+
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/index.html" "/latest-mac.yml" || true
