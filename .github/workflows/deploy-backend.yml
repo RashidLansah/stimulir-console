@@ -12,6 +12,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  actions: write
 
 jobs:
   deploy:
@@ -25,6 +26,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # GitHub-hosted runners sometimes run out of disk during multi-image docker builds.
+      # Free up large preinstalled toolchains before building to keep the deploy reliable.
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:" && df -h
+
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /usr/share/swift || true
+
+          docker system prune -af || true
+          echo "Disk after cleanup:" && df -h
 
       - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -83,24 +99,72 @@ jobs:
           REPO_PREFIX="stimulir-${TARGET_ENV}"
           CHOREO_SOURCE_IMAGE="ghcr.io/tosi-n/choreo:0.1.2"
 
-          build_and_push() {
+          # Tag strategy:
+          # - Always push immutable tag (IMAGE_TAG) for Terraform deployments.
+          # - Also push an env alias tag (dev/staging/prod) for fast rollbacks or manual testing.
+          # - For prod, also update :latest to keep legacy task defs from failing (best-effort).
+          EXTRA_TAGS=("${TARGET_ENV}")
+          if [ "${TARGET_ENV}" = "prod" ]; then
+            EXTRA_TAGS+=("latest")
+          fi
+
+          build_and_push_one() {
             local service_name="$1"
             local context_path="$2"
             local dockerfile_path="$3"
-            local image_uri="$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG"
 
-            echo "Building $image_uri from $dockerfile_path"
-            docker build --platform linux/amd64 -f "$dockerfile_path" -t "$image_uri" "$context_path"
-            docker push "$image_uri"
+            local primary_uri="$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG"
+            echo "Building and pushing $primary_uri from $dockerfile_path"
+
+            local tag_args=("--tag" "$primary_uri")
+            for extra_tag in "${EXTRA_TAGS[@]}"; do
+              tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$extra_tag")
+            done
+
+            docker buildx build \
+              --platform linux/amd64 \
+              --file "$dockerfile_path" \
+              --cache-from type=gha \
+              --cache-to type=gha,mode=max \
+              "${tag_args[@]}" \
+              --push \
+              "$context_path"
           }
 
-          build_and_push "stimulir-api" backend backend/Dockerfile
-          build_and_push "stimulir-worker-research" backend backend/Dockerfile
-          build_and_push "stimulir-worker-bookkeeper" backend backend/Dockerfile
-          build_and_push "stimulir-worker-growth" backend backend/Dockerfile
-          build_and_push "stimulir-scheduler" backend backend/Dockerfile
-          build_and_push "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
-          build_and_push "stimulir-agent-auth-service" docker/agent-auth-service docker/agent-auth-service/Dockerfile
+          build_and_push_multi() {
+            local context_path="$1"
+            local dockerfile_path="$2"
+            shift 2
+
+            local tag_args=()
+            for service_name in "$@"; do
+              tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$IMAGE_TAG")
+              for extra_tag in "${EXTRA_TAGS[@]}"; do
+                tag_args+=("--tag" "$REGISTRY/$REPO_PREFIX/$service_name:$extra_tag")
+              done
+            done
+
+            echo "Building once and pushing to: $*"
+            docker buildx build \
+              --platform linux/amd64 \
+              --file "$dockerfile_path" \
+              --cache-from type=gha \
+              --cache-to type=gha,mode=max \
+              "${tag_args[@]}" \
+              --push \
+              "$context_path"
+          }
+
+          # Backend: same image used for API + worker roles; build once and multi-tag.
+          build_and_push_multi backend backend/Dockerfile \
+            stimulir-api \
+            stimulir-worker-research \
+            stimulir-worker-bookkeeper \
+            stimulir-worker-growth \
+            stimulir-scheduler
+
+          build_and_push_one "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
+          build_and_push_one "stimulir-agent-auth-service" docker/agent-auth-service docker/agent-auth-service/Dockerfile
 
           # Choreo is a separate upstream image; mirror it into ECR so ECS can pull without GHCR dependencies.
           # We tag it with the same release tag so Terraform's `image_tag` stays consistent across services.
@@ -110,14 +174,52 @@ jobs:
           docker pull --platform linux/amd64 "$CHOREO_SOURCE_IMAGE"
           docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
           docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
+          for extra_tag in "${EXTRA_TAGS[@]}"; do
+            docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$extra_tag"
+            docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$extra_tag"
+          done
 
-          build_and_push "stimulir-growth-browser-service" docker/browser-service docker/browser-service/Dockerfile
-          build_and_push "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
-          build_and_push "stimulir-bookkeeper-browser-service" docker/browser-service docker/browser-service/Dockerfile
-          build_and_push "stimulir-research-browser-service" docker/research-browser-service docker/research-browser-service/Dockerfile
+          # Browser service: same base image reused by multiple services; build once and multi-tag.
+          build_and_push_multi docker/browser-service docker/browser-service/Dockerfile \
+            stimulir-growth-browser-service \
+            stimulir-agent-browser-service \
+            stimulir-bookkeeper-browser-service
+
+          build_and_push_one "stimulir-research-browser-service" docker/research-browser-service docker/research-browser-service/Dockerfile
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
+
+      - name: Verify required Secrets Manager values (prod)
+        run: |
+          set -euo pipefail
+          if [ "${TARGET_ENV}" != "prod" ]; then
+            echo "Skipping secret version checks (TARGET_ENV=${TARGET_ENV})"
+            exit 0
+          fi
+
+          REPO_PREFIX="stimulir-${TARGET_ENV}"
+
+          require_secret_version() {
+            local secret_name="$1"
+            local count
+            count=$(aws secretsmanager list-secret-version-ids \
+              --region "${AWS_REGION}" \
+              --secret-id "${secret_name}" \
+              --query 'length(Versions)' \
+              --output text)
+            if [ "${count}" = "0" ]; then
+              echo "Missing AWSCURRENT secret value for: ${secret_name}"
+              echo "Create a secret version with put-secret-value before deploying."
+              exit 1
+            fi
+            echo "OK: ${secret_name} has ${count} version(s)"
+          }
+
+          require_secret_version "${REPO_PREFIX}/backend/supabase"
+          require_secret_version "${REPO_PREFIX}/backend/nango"
+          require_secret_version "${REPO_PREFIX}/backend/nebius"
+          require_secret_version "${REPO_PREFIX}/backend/notification"
 
       - name: Roll ECS services to immutable image tag
         run: |
