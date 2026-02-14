@@ -69,7 +69,7 @@ export async function logout() {
 }
 
 export async function fetchTasks(): Promise<Task[]> {
-  return authFetch('/api/v1/tasks?limit=30');
+  return authFetch('/api/v1/tasks?limit=100');
 }
 
 export async function fetchTaskById(taskId: string): Promise<Task> {
@@ -77,7 +77,7 @@ export async function fetchTaskById(taskId: string): Promise<Task> {
 }
 
 export async function fetchTasksForProfile(businessProfileId: string): Promise<Task[]> {
-  const qs = new URLSearchParams({ business_profile_id: businessProfileId, limit: '30' });
+  const qs = new URLSearchParams({ business_profile_id: businessProfileId, limit: '100' });
   return authFetch(`/api/v1/tasks?${qs.toString()}`);
 }
 

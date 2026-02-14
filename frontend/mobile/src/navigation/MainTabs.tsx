@@ -3,7 +3,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Text } from 'react-native';
 
 import type { MainTabParamList } from './types';
-import { TasksScreen } from '../screens/TasksScreen';
+import { OpsScreen } from '../screens/OpsScreen';
 import { NotificationsScreen } from '../screens/NotificationsScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
 
@@ -24,8 +24,11 @@ export function MainTabs() {
     >
       <Tab.Screen
         name="Tasks"
-        component={TasksScreen}
-        options={{ tabBarLabel: ({ color }) => <Text style={{ color, fontSize: 12 }}>Tasks</Text> }}
+        component={OpsScreen}
+        options={{
+          title: 'Ops',
+          tabBarLabel: ({ color }) => <Text style={{ color, fontSize: 12 }}>Ops</Text>,
+        }}
       />
       <Tab.Screen
         name="Inbox"
