@@ -34,7 +34,7 @@ describe('TaskDetailPanel bookkeeper finalized actions', () => {
       />
     );
 
-    expect(screen.getByText('Auto-booked by Bookkeeper Worker (finalized)')).toBeTruthy();
+    expect(screen.getByText('Finalized (JSON)')).toBeTruthy();
     expect(screen.queryByText('Actions')).toBeNull();
     expect(screen.queryByText('Re-queue for Review')).toBeNull();
   });
@@ -51,7 +51,8 @@ describe('TaskDetailPanel bookkeeper finalized actions', () => {
       />
     );
 
-    expect(screen.queryByText('Auto-booked by Bookkeeper Worker (finalized)')).toBeNull();
+    expect(screen.queryByText('Finalized (JSON)')).toBeNull();
+    expect(screen.queryByText('Finalized (Evidence)')).toBeNull();
     expect(screen.getByText('Actions')).toBeTruthy();
     expect(screen.getByText('Re-queue for Review')).toBeTruthy();
   });
