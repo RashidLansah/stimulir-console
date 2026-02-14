@@ -90,8 +90,21 @@ jobs:
           DESKTOP_BUCKET="stimulir-${TARGET_ENV}-${ACCOUNT_ID}-downloads"
 
           # Stable artifacts: cache forever; metadata: no-cache so clients see updates quickly.
-          aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete --exclude "*.yml" --exclude "*.yaml" --cache-control "public,max-age=31536000,immutable"
-          aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete --exclude "*" --include "*.yml" --include "*.yaml" --cache-control "no-cache,no-store,must-revalidate"
+          # Only upload the distributable artifacts needed by users + auto-updater.
+          # Avoid uploading unpacked app directories (e.g. mac-arm64/, *.app/) which can create confusing empty prefixes.
+          aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete \
+            --exclude "*" \
+            --include "*.dmg" \
+            --include "*.zip" \
+            --include "*.blockmap" \
+            --include "builder-debug.yml" \
+            --cache-control "public,max-age=31536000,immutable"
+
+          aws s3 sync frontend/desktop/release "s3://$DESKTOP_BUCKET" --delete \
+            --exclude "*" \
+            --include "*.yml" \
+            --include "*.yaml" \
+            --cache-control "no-cache,no-store,must-revalidate"
 
       - name: Build downloads landing page
         env:
