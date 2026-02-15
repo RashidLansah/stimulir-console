@@ -96,16 +96,6 @@ export function BusinessProfiles() {
     return `${prefix}/${domain}`;
   };
 
-  const backToMore = () => {
-    const from = (location.state as any)?.from;
-    if (typeof from === 'string' && (from.startsWith('/ops/') || from.startsWith('/mobile/'))) {
-      navigate(from);
-      return;
-    }
-    const base = resolveBasePath();
-    navigate(`${base}/more?section=business`);
-  };
-
   useEffect(() => {
     // Ensure portals (dialogs/popovers) inherit the same theme tokens.
     document.documentElement.classList.add('finance-ops-theme');
@@ -225,15 +215,6 @@ export function BusinessProfiles() {
         <div className="max-w-7xl mx-auto">
           {/* Mobile header: company dropdown + + button */}
           <div className="flex sm:hidden items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={backToMore}
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
-              aria-label="Back"
-              title="Back"
-            >
-              <ArrowLeft className="w-4 h-4 text-muted-foreground" />
-            </button>
             <div className="min-w-0 flex-1">
               <div>
                 <div className="text-sm font-bold text-foreground">View Profile</div>

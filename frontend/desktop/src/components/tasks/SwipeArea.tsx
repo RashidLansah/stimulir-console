@@ -53,7 +53,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
   };
 
   return (
-    <div className="relative h-full w-full max-w-none flex items-start justify-center pt-2">
+    <div className="relative h-full w-full max-w-none flex items-center justify-center">
       {/* Swipe direction indicators (background) */}
       <motion.div 
         style={{ opacity: approveOpacity }}
@@ -97,18 +97,27 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
           key={task.id}
           style={{ x, y, rotate, opacity: cardOpacity }}
           drag
-          dragConstraints={{ left: 0, right: 0, top: 0, bottom: 0 }}
-          dragElastic={0.9}
+          dragSnapToOrigin
+          dragMomentum={false}
           onDragEnd={handleDragEnd}
           onTap={() => onClick?.()}
           initial={{ scale: 0.95, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.8, opacity: 0 }}
           transition={{ type: "spring", stiffness: 300, damping: 25 }}
-          className="cursor-grab active:cursor-grabbing z-10 h-full w-full max-w-md"
+          className="cursor-grab active:cursor-grabbing z-10 w-full max-w-md touch-none"
           whileTap={{ scale: 1.02 }}
         >
-          <TaskCard task={task} className="max-w-none" />
+          {/*
+            In swipe mode we want drag to work consistently across the whole card.
+            Some sub-sections of TaskCard are scrollable/clickable and can steal touch/pointer
+            gestures (especially on mobile), making swipes feel "stiff" in parts of the card.
+            Disabling pointer events on the card ensures the drag gesture is captured by the
+            motion wrapper instead.
+          */}
+          <div className="pointer-events-none">
+            <TaskCard task={task} className="max-w-none" />
+          </div>
           
           {/* Swipe direction labels on the card */}
           <motion.div 
