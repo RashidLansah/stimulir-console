@@ -206,6 +206,26 @@ check_env() {
         exit 1
     fi
 
+    # Helpful warning: OAuth-based MCP integrations require these settings. If you
+    # store them in AWS Secrets Manager (recommended), make sure your integration
+    # secret id/name is included in AWS_SECRETS_MANAGER_SECRET_IDS.
+    if is_true "${ENGINEERING_OPS_ENABLED:-false}"; then
+        local missing_mcp_oauth=()
+        [ -z "${INTEGRATION_ENCRYPTION_KEY:-}" ] && missing_mcp_oauth+=("INTEGRATION_ENCRYPTION_KEY")
+        [ -z "${GITHUB_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_ID")
+        [ -z "${GITHUB_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_SECRET")
+        [ -z "${LINEAR_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_ID")
+        [ -z "${LINEAR_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_SECRET")
+        [ -z "${NOTION_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_ID")
+        [ -z "${NOTION_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_SECRET")
+        [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] && missing_mcp_oauth+=("CONSOLE_PUBLIC_ORIGIN")
+
+        if [ "${#missing_mcp_oauth[@]}" -gt 0 ]; then
+            log_warn "MCP OAuth may not work (missing: ${missing_mcp_oauth[*]})."
+            log_warn "If these live in AWS Secrets, include your integration secret (e.g. stimulir-dev/backend/integration) in AWS_SECRETS_MANAGER_SECRET_IDS."
+        fi
+    fi
+
     # Bridge backend secret values to Vite runtime env for local frontend dev.
     # This avoids storing frontend secrets in frontend/.env after scrubbing.
     if [ -n "${SUPABASE_URL:-}" ] && [ -z "${VITE_SUPABASE_URL:-}" ]; then
