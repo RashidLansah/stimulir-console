@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
-import { Beaker, ChevronLeft, ChevronRight, ChevronsDown, ChevronsUp, GripVertical, Plus, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
+import { Beaker, ChevronLeft, ChevronRight, ChevronsDown, ChevronsUp, GripVertical, Link2, Plus, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
@@ -48,6 +48,8 @@ export interface ContextStudioPinnedItem {
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 
+type SoftToolTag = 'github' | 'linear' | 'notion' | 'radar' | 'leads' | 'experiment_lab';
+
 type DevWorkerPinnedPayload = {
   tool: 'developer_worker';
   executionTarget: 'cloud' | 'local_project';
@@ -92,6 +94,17 @@ const TOOL_DESCRIPTORS: Array<{
 
 const DEV_WORKER_PIN_ID = 'tool:developer-worker';
 const DEV_WORKER_MENTION_ALIASES = ['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'];
+
+const SOFT_TOOL_DESCRIPTORS: Array<{
+  tag: SoftToolTag;
+  command: string;
+  label: string;
+  description?: string;
+}> = [
+  { tag: 'github', command: '@github', label: 'GitHub', description: 'Repos and pull requests' },
+  { tag: 'linear', command: '@linear', label: 'Linear', description: 'Issues and workflow' },
+  { tag: 'notion', command: '@notion', label: 'Notion', description: 'Docs and databases' },
+];
 
 function PinnedItemMini({
   item,
@@ -142,6 +155,7 @@ function ChatInputArea({
   developerWorkerAttached,
   onEnsureDeveloperWorker,
   availableTools,
+  toolTags,
   onInvokeTool,
   activeTool,
   isMobilePlatform,
@@ -159,6 +173,7 @@ function ChatInputArea({
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
   availableTools?: ContextStudioTool[];
+  toolTags?: string[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
   activeTool?: ContextStudioTool | null;
   isMobilePlatform: boolean;
@@ -264,6 +279,31 @@ function ChatInputArea({
       }
     }
 
+    // "Soft" tools: show as suggestions (insert mention) but they do not trigger a special invoke.
+    // They still help users coordinate with the agent without needing to remember tool names.
+    if (toolTags && toolTags.length > 0) {
+      const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+      for (const soft of SOFT_TOOL_DESCRIPTORS) {
+        if (!allowed.has(soft.tag)) continue;
+        if (!soft.command.toLowerCase().startsWith(needle) && !soft.label.toLowerCase().startsWith(needle.slice(1))) continue;
+        suggestions.push({
+          key: soft.command,
+          command: soft.command,
+          label: soft.label,
+          description: soft.description,
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Link2 className="h-4 w-4" />
+            </span>
+          ),
+          onSelect: () => {
+            setMentionDismissed(false);
+            insertSuggestion(soft.command);
+          },
+        });
+      }
+    }
+
     return suggestions;
   }, [
     availableTools,
@@ -273,6 +313,7 @@ function ChatInputArea({
     onEnsureDeveloperWorker,
     setInput,
     insertSuggestion,
+    toolTags,
   ]);
 
   const toolsDrawerSuggestions = useMemo(() => {
@@ -347,6 +388,30 @@ function ChatInputArea({
       }
     }
 
+    if (toolTags && toolTags.length > 0) {
+      const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+      for (const soft of SOFT_TOOL_DESCRIPTORS) {
+        if (!allowed.has(soft.tag)) continue;
+        const candidates = [soft.command, soft.label, soft.tag];
+        if (!candidates.some((c) => matches(String(c)))) continue;
+        suggestions.push({
+          key: soft.command,
+          command: soft.command,
+          label: soft.label,
+          description: soft.description,
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Link2 className="h-4 w-4" />
+            </span>
+          ),
+          onSelect: () => {
+            setMentionDismissed(false);
+            appendCommand(soft.command);
+          },
+        });
+      }
+    }
+
     return suggestions;
   }, [
     appendCommand,
@@ -355,6 +420,7 @@ function ChatInputArea({
     developerWorkerEnabled,
     onEnsureDeveloperWorker,
     toolsDrawerQuery,
+    toolTags,
   ]);
 
   useEffect(() => {
@@ -644,14 +710,14 @@ function ChatInputArea({
                       <X className="h-4 w-4" />
                     </button>
                   </div>
-                  <input
-                    ref={toolsSearchRef}
-                    value={toolsDrawerQuery}
-                    onChange={(e) => setToolsDrawerQuery(e.target.value)}
-                    placeholder="Search tools (e.g. developer, radar, experiment, lead)"
-                    className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-sm outline-none"
-                  />
-                </div>
+                    <input
+                      ref={toolsSearchRef}
+                      value={toolsDrawerQuery}
+                      onChange={(e) => setToolsDrawerQuery(e.target.value)}
+                      placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
+                      className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-sm outline-none"
+                    />
+                  </div>
                 <div className="max-h-[70dvh] overflow-auto">
                   {toolsDrawerSuggestions.length === 0 ? (
                     <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
@@ -686,13 +752,21 @@ function ChatInputArea({
         </AnimatePresence>
 
         {!isMobilePlatform ? (
-          availableTools && availableTools.length > 0 ? (
-            <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-              Tip: type <code>@developer</code> to attach Developer Worker. Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
-            </p>
-          ) : developerWorkerEnabled ? (
+          developerWorkerEnabled || (availableTools && availableTools.length > 0) || (toolTags && toolTags.length > 0) ? (
             <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
               Tip: type <code>@developer</code> to attach Developer Worker.
+              {availableTools && availableTools.length > 0 ? (
+                <>
+                  {' '}
+                  Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
+                </>
+              ) : null}
+              {toolTags && toolTags.length > 0 ? (
+                <>
+                  {' '}
+                  Connected tools: <code>@github</code>, <code>@linear</code>, <code>@notion</code>.
+                </>
+              ) : null}
             </p>
           ) : null
         ) : null}
@@ -1152,7 +1226,7 @@ export function ContextStudio({
 
       const cleaned = text
         .replace(
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead/gi,
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@notion|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
@@ -1479,6 +1553,7 @@ export function ContextStudio({
                     developerWorkerAttached={developerWorkerAttached}
                     onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
                     availableTools={chat.availableTools}
+                    toolTags={toolTags}
                     onInvokeTool={handleInvokeTool}
                     activeTool={activeTool}
                     isMobilePlatform={isMobilePlatform}
@@ -1516,6 +1591,7 @@ export function ContextStudio({
                 developerWorkerAttached={developerWorkerAttached}
                 onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
                 availableTools={chat.availableTools}
+                toolTags={toolTags}
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}
                 isMobilePlatform={isMobilePlatform}
