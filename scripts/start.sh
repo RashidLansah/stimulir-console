@@ -350,6 +350,10 @@ start_growth_browser_service() {
 # Build and start oasis-simulation-service
 start_oasis_simulation_service() {
     log_section "OASIS Simulation Service"
+    if ! is_true "${OASIS_ENABLED:-true}"; then
+        log_info "OASIS is disabled (OASIS_ENABLED != true). Skipping."
+        return 0
+    fi
     log_info "Building oasis-simulation-service container..."
     cd "$PROJECT_ROOT"
 
