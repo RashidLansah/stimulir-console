@@ -936,6 +936,18 @@ export function AdminDashboard() {
             </div>
             
             <div className="flex items-center gap-4">
+              <Link
+                to="/admin/signup-requests"
+                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+              >
+                Signup Requests
+              </Link>
+              <Link
+                to="/admin/console-users"
+                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+              >
+                Console Users
+              </Link>
               <div className="h-8 w-px bg-border" />
               <Link 
                 to="/"

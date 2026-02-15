@@ -3,17 +3,34 @@
     "name": "Stimulir Console",
     "slug": "stimulir-console",
     "scheme": "stimulir",
-    "version": "0.1.0",
+    "version": "0.1.2",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.stimulir.console",
+      "buildNumber": "5",
       "infoPlist": {
+        "CFBundleDisplayName": "Stimulir Console",
+        "CFBundleName": "Stimulir Console",
+        "NSFaceIDUsageDescription": "Unlock Stimulir Console using Face ID.",
         "UIBackgroundModes": ["remote-notification"]
       }
     },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#fff7ed"
+      },
+      "package": "com.stimulir.console",
+      "label": "Stimulir Console",
+      "versionCode": 5,
+      "permissions": []
+    },
+    "plugins": ["./plugins/withPodfileProject"],
     "extra": {
-      "apiUrl": "http://localhost:8000",
+      "apiUrl": "https://api.stimulir.com",
+      "consoleUrl": "https://console.stimulir.com",
       "supabaseUrl": "",
       "supabaseAnonKey": ""
     }

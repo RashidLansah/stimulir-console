@@ -1205,6 +1205,13 @@ class ExecutionDetailResponse(BaseModel):
     auth_profile_state: Literal["healthy", "stale", "blocked", "unknown"] = "unknown"
     reauth_requested_at: Optional[str] = None
     browser_context_request_id: Optional[str] = None
+    # Bookkeeper completion diagnostics (admin/debug surfaces)
+    bookkeeper_evidence: Optional[dict] = None
+    completion_gate: Literal["json", "evidence", "none"] = "none"
+    completion_gate_reason: Optional[str] = None
+    lease_age_seconds: Optional[int] = None
+    last_durable_event_at: Optional[str] = None
+    stalled: bool = False
 
 
 @router.get("/execution/{task_id}", response_model=ExecutionDetailResponse)
@@ -1906,6 +1913,49 @@ async def get_execution_detail(
         bool(vnc_url),
     )
 
+    bookkeeper_evidence = None
+    completion_gate: Literal["json", "evidence", "none"] = "none"
+    completion_gate_reason = None
+    if isinstance(extracted_data, dict):
+        if isinstance(extracted_data.get("bookkeeper_evidence_summary"), dict):
+            bookkeeper_evidence = extracted_data.get("bookkeeper_evidence_summary")
+        gate_raw = str(extracted_data.get("bookkeeper_completion_gate") or "").lower().strip()
+        if gate_raw in {"json", "evidence"}:
+            completion_gate = gate_raw  # type: ignore[assignment]
+        completion_gate_reason = extracted_data.get("bookkeeper_completion_gate_reason")
+
+    # Lease/stall diagnostics (additive, safe for non-bookkeeper tasks).
+    now = datetime.utcnow()
+    lease_age_seconds: Optional[int] = None
+    if task.leased_at:
+        lease_age_seconds = int((now - task.leased_at).total_seconds())
+
+    # "Last durable event" is computed across this task + its source task (if any).
+    async def _get_last_event_at(session_id: UUID) -> Optional[datetime]:
+        res = await db.execute(
+            select(DurableSessionEvent.created_at)
+            .where(DurableSessionEvent.session_id == session_id)
+            .order_by(DurableSessionEvent.created_at.desc(), DurableSessionEvent.seq.desc())
+            .limit(1)
+        )
+        return res.scalar_one_or_none()
+
+    last_event_at: Optional[datetime] = await _get_last_event_at(task.id)
+    if task.source_task_id:
+        src_last = await _get_last_event_at(task.source_task_id)
+        if src_last and (not last_event_at or src_last > last_event_at):
+            last_event_at = src_last
+
+    stalled = False
+    try:
+        stall_seconds = int(getattr(settings, "BOOKKEEPER_STALL_SECONDS", 300) or 300)
+    except Exception:
+        stall_seconds = 300
+    if task.status == "leased":
+        progress_at = last_event_at or task.leased_at
+        if progress_at and (now - progress_at).total_seconds() > stall_seconds:
+            stalled = True
+
     return ExecutionDetailResponse(
         task_id=str(task.id),
         task_type=task.task_type,
@@ -1944,6 +1994,12 @@ async def get_execution_detail(
         auth_profile_state=auth_profile_state,  # type: ignore[arg-type]
         reauth_requested_at=str(reauth_requested_at) if reauth_requested_at else None,
         browser_context_request_id=str(browser_context_request_id) if browser_context_request_id else None,
+        bookkeeper_evidence=bookkeeper_evidence,
+        completion_gate=completion_gate,
+        completion_gate_reason=str(completion_gate_reason) if completion_gate_reason else None,
+        lease_age_seconds=lease_age_seconds,
+        last_durable_event_at=last_event_at.isoformat() if last_event_at else None,
+        stalled=stalled,
     )
 
 

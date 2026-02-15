@@ -79,6 +79,7 @@ interface WorkerStatusPopoverProps {
   isOpen: boolean;
   onClose: () => void;
   opsDomain?: 'finance' | 'engineering' | 'growth';
+  variant?: 'popover' | 'screen';
   onGrowthItemSelect?: (selection: GrowthContextSelection) => void;
   engineeringSnapshot?: {
     backlog: number;
@@ -138,6 +139,7 @@ export function WorkerStatusPopover({
   isOpen,
   onClose,
   opsDomain = 'finance',
+  variant = 'popover',
   onGrowthItemSelect: _onGrowthItemSelect,
   engineeringSnapshot,
 }: WorkerStatusPopoverProps) {
@@ -458,9 +460,17 @@ export function WorkerStatusPopover({
 
   if (!isOpen) return null;
 
-  const unifiedPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
-  const developerPanelClassName = "fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]";
-  const growthPanelClassName = "fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl";
+  const isScreen = variant === 'screen';
+
+  const unifiedPanelClassName = isScreen
+    ? 'relative z-10 h-full w-full overflow-hidden bg-card'
+    : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
+  const developerPanelClassName = isScreen
+    ? 'relative z-10 h-full w-full overflow-hidden bg-card'
+    : 'fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]';
+  const growthPanelClassName = isScreen
+    ? 'relative z-10 h-full w-full overflow-hidden bg-card'
+    : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
 
   if (isEngineeringOps) {
     const runStateLabel =
@@ -479,7 +489,7 @@ export function WorkerStatusPopover({
       : null;
     return (
       <>
-        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        {!isScreen ? <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} /> : null}
         <div className={developerPanelClassName}>
           <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
@@ -489,13 +499,17 @@ export function WorkerStatusPopover({
             <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
               Worker {runStateLabel}
             </div>
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
-              title="Close"
-            >
-              <X className="w-4 h-4 text-muted-foreground" />
-            </button>
+            {!isScreen ? (
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                title="Close"
+              >
+                <X className="w-4 h-4 text-muted-foreground" />
+              </button>
+            ) : (
+              <div className="w-8" />
+            )}
           </div>
           <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
@@ -570,7 +584,7 @@ export function WorkerStatusPopover({
 
     return (
       <>
-        <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} />
+        {!isScreen ? <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} /> : null}
         <div className={growthPanelClassName}>
           <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
@@ -589,13 +603,15 @@ export function WorkerStatusPopover({
               >
                 <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && 'animate-spin')} />
               </button>
-              <button
-                onClick={onClose}
-                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
-                title="Close"
-              >
-                <X className="w-4 h-4 text-muted-foreground" />
-              </button>
+              {!isScreen ? (
+                <button
+                  onClick={onClose}
+                  className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                  title="Close"
+                >
+                  <X className="w-4 h-4 text-muted-foreground" />
+                </button>
+              ) : null}
             </div>
           </div>
           <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
@@ -717,10 +733,12 @@ export function WorkerStatusPopover({
 	  return (
 	    <>
 	      {/* Backdrop */}
-	      <div
-	        className="fixed inset-0 bg-black/10 z-40"
-	        onClick={onClose}
-	      />
+	      {!isScreen ? (
+	        <div
+	          className="fixed inset-0 bg-black/10 z-40"
+	          onClick={onClose}
+	        />
+	      ) : null}
 
 	      {/* Popover */}
 	      <div className={unifiedPanelClassName}>
@@ -748,12 +766,14 @@ export function WorkerStatusPopover({
 	              >
 	                <RefreshCw className={cn("w-4 h-4 text-muted-foreground", refreshing && "animate-spin")} />
 	              </button>
-	              <button
-	                onClick={onClose}
-	                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
-	              >
-	                <X className="w-4 h-4 text-muted-foreground" />
-	              </button>
+	              {!isScreen ? (
+	                <button
+	                  onClick={onClose}
+	                  className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+	                >
+	                  <X className="w-4 h-4 text-muted-foreground" />
+	                </button>
+	              ) : null}
 	            </div>
 	          </div>
 	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">

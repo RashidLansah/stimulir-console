@@ -9,7 +9,6 @@ import { Check, X, MessageSquare, SkipForward, Filter } from 'lucide-react';
 export function TaskFeed() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState({ approved: 0, rejected: 0 });
   const lastVisibleFetchAtRef = useRef(0);
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
@@ -137,10 +136,8 @@ export function TaskFeed() {
     try {
       if (direction === "right") {
         await apiClient.put(`/api/v1/tasks/${taskId}`, { status: "approved", verified_at: new Date().toISOString() });
-        setStats(prev => ({ ...prev, approved: prev.approved + 1 }));
       } else if (direction === "left") {
         await apiClient.put(`/api/v1/tasks/${taskId}`, { status: "rejected", verified_at: new Date().toISOString() });
-        setStats(prev => ({ ...prev, rejected: prev.rejected + 1 }));
       } else if (direction === "down") {
         await apiClient.put(`/api/v1/tasks/${taskId}`, { status: "needs_context" });
       }
@@ -168,7 +165,7 @@ export function TaskFeed() {
   if (tasks.length === 0) {
     return (
       <div className="flex flex-col h-screen bg-background">
-        <Header pendingCount={0} stats={stats} />
+        <Header pendingCount={0} />
         <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground">
           <div className="w-24 h-24 rounded-full bg-green-100 flex items-center justify-center mb-6">
             <Check className="w-12 h-12 text-green-600" />
@@ -182,7 +179,7 @@ export function TaskFeed() {
             Refresh Tasks
           </button>
         </div>
-        <BottomStats stats={stats} />
+        <BottomStats />
       </div>
     );
   }
@@ -191,7 +188,7 @@ export function TaskFeed() {
 
   return (
     <div className="flex flex-col h-screen bg-background">
-      <Header pendingCount={tasks.length} stats={stats} />
+      <Header pendingCount={tasks.length} />
       
       <div className="flex-1 flex items-center justify-center relative px-4 py-6">
         {/* Stack effect - background cards */}
@@ -243,12 +240,12 @@ export function TaskFeed() {
         </div>
       </div>
 
-      <BottomStats stats={stats} />
+      <BottomStats />
     </div>
   );
 }
 
-function Header({ pendingCount, stats }: { pendingCount: number; stats: { approved: number; rejected: number } }) {
+function Header({ pendingCount }: { pendingCount: number }) {
   return (
     <header className="bg-card border-b border-border px-6 py-4">
       <div className="flex justify-between items-center max-w-4xl mx-auto">
@@ -308,12 +305,29 @@ function ActionButton({
   );
 }
 
-function BottomStats({ stats }: { stats: { approved: number; rejected: number } }) {
+function BottomStats() {
+  const [hintPhase, setHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
+
+  useEffect(() => {
+    const fadeT = window.setTimeout(() => setHintPhase('fade'), 2200);
+    const hideT = window.setTimeout(() => setHintPhase('hidden'), 3200);
+    return () => {
+      window.clearTimeout(fadeT);
+      window.clearTimeout(hideT);
+    };
+  }, []);
+
+  if (hintPhase === 'hidden') return null;
+
   return (
     <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border">
-      <span className="text-green-600 font-medium">{stats.approved}</span> approved today · 
-      <span className="text-red-600 font-medium ml-1">{stats.rejected}</span> rejected · 
-      <span className="text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C</span>
+      <span
+        className={
+          'select-none pointer-events-none transition-opacity duration-500' + (hintPhase === 'fade' ? ' opacity-0' : '')
+        }
+      >
+        Keyboard: ← → ↑ ↓ Space X C
+      </span>
     </div>
   );
 }

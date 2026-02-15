@@ -3,6 +3,7 @@ import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
 import { ManagedAuthPopover } from './ManagedAuthPopover';
 import {
+  ArrowLeft,
   X,
   FileText,
   Receipt,
@@ -51,6 +52,8 @@ interface TaskDetailPanelProps {
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
   onCancelContextRequest?: (taskId: string) => void;
+  variant?: 'panel' | 'screen';
+  headerActions?: React.ReactNode;
 }
 
 const getConfidenceColor = (score: number | null) => {
@@ -131,9 +134,19 @@ interface ExecutionDetailResponse {
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
+  bookkeeper_evidence?: Record<string, unknown> | null;
+  completion_gate?: 'json' | 'evidence' | 'none';
+  completion_gate_reason?: string | null;
 }
 
-export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
+export function TaskDetailPanel({
+  task,
+  onClose,
+  onStatusChange,
+  onDelete,
+  variant = 'panel',
+  headerActions,
+}: TaskDetailPanelProps) {
   const { session } = useAuth();
   const [showVideoReplay, setShowVideoReplay] = useState(false);
   const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
@@ -192,7 +205,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   }, [task?.id]);
 
   const fetchExecutionDetail = async (): Promise<ExecutionDetailResponse | null> => {
-    if (!task || !session?.access_token) return;
+    if (!task || !session?.access_token) return null;
     setLoadingExecution(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -251,6 +264,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
   const isBookkeeperFinalized =
     task?.status === 'approved' &&
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
+  const bookkeeperGate =
+    (executionDetail?.completion_gate as any) ||
+    String((task?.extractedData as any)?.bookkeeper_completion_gate || '');
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
     // The worker may set reauth flags before the BrowserContextRequest row is created.
@@ -310,19 +326,39 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
           animate={{ opacity: 1, x: 0 }}
           exit={{ opacity: 0, x: 20 }}
           transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-          className="bg-card border-l border-border h-full flex flex-col overflow-hidden"
+          className={cn(
+            'bg-card h-full flex flex-col overflow-hidden',
+            variant === 'panel' ? 'border-l border-border' : 'border-0'
+          )}
         >
           {/* Header */}
-          <div className="px-6 py-4 border-b border-border flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className={cn("p-2 rounded-lg", getTypeColor(task.type))}>
-                {getTypeIcon(task.type)}
+          <div className={cn('border-b border-border flex items-center justify-between', variant === 'panel' ? 'px-6 py-4' : 'px-3 py-3')}>
+            {variant === 'screen' ? (
+              <button
+                type="button"
+                onClick={onClose}
+                className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold hover:bg-secondary/60"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back
+              </button>
+            ) : (
+              <div className="flex items-center gap-3">
+                <div className={cn('p-2 rounded-lg', getTypeColor(task.type))}>{getTypeIcon(task.type)}</div>
+                <div>
+                  <h2 className="text-lg font-semibold text-foreground">Task Details</h2>
+                  <p className="text-xs text-muted-foreground">ID: {task.id.slice(0, 8)}</p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-lg font-semibold text-foreground">Task Details</h2>
-                <p className="text-xs text-muted-foreground">ID: {task.id.slice(0, 8)}</p>
+            )}
+
+            {variant === 'screen' ? (
+              <div className="min-w-0 flex-1 text-center">
+                <div className="text-sm font-bold text-foreground">Task Detail</div>
+                <div className="truncate text-xs text-muted-foreground">{task.summary}</div>
               </div>
-            </div>
+            ) : null}
+
             <div className="flex items-center gap-2">
               {/* Source Disconnected Indicator */}
               {(task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired') && (
@@ -341,17 +377,26 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                   <Trash2 className="w-5 h-5" />
                 </button>
               )}
-              <button
-                onClick={onClose}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors"
-              >
-                <X className="w-5 h-5 text-muted-foreground" />
-              </button>
+              {headerActions}
+
+              {variant === 'panel' ? (
+                <button onClick={onClose} className="p-2 hover:bg-secondary rounded-lg transition-colors">
+                  <X className="w-5 h-5 text-muted-foreground" />
+                </button>
+              ) : null}
             </div>
           </div>
 
           {/* Content */}
-          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          <div
+            className={cn(
+              'flex-1 overflow-y-auto space-y-6',
+              variant === 'panel' ? 'p-6' : 'px-3 py-3',
+              // In mobile "screen" mode, reserve room for fixed bottom chrome.
+              variant === 'screen' &&
+                'pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+var(--mobile-action-h,88px)+var(--mobile-ask-h,0px)+24px)]'
+            )}
+          >
             {/* Summary */}
             <div>
               <h3 className="text-xl font-semibold text-foreground mb-2">{task.summary}</h3>
@@ -361,7 +406,9 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                 </span>
                 {isBookkeeperFinalized && (
                   <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
-                    Auto-booked by Bookkeeper Worker (finalized)
+                    {String(bookkeeperGate).toLowerCase() === 'evidence'
+                      ? 'Finalized (Evidence)'
+                      : 'Finalized (JSON)'}
                   </span>
                 )}
                 <span className="flex items-center gap-1">
@@ -821,7 +868,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
             )}
 
             {/* Action Buttons - for changing task status */}
-            {onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
+            {variant !== 'screen' && onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Actions
@@ -857,7 +904,7 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
             )}
 
             {/* Pending task actions */}
-            {onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
+            {variant !== 'screen' && onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Quick Actions

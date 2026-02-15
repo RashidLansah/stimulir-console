@@ -90,6 +90,12 @@ yarn-error.log*
 .npm
 .yarn-integrity
 
+# Expo (managed workflows)
+.expo/
+frontend/mobile/.expo/
+frontend/mobile/ios/
+frontend/mobile/android/
+
 # Build outputs
 dist/
 build/
@@ -97,6 +103,11 @@ out/
 .next/
 .nuxt/
 .output/
+
+# Electron (desktop) build resources (commit only the curated assets)
+frontend/desktop/build/icon.iconset/
+!frontend/desktop/build/icon.icns
+!frontend/desktop/build/icon.png
 
 # Vite
 *.local

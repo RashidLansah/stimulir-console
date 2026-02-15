@@ -7,10 +7,11 @@ import uuid
 from datetime import datetime, timedelta
 
 from app.core.database import get_db
-from app.models.user import User, ProfileMember, UserRole
+from app.models.user import User, ProfileMember, UserRole, SignupStatus
 from app.models.task import BusinessProfile, Task, TaskStatus, TaskType, SourceStatus
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.business_settings import BusinessSettings, get_default_settings
+from app.models.notification import NotificationType
 from app.core.config import settings
 from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
 import httpx
@@ -30,6 +31,7 @@ from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.models.agent_trace import AgentChat
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent
 from app.services.supabase_storage import supabase_storage_service
+from app.api.v1.notifications import create_notification
 from pydantic import BaseModel, Field
 import logging
 
@@ -118,6 +120,289 @@ async def superadmin_only(
             detail="Requires Superadmin privileges"
         )
     return db_user
+
+
+class SignupRequestOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    full_name: str | None
+    is_superadmin: bool
+    signup_status: str
+    signup_business_name: str | None
+    signup_industry: str | None
+    signup_job_role: str | None
+    signup_requested_at: datetime | None
+    approval_requested_at: datetime | None
+    approved_by: uuid.UUID | None
+    approved_at: datetime | None
+    approval_notes: str | None
+    created_at: datetime
+    updated_at: datetime | None
+
+
+class SignupRequestReviewRequest(BaseModel):
+    approval_notes: str | None = None
+
+
+class ConsoleUserMembership(BaseModel):
+    profile_id: uuid.UUID
+    profile_name: str
+    role: str
+    joined_at: datetime | None
+
+
+class ConsoleUserOut(BaseModel):
+    id: uuid.UUID
+    email: str
+    full_name: str | None
+    is_superadmin: bool
+    signup_status: str
+    signup_business_name: str | None
+    signup_industry: str | None
+    signup_job_role: str | None
+    signup_requested_at: datetime | None
+    approved_by: uuid.UUID | None
+    approved_by_email: str | None
+    approved_at: datetime | None
+    approval_notes: str | None
+    created_at: datetime
+    updated_at: datetime | None
+    memberships: list[ConsoleUserMembership]
+
+
+@router.get("/console-users", response_model=List[ConsoleUserOut])
+async def list_console_users(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    result = await db.execute(select(User).order_by(User.created_at.desc()))
+    users = result.scalars().all()
+
+    if not users:
+        return []
+
+    user_ids = [u.id for u in users]
+
+    memberships_result = await db.execute(
+        select(
+            ProfileMember.user_id,
+            ProfileMember.profile_id,
+            ProfileMember.role,
+            ProfileMember.joined_at,
+            BusinessProfile.name,
+        )
+        .join(BusinessProfile, ProfileMember.profile_id == BusinessProfile.id)
+        .where(ProfileMember.user_id.in_(user_ids))
+        .order_by(ProfileMember.joined_at.desc())
+    )
+    memberships_by_user: dict[uuid.UUID, list[ConsoleUserMembership]] = {}
+    for user_id, profile_id, role, joined_at, profile_name in memberships_result.all():
+        memberships_by_user.setdefault(user_id, []).append(
+            ConsoleUserMembership(
+                profile_id=profile_id,
+                profile_name=profile_name,
+                role=role,
+                joined_at=joined_at,
+            )
+        )
+
+    approver_ids = [u.approved_by for u in users if u.approved_by is not None]
+    approver_emails: dict[uuid.UUID, str] = {}
+    if approver_ids:
+        approver_result = await db.execute(
+            select(User.id, User.email).where(User.id.in_(approver_ids))
+        )
+        approver_emails = {row[0]: row[1] for row in approver_result.all()}
+
+    return [
+        {
+            "id": user.id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "is_superadmin": user.is_superadmin,
+            "signup_status": user.signup_status,
+            "signup_business_name": user.signup_business_name,
+            "signup_industry": user.signup_industry,
+            "signup_job_role": user.signup_job_role,
+            "signup_requested_at": user.signup_requested_at,
+            "approved_by": user.approved_by,
+            "approved_by_email": approver_emails.get(user.approved_by) if user.approved_by else None,
+            "approved_at": user.approved_at,
+            "approval_notes": user.approval_notes,
+            "created_at": user.created_at,
+            "updated_at": user.updated_at,
+            "memberships": memberships_by_user.get(user.id, []),
+        }
+        for user in users
+    ]
+
+
+@router.get("/signup-requests", response_model=List[SignupRequestOut])
+async def list_signup_requests(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    if status_filter is None:
+        status_filter = SignupStatus.PENDING_APPROVAL.value
+
+    if status_filter not in {
+        SignupStatus.PENDING_APPROVAL.value,
+        SignupStatus.APPROVED.value,
+        SignupStatus.REJECTED.value,
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="status must be one of: pending_approval, approved, rejected",
+        )
+
+    query = (
+        select(User)
+        .where(User.signup_status == status_filter)
+        .order_by(desc(User.signup_requested_at), desc(User.created_at))
+    )
+    result = await db.execute(query)
+    users = result.scalars().all()
+
+    return [
+        SignupRequestOut(
+            id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            is_superadmin=user.is_superadmin,
+            signup_status=user.signup_status,
+            signup_business_name=user.signup_business_name,
+            signup_industry=user.signup_industry,
+            signup_job_role=user.signup_job_role,
+            signup_requested_at=user.signup_requested_at,
+            approval_requested_at=user.approval_requested_at,
+            approved_by=user.approved_by,
+            approved_at=user.approved_at,
+            approval_notes=user.approval_notes,
+            created_at=user.created_at,
+            updated_at=user.updated_at,
+        )
+        for user in users
+    ]
+
+
+@router.post("/signup-requests/{user_id}/approve")
+async def approve_signup_request(
+    user_id: uuid.UUID,
+    request: SignupRequestReviewRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.signup_status == SignupStatus.APPROVED.value:
+        return {
+            "status": "already_approved",
+            "user_id": str(user.id),
+            "signup_status": user.signup_status,
+        }
+
+    if user.signup_status == SignupStatus.REJECTED.value:
+        raise HTTPException(status_code=400, detail="Cannot approve a rejected signup request")
+
+    profile_name = (user.signup_business_name or user.full_name or "New Business").strip()
+    if not profile_name:
+        profile_name = "New Business"
+
+    profile = BusinessProfile(name=profile_name, industry=user.signup_industry, metadata_={})
+    db.add(profile)
+    await db.flush()
+
+    member = ProfileMember(
+        profile_id=profile.id,
+        user_id=user.id,
+        role=UserRole.OWNER.value,
+    )
+    db.add(member)
+
+    user.signup_status = SignupStatus.APPROVED.value
+    user.approved_by = admin.id
+    user.approved_at = datetime.utcnow()
+    user.approval_notes = request.approval_notes
+    if user.signup_requested_at is None:
+        user.signup_requested_at = datetime.utcnow()
+
+    try:
+        await create_notification(
+            db=db,
+            user_id=user.id,
+            notification_type=NotificationType.USER_SIGNUP_APPROVED.value,
+            title="Your Stimulir account has been approved",
+            message="Welcome to Stimulir. Your account is now approved and ready to use.",
+            data={
+                "signup_status": SignupStatus.APPROVED.value,
+                "business_profile_id": str(profile.id),
+                "app_url": str(settings.APP_BASE_URL).rstrip("/"),
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to queue signup approved notification for user=%s: %s", user.id, exc)
+
+    await db.commit()
+    return {
+        "status": "approved",
+        "user_id": str(user.id),
+        "business_profile_id": str(profile.id),
+    }
+
+
+@router.post("/signup-requests/{user_id}/reject")
+async def reject_signup_request(
+    user_id: uuid.UUID,
+    request: SignupRequestReviewRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.signup_status == SignupStatus.REJECTED.value:
+        return {
+            "status": "already_rejected",
+            "user_id": str(user.id),
+            "signup_status": user.signup_status,
+        }
+
+    if user.signup_status == SignupStatus.APPROVED.value:
+        raise HTTPException(status_code=400, detail="Cannot reject an approved signup request")
+
+    user.signup_status = SignupStatus.REJECTED.value
+    user.approved_by = admin.id
+    user.approved_at = datetime.utcnow()
+    user.approval_notes = request.approval_notes
+
+    try:
+        await create_notification(
+            db=db,
+            user_id=user.id,
+            notification_type=NotificationType.USER_SIGNUP_REJECTED.value,
+            title="Your Stimulir signup request was rejected",
+            message="Your signup request has been reviewed and rejected.",
+            data={
+                "signup_status": SignupStatus.REJECTED.value,
+                "app_url": str(settings.APP_BASE_URL).rstrip("/"),
+                "approval_notes": request.approval_notes,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to queue signup rejected notification for user=%s: %s", user.id, exc)
+
+    await db.commit()
+    return {
+        "status": "rejected",
+        "user_id": str(user.id),
+    }
+
 
 @router.get("/stats", response_model=AdminStats)
 async def get_global_stats(
@@ -1808,12 +2093,12 @@ async def inject_test_bank_transactions(
     test_vendors = {
         "Supabase": {
             "category": "Software",
-            "default_account_code": "6001",
+            "default_account_code": "463",
             "notes": "Database & backend services - monthly subscription"
         },
         "Figma": {
             "category": "Software",
-            "default_account_code": "6001",
+            "default_account_code": "463",
             "notes": "Design collaboration tool - monthly subscription"
         },
         "Enterprise Solutions Ltd": {
@@ -1925,10 +2210,15 @@ async def inject_test_bank_transactions(
                     {
                         "description": description,
                         "amount": amount,
-                        "account_code": "6001",  # Software/Services default
+                        # Default is chart-of-accounts specific; "463" matches the dev org's
+                        # "IT Software and Consumables".
+                        "account_code": "463",
                         "tax_type": "OUTPUT"
                     }
                 ],
+                # Suggested/default codes should not be treated as hard constraints.
+                "enforce_account_code": False,
+                "account_code_source": "admin_test_injection",
                 "source": "admin_test_injection",
                 "needs_context": True,
                 "is_test_data": True  # Flag as test data
@@ -1971,7 +2261,7 @@ async def inject_test_bank_transactions(
 class LineItem(BaseModel):
     description: str
     amount: float
-    account_code: str = "6001"
+    account_code: str = "463"
     tax_type: str = "OUTPUT"
 
 class InjectCustomTaskRequest(BaseModel):
@@ -1982,7 +2272,7 @@ class InjectCustomTaskRequest(BaseModel):
     reference: str = Field(default="", description="Reference number")
     category: str = Field(default="Software", description="Category")
     description: str = Field(default="", description="Description")
-    account_code: str = Field(default="6001", description="Account code")
+    account_code: str = Field(default="463", description="Account code")
     line_items: list[LineItem] = Field(default=[], description="Line items for the transaction")
     tags: list[str] = Field(default=[], description="Tags for the task")
 

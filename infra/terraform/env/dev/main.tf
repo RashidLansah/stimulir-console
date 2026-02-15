@@ -524,7 +524,7 @@ module "cloudfront_downloads" {
   aliases                         = local.cloudfront_downloads_aliases
   certificate_arn                 = local.cloudfront_viewer_certificate_arn
   web_bucket_regional_domain_name = aws_s3_bucket.downloads.bucket_regional_domain_name
-  default_root_object             = null
+  default_root_object             = "index.html"
   spa_fallback                    = false
   tags                            = local.tags
 }
@@ -614,6 +614,56 @@ resource "aws_security_group_rule" "alb_to_agent_auth_ecs_novnc" {
   protocol                 = "tcp"
   security_group_id        = module.ecs.service_security_group_id
   source_security_group_id = module.alb.alb_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_api" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach API tasks (8000)"
+  from_port                = 8000
+  to_port                  = 8000
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_choreo" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach Choreo (8080)"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_browser_service" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach browser-services (8888)"
+  from_port                = 8888
+  to_port                  = 8888
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_sandbox_agent" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach sandbox-agent (2468)"
+  from_port                = 2468
+  to_port                  = 2468
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_agent_ping" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach agent-ping (8091)"
+  from_port                = 8091
+  to_port                  = 8091
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
 }
 
 resource "aws_security_group_rule" "internet_to_alb_agent_auth_ui" {

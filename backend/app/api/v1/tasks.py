@@ -105,6 +105,15 @@ class TaskOut(TaskBase):
     class Config:
         from_attributes = True
 
+
+class ReleaseLeaseResponse(BaseModel):
+    success: bool
+    task_id: str
+    new_status: str
+    enqueue_seq: int
+    message: str
+
+
 class TaskContinuationOut(BaseModel):
     task_id: str
     business_profile_id: Optional[str] = None
@@ -391,6 +400,65 @@ async def patch_task(
 ):
     """PATCH endpoint for task updates (alias for PUT)"""
     return await update_task(task_id, task_update, db, current_user)
+
+
+@router.post("/{task_id}/release-lease", response_model=ReleaseLeaseResponse)
+async def release_task_lease(
+    task_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Admin-only: clear an active lease and re-enqueue bookkeeping."""
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    task = result.scalars().first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    # Check permissions (Owner, Accountant of the business)
+    if task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
+        if not role or role not in ["owner", "accountant"]:
+            raise HTTPException(status_code=403, detail="Only owners and accountants can release leases")
+
+    if task.task_type != TaskType.BOOKKEEPING.value:
+        raise HTTPException(status_code=400, detail="Only bookkeeping tasks can be released")
+
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    raw_seq = extracted.get("bookkeeping_enqueue_seq")
+    seq = 0
+    if isinstance(raw_seq, int):
+        seq = raw_seq
+    elif isinstance(raw_seq, str) and raw_seq.isdigit():
+        seq = int(raw_seq)
+    seq += 1
+    extracted["bookkeeping_enqueue_seq"] = seq
+    extracted["bookkeeper_manual_release_at"] = datetime.utcnow().isoformat()
+
+    # Clear lease + reset to runnable bookkeeping.
+    task.status = TaskStatus.BOOKKEEPING.value
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+    task.extracted_data = extracted
+    await db.commit()
+
+    from app.services.bookkeeper_worker import emit_bookkeeping_event
+
+    await emit_bookkeeping_event(
+        task_id=str(task.id),
+        business_profile_id=str(task.business_profile_id) if task.business_profile_id else None,
+        enqueue_seq=seq,
+        db=db,
+    )
+
+    return ReleaseLeaseResponse(
+        success=True,
+        task_id=str(task.id),
+        new_status=task.status,
+        enqueue_seq=seq,
+        message="Lease cleared and bookkeeping re-enqueued",
+    )
 
 
 @router.delete("/{task_id}", status_code=200)

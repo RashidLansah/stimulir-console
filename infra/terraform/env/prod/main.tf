@@ -191,8 +191,14 @@ locals {
       memory        = 1024
       port          = 8091
       desired_count = var.agent_ping_desired_count
+      # agent-ping persists a small sqlite db; ensure its config dir exists.
+      command = ["/bin/sh", "-lc", "mkdir -p /home/appuser/.agent-ping && touch /tmp/agent-ping.sqlite && exec agent-ping"]
       environment = {
-        RUST_LOG                            = "info"
+        RUST_LOG = "info"
+        # agent-ping defaults to a '~' sqlite path (no shell expansion in Rust);
+        # use an absolute, writable path in Fargate.
+        AGENT_PING_SQLITE_PATH              = "/tmp/agent-ping.sqlite"
+        AGENT_PING_DATABASE_URL             = "sqlite:///tmp/agent-ping.sqlite"
         AGENT_PING_TOKEN                    = var.agent_ping_token
         AGENT_PING_BACKEND_WEBHOOK_URL      = "${local.api_internal_url}/api/v1/agent-ping/inbound"
         AGENT_PING_BACKEND_MEDIA_UPLOAD_URL = "${local.api_internal_url}/api/v1/agent-ping/media/upload"
@@ -524,7 +530,7 @@ module "cloudfront_downloads" {
   aliases                         = local.cloudfront_downloads_aliases
   certificate_arn                 = local.cloudfront_viewer_certificate_arn
   web_bucket_regional_domain_name = aws_s3_bucket.downloads.bucket_regional_domain_name
-  default_root_object             = null
+  default_root_object             = "index.html"
   spa_fallback                    = false
   tags                            = local.tags
 }
@@ -614,6 +620,59 @@ resource "aws_security_group_rule" "alb_to_agent_auth_ecs_novnc" {
   protocol                 = "tcp"
   security_group_id        = module.ecs.service_security_group_id
   source_security_group_id = module.alb.alb_security_group_id
+}
+
+# Allow ECS services to talk to each other via Cloud Map service discovery.
+# Without this, the API can't reach internal dependencies like Choreo, browser-services,
+# sandbox-agent, or agent-ping, and the UI may report workers as "down".
+resource "aws_security_group_rule" "ecs_to_ecs_api" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach API tasks (8000)"
+  from_port                = 8000
+  to_port                  = 8000
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_choreo" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach Choreo (8080)"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_browser_service" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach browser-services (8888)"
+  from_port                = 8888
+  to_port                  = 8888
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_sandbox_agent" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach sandbox-agent (2468)"
+  from_port                = 2468
+  to_port                  = 2468
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_agent_ping" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach agent-ping (8091)"
+  from_port                = 8091
+  to_port                  = 8091
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
 }
 
 resource "aws_security_group_rule" "internet_to_alb_agent_auth_ui" {

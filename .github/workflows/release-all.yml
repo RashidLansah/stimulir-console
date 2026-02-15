@@ -1,0 +1,72 @@
+name: Release All
+
+concurrency:
+  group: release-all-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+jobs:
+  github-release:
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub Release (auto notes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release already exists for $TAG"
+            exit 0
+          fi
+          gh release create "$TAG" --generate-notes --latest --title "$TAG"
+
+  deploy-infra:
+    if: ${{ false }}
+    uses: ./.github/workflows/deploy-infra.yml
+    with:
+      environment: prod
+      apply: false
+    secrets: inherit
+
+  deploy-backend:
+    if: ${{ github.event_name == 'push' }}
+    uses: ./.github/workflows/deploy-backend.yml
+    with:
+      environment: prod
+    secrets: inherit
+
+  deploy-web:
+    if: ${{ github.event_name == 'push' }}
+    uses: ./.github/workflows/deploy-web.yml
+    with:
+      environment: prod
+      version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
+    secrets: inherit
+
+  release-macos:
+    if: ${{ github.event_name == 'push' }}
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      environment: prod
+      version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
+    secrets: inherit
+
+  release-ios:
+    if: ${{ github.event_name == 'push' }}
+    uses: ./.github/workflows/release-ios.yml
+    with:
+      environment: prod
+      version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
+    secrets: inherit

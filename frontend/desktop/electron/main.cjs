@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { autoUpdater } = require('electron-updater');
+const fs = require('fs');
 const path = require('path');
 
 if (process.platform === 'win32') {
@@ -32,6 +33,15 @@ function setupAutoUpdate() {
 }
 
 function createWindow() {
+  const devDockIcon = path.join(__dirname, '../build/icon.png');
+  if (process.platform === 'darwin' && !app.isPackaged && app.dock && fs.existsSync(devDockIcon)) {
+    try {
+      app.dock.setIcon(devDockIcon);
+    } catch (_err) {
+      // Best-effort only.
+    }
+  }
+
   const mainWindow = new BrowserWindow({
     width: 1280,
     height: 840,
@@ -50,6 +60,10 @@ function createWindow() {
   } else {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    console.warn('[electron] did-fail-load', { errorCode, errorDescription, validatedURL });
+  });
 }
 
 app.on('ready', () => {

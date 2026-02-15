@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import html
+from typing import Iterable
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -20,9 +22,165 @@ from app.models.notification_delivery import (
     NotificationOutboxStatus,
 )
 from app.models.user import User
+from app.models.notification import NotificationType
 from app.services.notification_delivery import enqueue_email_fallback_for_outbox
 
 logger = logging.getLogger(__name__)
+
+
+def _to_html(value: Any) -> str:
+    return html.escape(str(value or ""))
+
+
+def _to_line_items(values: Iterable[Any]) -> str:
+    return "".join(f"<li>{_to_html(v)}</li>" for v in values)
+
+
+def _build_cta_link(path: str | None) -> str | None:
+    base = (getattr(settings, "APP_BASE_URL", "") or "").strip().rstrip("/")
+    if not path:
+        return None
+
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+
+    if not base:
+        return None
+
+    safe_path = path if path.startswith("/") else f"/{path}"
+    return f"{base}{safe_path}"
+
+
+def _build_email_shell(title: str, preheader: str, body: str, cta_label: str | None = None, cta_url: str | None = None) -> str:
+    button = ""
+    if cta_label and cta_url:
+        button = f"""
+        <tr>
+          <td align="center" style="padding: 18px 0;">
+            <a href="{html.escape(cta_url)}" style="display:inline-block;padding:12px 20px;background: linear-gradient(135deg, #c9a07a 0%, #FFC800 45%, #f97316 100%);color:#1d1d1d;font-weight:700;border-radius:10px;text-decoration:none;font-size:14px;">{html.escape(cta_label)}</a>
+          </td>
+        </tr>
+        """
+
+    return f"""
+    <!doctype html>
+    <html>
+      <body style="margin:0;background:#0f172a;color:#111827;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#0f172a;padding:28px 0;">
+          <tr>
+            <td align="center">
+              <table role="presentation" width="620" cellspacing="0" cellpadding="0" border="0" style="width:min(92%,620px);background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 18px 40px rgba(0,0,0,0.12);">
+                <tr>
+                  <td style="height:8px;background:linear-gradient(90deg,#c9a07a 0%, #FFC800 50%, #FFB700 100%);"></td>
+                </tr>
+                <tr>
+                  <td style="padding:30px 32px 24px 32px;">
+                    <p style="margin:0 0 12px;font-size:12px;color:#6b7280;">Stimulir Console</p>
+                    <h1 style="margin:0;font-size:26px;line-height:1.2;color:#111827;">{html.escape(title)}</h1>
+                    <p style="margin:10px 0 0;font-size:14px;color:#6b7280;">{_to_html(preheader)}</p>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:0 32px 24px 32px;">
+                    {body}
+                  </td>
+                </tr>
+                {button}
+                <tr>
+                  <td style="background:#f8fafc;padding:18px 32px;color:#6b7280;font-size:11px;">
+                    This is an automated Stimulir notification.
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+
+
+def _build_signup_notification_html(notification: Notification) -> tuple[str, str | None]:
+    data = notification.data or {}
+    if not isinstance(data, dict):
+        data = {}
+
+    if notification.type == NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value:
+        signup_user_id = data.get("signup_user_id")
+        details = [
+            f"Email: {data.get('signup_email', '—')}",
+            f"Business: {data.get('signup_business_name', '—')}",
+            f"Industry: {data.get('signup_industry', '—')}",
+            f"Role: {data.get('signup_job_role', '—')}",
+            f"Requested at: {data.get('signup_requested_at', '—')}",
+            f"User ID: {signup_user_id or '—'}",
+        ]
+        body = f"""
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
+            <tr>
+              <td style="padding:4px 0;font-size:14px;color:#374151;">A new user is requesting access.</td>
+            </tr>
+            <tr>
+              <td style="padding:16px 0 0;"><ul style="margin:0;padding-left:18px;line-height:1.7;color:#1f2937;">{_to_line_items(details)}</ul></td>
+            </tr>
+          </table>
+        """
+        cta_url = _build_cta_link(data.get("admin_url") or "/admin/signup-requests")
+        cta_label = "Open signup review" if cta_url else None
+        return (
+            "New signup request needs approval",
+            _build_email_shell(
+                title="New signup request",
+                preheader="A new user is waiting for account approval.",
+                body=body,
+                cta_label=cta_label,
+                cta_url=cta_url,
+            ),
+        )
+
+    if notification.type == NotificationType.USER_SIGNUP_APPROVED.value:
+        body = f"""
+          <p style="margin:0 0 16px;color:#111827;">Hi there,</p>
+          <p style="margin:0 0 16px;color:#111827;">Your Stimulir signup request has been approved. You can now access the workspace.</p>
+          <ul style="margin:0;padding-left:18px;line-height:1.7;color:#1f2937;">
+            <li>Signup status: approved</li>
+            <li>Business profile created if needed</li>
+          </ul>
+        """
+        cta_url = _build_cta_link(data.get("app_url") or "/login")
+        return (
+            "Your Stimulir account is approved",
+            _build_email_shell(
+                title="Welcome to Stimulir",
+                preheader="Your signup request was approved.",
+                body=body,
+                cta_label="Open Stimulir" if cta_url else None,
+                cta_url=cta_url,
+            ),
+        )
+
+    if notification.type == NotificationType.USER_SIGNUP_REJECTED.value:
+        notes = _to_html(data.get("approval_notes") or "No notes provided.")
+        body = f"""
+          <p style="margin:0 0 16px;color:#111827;">Hi there,</p>
+          <p style="margin:0 0 16px;color:#111827;">Your Stimulir signup request was not approved.</p>
+          <p style="margin:0 0 10px;color:#374151;">Admin notes:</p>
+          <p style="margin:0;background:#fef3c7;padding:10px 12px;border-left:4px solid #d97706;border-radius:8px;color:#78350f;">{notes}</p>
+          <p style="margin:16px 0 0;color:#374151;font-size:14px;">If you need to reapply, contact your admin to update your request details.</p>
+        """
+        return (
+            "Your Stimulir signup request was declined",
+            _build_email_shell(
+                title="Signup request declined",
+                preheader="Your signup request has not been approved.",
+                body=body,
+            ),
+        )
+
+    return (
+        notification.title,
+        notification.message or "",
+    )
 
 
 def _get_boto3_client(service_name: str):
@@ -104,18 +262,31 @@ async def _send_email(notification: Notification, user: User) -> Dict[str, Any]:
     if not user.email:
         raise RuntimeError("User has no email for fallback delivery")
 
+    subject, html_body = _build_signup_notification_html(notification)
+
+    if html_body is None:
+        html_body = _to_html(notification.message or "You have a new Stimulir notification.").replace("\n", "<br />")
+    else:
+        html_body = html_body
+
+    text_fallback = notification.message or subject or "You have a new Stimulir notification."
+
     def _send():
         ses = _get_boto3_client("ses")
         return ses.send_email(
             Source=settings.AWS_SES_FROM_EMAIL,
             Destination={"ToAddresses": [user.email]},
             Message={
-                "Subject": {"Data": notification.title, "Charset": "UTF-8"},
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
                 "Body": {
                     "Text": {
-                        "Data": notification.message or "You have a new Stimulir notification.",
+                        "Data": text_fallback,
                         "Charset": "UTF-8",
-                    }
+                    },
+                    "Html": {
+                        "Data": html_body,
+                        "Charset": "UTF-8",
+                    },
                 },
             },
         )

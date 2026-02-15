@@ -1,14 +1,14 @@
 {
   "name": "desktop",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.2",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "electron:dev": "concurrently -k \"npm run dev\" \"sh -c 'until nc -z 127.0.0.1 5174; do sleep 1; done; cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5174 electron .'\"",
-    "electron:dist:mac": "npm run build && electron-builder --mac dmg --publish never",
+    "electron:dist:mac": "cross-env VITE_ASSET_BASE=./ npm run build && electron-builder --mac --universal --publish never",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest run --coverage"
@@ -17,7 +17,8 @@
     "appId": "com.stimulir.console",
     "productName": "Stimulir Console",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**/*",
@@ -26,6 +27,7 @@
       "package.json"
     ],
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.business",
       "target": [
         "dmg",
@@ -35,7 +37,6 @@
       "gatekeeperAssess": false,
       "entitlements": "electron/entitlements.mac.plist",
       "entitlementsInherit": "electron/entitlements.mac.plist",
-      "identity": null,
       "notarize": true
     },
     "publish": [
@@ -54,6 +55,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "dompurify": "^3.3.1",
+    "electron-updater": "^6.3.9",
     "framer-motion": "^12.23.26",
     "lucide-react": "^0.562.0",
     "mermaid": "^11.12.2",
@@ -85,7 +87,6 @@
     "electron": "^39.2.7",
     "electron-builder": "^26.0.12",
     "electron-is-dev": "^3.0.1",
-    "electron-updater": "^6.3.9",
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.4.24",

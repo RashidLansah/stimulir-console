@@ -168,22 +168,76 @@ const registerClientNotificationEndpoint = async (session: Session) => {
 };
 
 interface AuthContextType {
-  user: User | null
+  user: SyncedUser | null
   session: Session | null
   loading: boolean
   isSynced: boolean
   signInWithPassword: (email: string, password: string) => Promise<void>
-  signUpWithPassword: (email: string, password: string) => Promise<void>
+  signUpWithPassword: (
+    email: string,
+    password: string,
+    signupBusinessName: string,
+    signupIndustry: string,
+    signupJobRole: string,
+  ) => Promise<void>
   signInWithGoogle: () => Promise<void>
   signInWithMagicLink: (email: string) => Promise<void>
+  syncUserWithBackend: () => Promise<void>
   signOut: () => Promise<void>
   getToken: () => Promise<string | null>
 }
 
+interface SyncedUser extends User {
+  is_superadmin: boolean
+  signup_status: string | null
+  signup_business_name: string | null
+  signup_industry: string | null
+  signup_job_role: string | null
+  signup_requested_at: string | null
+  approval_requested_at: string | null
+  approved_by: string | null
+  approved_at: string | null
+  approval_notes: string | null
+}
+
+type SyncedBackendData = Record<string, unknown>
+
+const toNullableString = (value: unknown): string | null => {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+const buildSyncedUser = (authUser: User, previous: SyncedUser | null = null): SyncedUser => ({
+  ...authUser,
+  is_superadmin: previous?.is_superadmin ?? false,
+  signup_status: previous?.signup_status ?? null,
+  signup_business_name: previous?.signup_business_name ?? null,
+  signup_industry: previous?.signup_industry ?? null,
+  signup_job_role: previous?.signup_job_role ?? null,
+  signup_requested_at: previous?.signup_requested_at ?? null,
+  approval_requested_at: previous?.approval_requested_at ?? null,
+  approved_by: previous?.approved_by ?? null,
+  approved_at: previous?.approved_at ?? null,
+  approval_notes: previous?.approval_notes ?? null,
+})
+
+const mergeSyncedFields = (authUser: User, syncedUser: SyncedBackendData): SyncedUser => ({
+  ...authUser,
+  is_superadmin: typeof syncedUser.is_superadmin === 'boolean' ? syncedUser.is_superadmin : false,
+  signup_status: toNullableString(syncedUser.signup_status),
+  signup_business_name: toNullableString(syncedUser.signup_business_name),
+  signup_industry: toNullableString(syncedUser.signup_industry),
+  signup_job_role: toNullableString(syncedUser.signup_job_role),
+  signup_requested_at: toNullableString(syncedUser.signup_requested_at),
+  approval_requested_at: toNullableString(syncedUser.approval_requested_at),
+  approved_by: toNullableString(syncedUser.approved_by),
+  approved_at: toNullableString(syncedUser.approved_at),
+  approval_notes: toNullableString(syncedUser.approval_notes),
+})
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null)
+  const [user, setUser] = useState<SyncedUser | null>(null)
   const [session, setSession] = useState<Session | null>(null)
   const [loading, setLoading] = useState(true)
   const [isSynced, setIsSynced] = useState(false)
@@ -192,16 +246,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const syncUserWithBackend = async () => {
     try {
       const response = await apiClient.post('/api/v1/users/sync', {});
-      const syncedUser = response.data;
-      console.log('User synced with backend');
-      
-      // Merge local DB user data (like is_superadmin) into auth user state
-      setUser(prev => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          is_superadmin: syncedUser.is_superadmin
-        } as any;
+      const syncedUser = response.data as SyncedBackendData;
+
+      setUser(prevUser => {
+        if (!prevUser) return null;
+        return mergeSyncedFields(prevUser, syncedUser);
       });
       setIsSynced(true);
     } catch (error) {
@@ -240,7 +289,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (data.session) {
           if (!isMounted) return true;
           setSession(data.session);
-          setUser(data.session.user);
+          setUser((prevUser) => buildSyncedUser(data.session.user, prevUser));
           setLoading(false);
           setIsSynced(false);
           syncUserWithBackend();
@@ -259,7 +308,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (session) {
           if (!isMounted) return true;
           setSession(session);
-          setUser(session.user);
+          setUser((prevUser) => buildSyncedUser(session.user, prevUser));
           setLoading(false);
           setIsSynced(false);
           syncUserWithBackend();
@@ -287,7 +336,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { data: { session } } = await supabase.auth.getSession();
       if (!isMounted) return;
       setSession(session);
-      setUser(session?.user ?? null);
+      setUser(session?.user ? buildSyncedUser(session.user) : null);
       setLoading(false);
       if (session?.user) {
         setIsSynced(false);
@@ -308,12 +357,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // to prevent the "Initializing Overlord" screen from flashing on token refresh
       setUser(prevUser => {
         if (!session?.user) return null;
-        // Preserve is_superadmin from previous user state if it exists
-        const isSuperadmin = (prevUser as any)?.is_superadmin;
-        if (isSuperadmin !== undefined) {
-          return { ...session.user, is_superadmin: isSuperadmin } as any;
-        }
-        return session.user;
+        return buildSyncedUser(session.user, prevUser);
       })
       setLoading(false)
       
@@ -345,11 +389,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 setSession(session)
                 setUser(prevUser => {
                   if (!session?.user) return null;
-                  const isSuperadmin = (prevUser as any)?.is_superadmin;
-                  if (isSuperadmin !== undefined) {
-                    return { ...session.user, is_superadmin: isSuperadmin } as any;
-                  }
-                  return session.user;
+                  return buildSyncedUser(session.user, prevUser);
                 })
             })
         }
@@ -375,45 +415,59 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     // Hydrate auth state immediately to avoid navigation races in route guards.
     setSession(data.session);
-    setUser(prevUser => {
-      const isSuperadmin = (prevUser as any)?.is_superadmin;
-      if (isSuperadmin !== undefined) {
-        return { ...data.session.user, is_superadmin: isSuperadmin } as any;
-      }
-      return data.session.user;
-    });
+    setUser(prevUser => buildSyncedUser(data.session.user, prevUser));
     setLoading(false);
     setIsSynced(false);
     void syncUserWithBackend();
     broadcastSessionToExtension(data.session);
   }
 
-  const signUpWithPassword = async (email: string, password: string) => {
+  const signUpWithPassword = async (
+    email: string,
+    password: string,
+    signupBusinessName: string,
+    signupIndustry: string,
+    signupJobRole: string,
+  ) => {
+    const redirectTo = (() => {
+      const w = window as any
+      return w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
+    })()
+
     const { error } = await supabase.auth.signUp({
         email,
         password,
         options: {
-            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            emailRedirectTo: redirectTo,
+            data: {
+              signup_business_name: signupBusinessName.trim(),
+              signup_industry: signupIndustry.trim(),
+              signup_job_role: signupJobRole.trim(),
+            },
         }
     })
     if (error) throw error;
   }
 
   const signInWithGoogle = async () => {
+    const w = window as any
+    const redirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
     const { error } = await supabase.auth.signInWithOAuth({ 
         provider: 'google',
         options: {
-            redirectTo: `${window.location.origin}/auth/callback`,
+            redirectTo,
         }
     })
     if (error) throw error;
   }
 
   const signInWithMagicLink = async (email: string) => {
+    const w = window as any
+    const emailRedirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
     const { error } = await supabase.auth.signInWithOtp({
         email,
         options: {
-            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            emailRedirectTo,
         }
     })
     if (error) throw error;
@@ -441,6 +495,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isSynced,
         signInWithPassword,
         signUpWithPassword, 
+        syncUserWithBackend,
         signInWithGoogle, 
         signInWithMagicLink,
         signOut, 

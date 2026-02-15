@@ -129,6 +129,9 @@ services:
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
+      # Choreo worker throughput (defaults are conservative; bump for local debugging)
+      - CHOREO_MAX_CONCURRENT=${CHOREO_MAX_CONCURRENT:-4}
+      - CHOREO_BATCH_SIZE=${CHOREO_BATCH_SIZE:-4}
       - APP_ROLE=${APP_ROLE:-all}
       - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}

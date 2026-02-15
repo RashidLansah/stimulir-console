@@ -58,6 +58,7 @@ class BookkeeperBrowserAgent:
         storage_state: Dict[str, Any] = None,
         auth_state: str = "unknown",
         allow_login: bool = True,
+        expected: Dict[str, Any] | None = None,
         record_session: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -87,7 +88,9 @@ class BookkeeperBrowserAgent:
                 # Xero reconciliation can legitimately take >5 minutes when the UI is slow.
                 # Keep a generous timeout to avoid client-side timeouts while the browser-service
                 # is still making progress.
-                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(float(settings.BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS))
+                ) as client:
                     health_response = await client.get(health_url)
                     if health_response.status_code != 200:
                         logger.error(f"Bookkeeper browser-service unhealthy: {health_response.status_code}")
@@ -115,6 +118,10 @@ class BookkeeperBrowserAgent:
                     "auth_state": auth_state,
                     "allow_login": allow_login,
                     "policy_block_login_xero": auth_state == "authenticated" and not allow_login,
+                    # Deterministic evidence extraction hints (no LLM involvement).
+                    "expected_vendor": (expected or {}).get("vendor"),
+                    "expected_amount": (expected or {}).get("amount"),
+                    "expected_currency": (expected or {}).get("currency"),
                 },
                 "task_id": task_id,
                 "record_session": record_session,
@@ -122,7 +129,9 @@ class BookkeeperBrowserAgent:
             }
 
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(float(settings.BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS))
+                ) as client:
                     logger.info(f"Calling bookkeeper browser service: {execute_url} (attempt {attempt + 1})")
                     response = await client.post(execute_url, json=payload)
 
@@ -219,6 +228,7 @@ class BookkeeperBrowserAgent:
         success = response.get("success", False)
         raw_result = response.get("result")
         raw_output = response.get("output")
+        evidence = response.get("evidence") if isinstance(response.get("evidence"), dict) else None
         if raw_result is None:
             # Unified browser-service returns `output`; keep backward compatibility.
             raw_result = raw_output
@@ -252,6 +262,7 @@ class BookkeeperBrowserAgent:
             "result": raw_result,
             "output": raw_output,
             "history": self._extract_history(response),
+            "evidence": evidence,
             "error": None if success else (error_text or "Unknown error"),
             "message": None if success else (error_text or "Unknown error"),
             "blocked_reason": blocked_reason,

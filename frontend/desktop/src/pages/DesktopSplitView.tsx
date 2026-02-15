@@ -485,6 +485,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     confidenceRange: [0, 100],
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
@@ -519,6 +520,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     return () => {
       document.documentElement.classList.remove('finance-ops-theme');
       document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
+
+  useEffect(() => {
+    // Show keyboard shortcuts briefly on load, then fully remove so it can't overlap the action bar.
+    const fadeT = window.setTimeout(() => setKeyboardHintPhase('fade'), 2200);
+    const hideT = window.setTimeout(() => setKeyboardHintPhase('hidden'), 3200);
+    return () => {
+      window.clearTimeout(fadeT);
+      window.clearTimeout(hideT);
     };
   }, []);
 
@@ -1090,8 +1101,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       return;
     }
 
-    // For "down" (Context), open inline validation chat in this workspace (or Growth dock).
+    // For "down" (Context):
+    // - If the task is already blocked (needs_context), jump straight into Context Studio and pin the task.
+    // - Otherwise, open the inline validation chat bar.
     if (direction === "down") {
+      if (task.status === 'needs_context' || (task.tags || []).includes('needs_context')) {
+        openContextStudio(task.id, undefined, undefined, [task]);
+        return;
+      }
       setSelectedTask(task);
       setIsValidationChatOpen(true);
       return;
@@ -1159,7 +1176,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
-  }, [tasks, addToast, opsDomain]);
+  }, [addToast, openContextStudio, opsDomain, tasks]);
 
   const handleTaskSelect = (task: Task) => {
     setSelectedTask(task);
@@ -1616,7 +1633,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     <div className="finance-ops-theme h-screen flex flex-col bg-background overflow-hidden">
       {/* Header */}
       <header className="bg-card border-b border-border px-3 sm:px-4 lg:px-6 py-2 sm:py-3 lg:py-4 flex-shrink-0 relative z-40">
-        <div className="flex justify-between items-center gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:items-center">
           <div className="flex items-center gap-2 lg:gap-3 flex-shrink-0 min-w-0">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
               <StimulirLogo size={22} />
@@ -1624,7 +1641,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
             <BusinessSwitcher variant="header" subtitle={monthKey} />
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 lg:gap-3 min-w-0 w-full sm:w-auto overflow-x-auto sm:overflow-visible pb-1 sm:pb-0 scrollbar-hide">
             <div className="hidden sm:block">
               <MonthYearSelector />
             </div>
@@ -2196,18 +2213,18 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       </div>
 
-      {/* Bottom Stats Bar */}
-      <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">
-          {opsDomain === 'growth' ? (boardLaneCounts.converted || 0) : laneCounts.approved}
-        </span>{' '}
-        {opsDomain === 'growth' ? 'converted' : opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
-        <span className="text-red-600 font-medium ml-1">
-          {opsDomain === 'growth' ? (boardLaneCounts.lost || 0) : opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}
-        </span>{' '}
-        {opsDomain === 'growth' ? 'lost' : opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
-        <span className="hidden sm:inline text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
-      </div>
+      {keyboardHintPhase !== 'hidden' ? (
+        <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
+          <span
+            className={cn(
+              'select-none pointer-events-none transition-opacity duration-500',
+              keyboardHintPhase === 'fade' && 'opacity-0'
+            )}
+          >
+            Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)
+          </span>
+        </div>
+      ) : null}
 
       {/* Session Replay Modal */}
       <AnimatePresence>

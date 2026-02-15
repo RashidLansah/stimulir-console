@@ -1,6 +1,31 @@
 name: Release iOS
 
 on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
+      version:
+        description: "Release version (semver), usually from git tag vX.Y.Z"
+        required: false
+        type: string
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+      EXPO_TOKEN:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      ASC_APP_ID:
+        required: true
+      APPLE_APP_SPECIFIC_PASSWORD:
+        required: true
+      EXPO_PUBLIC_API_URL:
+        required: false
   workflow_dispatch:
     inputs:
       environment:
@@ -45,12 +70,70 @@ jobs:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
 
-      - name: Sync Expo public config (API + Supabase) into EAS secrets
+      - name: Install mobile dependencies
+        working-directory: frontend/mobile
+        run: npm ci
+
+      - name: Set mobile app version/build (CI only)
+        if: ${{ inputs.version != '' }}
+        working-directory: frontend/mobile
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          let v = (process.env.RELEASE_VERSION || '').trim();
+          if (v.startsWith('v')) v = v.slice(1);
+          const build = String(process.env.BUILD_NUMBER || '').trim();
+
+          if (!v) process.exit(0);
+          if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(v)) {
+            console.error('Invalid semver:', v);
+            process.exit(1);
+          }
+          if (!/^[0-9]+$/.test(build)) {
+            console.error('Invalid build number:', build);
+            process.exit(1);
+          }
+
+          // Patch app.json
+          const appJsonPath = path.join(process.cwd(), 'app.json');
+          const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'));
+          appJson.expo = appJson.expo || {};
+          appJson.expo.version = v;
+          appJson.expo.ios = appJson.expo.ios || {};
+          appJson.expo.ios.buildNumber = build;
+          appJson.expo.android = appJson.expo.android || {};
+          appJson.expo.android.versionCode = Number(build);
+          fs.writeFileSync(appJsonPath, JSON.stringify(appJson, null, 2) + '\n');
+
+          // Patch package.json (not strictly required by Expo, but keeps metadata aligned)
+          const pkgPath = path.join(process.cwd(), 'package.json');
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          pkg.version = v;
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+
+          console.log('Set mobile version to', v, 'build', build);
+          NODE
+
+      - name: Ensure EAS project is initialized
+        working-directory: frontend/mobile
+        run: |
+          set -euo pipefail
+          # Required for non-interactive EAS commands (secrets/env + builds).
+          # This will link or create the EAS project based on app.json (slug/bundle id).
+          eas init --non-interactive --force
+
+      - name: Sync Expo public config (API + Supabase) into build profile
         working-directory: frontend/mobile
         run: |
           set -euo pipefail
           SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
-          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text)"
+          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
           SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
           SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
 
@@ -60,22 +143,98 @@ jobs:
           fi
 
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
-            echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY in Secrets Manager ($SUPABASE_SECRET_ID)" >&2
+            echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY; expected Secrets Manager: $SUPABASE_SECRET_ID" >&2
             exit 1
           fi
+          
+          # Avoid mutating EAS-hosted environment variables (race-prone across runs).
+          # Patch eas.json build profile env for this CI run (do NOT commit these changes).
+          API_URL="$API_URL" SUPABASE_URL="$SUPABASE_URL" SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
 
-          eas secret:create --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --non-interactive
-          eas secret:create --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --non-interactive
-          eas secret:create --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --non-interactive
+          const apiUrl = (process.env.API_URL || '').trim();
+          const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
+          const supabaseAnonKey = (process.env.SUPABASE_ANON_KEY || '').trim();
 
-      - name: Install mobile dependencies
-        working-directory: frontend/mobile
-        run: npm install
+          if (!apiUrl || !supabaseUrl || !supabaseAnonKey) {
+            console.error('Missing API_URL or SUPABASE_URL or SUPABASE_ANON_KEY in env');
+            process.exit(1);
+          }
+
+          const easPath = path.join(process.cwd(), 'eas.json');
+          const cfg = JSON.parse(fs.readFileSync(easPath, 'utf8'));
+
+          cfg.build = cfg.build || {};
+          cfg.build.production = cfg.build.production || {};
+          cfg.build.production.env = cfg.build.production.env || {};
+
+          cfg.build.production.env.EXPO_PUBLIC_API_URL = apiUrl;
+          cfg.build.production.env.EXPO_PUBLIC_SUPABASE_URL = supabaseUrl;
+          cfg.build.production.env.EXPO_PUBLIC_SUPABASE_ANON_KEY = supabaseAnonKey;
+
+          fs.writeFileSync(easPath, JSON.stringify(cfg, null, 2) + '\n');
+          NODE
 
       - name: Build iOS app (TestFlight)
         working-directory: frontend/mobile
-        run: eas build --platform ios --profile production --non-interactive
+        run: eas build --platform ios --profile production --non-interactive --wait --clear-cache
 
       - name: Submit to TestFlight
         working-directory: frontend/mobile
-        run: eas submit --platform ios --profile production --non-interactive
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [[ "${APPLE_ID}" != *"@"* ]]; then
+            echo "APPLE_ID must be a valid email address (App Store Connect login)." >&2
+            exit 1
+          fi
+          if [ -z "${ASC_APP_ID:-}" ] || ! [[ "${ASC_APP_ID}" =~ ^[0-9]+$ ]]; then
+            echo "ASC_APP_ID must be the numeric App Store Connect app id (digits only)." >&2
+            exit 1
+          fi
+          if [ -z "${APPLE_TEAM_ID:-}" ] || ! [[ "${APPLE_TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "APPLE_TEAM_ID must be 10 uppercase letters/digits (e.g. 95Q55G3U42)." >&2
+            exit 1
+          fi
+
+          # Note: EAS CLI does not reliably expand ${VAR} placeholders inside the `submit` section
+          # of eas.json. Patch values in-place for this run (do NOT commit these changes).
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const easPath = path.join(process.cwd(), 'eas.json');
+          const cfg = JSON.parse(fs.readFileSync(easPath, 'utf8'));
+
+          cfg.submit = cfg.submit || {};
+          cfg.submit.production = cfg.submit.production || {};
+          cfg.submit.production.ios = cfg.submit.production.ios || {};
+
+          cfg.submit.production.ios.appleId = (process.env.APPLE_ID || '').trim();
+          cfg.submit.production.ios.ascAppId = (process.env.ASC_APP_ID || '').trim();
+          cfg.submit.production.ios.appleTeamId = (process.env.APPLE_TEAM_ID || '').trim();
+
+          fs.writeFileSync(easPath, JSON.stringify(cfg, null, 2) + '\n');
+          NODE
+
+          # Help fastlane auth if EAS falls back to env vars.
+          export FASTLANE_USER="$APPLE_ID"
+          export FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD="$APPLE_APP_SPECIFIC_PASSWORD"
+
+          # CI doesn't have an interactive prompt to select the archive;
+          # submit the latest iOS build produced for this project.
+          set +e
+          OUTPUT="$(eas submit --platform ios --profile production --non-interactive --latest 2>&1)"
+          STATUS=$?
+          set -e
+
+          printf '%s\n' "$OUTPUT"
+          if [ $STATUS -ne 0 ]; then
+            case "$OUTPUT" in
+              *"You've already submitted this build of the app."*)
+                echo "EAS submit: build already submitted; treating as success."
+                exit 0
+                ;;
+            esac
+            exit $STATUS
+          fi

@@ -20,7 +20,7 @@ variable "manage_dns_in_route53" {
 
 variable "enable_custom_domains" {
   type    = bool
-  default = true
+  default = false
 }
 
 variable "enable_downloads_alias" {

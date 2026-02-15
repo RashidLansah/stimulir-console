@@ -4,6 +4,10 @@ import path from 'path'
 
 // https://vitejs.dev/config/
 export default defineConfig({
+  // When the app is packaged, Electron loads the UI via file://...
+  // Vite's default base ('/') produces absolute asset URLs ("/assets/..."),
+  // which break under file://. Set `VITE_ASSET_BASE=./` for Electron builds.
+  base: process.env.VITE_ASSET_BASE || '/',
   plugins: [react()],
   resolve: {
     alias: {

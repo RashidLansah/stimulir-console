@@ -13,6 +13,9 @@ export function Login() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [signupBusinessName, setSignupBusinessName] = useState('');
+  const [signupIndustry, setSignupIndustry] = useState('');
+  const [signupJobRole, setSignupJobRole] = useState('');
   
   const {
     signInWithPassword,
@@ -45,9 +48,15 @@ export function Login() {
     setError(null);
     setSuccess(null);
 
-    try {
-      if (isSignUp) {
-        await signUpWithPassword(email.trim(), password);
+      try {
+        if (isSignUp) {
+        await signUpWithPassword(
+          email.trim(),
+          password,
+          signupBusinessName.trim(),
+          signupIndustry.trim(),
+          signupJobRole.trim(),
+        );
         setSuccess('Account created! Please check your email to verify your account.');
         // Don't navigate immediately - user needs to verify email
       } else {
@@ -194,10 +203,10 @@ export function Login() {
                 />
               </div>
               
-              {!isMagicLink && (
-                <div>
-                  <label className="block text-sm font-medium text-foreground mb-1.5">
-                    Password
+	                {!isMagicLink && (
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Password
                   </label>
                   <input
                     type="password"
@@ -214,6 +223,52 @@ export function Login() {
                     </p>
                   )}
                 </div>
+              )}
+
+              {isSignUp && (
+                <>
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Business Name
+                    </label>
+                    <input
+                      type="text"
+                      value={signupBusinessName}
+                      onChange={(e) => setSignupBusinessName(e.target.value)}
+                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      placeholder="Acme, Inc."
+                      required={isSignUp}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Industry
+                    </label>
+                    <input
+                      type="text"
+                      value={signupIndustry}
+                      onChange={(e) => setSignupIndustry(e.target.value)}
+                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      placeholder="SaaS, Retail, Healthcare"
+                      required={isSignUp}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-foreground mb-1.5">
+                      Role
+                    </label>
+                    <input
+                      type="text"
+                      value={signupJobRole}
+                      onChange={(e) => setSignupJobRole(e.target.value)}
+                      className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                      placeholder="Founder / Finance Manager"
+                      required={isSignUp}
+                    />
+                  </div>
+                </>
               )}
 
               <button
@@ -242,6 +297,9 @@ export function Login() {
                   setIsMagicLink(!isMagicLink);
                   setError(null);
                   setSuccess(null);
+                  setSignupBusinessName('');
+                  setSignupIndustry('');
+                  setSignupJobRole('');
                 }}
                 className="text-sm text-primary hover:underline block"
               >
@@ -255,6 +313,9 @@ export function Login() {
                     setIsSignUp(!isSignUp);
                     setError(null);
                     setSuccess(null);
+                    setSignupBusinessName('');
+                    setSignupIndustry('');
+                    setSignupJobRole('');
                   }}
                   className="text-sm text-muted-foreground hover:text-foreground block"
                 >

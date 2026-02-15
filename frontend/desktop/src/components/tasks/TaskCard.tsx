@@ -136,7 +136,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
     <>
       <div
         className={cn(
-          "relative flex h-full w-full max-w-md flex-col overflow-hidden rounded-xl border-2 bg-card shadow-lg",
+          "relative flex h-full max-h-full w-full max-w-md flex-col overflow-hidden rounded-xl border-2 bg-card shadow-lg",
           confidenceColors.border,
           isSourceDisconnected && "opacity-75",
           isExecuting && "ring-2 ring-primary/35 ring-offset-2",
@@ -155,7 +155,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         )}
 
         {/* Header */}
-        <div className="px-4 pt-4 pb-3 border-b border-border/50">
+        <div className="px-4 pt-4 pb-3 border-b border-border/50 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:pt-3 [@media(max-height:700px)]:pb-2">
           {/* Row 1: Type badge + Time (consistent across all cards) */}
           <div className="flex items-center justify-between gap-2">
             <div className={cn("flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-sm font-medium", typeColor)}>
@@ -244,7 +244,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
             </div>
           )}
 
-          <h3 className="mt-4 min-h-[3.25rem] line-clamp-2 text-lg font-semibold text-foreground leading-tight">
+          <h3 className="mt-3 min-h-[2.5rem] sm:min-h-[3.25rem] line-clamp-2 text-base sm:text-lg font-semibold text-foreground leading-tight [@media(max-height:700px)]:mt-2">
             {task.summary}
           </h3>
 
@@ -272,17 +272,17 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         </div>
 
       {/* Body */}
-      <div className="flex-1 px-5 py-4 space-y-4 min-h-[240px]">
+      <div className="flex-1 min-h-0 overflow-auto px-4 sm:px-5 py-3 sm:py-4 space-y-3 sm:space-y-4 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:py-2.5">
         {/* Amount */}
         <div className="flex items-center justify-between gap-2">
           <span className="text-muted-foreground">Amount</span>
-          <span className="text-right text-xl font-bold text-foreground sm:text-2xl">
+          <span className="text-right text-lg font-bold text-foreground sm:text-2xl">
             {typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency) : 'N/A'}
           </span>
         </div>
 
         {/* Extracted Data */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-3 [@media(max-height:700px)]:gap-2">
           <div className={cn('rounded-lg p-3', vendor ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
             <p className="text-xs text-muted-foreground">{displayVendorLabel}</p>
             <p className={cn('text-sm', vendor ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{vendor || 'Not available'}</p>

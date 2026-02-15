@@ -20,12 +20,12 @@ variable "manage_dns_in_route53" {
 
 variable "enable_custom_domains" {
   type    = bool
-  default = false
+  default = true
 }
 
 variable "enable_downloads_alias" {
   type    = bool
-  default = false
+  default = true
 }
 
 variable "manage_certificates_in_terraform" {

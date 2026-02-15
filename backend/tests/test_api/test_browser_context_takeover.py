@@ -195,3 +195,6 @@ def test_worker_execution_includes_additive_auth_fields():
     assert model.auth_policy == "session_only"
     assert model.auth_probe_final_url == "https://login.xero.com/"
     assert model.auth_profile_state == "blocked"
+    # New additive bookkeeper completion diagnostics should have safe defaults.
+    assert model.completion_gate == "none"
+    assert model.bookkeeper_evidence is None

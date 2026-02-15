@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, JSON, Enum as SQLEnum
+from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -12,6 +12,13 @@ class UserRole(str, enum.Enum):
     STAFF = "staff"           # Employee, can provide context, limited verify
     VIEWER = "viewer"         # Read-only access
 
+
+class SignupStatus(str, enum.Enum):
+    PENDING_APPROVAL = "pending_approval"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -21,6 +28,15 @@ class User(Base):
     avatar_url = Column(String, nullable=True)  # Cached avatar URL (Supabase Storage)
     original_avatar_url = Column(String, nullable=True)  # Original URL from OAuth provider
     avatar_synced_at = Column(DateTime, nullable=True)  # When avatar was last cached
+    signup_status = Column(String, nullable=False, default=SignupStatus.PENDING_APPROVAL.value)
+    signup_business_name = Column(String, nullable=True)
+    signup_industry = Column(String, nullable=True)
+    signup_job_role = Column(String, nullable=True)
+    signup_requested_at = Column(DateTime, nullable=True)
+    approval_requested_at = Column(DateTime, nullable=True)
+    approved_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    approval_notes = Column(String, nullable=True)
     is_superadmin = Column(Boolean, default=False)  # Global Stimulir admin
 
     created_at = Column(DateTime, default=datetime.utcnow)

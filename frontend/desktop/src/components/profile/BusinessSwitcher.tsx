@@ -13,15 +13,18 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
 export function BusinessSwitcher({
   variant = 'default',
   subtitle,
+  mobileMode = 'dropdown',
 }: {
   variant?: BusinessSwitcherVariant;
   subtitle?: string;
+  mobileMode?: 'dropdown' | 'navigate';
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
   const { user } = useAuth();
@@ -29,6 +32,7 @@ export function BusinessSwitcher({
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
+  const isMobile = useIsMobile();
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -52,13 +56,30 @@ export function BusinessSwitcher({
   }
 
   const isHeader = variant === 'header';
-  const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
+   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
   const isOverlord = Boolean((user as any)?.is_superadmin);
-  const activeOp = location.pathname.startsWith('/ops/growth')
-    ? 'growth'
-    : location.pathname.startsWith('/ops/engineering')
-    ? 'engineering'
-    : 'finance';
+  const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  const activeOp = (() => {
+    if (location.pathname.startsWith('/ops/growth')) return 'growth';
+    if (location.pathname.startsWith('/ops/engineering')) return 'engineering';
+    if (location.pathname.startsWith('/ops/finance')) return 'finance';
+    try {
+      const last = localStorage.getItem('stimulir_last_ops_domain');
+      if (last === 'finance') return 'finance';
+      if (!isOverlord) return 'finance';
+      if (last === 'engineering') return 'engineering';
+      if (last === 'growth') return growthEnabled ? 'growth' : 'finance';
+    } catch {
+      // ignore
+    }
+    return 'finance';
+  })();
+
+  const openMobileBusinessSettings = () => {
+    const base = `/ops/${activeOp}`;
+    setIsOpen(false);
+    navigate(`${base}/more?section=business`);
+  };
 
   const openFinanceOps = () => {
     const month = new URLSearchParams(location.search).get('month');
@@ -87,7 +108,13 @@ export function BusinessSwitcher({
   return (
     <div className="relative" ref={dropdownRef}>
       <button
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          if (isMobile && isHeader && mobileMode === 'navigate') {
+            openMobileBusinessSettings();
+            return;
+          }
+          setIsOpen(!isOpen);
+        }}
         className={cn(
           'group flex items-center transition-colors',
           isHeader
@@ -101,24 +128,26 @@ export function BusinessSwitcher({
           </div>
         ) : null}
 
-        <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
-          <p
+         <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
+           <p
             className={cn(
               'truncate font-semibold text-foreground',
               isHeader ? 'text-sm leading-tight' : 'max-w-[100px] text-sm leading-none lg:max-w-[120px]'
             )}
-          >
-            {activeProfile?.name || 'Select Business'}
-          </p>
-          <p
-            className={cn(
-              'mt-1 truncate text-muted-foreground',
-              isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
-            )}
-          >
-            {resolvedSubtitle}
-          </p>
-        </div>
+           >
+             {activeProfile?.name || 'Select Business'}
+           </p>
+           {resolvedSubtitle ? (
+             <p
+               className={cn(
+                 'mt-1 truncate text-muted-foreground',
+                 isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
+               )}
+             >
+               {resolvedSubtitle}
+             </p>
+           ) : null}
+         </div>
 
         <ChevronDown
           className={cn(
@@ -136,7 +165,7 @@ export function BusinessSwitcher({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.95 }}
             transition={{ duration: 0.1 }}
-            className="absolute left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+            className="absolute left-0 mt-2 w-[min(16rem,calc(100vw-24px))] bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
           >
             <div className="p-2 border-b border-border bg-secondary/30">
               <p className="text-[10px] font-bold text-muted-foreground px-2 py-1 uppercase tracking-wider">

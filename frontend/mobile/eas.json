@@ -1,8 +1,12 @@
 {
+  "cli": {
+    "version": ">= 18.0.0"
+  },
   "build": {
     "production": {
       "ios": {
-        "resourceClass": "m-medium"
+        "resourceClass": "m-medium",
+        "image": "latest"
       }
     }
   },
