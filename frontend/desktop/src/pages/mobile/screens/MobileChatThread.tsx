@@ -13,6 +13,7 @@ import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
 import { parseMobileEntityId } from '../lib/entity-id';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
+import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 
 type Mode = 'new' | 'session';
 
@@ -195,6 +196,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
               domain: domainTag(opsDomain),
               threadType: threadType === 'task' ? 'task_thread' : 'month_workspace',
               modeContext: 'swipe',
+              toolsIntended: getToolsIntendedForOpsDomain(opsDomain),
               monthKey,
               scopeKey,
               topicId: topicId,

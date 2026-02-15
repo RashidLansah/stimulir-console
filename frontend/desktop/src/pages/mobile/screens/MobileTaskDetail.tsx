@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Beaker, Radar, Terminal, UserPlus, X } from 'lucide-react';
+import { Beaker, Link2, Radar, Terminal, UserPlus, X } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import type { OpsDomain } from '../MobileOpsShell';
@@ -194,6 +194,50 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
         icon: <Terminal className="h-4 w-4" />,
       },
     ];
+
+    // OAuth-connected tools (shown as mentions for coordination; they don't trigger a special client-side invoke).
+    if (opsDomain === 'engineering') {
+      items.push(
+        {
+          key: 'github',
+          label: 'GitHub',
+          command: '@github',
+          description: 'Repos and pull requests',
+          icon: <Link2 className="h-4 w-4" />,
+        },
+        {
+          key: 'linear',
+          label: 'Linear',
+          command: '@linear',
+          description: 'Issues and workflow',
+          icon: <Link2 className="h-4 w-4" />,
+        },
+        {
+          key: 'notion',
+          label: 'Notion',
+          command: '@notion',
+          description: 'Docs and databases',
+          icon: <Link2 className="h-4 w-4" />,
+        }
+      );
+    } else if (opsDomain === 'finance') {
+      items.push({
+        key: 'notion',
+        label: 'Notion',
+        command: '@notion',
+        description: 'Docs and databases',
+        icon: <Link2 className="h-4 w-4" />,
+      });
+    } else if (opsDomain === 'growth') {
+      items.push({
+        key: 'notion',
+        label: 'Notion',
+        command: '@notion',
+        description: 'Docs and databases',
+        icon: <Link2 className="h-4 w-4" />,
+      });
+    }
+
     if (opsDomain === 'growth') {
       items.push(
         {
