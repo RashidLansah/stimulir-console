@@ -13,6 +13,10 @@ from app.api import deps, rbac
 from app.core.config import settings
 from app.core.auth import AuthService
 from app.core.database import AsyncSessionLocal
+from app.services.mcp_bootstrap import (
+    bootstrap_engineering_ops_mcp_files,
+    try_extract_business_profile_id_from_engineering_dev_chat_session_id,
+)
 from app.services.sandbox_agent_service import (
     SandboxAgentUnavailableError,
     sandbox_agent_service,
@@ -149,7 +153,7 @@ async def create_session(
         request.chat_session_id,
     )
     try:
-        return await sandbox_agent_service.create_session(
+        res = await sandbox_agent_service.create_session(
             user_id=user_id,
             chat_session_id=request.chat_session_id,
             working_directory=working_directory,
@@ -158,6 +162,22 @@ async def create_session(
             permission_mode=_map_permission_mode(effective_permission_profile),
             client_platform=client_platform,
         )
+        # Best-effort: if this session is the EngineeringOps Context Studio handoff,
+        # hydrate MCP tools (Linear/GitHub/Notion) into the sandbox session.
+        business_profile_id = try_extract_business_profile_id_from_engineering_dev_chat_session_id(request.chat_session_id)
+        if business_profile_id:
+            sandbox_session_id = str((res or {}).get("session", {}).get("id") or "").strip()
+            if sandbox_session_id:
+                try:
+                    async with AsyncSessionLocal() as db:
+                        await bootstrap_engineering_ops_mcp_files(
+                            db,
+                            business_profile_id=business_profile_id,
+                            sandbox_session_id=sandbox_session_id,
+                        )
+                except Exception:
+                    pass
+        return res
     except Exception as exc:
         raise _service_error(exc)
 

@@ -73,10 +73,10 @@ fi
 
 echo "# Release Notes Facts"
 echo
-echo "- Range: \\`${FROM_TAG}..${TO_REF}\\`"
-echo "- From: \\`${FROM_SHA}\\`"
-echo "- To: \\`${TO_SHA}\\`"
-echo "- Generated: \\`${NOW_UTC}\\`"
+echo "- Range: ${FROM_TAG}..${TO_REF}"
+echo "- From: ${FROM_SHA}"
+echo "- To: ${TO_SHA}"
+echo "- Generated: ${NOW_UTC}"
 if [ -n "$COMPARE_URL" ]; then
   echo "- Compare: ${COMPARE_URL}"
 fi

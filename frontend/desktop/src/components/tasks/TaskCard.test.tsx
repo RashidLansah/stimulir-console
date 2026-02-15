@@ -56,4 +56,32 @@ describe('TaskCard responsiveness data fallbacks', () => {
     expect(view.getByText('Category')).toBeTruthy();
     expect(view.getAllByText('Not available').length).toBeGreaterThanOrEqual(1);
   });
+
+  it('renders EngineeringOps labels and external link when provided', () => {
+    const view = render(
+      <TaskCard
+        task={
+          makeTask({
+            type: 'engineering_linear_issue',
+            extractedData: {
+              domain: 'engineering_ops',
+              vendor: 'ENG-123',
+              category: 'In Progress',
+              date: '2026-02-14T12:34:56Z',
+              description: 'Implement the sync loop',
+              external_url: 'https://linear.app/acme/issue/ENG-123',
+              external_url_label: 'Open Linear issue',
+            },
+          })
+        }
+        showDeleteButton={false}
+      />
+    );
+
+    expect(view.getByText('Issue')).toBeTruthy();
+    expect(view.getByText('State')).toBeTruthy();
+    expect(view.getByText('Updated')).toBeTruthy();
+    expect(view.getByText('ENG-123')).toBeTruthy();
+    expect(view.getByText('Open Linear issue')).toBeTruthy();
+  });
 });

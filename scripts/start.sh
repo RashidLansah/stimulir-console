@@ -206,6 +206,33 @@ check_env() {
         exit 1
     fi
 
+    # Non-secret: local OAuth callbacks should always point back to the local app.
+    # If the env is unset or left as a placeholder, default it here so providers
+    # don't redirect to "REPLACE_ME/...".
+    if [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] || [ "${CONSOLE_PUBLIC_ORIGIN:-}" = "REPLACE_ME" ]; then
+        export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    fi
+
+    # Helpful warning: OAuth-based MCP integrations require these settings. If you
+    # store them in AWS Secrets Manager (recommended), make sure your integration
+    # secret id/name is included in AWS_SECRETS_MANAGER_SECRET_IDS.
+    if is_true "${ENGINEERING_OPS_ENABLED:-false}"; then
+        local missing_mcp_oauth=()
+        [ -z "${INTEGRATION_ENCRYPTION_KEY:-}" ] && missing_mcp_oauth+=("INTEGRATION_ENCRYPTION_KEY")
+        [ -z "${GITHUB_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_ID")
+        [ -z "${GITHUB_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_SECRET")
+        [ -z "${LINEAR_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_ID")
+        [ -z "${LINEAR_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_SECRET")
+        [ -z "${NOTION_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_ID")
+        [ -z "${NOTION_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_SECRET")
+        [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] && missing_mcp_oauth+=("CONSOLE_PUBLIC_ORIGIN")
+
+        if [ "${#missing_mcp_oauth[@]}" -gt 0 ]; then
+            log_warn "MCP OAuth may not work (missing: ${missing_mcp_oauth[*]})."
+            log_warn "If these live in AWS Secrets, include your integration secret (e.g. stimulir-dev/backend/integration) in AWS_SECRETS_MANAGER_SECRET_IDS."
+        fi
+    fi
+
     # Bridge backend secret values to Vite runtime env for local frontend dev.
     # This avoids storing frontend secrets in frontend/.env after scrubbing.
     if [ -n "${SUPABASE_URL:-}" ] && [ -z "${VITE_SUPABASE_URL:-}" ]; then
@@ -350,6 +377,12 @@ start_growth_browser_service() {
 # Build and start oasis-simulation-service
 start_oasis_simulation_service() {
     log_section "OASIS Simulation Service"
+    # OASIS isn't required for EngineeringOps OAuth/MCP testing, and it can be
+    # heavy/flaky in local dev. Make it opt-in.
+    if ! is_true "${OASIS_ENABLED:-false}"; then
+        log_info "OASIS is disabled (OASIS_ENABLED != true). Skipping."
+        return 0
+    fi
     log_info "Building oasis-simulation-service container..."
     cd "$PROJECT_ROOT"
 
@@ -511,12 +544,16 @@ start_backend() {
     log_info "Starting backend container..."
     docker-compose up -d backend
 
-    # Wait for backend to be ready
+    # Wait for backend to be ready.
+    # Use 127.0.0.1 (not localhost) to avoid occasional IPv6 resolution quirks,
+    # and allow slow cold-starts (migrations/build) without a false-negative.
     log_info "Waiting for backend to be ready..."
-    local max_attempts=30
+    local backend_health_host="${STIMULIR_BACKEND_HEALTH_HOST:-127.0.0.1}"
+    local backend_health_max_seconds="${BACKEND_HEALTH_MAX_SECONDS:-180}"
+    local max_attempts=$((backend_health_max_seconds / 2))
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$BACKEND_PORT/health > /dev/null 2>&1; then
+        if curl -fsS --connect-timeout 1 --max-time 2 "http://${backend_health_host}:${BACKEND_PORT}/health" > /dev/null 2>&1; then
             log_success "Backend is ready (API: http://localhost:$BACKEND_PORT)"
             log_info "API Docs: http://localhost:$BACKEND_PORT/docs"
             return 0
@@ -525,7 +562,7 @@ start_backend() {
         sleep 2
     done
 
-    log_error "Backend failed to start within 60 seconds"
+    log_error "Backend failed to start within ${backend_health_max_seconds} seconds"
     log_info "Check logs with: docker-compose logs backend"
     return 1
 }

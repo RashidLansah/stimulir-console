@@ -39,6 +39,7 @@ from app.models.engineering_ops import (
     EngineeringOpsLink,
     EngineeringSandboxSession,
 )
+from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.notification import Notification, NotificationPriority, NotificationType
 from app.models.notification_delivery import (
     NotificationChannel,
@@ -49,6 +50,7 @@ from app.models.notification_delivery import (
     NotificationOutboxStatus,
     NotificationPreference,
 )
+from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 
 # Durable session (append-only session log + forks)
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent

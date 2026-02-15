@@ -96,11 +96,25 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
   const originalPostUrl = typeof extracted.original_post_url === 'string' && extracted.original_post_url.trim()
     ? extracted.original_post_url
     : null;
+  const externalUrl = typeof extracted.external_url === 'string' && extracted.external_url.trim()
+    ? extracted.external_url
+    : null;
+  const externalUrlLabel = typeof extracted.external_url_label === 'string' && extracted.external_url_label.trim()
+    ? extracted.external_url_label
+    : null;
   const isGrowthTask = task.type === 'growth_signal' || task.type === 'growth_lead' || task.type === 'growth_task';
+  const isEngineeringTask =
+    String(extracted.ops_domain || extracted.domain || '').toLowerCase().trim() === 'engineering_ops' ||
+    String(task.type || '').toLowerCase().startsWith('engineering_') ||
+    String(task.type || '').toLowerCase() === 'developer_task';
   const labelVendor = isGrowthTask ? 'Source' : 'Vendor';
   const labelCategory = isGrowthTask ? 'Stage' : 'Category';
   const labelDate = isGrowthTask ? 'Captured' : 'Date';
   const labelDescription = isGrowthTask ? 'Post Context' : 'Description';
+  const displayVendorLabel = isEngineeringTask ? 'Issue' : labelVendor;
+  const displayCategoryLabel = isEngineeringTask ? 'State' : labelCategory;
+  const displayDateLabel = isEngineeringTask ? 'Updated' : labelDate;
+  const displayDescriptionLabel = labelDescription;
   const visibleTags = (task.tags || []).filter((tag) => {
     const lower = String(tag).toLowerCase();
     return lower !== 'growth_ops' && !lower.startsWith('growth_stage:');
@@ -270,34 +284,38 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
         {/* Extracted Data */}
         <div className="grid grid-cols-2 gap-3 [@media(max-height:700px)]:gap-2">
           <div className={cn('rounded-lg p-3', vendor ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">{labelVendor}</p>
+            <p className="text-xs text-muted-foreground">{displayVendorLabel}</p>
             <p className={cn('text-sm', vendor ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{vendor || 'Not available'}</p>
           </div>
           <div className={cn('rounded-lg p-3', category ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">{labelCategory}</p>
+            <p className="text-xs text-muted-foreground">{displayCategoryLabel}</p>
             <p className={cn('text-sm', category ? 'font-medium text-foreground truncate' : 'text-muted-foreground')}>{category || 'Not available'}</p>
           </div>
           <div className={cn('rounded-lg p-3', extractedDate ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">{labelDate}</p>
+            <p className="text-xs text-muted-foreground">{displayDateLabel}</p>
             <p className={cn('text-sm', extractedDate ? 'font-medium text-foreground' : 'text-muted-foreground')}>{extractedDate || 'Not available'}</p>
           </div>
           <div className={cn('col-span-2 rounded-lg p-3', description ? 'bg-secondary/50' : 'border border-dashed border-border bg-secondary/30')}>
-            <p className="text-xs text-muted-foreground">{labelDescription}</p>
+            <p className="text-xs text-muted-foreground">{displayDescriptionLabel}</p>
             <p className={cn('text-sm line-clamp-2', description ? 'font-medium text-foreground' : 'text-muted-foreground')}>
               {description || 'No extracted context'}
             </p>
-            {originalPostUrl && (
+            {(() => {
+              const linkHref = externalUrl ?? originalPostUrl ?? undefined;
+              if (!linkHref) return null;
+              return (
               <a
-                href={originalPostUrl}
+                href={linkHref}
                 target="_blank"
                 rel="noreferrer"
                 className="mt-1 inline-flex max-w-full items-center gap-1 text-xs font-medium text-primary hover:underline"
                 onClick={(e) => e.stopPropagation()}
               >
-                <span className="truncate">Open source post</span>
+                <span className="truncate">{externalUrlLabel || (isGrowthTask ? 'Open source post' : 'Open link')}</span>
                 <ExternalLink className="h-3.5 w-3.5 shrink-0" />
               </a>
-            )}
+              );
+            })()}
           </div>
         </div>
       </div>

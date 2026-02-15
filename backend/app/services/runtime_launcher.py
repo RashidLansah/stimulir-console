@@ -42,6 +42,7 @@ class RuntimeTasks:
     bookkeeper_watchdog_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
+    ops_outbox_task: Optional[asyncio.Task] = None
 
     def iter_tasks(self):
         for task in (
@@ -54,6 +55,7 @@ class RuntimeTasks:
             self.bookkeeper_watchdog_task,
             self.notification_dispatcher_task,
             self.linear_ingestion_task,
+            self.ops_outbox_task,
         ):
             if task:
                 yield task
@@ -171,6 +173,12 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.linear_ingestion_task = asyncio.create_task(run_linear_ingestion_loop())
         logger.info("Started Linear ingestion worker")
+
+    if run_scheduler and getattr(settings, "OPS_OUTBOX_DISPATCHER_ENABLED", False):
+        from app.services.ops_outbox_dispatcher import start_ops_outbox_dispatcher
+
+        tasks.ops_outbox_task = asyncio.create_task(start_ops_outbox_dispatcher())
+        logger.info("Started ops outbox dispatcher")
 
     return tasks
 

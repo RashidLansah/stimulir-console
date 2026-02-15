@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -15,11 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps, rbac
 from app.core.database import get_db
-from app.models.engineering_ops import EngineeringIntegrationConfig, EngineeringSandboxSession
+from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember
-from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.sandbox_agent_service import sandbox_agent_service
+from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -128,81 +128,11 @@ async def _bootstrap_mcp_files(
     business_profile_id: UUID,
     sandbox_session_id: str,
 ) -> None:
-    # If we don't have an encryption key, we can't hydrate tokens into the sandbox config.
-    if not has_configured_key():
-        logger.warning("Skipping MCP bootstrap: INTEGRATION_ENCRYPTION_KEY not configured")
-        return
-
-    result = await db.execute(
-        select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.business_profile_id == business_profile_id)
+    await bootstrap_engineering_ops_mcp_files(
+        db,
+        business_profile_id=business_profile_id,
+        sandbox_session_id=sandbox_session_id,
     )
-    rows = result.scalars().all()
-    enabled = [r for r in rows if r.enabled and r.token_encrypted]
-    if not enabled:
-        return
-
-    servers: Dict[str, Any] = {}
-    for row in enabled:
-        try:
-            token = decrypt_secret(row.token_encrypted)
-        except Exception:
-            continue
-
-        if row.provider == "github_mcp":
-            servers["github"] = {
-                "command": "npx",
-                "args": ["-y", "github-mcp-server"],
-                "env": {"GITHUB_TOKEN": token},
-            }
-        elif row.provider == "linear_mcp":
-            servers["linear"] = {
-                "command": "npx",
-                "args": ["-y", "linear-mcp-server"],
-                "env": {"LINEAR_API_KEY": token},
-            }
-        elif row.provider == "notion_mcp":
-            servers["notion"] = {
-                "command": "node",
-                "args": ["notion-mcp-wrapper.js"],
-                "env": {"NOTION_TOKEN": token},
-            }
-
-    if not servers:
-        return
-
-    mcp_json = json.dumps({"servers": servers}, indent=2, sort_keys=True)
-    readme = (
-        "Stimulir EngineeringOps MCP config\\n"
-        "\\n"
-        "This file is written by Stimulir Console to enable MCP tools for EngineeringOps.\\n"
-        "\\n"
-        "Config path: /workspace/.stimulir/mcp.json\\n"
-        "Only enabled integrations with configured tokens are included.\\n"
-        "\\n"
-        "If your agent/runtime supports MCP, load that config and expose tools accordingly.\\n"
-    )
-
-    # Write using a single command (python heredoc) to satisfy the sandbox-agent command runner constraints.
-    py = (
-        "import os\\n"
-        "os.makedirs('/workspace/.stimulir', exist_ok=True)\\n"
-        f"open('/workspace/.stimulir/mcp.json','w',encoding='utf-8').write({mcp_json!r})\\n"
-        f"open('/workspace/.stimulir/mcp.README.txt','w',encoding='utf-8').write({readme!r})\\n"
-        "print('ok')\\n"
-    )
-    command = "python3 - <<'PY'\\n" + py + "PY"
-    prompt = _build_run_command_prompt(command=command, cwd="/workspace", timeout_seconds=45)
-
-    try:
-        async for _ in sandbox_agent_service.iter_prompt_events(
-            sandbox_session_id=sandbox_session_id,
-            prompt=prompt,
-            timeout_seconds=60,
-        ):
-            # Best-effort bootstrap: consume the stream to completion.
-            pass
-    except Exception as exc:
-        logger.warning("MCP bootstrap failed for session %s: %s", sandbox_session_id, exc)
 
 
 def _engineering_system_preamble(

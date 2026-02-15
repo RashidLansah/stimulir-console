@@ -13,7 +13,7 @@ Provides endpoints for:
 import json
 import logging
 import re
-from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, status
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks, Body, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_, or_, func, desc
@@ -3585,8 +3585,8 @@ async def publish_artifact(
         raise HTTPException(status_code=404, detail="Artifact not found")
     
     # Publish to Notion
-    from app.services.notion_mcp import publish_artifact_to_notion
-    notion_page_id = await publish_artifact_to_notion(db_artifact)
+    from app.services.growth_notion_sync import publish_growth_artifact
+    notion_page_id = await publish_growth_artifact(db, artifact_id=str(db_artifact.id))
     
     # Update artifact
     db_artifact.notion_page_id = notion_page_id
@@ -4072,30 +4072,18 @@ async def setup_notion(
     current_user: dict = Depends(superadmin_only),
 ):
     """Set up Notion workspace structure."""
-    from app.services.notion_mcp import setup_notion_workspace
-    
-    # Create or update config
+    from app.services.growth_notion_sync import setup_growth_notion_workspace
+
+    await setup_growth_notion_workspace(
+        db,
+        parent_page_id=request.parent_page_id,
+        integration_token=request.integration_token,
+    )
+
     result = await db.execute(select(GrowthNotionConfig))
     config = result.scalar_one_or_none()
-    
     if not config:
-        config = GrowthNotionConfig()
-        db.add(config)
-    
-    # Set up workspace
-    created_ids = await setup_notion_workspace(request.parent_page_id)
-    
-    config.root_page_id = created_ids.get("root_page_id")
-    config.playbooks_db_id = created_ids.get("playbooks_db_id")
-    config.artifacts_db_id = created_ids.get("artifacts_db_id")
-    config.pipeline_db_id = created_ids.get("pipeline_db_id")
-    config.experiments_db_id = created_ids.get("experiments_db_id")
-    config.metrics_page_id = created_ids.get("metrics_page_id")
-    config.is_connected = True
-    config.updated_at = datetime.utcnow()
-    
-    await db.commit()
-    await db.refresh(config)
+        raise HTTPException(status_code=500, detail="Notion setup failed to persist config")
     return config
 
 
@@ -4117,13 +4105,28 @@ async def get_notion_status(
 @router.post("/notion/sync")
 async def sync_to_notion(
     background_tasks: BackgroundTasks,
+    options: Dict[str, Any] = Body(default={}),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(superadmin_only),
 ):
-    """Sync all data to Notion."""
-    from app.services.notion_mcp import sync_all_to_notion
-    background_tasks.add_task(sync_all_to_notion)
-    return {"success": True, "message": "Sync started"}
+    """
+    Sync Growth Ops data to Notion.
+
+    Scoped: artifacts + playbooks only. (No leads/pipeline/experiments in v1.)
+    """
+    from app.services.growth_notion_sync import sync_growth_to_notion
+
+    sync_artifacts = bool(options.get("sync_artifacts", True))
+    sync_playbooks = bool(options.get("sync_playbooks", True))
+
+    background_tasks.add_task(
+        sync_growth_to_notion,
+        db,
+        sync_artifacts=sync_artifacts,
+        sync_playbooks=sync_playbooks,
+        integration_token=options.get("integration_token"),
+    )
+    return {"success": True, "message": "Sync started", "scope": {"artifacts": sync_artifacts, "playbooks": sync_playbooks}}
 
 
 # =============================================================================

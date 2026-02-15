@@ -1,5 +1,8 @@
-from pydantic_settings import BaseSettings
 from typing import Optional
+
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings
+
 from app.core.secrets_loader import preload_secrets_into_env
 
 # Populate process environment from AWS Secrets Manager before Settings resolves fields.
@@ -101,10 +104,42 @@ class Settings(BaseSettings):
     AGENT_AUTH_PUBLIC_URL: str = "http://localhost:8893"
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
-    # Notion MCP server URL (if using self-hosted)
+    # Notion MCP server URL (if using a remote/self-hosted MCP server)
     NOTION_MCP_URL: str = "https://mcp.notion.com"
+    # Notion REST API base URL
+    NOTION_API_BASE_URL: str = "https://api.notion.com"
     # Notion integration token (for API access)
     NOTION_INTEGRATION_TOKEN: str = ""
+
+    # ============================================
+    # Public Origins (OAuth callbacks + frontend redirects)
+    # ============================================
+    # Used to redirect OAuth provider callbacks back into the desktop/web app.
+    # In production this should be https://console.stimulir.com (or equivalent).
+    CONSOLE_PUBLIC_ORIGIN: str = "http://localhost:5174"
+    # Public URL of the backend API where OAuth providers redirect back.
+    # In production this is typically the same as CONSOLE_PUBLIC_ORIGIN (reverse proxy).
+    # In local dev, this is usually http://localhost:8000.
+    BACKEND_PUBLIC_ORIGIN: str = ""
+
+    # ============================================
+    # EngineeringOps OAuth (Pattern A)
+    # ============================================
+    ENGINEERING_OAUTH_STATE_TTL_SECONDS: int = 900
+
+    # GitHub OAuth App (for github_mcp token acquisition)
+    GITHUB_OAUTH_CLIENT_ID: str = ""
+    GITHUB_OAUTH_CLIENT_SECRET: str = ""
+    GITHUB_OAUTH_SCOPES: str = "repo,read:org"
+
+    # Linear OAuth App (for linear_mcp token acquisition)
+    LINEAR_OAUTH_CLIENT_ID: str = ""
+    LINEAR_OAUTH_CLIENT_SECRET: str = ""
+    LINEAR_OAUTH_SCOPES: str = "read,write"
+
+    # Notion OAuth App (for notion_mcp token acquisition)
+    NOTION_OAUTH_CLIENT_ID: str = ""
+    NOTION_OAUTH_CLIENT_SECRET: str = ""
     # Default experiment configuration
     GROWTH_EXPERIMENT_DEFAULT_PERSONAS: int = 50
     GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5
@@ -122,6 +157,32 @@ class Settings(BaseSettings):
 
     # ============================================
     # Choreo Orchestration
+
+    @field_validator("CONSOLE_PUBLIC_ORIGIN", mode="before")
+    @classmethod
+    def _normalize_console_public_origin(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            s = "http://localhost:5174"
+        return s.rstrip("/")
+
+    @field_validator("BACKEND_PUBLIC_ORIGIN", mode="before")
+    @classmethod
+    def _normalize_backend_public_origin(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            return ""
+        return s.rstrip("/")
+
+    @model_validator(mode="after")
+    def _fill_backend_public_origin(self) -> "Settings":
+        # Default to CONSOLE_PUBLIC_ORIGIN in prod (single origin), else localhost:8000 for dev.
+        if not self.BACKEND_PUBLIC_ORIGIN:
+            if self.CONSOLE_PUBLIC_ORIGIN and self.CONSOLE_PUBLIC_ORIGIN != "http://localhost:5174":
+                self.BACKEND_PUBLIC_ORIGIN = self.CONSOLE_PUBLIC_ORIGIN
+            else:
+                self.BACKEND_PUBLIC_ORIGIN = "http://localhost:8000"
+        return self
     # ============================================
     # Choreo server URL for durable workflow orchestration
     CHOREO_SERVER_URL: str = "http://localhost:8080"
@@ -243,6 +304,10 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
 
+    # GitHub App (EngineeringOps write access)
+    GITHUB_APP_ID: str = ""
+    GITHUB_APP_PRIVATE_KEY_BASE64: str = ""
+
     # ============================================
     # Engineering Ops Integrations (MCP) + Ingestion
     # ============================================
@@ -254,6 +319,14 @@ class Settings(BaseSettings):
     # Enable/disable the Linear ingestion worker loop (scheduler role).
     LINEAR_INGESTION_ENABLED: bool = False
     LINEAR_INGESTION_POLL_INTERVAL_SECONDS: int = 300
+
+    # ============================================
+    # Ops Outbox (EngineeringOps sync-back)
+    # ============================================
+    OPS_OUTBOX_DISPATCHER_ENABLED: bool = False
+    OPS_OUTBOX_POLL_INTERVAL_SECONDS: int = 5
+    OPS_OUTBOX_MAX_ATTEMPTS: int = 8
+    OPS_OUTBOX_RETRY_BASE_SECONDS: int = 5
 
     # ============================================
     # Unified Agent Container Configuration

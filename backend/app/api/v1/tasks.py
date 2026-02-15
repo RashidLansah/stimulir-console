@@ -265,6 +265,23 @@ async def update_task(
     for key, value in update_data.items():
         setattr(db_task, key, value)
 
+    # EngineeringOps sync-back idempotency: bump a per-task sequence number on each status change.
+    # This gives stable dedupe keys for the ops outbox (Linear sync-back).
+    try:
+        if db_task.status != previous_status and str(db_task.task_type or "").lower().startswith("engineering_"):
+            extracted = db_task.extracted_data if isinstance(db_task.extracted_data, dict) else {}
+            raw_seq = extracted.get("ops_sync_seq")
+            seq = 0
+            if isinstance(raw_seq, int):
+                seq = raw_seq
+            elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                seq = int(raw_seq)
+            seq += 1
+            extracted["ops_sync_seq"] = seq
+            db_task.extracted_data = extracted
+    except Exception:
+        pass
+
     # Automatically set verified_by if not provided
     if not db_task.verified_by:
         user_id = current_user.get("id")
@@ -310,6 +327,16 @@ async def update_task(
                     },
                 )
                 await db.commit()
+    except Exception:
+        pass
+
+    # EngineeringOps: enqueue Linear sync-back (best-effort).
+    try:
+        if db_task.status != previous_status and str(db_task.task_type or "").lower().startswith("engineering_"):
+            from app.services.engineering_ops_sync import enqueue_linear_sync_for_task_status_change
+
+            await enqueue_linear_sync_for_task_status_change(db, task=db_task, previous_status=previous_status)
+            await db.commit()
     except Exception:
         pass
 

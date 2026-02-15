@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Beaker, Radar, Send, Terminal, UserPlus } from 'lucide-react';
+import { Beaker, Link2, Radar, Send, Terminal, UserPlus } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
 import { cn } from '@/lib/utils';
+import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 
 interface TaskValidationChatBarProps {
   opsDomain?: 'finance' | 'engineering' | 'growth';
@@ -162,6 +163,47 @@ export function TaskValidationChatBar({
         icon: (
           <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
             <Terminal className="h-4 w-4" />
+          </span>
+        ),
+      });
+    }
+
+    const intended = new Set(getToolsIntendedForOpsDomain(opsDomain));
+    if (intended.has('github') && '@github'.startsWith(needle)) {
+      suggestions.push({
+        key: 'github',
+        command: '@github',
+        label: 'GitHub',
+        description: 'Repos and pull requests',
+        icon: (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+            <Link2 className="h-4 w-4" />
+          </span>
+        ),
+      });
+    }
+    if (intended.has('linear') && '@linear'.startsWith(needle)) {
+      suggestions.push({
+        key: 'linear',
+        command: '@linear',
+        label: 'Linear',
+        description: 'Issues and workflow',
+        icon: (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+            <Link2 className="h-4 w-4" />
+          </span>
+        ),
+      });
+    }
+    if (intended.has('notion') && '@notion'.startsWith(needle)) {
+      suggestions.push({
+        key: 'notion',
+        command: '@notion',
+        label: 'Notion',
+        description: 'Docs and databases',
+        icon: (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+            <Link2 className="h-4 w-4" />
           </span>
         ),
       });
