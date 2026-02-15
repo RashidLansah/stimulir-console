@@ -1,5 +1,8 @@
-from pydantic_settings import BaseSettings
 from typing import Optional
+
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings
+
 from app.core.secrets_loader import preload_secrets_into_env
 
 # Populate process environment from AWS Secrets Manager before Settings resolves fields.
@@ -107,11 +110,15 @@ class Settings(BaseSettings):
     NOTION_INTEGRATION_TOKEN: str = ""
 
     # ============================================
-    # Console Public Origin (OAuth callbacks)
+    # Public Origins (OAuth callbacks + frontend redirects)
     # ============================================
     # Used to redirect OAuth provider callbacks back into the desktop/web app.
     # In production this should be https://console.stimulir.com (or equivalent).
     CONSOLE_PUBLIC_ORIGIN: str = "http://localhost:5174"
+    # Public URL of the backend API where OAuth providers redirect back.
+    # In production this is typically the same as CONSOLE_PUBLIC_ORIGIN (reverse proxy).
+    # In local dev, this is usually http://localhost:8000.
+    BACKEND_PUBLIC_ORIGIN: str = ""
 
     # ============================================
     # EngineeringOps OAuth (Pattern A)
@@ -148,6 +155,32 @@ class Settings(BaseSettings):
 
     # ============================================
     # Choreo Orchestration
+
+    @field_validator("CONSOLE_PUBLIC_ORIGIN", mode="before")
+    @classmethod
+    def _normalize_console_public_origin(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            s = "http://localhost:5174"
+        return s.rstrip("/")
+
+    @field_validator("BACKEND_PUBLIC_ORIGIN", mode="before")
+    @classmethod
+    def _normalize_backend_public_origin(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            return ""
+        return s.rstrip("/")
+
+    @model_validator(mode="after")
+    def _fill_backend_public_origin(self) -> "Settings":
+        # Default to CONSOLE_PUBLIC_ORIGIN in prod (single origin), else localhost:8000 for dev.
+        if not self.BACKEND_PUBLIC_ORIGIN:
+            if self.CONSOLE_PUBLIC_ORIGIN and self.CONSOLE_PUBLIC_ORIGIN != "http://localhost:5174":
+                self.BACKEND_PUBLIC_ORIGIN = self.CONSOLE_PUBLIC_ORIGIN
+            else:
+                self.BACKEND_PUBLIC_ORIGIN = "http://localhost:8000"
+        return self
     # ============================================
     # Choreo server URL for durable workflow orchestration
     CHOREO_SERVER_URL: str = "http://localhost:8080"

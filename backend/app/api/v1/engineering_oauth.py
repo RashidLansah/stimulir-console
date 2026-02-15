@@ -74,8 +74,9 @@ async def _get_or_create_config(
 
 
 def _callback_url(provider: str) -> str:
-    origin = (getattr(settings, "CONSOLE_PUBLIC_ORIGIN", "") or "http://localhost:5174").rstrip("/")
-    # We route to backend callback, which redirects to /integrations/callback on the frontend.
+    # OAuth providers redirect back to the backend API. In production this is often the same
+    # origin as the frontend (reverse proxy). In local dev it's typically localhost:8000.
+    origin = (getattr(settings, "BACKEND_PUBLIC_ORIGIN", "") or "http://localhost:8000").rstrip("/")
     return f"{origin}/api/v1/engineering-oauth/callback/{provider}"
 
 
@@ -290,4 +291,3 @@ async def oauth_callback(
     await db.commit()
 
     return RedirectResponse(_frontend_callback_redirect(provider, ok=True))
-
