@@ -66,6 +66,10 @@ jobs:
           eas-version: latest
           token: ${{ secrets.EXPO_TOKEN }}
 
+      - name: Install mobile dependencies
+        working-directory: frontend/mobile
+        run: npm ci
+
       - name: Ensure EAS project is initialized
         working-directory: frontend/mobile
         run: |
@@ -121,10 +125,6 @@ jobs:
 
           fs.writeFileSync(easPath, JSON.stringify(cfg, null, 2) + '\n');
           NODE
-
-      - name: Install mobile dependencies
-        working-directory: frontend/mobile
-        run: npm ci
 
       - name: Build iOS app (TestFlight)
         working-directory: frontend/mobile
