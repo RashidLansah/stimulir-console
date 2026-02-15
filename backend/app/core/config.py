@@ -174,6 +174,7 @@ class Settings(BaseSettings):
     NOTIFICATION_DISPATCHER_MAX_ATTEMPTS: int = 6
     NOTIFICATION_DISPATCHER_RETRY_BASE_SECONDS: int = 10
     NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK: bool = True
+    APP_BASE_URL: str = "http://localhost:5174"
 
     # ============================================
     # Worker Concurrency (legacy - use Choreo instead)
@@ -187,6 +188,12 @@ class Settings(BaseSettings):
     BOOKKEEPER_ENABLED: bool = False  # Enable bookkeeper worker for Xero automation
     BOOKKEEPER_LEASE_LOCK_KEY: int = 438722  # Different from research worker (438721)
     BOOKKEEPER_LEASE_DURATION_SECONDS: int = 600  # 10 minutes
+    # Bookkeeper execution timeouts.
+    # IMPORTANT: Xero UI + bank reconciliation can legitimately take >10 minutes.
+    # Keep the Choreo run timeout >= browser execute timeout to avoid "reconciled in Xero"
+    # but "timed out in Console" inconsistencies.
+    BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS: int = 1800  # 30 minutes
+    BOOKKEEPER_CHOREO_TIMEOUT_SECONDS: int = 2100  # 35 minutes (buffer for verification + recording)
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
     # Xero credentials are optional in session-first mode and only used by legacy login flows.
     XERO_LOGIN_EMAIL: str = ""
@@ -196,6 +203,8 @@ class Settings(BaseSettings):
     # - controlled_login: allow one controlled automated login attempt
     BOOKKEEPER_AUTH_MODE: str = "session_only"
     BOOKKEEPER_AUTH_PROBE_TTL_SECONDS: int = 300
+    # Timeout for deterministic auth probe (seconds). Keep small to avoid wedging worker.
+    BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS: float = 8.0
     BOOKKEEPER_REAUTH_COOLDOWN_SECONDS: int = 600
     # Comma-separated domain list used for context quality checks.
     BOOKKEEPER_AUTH_REQUIRED_DOMAINS: str = ".xero.com,login.xero.com,go.xero.com"
@@ -209,17 +218,8 @@ class Settings(BaseSettings):
     # Auth-wall handling: avoid retry loops, hand off to human quickly
     BOOKKEEPER_AUTH_WALL_MAX_RETRIES: int = 0
     BOOKKEEPER_SESSION_WARMUP_ENABLED: bool = True
-
-    # Stuck-run immunity / deterministic timeouts
-    BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS: int = 20
-    BOOKKEEPER_BROWSER_EXEC_TIMEOUT_SECONDS: int = 600
-    BOOKKEEPER_VERIFY_TIMEOUT_SECONDS: int = 20
-    BOOKKEEPER_TOTAL_RUN_TIMEOUT_SECONDS: int = 900
-
-    # Lease watchdog: reclaim expired/stalled leases even if the worker is wedged.
-    BOOKKEEPER_LEASE_WATCHDOG_INTERVAL_SECONDS: int = 30
-    BOOKKEEPER_STALL_SECONDS: int = 300
-    BOOKKEEPER_STALL_MAX_RESETS: int = 2
+    # Watchdog: if no durable progress has been recorded for this long while leased, reset lease.
+    BOOKKEEPER_STALL_SECONDS: int = 900
     
     # ============================================
     # OpenCode Execution Configuration

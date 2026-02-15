@@ -8,9 +8,11 @@ import { ContextStudio } from '@/components/context-studio/ContextStudio';
 import type { ChatAttachment } from '@/lib/types/agent-chat';
 import apiClient from '@/lib/api/client';
 import type { ContextStudioPinnedItem } from '@/components/context-studio/ContextStudio';
-import { growthOpsApi, experimentsApi, leadsApi } from '@/lib/api/growth';
+import { growthOpsApi, experimentsApi, leadsApi, signalsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
+import { parseMobileEntityId } from '../lib/entity-id';
+import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 
 type Mode = 'new' | 'session';
 
@@ -36,6 +38,8 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   const taskId = searchParams.get('taskId') || '';
   const prompt = searchParams.get('prompt') || '';
 
+  const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
+
   const [taskAttachment, setTaskAttachment] = useState<ChatAttachment | null>(null);
   const [pinnedItems, setPinnedItems] = useState<ContextStudioPinnedItem[]>([]);
 
@@ -48,13 +52,27 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
         return;
       }
       try {
-        const resp = await apiClient.get(`/api/v1/tasks/${taskId}`);
+        let t: any = null;
+        if (entity.kind === 'task') {
+          const resp = await apiClient.get(`/api/v1/tasks/${entity.id}`);
+          t = resp.data;
+        } else if (entity.kind === 'growth-signal') {
+          const signal = await signalsApi.get(entity.id);
+          const card = mapSignalToGrowthBoardCard(signal);
+          t = mapGrowthBoardCardToTask(card);
+        } else if (entity.kind === 'growth-lead') {
+          const lead = await leadsApi.get(entity.id);
+          const card = mapLeadToGrowthBoardCard(lead);
+          t = mapGrowthBoardCardToTask(card);
+        }
+
         if (cancelled) return;
-        const t = resp.data;
+        if (!t) throw new Error('Task not found');
+
         const pinned: ContextStudioPinnedItem = {
           id: String(t.id),
           title: String(t.summary || 'Task'),
-          subtitle: `${String(t.status || 'unknown')}${t.task_type ? ` · ${String(t.task_type).replaceAll('_', ' ')}` : ''}`,
+          subtitle: `${String(t.status || 'unknown')}${t.task_type || t.type ? ` · ${String(t.task_type || t.type).replaceAll('_', ' ')}` : ''}`,
           json: t,
         };
         setPinnedItems([pinned]);
@@ -66,14 +84,14 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             id: t.id,
             summary: t.summary,
             status: t.status,
-            type: t.task_type,
-            extractedData: t.extracted_data,
-            confidence: t.confidence_score,
-            createdAt: t.created_at,
+            type: t.task_type || t.type,
+            extractedData: t.extracted_data || t.extractedData,
+            confidence: t.confidence_score || t.confidence,
+            createdAt: t.created_at || t.createdAt,
           }),
           metadata: {
             status: t.status,
-            taskType: t.task_type,
+            taskType: t.task_type || t.type,
           },
         });
       } catch {
@@ -86,7 +104,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     return () => {
       cancelled = true;
     };
-  }, [taskId, threadType]);
+  }, [entity.id, entity.kind, taskId, threadType]);
 
   const handleRemovePinned = useCallback((removeId: string) => {
     setPinnedItems((prev) => prev.filter((p) => p.id !== removeId));
@@ -143,7 +161,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
 
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-background">
+    <div className="flex h-full flex-col overflow-hidden bg-background pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom))]">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 py-3">
         <div className="flex items-center gap-3">
           <button

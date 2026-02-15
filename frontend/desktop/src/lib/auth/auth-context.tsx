@@ -429,11 +429,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     signupIndustry: string,
     signupJobRole: string,
   ) => {
+    const redirectTo = (() => {
+      const w = window as any
+      return w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
+    })()
+
     const { error } = await supabase.auth.signUp({
         email,
         password,
         options: {
-            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            emailRedirectTo: redirectTo,
             data: {
               signup_business_name: signupBusinessName.trim(),
               signup_industry: signupIndustry.trim(),
@@ -445,20 +450,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const signInWithGoogle = async () => {
+    const w = window as any
+    const redirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
     const { error } = await supabase.auth.signInWithOAuth({ 
         provider: 'google',
         options: {
-            redirectTo: `${window.location.origin}/auth/callback`,
+            redirectTo,
         }
     })
     if (error) throw error;
   }
 
   const signInWithMagicLink = async (email: string) => {
+    const w = window as any
+    const emailRedirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
     const { error } = await supabase.auth.signInWithOtp({
         email,
         options: {
-            emailRedirectTo: `${window.location.origin}/auth/callback`,
+            emailRedirectTo,
         }
     })
     if (error) throw error;

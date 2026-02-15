@@ -11,6 +11,9 @@ import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
 import { MobileActionBar } from '../components/MobileActionBar';
 import { useToast } from '@/components/ui/toaster';
 import { useMobileBasePath } from '../MobileNavContext';
+import { parseMobileEntityId } from '../lib/entity-id';
+import { leadsApi, signalsApi } from '@/lib/api/growth';
+import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 
 function mapTask(raw: any): Task {
   const tags = Array.isArray(raw.tags) ? [...raw.tags] : [];
@@ -45,36 +48,71 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
   const [task, setTask] = useState<Task | null>(null);
   const [loading, setLoading] = useState(true);
   const askRef = useRef<HTMLInputElement | null>(null);
+  const askBarRef = useRef<HTMLDivElement | null>(null);
 
   const shouldFocusAsk = searchParams.get('ask') === '1';
+
+  const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
 
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
       setLoading(true);
       try {
-        const resp = await apiClient.get(`/api/v1/tasks/${taskId}`);
-        if (cancelled) return;
-        setTask(mapTask(resp.data));
+        if (entity.kind === 'task') {
+          const resp = await apiClient.get(`/api/v1/tasks/${entity.id}`);
+          if (cancelled) return;
+          setTask(mapTask(resp.data));
+        } else if (entity.kind === 'growth-signal') {
+          const signal = await signalsApi.get(entity.id);
+          if (cancelled) return;
+          const card = mapSignalToGrowthBoardCard(signal);
+          setTask(mapGrowthBoardCardToTask(card));
+        } else if (entity.kind === 'growth-lead') {
+          const lead = await leadsApi.get(entity.id);
+          if (cancelled) return;
+          const card = mapLeadToGrowthBoardCard(lead);
+          setTask(mapGrowthBoardCardToTask(card));
+        } else {
+          setTask(null);
+        }
       } catch {
         if (cancelled) return;
         setTask(null);
       } finally {
-        if (cancelled) return;
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
-    if (taskId) run();
+    if (entity.id) run();
     return () => {
       cancelled = true;
     };
-  }, [taskId]);
+  }, [entity.id, entity.kind]);
 
   useEffect(() => {
     if (!shouldFocusAsk) return;
     const t = setTimeout(() => askRef.current?.focus(), 80);
     return () => clearTimeout(t);
   }, [shouldFocusAsk]);
+
+  useEffect(() => {
+    const el = askBarRef.current;
+    if (!el) return;
+
+    const setVar = () => {
+      const h = el.getBoundingClientRect().height;
+      document.documentElement.style.setProperty('--mobile-ask-h', `${Math.round(h)}px`);
+    };
+    setVar();
+
+    const ro = new ResizeObserver(() => setVar());
+    ro.observe(el);
+    window.addEventListener('resize', setVar);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', setVar);
+    };
+  }, [task]);
 
   const canAct = Boolean(task);
 
@@ -83,10 +121,41 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     const old = task.status;
     setTask({ ...task, status });
     try {
-      const payload: any = { status };
-      if (status === 'approved' || status === 'rejected') payload.verified_at = new Date().toISOString();
-      if (status === 'pending') payload.verified_at = null;
-      await apiClient.put(`/api/v1/tasks/${task.id}`, payload);
+      if (entity.kind === 'task') {
+        const payload: any = { status };
+        if (status === 'approved' || status === 'rejected') payload.verified_at = new Date().toISOString();
+        if (status === 'pending') payload.verified_at = null;
+        await apiClient.put(`/api/v1/tasks/${task.id}`, payload);
+        return;
+      }
+
+      if (entity.kind === 'growth-signal') {
+        if (status === 'approved') {
+          await signalsApi.qualify(entity.id);
+          addToast('Qualified signal', 'success');
+          navigate(-1);
+          return;
+        }
+        if (status === 'rejected') {
+          await signalsApi.dismiss(entity.id);
+          addToast('Dismissed signal', 'success');
+          navigate(-1);
+          return;
+        }
+        // pending/no-op
+        return;
+      }
+
+      if (entity.kind === 'growth-lead') {
+        if (status === 'rejected') {
+          await leadsApi.unqualify(entity.id);
+          addToast('Unqualified lead', 'success');
+          navigate(-1);
+          return;
+        }
+        addToast('Lead status actions not supported here yet', 'info', 1500);
+        return;
+      }
     } catch {
       setTask((prev) => (prev ? { ...prev, status: old } : prev));
       addToast('Failed to update task', 'error');
@@ -178,9 +247,15 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
         )}
       </div>
 
-      {/* Ask AI entry point (matches M5 blue bar) */}
+      {/* Ask AI entry point (fixed, sits above action bar) */}
       {task ? (
-        <div className="flex-shrink-0 border-t border-border bg-card px-3 pt-3">
+        <div
+          ref={askBarRef}
+          className="fixed inset-x-0 z-30 border-t border-border bg-card px-3 pt-3"
+          style={{
+            bottom: 'calc(var(--mobile-tabs-h,4rem) + env(safe-area-inset-bottom) + var(--mobile-action-h,88px))',
+          }}
+        >
           <div className="mx-auto flex max-w-[520px] items-center gap-2 rounded-2xl border border-primary/20 bg-[hsl(var(--accent,28_30%_95%))] px-3 py-2">
             <button
               type="button"
@@ -215,6 +290,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               Ask
             </button>
           </div>
+          <div className="h-3" />
         </div>
       ) : null}
 
@@ -226,7 +302,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="fixed inset-0 z-40 bg-black/20"
+              className="fixed inset-0 z-[70] bg-black/20"
               onClick={() => setToolsOpen(false)}
             />
             <motion.div
@@ -235,7 +311,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: 40, opacity: 0 }}
               transition={{ type: 'spring', stiffness: 320, damping: 32 }}
-              className="fixed inset-x-0 bottom-0 z-50 overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
+              className="fixed inset-x-0 bottom-0 z-[80] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
             >
               <div className="flex items-center justify-between px-4 py-4 border-b border-border">
                 <div>

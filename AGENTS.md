@@ -52,8 +52,7 @@ cd frontend/desktop && npm run dev
 ### Standard commands
 ```bash
 # Create a production release tag
-git tag v0.1.3
-git push origin v0.1.3
+./scripts/release-tag.sh 0.1.3
 ```
 
 ### Failure playbook
@@ -61,6 +60,28 @@ git push origin v0.1.3
   - Fix by increasing `buildNumber` (should be CI-derived; don’t hand-edit), then rerun release.
 - macOS auto-update/version regression:
   - Block the release; do not publish artifacts with a lower version than the latest release.
+
+### Semver decision rules (agent rubric)
+
+Agents should recommend a bump using this rubric, but MUST NOT create/push tags unless explicitly asked.
+
+- `PATCH` (X.Y.Z -> X.Y.(Z+1))
+  - Bug fixes, performance improvements, stability, UI polish
+  - CI/workflow fixes that do not change user-visible behavior
+  - Internal refactors that keep external behavior compatible
+- `MINOR` (X.Y.Z -> X.(Y+1).0)
+  - Additive features (new routes/screens) that don't break existing workflows
+  - Additive API changes (new endpoints/fields) that remain backward compatible
+  - New “app mode” routes like `/mobile` (additive) typically qualify as `MINOR`
+- `MAJOR` (X.Y.Z -> (X+1).0.0)
+  - Breaking API changes (removed/renamed endpoints, incompatible response shape changes)
+  - Auth/session changes that can invalidate existing clients
+  - Contract changes requiring coordinated client + backend rollout
+
+Examples (common in this repo)
+- Fix CloudFront aliases/headers, downloads page generation, or release workflows: `PATCH`
+- New mobile-only route shell (`/mobile/...`) without breaking `/ops/...`: `MINOR`
+- Changing task status enums or verification API contract: `MAJOR`
 
 ## GitHub Workflow Matrix
 
@@ -87,6 +108,32 @@ git push origin v0.1.3
 - Workflow: `Release All`
 - Trigger: push tag `v*.*.*` (production release)
 - Orchestrates: infra plan (optional), backend deploy, web deploy, macOS release, iOS release.
+
+## Release Notes (Agent-Driven)
+
+The downloads site (`downloads.stimulir.com`) renders release notes from GitHub Releases (`releases/latest`).
+Treat GitHub Releases as the canonical source of release notes.
+
+### Policy (no hallucinations)
+- Release notes must be grounded in repo facts: merged PR titles/links and commit messages since the last tag.
+- Agents MUST NOT claim user-visible behavior changes unless they can be tied to a PR/commit in the release range.
+- Prefer linking to PRs rather than describing implementation details.
+
+### Workflow
+1. Collect facts since the last release tag:
+   - `./scripts/release-notes.sh` (prints a markdown fact bundle)
+2. Agent drafts human-friendly notes using the standard template.
+3. Human reviews/edits.
+4. Tag and push the release: `./scripts/release-tag.sh X.Y.Z`.
+5. CI publishes GitHub Release notes (and the downloads site picks them up automatically).
+
+### Standard template
+- Highlights (3–7 bullets)
+- Product changes
+- Fixes
+- Infra/Operations
+- Known issues (optional)
+- Full changelog link (GitHub compare)
 
 ## Platform Notes / Known Footguns
 

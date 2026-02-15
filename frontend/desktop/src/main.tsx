@@ -20,6 +20,7 @@ import { ToastProvider } from './components/ui/toaster'
 import { RequireAuth } from './components/auth/RequireAuth'
 import { RequireOverlord } from './components/auth/RequireOverlord'
 import { ErrorBoundary } from './components/errors/ErrorBoundary'
+import { installNativeBridge } from './lib/native/native-bridge'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
@@ -219,6 +220,7 @@ const routes = [
 // A BrowserRouter will see a pathname like /Users/.../dist/index.html which won't match app routes.
 // Hash routing works reliably for file:// while preserving BrowserRouter behavior on the hosted webapp.
 const isFileProtocol = typeof window !== 'undefined' && window.location?.protocol === 'file:';
+installNativeBridge();
 const router = isFileProtocol ? createHashRouter(routes) : createBrowserRouter(routes);
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

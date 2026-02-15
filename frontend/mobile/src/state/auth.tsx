@@ -64,14 +64,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let mounted = true;
 
-    supabase.auth.getSession().then(({ data }) => {
+    supabase.auth.getSession().then(({ data }: { data: { session: Session | null } }) => {
       if (!mounted) return;
       setSession(data.session);
       setIsAuthenticated(Boolean(data.session));
       setReady(true);
     });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: sub } = supabase.auth.onAuthStateChange((
+      _event: unknown,
+      nextSession: Session | null,
+    ) => {
       setSession(nextSession);
       setIsAuthenticated(Boolean(nextSession));
     });

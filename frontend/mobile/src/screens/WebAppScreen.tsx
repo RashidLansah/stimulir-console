@@ -46,7 +46,7 @@ function mapDeepLinkToConsolePath(url: string): string | null {
 
     // If the deep link already points at a full route, keep it.
     const first = suffix.split(/[/?#]/)[0] || '';
-    const passthrough = new Set(['mobile', 'ops', 'context', 'login', 'profiles', 'admin']);
+    const passthrough = new Set(['mobile', 'ops', 'context', 'login', 'profiles', 'admin', 'auth']);
     if (passthrough.has(first)) return suffix;
 
     // Default: route into app-mode finance shell.

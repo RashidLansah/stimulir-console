@@ -11,16 +11,21 @@
       "bundleIdentifier": "com.stimulir.console",
       "buildNumber": "5",
       "infoPlist": {
+        "CFBundleDisplayName": "Stimulir Console",
+        "CFBundleName": "Stimulir Console",
         "NSFaceIDUsageDescription": "Unlock Stimulir Console using Face ID.",
         "UIBackgroundModes": ["remote-notification"]
       }
     },
     "android": {
-      "versionCode": 5,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#fff7ed"
-      }
+      },
+      "package": "com.stimulir.console",
+      "label": "Stimulir Console",
+      "versionCode": 5,
+      "permissions": []
     },
     "plugins": ["./plugins/withPodfileProject"],
     "extra": {
