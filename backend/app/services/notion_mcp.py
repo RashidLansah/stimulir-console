@@ -178,62 +178,60 @@ DEFAULT_WORKSPACE_STRUCTURE = {
 
 
 class NotionMCPClient:
-    """Client for interacting with Notion via MCP protocol."""
+    """
+    Minimal Notion REST API client.
+
+    This is used for scoped ops sync (Growth: Artifacts + Playbooks, Finance: close checklist).
+    Despite the name, it does not speak MCP/JSON-RPC.
+    """
     
-    def __init__(self, integration_token: Optional[str] = None, mcp_url: Optional[str] = None):
+    def __init__(self, integration_token: Optional[str] = None, api_base_url: Optional[str] = None):
         self.integration_token = integration_token or settings.NOTION_INTEGRATION_TOKEN
-        self.mcp_url = mcp_url or settings.NOTION_MCP_URL
+        self.api_base_url = (
+            (api_base_url or getattr(settings, "NOTION_API_BASE_URL", "") or "https://api.notion.com").rstrip("/")
+        )
         self.timeout = httpx.Timeout(30.0, connect=10.0)
     
-    async def _call_mcp(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Make an MCP call to the Notion server."""
+    def _headers(self) -> Dict[str, str]:
         if not self.integration_token:
             raise ValueError("Notion integration token not configured")
-        
+        return {
+            "Authorization": f"Bearer {self.integration_token}",
+            "Content-Type": "application/json",
+            "Notion-Version": "2022-06-28",
+            "User-Agent": "stimulir-console",
+        }
+
+    async def _request(self, method: str, path: str, *, json: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        url = f"{self.api_base_url}{path}"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            # MCP uses JSON-RPC 2.0 format
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params
-            }
-            
-            headers = {
-                "Authorization": f"Bearer {self.integration_token}",
-                "Content-Type": "application/json",
-                "Notion-Version": "2022-06-28"
-            }
-            
-            try:
-                response = await client.post(
-                    f"{self.mcp_url}/v1/rpc",
-                    json=payload,
-                    headers=headers
-                )
-                response.raise_for_status()
-                result = response.json()
-                
-                if "error" in result:
-                    raise Exception(f"Notion MCP error: {result['error']}")
-                
-                return result.get("result", {})
-                
-            except httpx.HTTPStatusError as e:
-                logger.error(f"Notion MCP HTTP error: {e.response.status_code} - {e.response.text}")
-                raise
-            except Exception as e:
-                logger.error(f"Notion MCP call failed: {str(e)}")
-                raise
+            resp = await client.request(method, url, json=json, headers=self._headers())
+        try:
+            data: Any = resp.json() if resp.text else {}
+        except Exception:
+            data = {}
+        if resp.status_code >= 400:
+            msg = ""
+            if isinstance(data, dict):
+                msg = str(data.get("message") or data.get("error") or "")
+            msg = (msg or resp.text or "").strip().replace("\n", " ")
+            msg = msg[:200] if msg else ""
+            raise ValueError(f"Notion API error: HTTP {resp.status_code}{(': ' + msg) if msg else ''}")
+        return data if isinstance(data, dict) else {}
+
+    async def get_me(self) -> Dict[str, Any]:
+        """Fetch the current user. Useful for validating the token."""
+        return await self._request("GET", "/v1/users/me")
     
     async def search(self, query: str, filter_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """Search for pages or databases in Notion."""
-        params = {"query": query}
+        params: Dict[str, Any] = {"query": query}
         if filter_type:
             params["filter"] = {"property": "object", "value": filter_type}
         
-        result = await self._call_mcp("notion.search", params)
-        return result.get("results", [])
+        result = await self._request("POST", "/v1/search", json=params)
+        results = result.get("results")
+        return results if isinstance(results, list) else []
     
     async def create_page(
         self,
@@ -245,10 +243,7 @@ class NotionMCPClient:
         is_database: bool = False
     ) -> Dict[str, Any]:
         """Create a new page or database in Notion."""
-        params = {
-            "parent": {"page_id": parent_id} if not is_database else {"database_id": parent_id},
-            "properties": properties or {}
-        }
+        params: Dict[str, Any] = {"parent": {"page_id": parent_id} if not is_database else {"database_id": parent_id}, "properties": properties or {}}
         
         # Set title based on whether it's a database or page
         if is_database:
@@ -261,9 +256,11 @@ class NotionMCPClient:
         
         if children:
             params["children"] = children
-        
-        method = "notion.databases.create" if is_database else "notion.pages.create"
-        return await self._call_mcp(method, params)
+
+        if is_database:
+            # Notion DB creation uses /v1/databases, not /v1/pages.
+            return await self._request("POST", "/v1/databases", json=params)
+        return await self._request("POST", "/v1/pages", json=params)
     
     async def create_database(
         self,
@@ -280,14 +277,14 @@ class NotionMCPClient:
         
         params = {
             "parent": {"page_id": parent_id},
-            "title": [{"text": {"content": title}}],
+            "title": [{"type": "text", "text": {"content": title[:2000]}}],
             "properties": notion_properties
         }
         
         if icon:
             params["icon"] = {"type": "emoji", "emoji": self._get_emoji(icon)}
         
-        return await self._call_mcp("notion.databases.create", params)
+        return await self._request("POST", "/v1/databases", json=params)
     
     async def add_database_item(
         self,
@@ -300,7 +297,7 @@ class NotionMCPClient:
             "properties": properties
         }
         
-        return await self._call_mcp("notion.pages.create", params)
+        return await self._request("POST", "/v1/pages", json=params)
     
     async def update_page(
         self,
@@ -309,29 +306,19 @@ class NotionMCPClient:
         children: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         """Update an existing page."""
-        params = {"page_id": page_id}
-        
         if properties:
-            params["properties"] = properties
-        
-        result = await self._call_mcp("notion.pages.update", params)
-        
-        # If we need to update children (content blocks), do it separately
+            await self._request("PATCH", f"/v1/pages/{page_id}", json={"properties": properties})
         if children:
-            await self._call_mcp("notion.blocks.children.append", {
-                "block_id": page_id,
-                "children": children
-            })
-        
-        return result
+            await self._request("PATCH", f"/v1/blocks/{page_id}/children", json={"children": children})
+        return await self.get_page(page_id)
     
     async def get_page(self, page_id: str) -> Dict[str, Any]:
         """Get a page by ID."""
-        return await self._call_mcp("notion.pages.retrieve", {"page_id": page_id})
+        return await self._request("GET", f"/v1/pages/{page_id}")
     
     async def get_database(self, database_id: str) -> Dict[str, Any]:
         """Get a database by ID."""
-        return await self._call_mcp("notion.databases.retrieve", {"database_id": database_id})
+        return await self._request("GET", f"/v1/databases/{database_id}")
     
     async def query_database(
         self,
@@ -340,15 +327,16 @@ class NotionMCPClient:
         sorts: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
         """Query a database with optional filters and sorts."""
-        params = {"database_id": database_id}
+        params: Dict[str, Any] = {}
         
         if filter_obj:
             params["filter"] = filter_obj
         if sorts:
             params["sorts"] = sorts
         
-        result = await self._call_mcp("notion.databases.query", params)
-        return result.get("results", [])
+        result = await self._request("POST", f"/v1/databases/{database_id}/query", json=params)
+        results = result.get("results")
+        return results if isinstance(results, list) else []
     
     def _convert_property(self, prop_config: Dict[str, Any]) -> Dict[str, Any]:
         """Convert simplified property config to Notion format."""

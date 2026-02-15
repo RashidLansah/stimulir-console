@@ -104,8 +104,10 @@ class Settings(BaseSettings):
     AGENT_AUTH_PUBLIC_URL: str = "http://localhost:8893"
     # Daily batch schedule for demand radar (cron format: hour)
     GROWTH_RADAR_BATCH_HOUR: int = 6  # 6 AM UTC by default
-    # Notion MCP server URL (if using self-hosted)
+    # Notion MCP server URL (if using a remote/self-hosted MCP server)
     NOTION_MCP_URL: str = "https://mcp.notion.com"
+    # Notion REST API base URL
+    NOTION_API_BASE_URL: str = "https://api.notion.com"
     # Notion integration token (for API access)
     NOTION_INTEGRATION_TOKEN: str = ""
 

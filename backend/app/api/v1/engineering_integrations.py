@@ -280,9 +280,8 @@ async def validate_engineering_integration(
             if not token:
                 raise ValueError("Notion token not configured")
             client = NotionMCPClient(integration_token=token)
-            # Use a trivial search; this validates token + MCP connectivity.
-            results = await client.search("stimulir")
-            details = {"ok": True, "result_count": len(results)}
+            me = await client.get_me()
+            details = {"ok": True, "user": {k: me.get(k) for k in ["id", "type", "name"] if isinstance(me, dict)}}
             ok = True
         else:
             raise ValueError("Unsupported provider")
