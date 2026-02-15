@@ -139,6 +139,9 @@ services:
       # Agent-Ping daemon service
       - AGENT_PING_SERVER_URL=http://agent-ping:8091
       - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
+      # Local dev: don't block startup on migration retries.
+      - ALEMBIC_MAX_ATTEMPTS=${ALEMBIC_MAX_ATTEMPTS:-1}
+      - ALEMBIC_RETRY_SLEEP_SECONDS=${ALEMBIC_RETRY_SLEEP_SECONDS:-1}
     volumes:
       - ./backend:/app
     depends_on:
@@ -179,6 +182,8 @@ services:
       - AGENT_PING_SERVER_URL=http://agent-ping:8091
       - AGENT_PING_TOKEN=${AGENT_PING_TOKEN:-agent-ping-dev-token}
       - NOTIFICATION_DISPATCHER_ENABLED=${NOTIFICATION_DISPATCHER_ENABLED:-false}
+      - ALEMBIC_MAX_ATTEMPTS=${ALEMBIC_MAX_ATTEMPTS:-1}
+      - ALEMBIC_RETRY_SLEEP_SECONDS=${ALEMBIC_RETRY_SLEEP_SECONDS:-1}
     volumes:
       - ./backend:/app
     depends_on:
