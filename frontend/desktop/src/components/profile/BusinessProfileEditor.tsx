@@ -33,11 +33,12 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
+import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 
-type EngineeringMcpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 
-interface EngineeringMcpConfig {
-  provider: EngineeringMcpProvider;
+interface McpConfig {
+  provider: McpProvider;
   enabled: boolean;
   has_token: boolean;
   auth_type: string;
@@ -82,12 +83,12 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [syncing, setSyncing] = useState(false);
   const [connecting, setConnecting] = useState(false);
 
-  // EngineeringOps MCP integrations (business-scoped, secure tokens stored server-side)
-  const [engineeringMcp, setEngineeringMcp] = useState<Record<EngineeringMcpProvider, EngineeringMcpConfig> | null>(null);
-  const [loadingEngineeringMcp, setLoadingEngineeringMcp] = useState(false);
-  const [engineeringModal, setEngineeringModal] = useState<{
+  // MCP integrations (business-scoped, secure tokens stored server-side)
+  const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
+  const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
+  const [mcpModal, setMcpModal] = useState<{
     open: boolean;
-    provider: EngineeringMcpProvider | null;
+    provider: McpProvider | null;
     token: string;
     configJson: string;
   }>({ open: false, provider: null, token: '', configJson: '{}' });
@@ -110,7 +111,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     if (activeTab === 'integrations' && profile && !isCreating) {
       fetchIntegrationData();
       if (isOverlord) {
-        fetchEngineeringMcp();
+        fetchMcpIntegrations();
       }
     }
   }, [activeTab, profile, isCreating, isOverlord]);
@@ -120,24 +121,24 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const data = event.data || {};
-      if (data.type === 'ENGINEERING_OAUTH_SUCCESS') {
-        void fetchEngineeringMcp();
+      if (data.type === 'MCP_OAUTH_SUCCESS' || data.type === 'ENGINEERING_OAUTH_SUCCESS') {
+        void fetchMcpIntegrations();
         addToast(`Connected ${String(data.provider || 'integration')}`, 'success');
-      } else if (data.type === 'ENGINEERING_OAUTH_ERROR') {
-        addToast(String(data.error || 'Engineering OAuth failed'), 'error');
+      } else if (data.type === 'MCP_OAUTH_ERROR' || data.type === 'ENGINEERING_OAUTH_ERROR') {
+        addToast(String(data.error || 'OAuth failed'), 'error');
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [addToast, fetchEngineeringMcp, isOverlord]);
+  }, [addToast, fetchMcpIntegrations, isOverlord]);
 
-  const fetchEngineeringMcp = async () => {
+  const fetchMcpIntegrations = async () => {
     if (!profile) return;
-    setLoadingEngineeringMcp(true);
+    setLoadingMcpIntegrations(true);
     try {
       const res = await apiClient.get(`/api/v1/engineering-integrations/${profile.id}`);
-      const rows = (res.data || []) as EngineeringMcpConfig[];
-      const next: Record<EngineeringMcpProvider, EngineeringMcpConfig> = {
+      const rows = (res.data || []) as McpConfig[];
+      const next: Record<McpProvider, McpConfig> = {
         github_mcp: rows.find((r) => r.provider === 'github_mcp') || {
           provider: 'github_mcp',
           enabled: false,
@@ -160,45 +161,45 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
           config: {},
         },
       };
-      setEngineeringMcp(next);
+      setMcpIntegrations(next);
     } catch (error) {
-      console.error('Failed to fetch Engineering MCP configs:', error);
+      console.error('Failed to fetch MCP configs:', error);
     } finally {
-      setLoadingEngineeringMcp(false);
+      setLoadingMcpIntegrations(false);
     }
   };
 
-  const setEngineeringEnabled = async (provider: EngineeringMcpProvider, enabled: boolean) => {
+  const setMcpEnabled = async (provider: McpProvider, enabled: boolean) => {
     if (!profile) return;
     try {
       const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, { enabled });
-      const row = res.data as EngineeringMcpConfig;
-      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
+      const row = res.data as McpConfig;
+      setMcpIntegrations((prev) => (prev ? { ...prev, [provider]: row } : prev));
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to update integration';
       addToast(String(detail), 'error');
     }
   };
 
-  const validateEngineering = async (provider: EngineeringMcpProvider) => {
+  const validateMcp = async (provider: McpProvider) => {
     if (!profile) return;
     try {
       await apiClient.post(`/api/v1/engineering-integrations/${profile.id}/${provider}/validate`);
-      await fetchEngineeringMcp();
+      await fetchMcpIntegrations();
       addToast('Validation complete', 'success');
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Validation failed';
       addToast(String(detail), 'error');
-      await fetchEngineeringMcp();
+      await fetchMcpIntegrations();
     }
   };
 
-  const disconnectEngineering = async (provider: EngineeringMcpProvider) => {
+  const disconnectMcp = async (provider: McpProvider) => {
     if (!profile) return;
     try {
       const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, { enabled: false, token: '' });
-      const row = res.data as EngineeringMcpConfig;
-      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
+      const row = res.data as McpConfig;
+      setMcpIntegrations((prev) => (prev ? { ...prev, [provider]: row } : prev));
       addToast('Disconnected', 'success');
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to disconnect integration';
@@ -206,9 +207,9 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
-  const openEngineeringModal = (provider: EngineeringMcpProvider) => {
-    const existing = engineeringMcp?.[provider];
-    setEngineeringModal({
+  const openMcpModal = (provider: McpProvider) => {
+    const existing = mcpIntegrations?.[provider];
+    setMcpModal({
       open: true,
       provider,
       token: '',
@@ -216,7 +217,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     });
   };
 
-  const connectEngineeringOAuth = async (provider: EngineeringMcpProvider) => {
+  const connectMcpOAuth = async (provider: McpProvider) => {
     if (!profile) return;
     try {
       const res = await apiClient.post(`/api/v1/engineering-oauth/${profile.id}/${provider}/start`);
@@ -235,13 +236,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
-  const saveEngineeringModal = async () => {
+  const saveMcpModal = async () => {
     if (!profile) return;
-    const provider = engineeringModal.provider;
+    const provider = mcpModal.provider;
     if (!provider) return;
     let config: Record<string, any> | undefined = undefined;
     try {
-      config = engineeringModal.configJson?.trim() ? JSON.parse(engineeringModal.configJson) : {};
+      config = mcpModal.configJson?.trim() ? JSON.parse(mcpModal.configJson) : {};
     } catch {
       addToast('Config must be valid JSON', 'error');
       return;
@@ -249,12 +250,12 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     try {
       const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, {
         enabled: true,
-        token: engineeringModal.token?.trim() ? engineeringModal.token.trim() : undefined,
+        token: mcpModal.token?.trim() ? mcpModal.token.trim() : undefined,
         config,
       });
-      const row = res.data as EngineeringMcpConfig;
-      setEngineeringMcp((prev) => (prev ? { ...prev, [provider]: row } : prev));
-      setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' });
+      const row = res.data as McpConfig;
+      setMcpIntegrations((prev) => (prev ? { ...prev, [provider]: row } : prev));
+      setMcpModal({ open: false, provider: null, token: '', configJson: '{}' });
       addToast('Saved', 'success');
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to save integration';
@@ -546,11 +547,12 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     });
   };
 
-  const engineeringStatusLabel = (row: EngineeringMcpConfig | undefined | null) => {
-    if (!row) return 'Not configured';
-    if (!row.has_token) return 'Not configured';
-    if (row.last_error) return 'Invalid';
-    return 'Configured';
+  const mcpStatusLabel = (row: McpConfig | undefined | null) => {
+    if (!row) return 'Not connected';
+    // GitHub App support can be configured without an OAuth token (installation id).
+    if (!row.has_token && !(row.config as any)?.installation_id) return 'Not connected';
+    if (row.last_error) return 'Error';
+    return 'Connected';
   };
 
   const tabs = [
@@ -992,9 +994,9 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
                     <div className="mb-3 flex items-start justify-between gap-3">
                       <div>
-                        <h3 className="text-sm font-semibold text-foreground">EngineeringOps Integrations (MCP)</h3>
+                        <h3 className="text-sm font-semibold text-foreground">Agent Tools (MCP)</h3>
                         <p className="text-xs text-muted-foreground">
-                          Per-business MCP toggles for EngineeringOps. Visible to Overlord users only.
+                          Per-business MCP connections. Tools may be used by Context Studio depending on workspace. Visible to Overlord users only.
                         </p>
                       </div>
                     </div>
@@ -1007,12 +1009,18 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                           { key: 'notion_mcp' as const, label: 'Notion MCP', docs: 'https://mcp.notion.com' },
                         ] as const
                       ).map((item) => {
-                        const row = engineeringMcp?.[item.key];
-                        const statusLabel = engineeringStatusLabel(row);
+                        const row = mcpIntegrations?.[item.key];
+                        const toolTag: IntendedToolTag =
+                          item.key === 'github_mcp' ? 'github' : item.key === 'linear_mcp' ? 'linear' : 'notion';
+                        const usedIn: OpsDomain[] = (['engineering', 'finance', 'growth'] as const).filter((d) =>
+                          getToolsIntendedForOpsDomain(d).includes(toolTag)
+                        );
+
+                        const statusLabel = mcpStatusLabel(row);
                         const statusTone =
-                          statusLabel === 'Configured'
+                          statusLabel === 'Connected'
                             ? 'border-emerald-300 bg-emerald-100 text-emerald-700'
-                            : statusLabel === 'Invalid'
+                            : statusLabel === 'Error'
                               ? 'border-red-300 bg-red-100 text-red-700'
                               : 'border-border bg-card text-muted-foreground';
 
@@ -1032,16 +1040,27 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                 >
                                   Docs <ExternalLink className="h-3 w-3" />
                                 </a>
+                                <div className="mt-1 flex flex-wrap gap-1.5">
+                                  {usedIn.map((domain) => (
+                                    <span
+                                      key={domain}
+                                      className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+                                      title="Workspace where this tool is intended to be used"
+                                    >
+                                      {domain}
+                                    </span>
+                                  ))}
+                                </div>
                               </div>
 
                               <div className="flex items-center gap-2">
                                 <span className={cn("rounded-lg border px-2.5 py-1 text-[11px] font-semibold", statusTone)}>
-                                  {loadingEngineeringMcp ? 'Loading…' : statusLabel}
+                                  {loadingMcpIntegrations ? 'Loading…' : statusLabel}
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() => setEngineeringEnabled(item.key, !(row?.enabled ?? false))}
-                                  disabled={loadingEngineeringMcp || !profile || isCreating}
+                                  onClick={() => setMcpEnabled(item.key, !(row?.enabled ?? false))}
+                                  disabled={loadingMcpIntegrations || !profile || isCreating}
                                   className={cn(
                                     "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
                                     row?.enabled
@@ -1057,16 +1076,16 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                             <div className="flex flex-wrap gap-2">
                               <button
                                 type="button"
-                                onClick={() => openEngineeringModal(item.key)}
-                                disabled={loadingEngineeringMcp || !profile || isCreating}
+                                onClick={() => openMcpModal(item.key)}
+                                disabled={loadingMcpIntegrations || !profile || isCreating}
                                 className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
                               >
-                                Configure
+                                Settings
                               </button>
                               <button
                                 type="button"
-                                onClick={() => connectEngineeringOAuth(item.key)}
-                                disabled={loadingEngineeringMcp || !profile || isCreating}
+                                onClick={() => connectMcpOAuth(item.key)}
+                                disabled={loadingMcpIntegrations || !profile || isCreating}
                                 className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
                                 title="Connect via OAuth (no API key paste)"
                               >
@@ -1074,16 +1093,16 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                               </button>
                               <button
                                 type="button"
-                                onClick={() => validateEngineering(item.key)}
-                                disabled={loadingEngineeringMcp || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                onClick={() => validateMcp(item.key)}
+                                disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
                                 className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors disabled:opacity-50"
                               >
                                 Test
                               </button>
                               <button
                                 type="button"
-                                onClick={() => disconnectEngineering(item.key)}
-                                disabled={loadingEngineeringMcp || !row?.has_token}
+                                onClick={() => disconnectMcp(item.key)}
+                                disabled={loadingMcpIntegrations || !row?.has_token}
                                 className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary transition-colors disabled:opacity-50"
                               >
                                 Disconnect
@@ -1261,14 +1280,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         </div>
 
         <AnimatePresence>
-          {engineeringModal.open ? (
+          {mcpModal.open ? (
             <motion.div
-              key="engineering-mcp-modal"
+              key="mcp-modal"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
-              onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+              onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
             >
               <motion.div
                 initial={{ scale: 0.98, opacity: 0 }}
@@ -1279,14 +1298,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
               >
                 <div className="px-6 py-4 border-b border-border flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-semibold text-foreground">Configure MCP Integration</h3>
+                    <h3 className="text-sm font-semibold text-foreground">MCP Integration Settings</h3>
                     <p className="text-xs text-muted-foreground">
-                      Provider: <span className="font-mono">{engineeringModal.provider}</span>
+                      Provider: <span className="font-mono">{mcpModal.provider}</span>
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+                    onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
                     className="p-2 hover:bg-secondary rounded-lg transition-colors"
                     aria-label="Close"
                   >
@@ -1296,14 +1315,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
                 <div className="px-6 py-4 space-y-4">
                   <div>
-                    <label className="block text-xs font-semibold text-foreground mb-1">Token</label>
+                    <label className="block text-xs font-semibold text-foreground mb-1">Token (advanced)</label>
                     <p className="text-[11px] text-muted-foreground mb-2">
-                      Leave blank to keep existing token. Tokens are stored server-side (encrypted) per business.
+                      Usually not needed. Prefer using the Connect button (OAuth). Leave blank to keep existing token. Stored server-side (encrypted) per business.
                     </p>
                     <input
-                      value={engineeringModal.token}
-                      onChange={(e) => setEngineeringModal((prev) => ({ ...prev, token: e.target.value }))}
-                      placeholder="Paste token (PAT / API key / integration token)"
+                      value={mcpModal.token}
+                      onChange={(e) => setMcpModal((prev) => ({ ...prev, token: e.target.value }))}
+                      placeholder="Optional token"
                       className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
                     />
                   </div>
@@ -1311,8 +1330,8 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                   <div>
                     <label className="block text-xs font-semibold text-foreground mb-1">Config (JSON)</label>
                     <textarea
-                      value={engineeringModal.configJson}
-                      onChange={(e) => setEngineeringModal((prev) => ({ ...prev, configJson: e.target.value }))}
+                      value={mcpModal.configJson}
+                      onChange={(e) => setMcpModal((prev) => ({ ...prev, configJson: e.target.value }))}
                       rows={8}
                       className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
                     />
@@ -1322,14 +1341,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                 <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
                   <button
                     type="button"
-                    onClick={() => setEngineeringModal({ open: false, provider: null, token: '', configJson: '{}' })}
+                    onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
                     className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"
                   >
                     Cancel
                   </button>
                   <button
                     type="button"
-                    onClick={saveEngineeringModal}
+                    onClick={saveMcpModal}
                     className="px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90"
                   >
                     Save

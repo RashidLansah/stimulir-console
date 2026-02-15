@@ -36,7 +36,8 @@ export function IntegrationsCallback() {
           if (window.opener) {
             window.opener.postMessage(
               {
-                type: 'ENGINEERING_OAUTH_SUCCESS',
+                // Back-compat: older listeners used ENGINEERING_OAUTH_*.
+                type: 'MCP_OAUTH_SUCCESS',
                 provider,
               },
               window.location.origin
@@ -51,7 +52,7 @@ export function IntegrationsCallback() {
         if (window.opener) {
           window.opener.postMessage(
             {
-              type: 'ENGINEERING_OAUTH_ERROR',
+              type: 'MCP_OAUTH_ERROR',
               provider,
               error: errorDescription || error || 'Authorization failed',
             },
