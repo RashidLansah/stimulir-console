@@ -90,6 +90,12 @@ yarn-error.log*
 .npm
 .yarn-integrity
 
+# Expo (managed workflows)
+.expo/
+frontend/mobile/.expo/
+frontend/mobile/ios/
+frontend/mobile/android/
+
 # Build outputs
 dist/
 build/

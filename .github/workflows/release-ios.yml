@@ -74,7 +74,7 @@ jobs:
           # This will link or create the EAS project based on app.json (slug/bundle id).
           eas init --non-interactive --force
 
-      - name: Sync Expo public config (API + Supabase) into EAS secrets
+      - name: Sync Expo public config (API + Supabase) into build profile
         working-directory: frontend/mobile
         run: |
           set -euo pipefail
@@ -92,16 +92,39 @@ jobs:
             echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY; expected Secrets Manager: $SUPABASE_SECRET_ID" >&2
             exit 1
           fi
+          
+          # Avoid mutating EAS-hosted environment variables (race-prone across runs).
+          # Patch eas.json build profile env for this CI run (do NOT commit these changes).
+          API_URL="$API_URL" SUPABASE_URL="$SUPABASE_URL" SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
 
-          # EAS environment variables for remote builds.
-          eas env:create production --name EXPO_PUBLIC_API_URL --value "$API_URL" --force --type string --visibility plaintext --scope project --non-interactive
-          eas env:create production --name EXPO_PUBLIC_SUPABASE_URL --value "$SUPABASE_URL" --force --type string --visibility sensitive --scope project --non-interactive
-          # EXPO_PUBLIC_* vars are embedded into the client app; keep visibility at most "sensitive".
-          eas env:create production --name EXPO_PUBLIC_SUPABASE_ANON_KEY --value "$SUPABASE_ANON_KEY" --force --type string --visibility sensitive --scope project --non-interactive
+          const apiUrl = (process.env.API_URL || '').trim();
+          const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
+          const supabaseAnonKey = (process.env.SUPABASE_ANON_KEY || '').trim();
+
+          if (!apiUrl || !supabaseUrl || !supabaseAnonKey) {
+            console.error('Missing API_URL or SUPABASE_URL or SUPABASE_ANON_KEY in env');
+            process.exit(1);
+          }
+
+          const easPath = path.join(process.cwd(), 'eas.json');
+          const cfg = JSON.parse(fs.readFileSync(easPath, 'utf8'));
+
+          cfg.build = cfg.build || {};
+          cfg.build.production = cfg.build.production || {};
+          cfg.build.production.env = cfg.build.production.env || {};
+
+          cfg.build.production.env.EXPO_PUBLIC_API_URL = apiUrl;
+          cfg.build.production.env.EXPO_PUBLIC_SUPABASE_URL = supabaseUrl;
+          cfg.build.production.env.EXPO_PUBLIC_SUPABASE_ANON_KEY = supabaseAnonKey;
+
+          fs.writeFileSync(easPath, JSON.stringify(cfg, null, 2) + '\n');
+          NODE
 
       - name: Install mobile dependencies
         working-directory: frontend/mobile
-        run: npm install
+        run: npm ci
 
       - name: Build iOS app (TestFlight)
         working-directory: frontend/mobile
@@ -150,4 +173,18 @@ jobs:
 
           # CI doesn't have an interactive prompt to select the archive;
           # submit the latest iOS build produced for this project.
-          eas submit --platform ios --profile production --non-interactive --latest
+          set +e
+          OUTPUT="$(eas submit --platform ios --profile production --non-interactive --latest 2>&1)"
+          STATUS=$?
+          set -e
+
+          printf '%s\n' "$OUTPUT"
+          if [ $STATUS -ne 0 ]; then
+            case "$OUTPUT" in
+              *"You've already submitted this build of the app."*)
+                echo "EAS submit: build already submitted; treating as success."
+                exit 0
+                ;;
+            esac
+            exit $STATUS
+          fi

@@ -11,7 +11,7 @@
     "submit:ios": "eas submit --platform ios --profile production"
   },
   "dependencies": {
-    "@react-native-async-storage/async-storage": "^2.2.0",
+    "@react-native-async-storage/async-storage": "2.1.2",
     "@react-navigation/bottom-tabs": "^7.13.0",
     "@react-navigation/native": "^7.1.28",
     "@react-navigation/native-stack": "^7.12.0",
@@ -19,17 +19,17 @@
     "expo": "^53.0.0",
     "expo-constants": "^17.0.0",
     "expo-device": "^7.0.0",
-    "expo-notifications": "^0.30.0",
-    "react": "^19.0.0",
-    "react-native": "^0.79.0",
-    "react-native-gesture-handler": "^2.30.0",
+    "expo-notifications": "~0.31.5",
+    "react": "19.0.0",
+    "react-native": "0.79.6",
+    "react-native-gesture-handler": "~2.24.0",
     "react-native-markdown-display": "^7.0.2",
-    "react-native-safe-area-context": "^5.6.2",
-    "react-native-screens": "^4.23.0",
+    "react-native-safe-area-context": "5.4.0",
+    "react-native-screens": "~4.11.1",
     "react-native-webview": "13.13.5"
   },
   "devDependencies": {
-    "@types/react": "^19.0.12",
-    "typescript": "^5.8.2"
+    "@types/react": "~19.0.10",
+    "typescript": "~5.8.3"
   }
 }
