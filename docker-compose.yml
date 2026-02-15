@@ -112,8 +112,11 @@ services:
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
-      - USE_AWS_SECRETS_MANAGER=${USE_AWS_SECRETS_MANAGER:-false}
-      - AWS_SECRETS_MANAGER_SECRET_IDS=${AWS_SECRETS_MANAGER_SECRET_IDS}
+      # Local compose containers should not fetch secrets themselves (they typically
+      # don't have AWS creds). `./scripts/start.sh` materializes secrets onto the host
+      # env and passes them through explicitly (DATABASE_URL, SUPABASE_*, etc.).
+      - USE_AWS_SECRETS_MANAGER=false
+      - AWS_SECRETS_MANAGER_SECRET_IDS=
       # Service URLs (override .env with container network addresses)
       # Legacy BROWSER_SERVICE_URL removed - research now uses choreo_worker with dedicated services
       - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
@@ -175,8 +178,8 @@ services:
       - NEBIUS_API_KEY=${NEBIUS_API_KEY}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
-      - USE_AWS_SECRETS_MANAGER=${USE_AWS_SECRETS_MANAGER:-false}
-      - AWS_SECRETS_MANAGER_SECRET_IDS=${AWS_SECRETS_MANAGER_SECRET_IDS}
+      - USE_AWS_SECRETS_MANAGER=false
+      - AWS_SECRETS_MANAGER_SECRET_IDS=
       - APP_ROLE=scheduler
       - CHOREO_SERVER_URL=http://choreo:8080
       - AGENT_PING_SERVER_URL=http://agent-ping:8091
