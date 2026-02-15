@@ -250,9 +250,9 @@ Vendor: {{vendor_name}}
 Amount: {{currency}} {{amount}}
 Date: {{transaction_date}} (allow +/-1 day drift)
 Description: {{description}}
-{{#if account_code}}Account: {{account_code}}{{/if}}
+{{#if account_code}}Suggested Account Code: {{account_code}} (best-effort; chart-of-accounts varies){{/if}}
 {{#if category}}Category: {{category}}{{/if}}
-{{#if matched_invoice}}Matched Invoice: {{invoice_reference}}{{/if}}
+{{#if matched_invoice}}Possible Matching Invoice Reference: {{invoice_reference}} (prefer Match tab if found){{/if}}
 
 == STEPS (follow in order, stop if stuck after 3 retries on any step) ==
 
@@ -271,7 +271,9 @@ Description: {{description}}
 
 6. If no match, click the "Create" TAB (it is a tab selector, NOT a submit button) and fill:
    - Who: type "{{vendor_name}}" and select from dropdown suggestions
-   - What: click the account dropdown and SELECT "{{account_code}}"{{#if category}} (or search "{{category}}"){{/if}}
+   - What: click the account dropdown and choose the correct account for this expense.
+     {{#if account_code}}Try selecting the suggested code "{{account_code}}" if it exists in this Xero org.{{/if}}
+     {{#if category}}If the suggested code is missing or incorrect, search for a reasonable account by name (e.g. "{{category}}") and pick the best match.{{/if}}
    - Why: type "{{description}}"
    - Tax: leave default
 
@@ -293,13 +295,19 @@ Return ONLY a JSON object (no markdown, no extra text):
   "reconciled": true,
   "method": "match|create|already_reconciled",
   "vendor_entered": "vendor name or null if match method",
-  "account_code_entered": "account code or null if match method",
-  "amount_reconciled": "{{amount}}",
+  "account_code_entered": "account code you selected (or null if match method)",
+  "amount_reconciled": "MUST be numeric-only with 2 decimals as a string (example: \"18.56\"). Do NOT include currency codes/symbols/words/parentheses. If unsure, use \"{{amount}}\".",
   "description_entered": "description or null",
   "xero_transaction_url": "current page URL",
-  "items_remaining": "N or null",
+  "items_remaining": "MUST be digits-only as a string (example: \"12\") or null. If you cannot read it reliably, return null.",
   "notes": "brief observation"
-}""",
+}
+
+CRITICAL OUTPUT RULES:
+- Output MUST be valid JSON (double quotes, no trailing commas).
+- Output MUST contain all keys shown.
+- Never guess numbers. If you cannot extract a value reliably, use null.
+""",
     }
 
     return prompts.get(step_name, f"Complete the bookkeeping step: {step_name}")

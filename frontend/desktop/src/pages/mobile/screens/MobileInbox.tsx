@@ -95,37 +95,13 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   }, [fetchNotifications, tab]);
 
   const listRef = useRef<HTMLDivElement | null>(null);
-  const pullStartRef = useRef<number | null>(null);
-  const pullTriggeredRef = useRef(false);
 
   const triggerNewChat = () => {
     navigate(`${basePath}/inbox/new?thread=workspace`);
   };
 
-  const onPointerDown = (e: React.PointerEvent) => {
-    if (tab !== 'chats') return;
-    const el = listRef.current;
-    if (!el) return;
-    if (el.scrollTop > 0) return;
-    pullStartRef.current = e.clientY;
-    pullTriggeredRef.current = false;
-  };
-  const onPointerMove = (e: React.PointerEvent) => {
-    if (tab !== 'chats') return;
-    if (pullStartRef.current === null) return;
-    const delta = e.clientY - pullStartRef.current;
-    if (delta > 70 && !pullTriggeredRef.current) {
-      pullTriggeredRef.current = true;
-      triggerNewChat();
-    }
-  };
-  const onPointerUp = () => {
-    pullStartRef.current = null;
-    pullTriggeredRef.current = false;
-  };
-
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom))]">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 pt-3 pb-2">
         <div className="flex items-center justify-between">
           <div>
@@ -182,16 +158,9 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
       <main
         ref={listRef}
         className="flex-1 min-h-0 overflow-y-auto px-3 py-3"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
       >
         {tab === 'chats' ? (
           <div className="space-y-3">
-            <div className="text-center text-[11px] font-medium text-muted-foreground/70">
-              Pull down at top to start a new chat
-            </div>
             {filteredSessions.length === 0 ? (
               <div className="rounded-2xl border border-border bg-card p-4 text-sm text-muted-foreground">
                 No chats yet.

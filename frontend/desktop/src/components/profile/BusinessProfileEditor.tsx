@@ -568,7 +568,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         {/* Tabs (scrollable on mobile with peek/fade) */}
         <div className="relative border-b border-border">
           <div className="overflow-x-auto scrollbar-hide px-4 sm:px-6 pt-3">
-            <div className="flex min-w-max gap-1 sm:gap-2">
+            <div className="flex min-w-max gap-0.5 sm:gap-2">
               {tabs.map(tab => {
                 const Icon = tab.icon;
                 if (tab.disabled) return null;
@@ -577,7 +577,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     key={tab.id}
                     onClick={() => setActiveTab(tab.id)}
                     className={cn(
-                      "shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-t-lg text-xs sm:text-sm font-medium transition-colors -mb-px",
+                      "shrink-0 whitespace-nowrap flex items-center gap-1 px-2 py-1 sm:px-4 sm:py-2 rounded-t-lg text-[11px] sm:text-sm font-medium transition-colors -mb-px",
                       activeTab === tab.id 
                         ? "bg-card border border-border border-b-card text-foreground" 
                         : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"

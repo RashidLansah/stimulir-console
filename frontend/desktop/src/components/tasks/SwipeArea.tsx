@@ -53,7 +53,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
   };
 
   return (
-    <div className="relative h-full w-full max-w-none flex items-center justify-center">
+    <div className="relative h-full w-full max-w-none flex items-start justify-center pt-2">
       {/* Swipe direction indicators (background) */}
       <motion.div 
         style={{ opacity: approveOpacity }}
@@ -105,7 +105,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.8, opacity: 0 }}
           transition={{ type: "spring", stiffness: 300, damping: 25 }}
-          className="cursor-grab active:cursor-grabbing z-10"
+          className="cursor-grab active:cursor-grabbing z-10 h-full w-full max-w-md"
           whileTap={{ scale: 1.02 }}
         >
           <TaskCard task={task} className="max-w-none" />

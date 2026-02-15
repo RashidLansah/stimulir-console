@@ -104,6 +104,11 @@ out/
 .nuxt/
 .output/
 
+# Electron (desktop) build resources (commit only the curated assets)
+frontend/desktop/build/icon.iconset/
+!frontend/desktop/build/icon.icns
+!frontend/desktop/build/icon.png
+
 # Vite
 *.local
 

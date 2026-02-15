@@ -388,7 +388,15 @@ export function TaskDetailPanel({
           </div>
 
           {/* Content */}
-          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          <div
+            className={cn(
+              'flex-1 overflow-y-auto space-y-6',
+              variant === 'panel' ? 'p-6' : 'px-3 py-3',
+              // In mobile "screen" mode, reserve room for fixed bottom chrome.
+              variant === 'screen' &&
+                'pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+var(--mobile-action-h,88px)+var(--mobile-ask-h,0px)+24px)]'
+            )}
+          >
             {/* Summary */}
             <div>
               <h3 className="text-xl font-semibold text-foreground mb-2">{task.summary}</h3>
@@ -860,7 +868,7 @@ export function TaskDetailPanel({
             )}
 
             {/* Action Buttons - for changing task status */}
-            {onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
+            {variant !== 'screen' && onStatusChange && !isBookkeeperFinalized && task.status !== 'pending' && task.status !== 'leased' && task.status !== 'failed' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Actions
@@ -896,7 +904,7 @@ export function TaskDetailPanel({
             )}
 
             {/* Pending task actions */}
-            {onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
+            {variant !== 'screen' && onStatusChange && !isBookkeeperFinalized && task.status === 'pending' && (
               <div className="space-y-3">
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
                   Quick Actions

@@ -1,4 +1,5 @@
 import { MessageSquareText, ClipboardList, Radio, MoreHorizontal } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 
 type TabId = 'home' | 'inbox' | 'live' | 'more';
@@ -6,10 +7,13 @@ type TabId = 'home' | 'inbox' | 'live' | 'more';
 export function MobileBottomTabs({
   active,
   onNavigate,
+  variant = 'fixed',
 }: {
   active: TabId;
   onNavigate: (tab: TabId) => void;
+  variant?: 'fixed' | 'inline';
 }) {
+  const navRef = useRef<HTMLElement | null>(null);
   const items: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: 'Task', icon: <ClipboardList className="h-5 w-5" /> },
     { id: 'inbox', label: 'Inbox', icon: <MessageSquareText className="h-5 w-5" /> },
@@ -17,15 +21,37 @@ export function MobileBottomTabs({
     { id: 'more', label: 'More', icon: <MoreHorizontal className="h-5 w-5" /> },
   ];
 
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el) return;
+
+    const setVar = () => {
+      const h = el.getBoundingClientRect().height;
+      document.documentElement.style.setProperty('--mobile-tabs-h', `${Math.round(h)}px`);
+    };
+    setVar();
+
+    const ro = new ResizeObserver(() => setVar());
+    ro.observe(el);
+    window.addEventListener('resize', setVar);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', setVar);
+    };
+  }, []);
+
   return (
     <nav
+      ref={navRef}
       className={cn(
-        'flex-shrink-0 border-t border-border bg-card',
+        variant === 'fixed' ? 'fixed inset-x-0 bottom-0 z-50' : 'flex-shrink-0',
+        'border-t border-border bg-card',
+        'h-16',
         'pb-[env(safe-area-inset-bottom)]'
       )}
       aria-label="Primary"
     >
-      <div className="grid grid-cols-4 px-2 py-2">
+      <div className="grid h-full grid-cols-4 px-2 py-2">
         {items.map((item) => {
           const isActive = item.id === active;
           return (

@@ -485,6 +485,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     confidenceRange: [0, 100],
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
   const kanbanPanRef = useRef({ startX: 0, startScrollLeft: 0 });
@@ -519,6 +520,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     return () => {
       document.documentElement.classList.remove('finance-ops-theme');
       document.body.classList.remove('finance-ops-theme');
+    };
+  }, []);
+
+  useEffect(() => {
+    // Show keyboard shortcuts briefly on load, then fully remove so it can't overlap the action bar.
+    const fadeT = window.setTimeout(() => setKeyboardHintPhase('fade'), 2200);
+    const hideT = window.setTimeout(() => setKeyboardHintPhase('hidden'), 3200);
+    return () => {
+      window.clearTimeout(fadeT);
+      window.clearTimeout(hideT);
     };
   }, []);
 
@@ -2202,18 +2213,18 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       </div>
 
-      {/* Bottom Stats Bar */}
-      <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
-        <span className="text-green-600 font-medium">
-          {opsDomain === 'growth' ? (boardLaneCounts.converted || 0) : laneCounts.approved}
-        </span>{' '}
-        {opsDomain === 'growth' ? 'converted' : opsDomain === 'engineering' ? 'completed' : 'approved today'} ·
-        <span className="text-red-600 font-medium ml-1">
-          {opsDomain === 'growth' ? (boardLaneCounts.lost || 0) : opsDomain === 'engineering' ? laneCounts.failed : laneCounts.rejected}
-        </span>{' '}
-        {opsDomain === 'growth' ? 'lost' : opsDomain === 'engineering' ? 'failed' : 'rejected'} ·
-        <span className="hidden sm:inline text-muted-foreground ml-1">Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)</span>
-      </div>
+      {keyboardHintPhase !== 'hidden' ? (
+        <div className="bg-secondary/50 px-6 py-2 text-center text-sm text-muted-foreground border-t border-border flex-shrink-0">
+          <span
+            className={cn(
+              'select-none pointer-events-none transition-opacity duration-500',
+              keyboardHintPhase === 'fade' && 'opacity-0'
+            )}
+          >
+            Keyboard: ← → ↑ ↓ Space X C D(etails) Esc(exit chat)
+          </span>
+        </div>
+      ) : null}
 
       {/* Session Replay Modal */}
       <AnimatePresence>

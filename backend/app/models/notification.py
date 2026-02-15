@@ -35,6 +35,11 @@ class NotificationType(str, enum.Enum):
     RESEARCH_COMPLETED = "research_completed"  # Research worker finished
     RESEARCH_FAILED = "research_failed"  # Research worker failed
 
+    # Signup/onboarding notifications
+    USER_SIGNUP_APPROVAL_REQUESTED = "user_signup_approval_requested"
+    USER_SIGNUP_APPROVED = "user_signup_approved"
+    USER_SIGNUP_REJECTED = "user_signup_rejected"
+
     # System notifications
     INTEGRATION_CONNECTED = "integration_connected"
     INTEGRATION_DISCONNECTED = "integration_disconnected"

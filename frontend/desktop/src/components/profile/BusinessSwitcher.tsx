@@ -13,15 +13,18 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
 export function BusinessSwitcher({
   variant = 'default',
   subtitle,
+  mobileMode = 'dropdown',
 }: {
   variant?: BusinessSwitcherVariant;
   subtitle?: string;
+  mobileMode?: 'dropdown' | 'navigate';
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
   const { user } = useAuth();
@@ -29,6 +32,7 @@ export function BusinessSwitcher({
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
+  const isMobile = useIsMobile();
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -54,11 +58,28 @@ export function BusinessSwitcher({
   const isHeader = variant === 'header';
    const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
   const isOverlord = Boolean((user as any)?.is_superadmin);
-  const activeOp = location.pathname.startsWith('/ops/growth')
-    ? 'growth'
-    : location.pathname.startsWith('/ops/engineering')
-    ? 'engineering'
-    : 'finance';
+  const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  const activeOp = (() => {
+    if (location.pathname.startsWith('/ops/growth')) return 'growth';
+    if (location.pathname.startsWith('/ops/engineering')) return 'engineering';
+    if (location.pathname.startsWith('/ops/finance')) return 'finance';
+    try {
+      const last = localStorage.getItem('stimulir_last_ops_domain');
+      if (last === 'finance') return 'finance';
+      if (!isOverlord) return 'finance';
+      if (last === 'engineering') return 'engineering';
+      if (last === 'growth') return growthEnabled ? 'growth' : 'finance';
+    } catch {
+      // ignore
+    }
+    return 'finance';
+  })();
+
+  const openMobileBusinessSettings = () => {
+    const base = `/ops/${activeOp}`;
+    setIsOpen(false);
+    navigate(`${base}/more?section=business`);
+  };
 
   const openFinanceOps = () => {
     const month = new URLSearchParams(location.search).get('month');
@@ -87,7 +108,13 @@ export function BusinessSwitcher({
   return (
     <div className="relative" ref={dropdownRef}>
       <button
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          if (isMobile && isHeader && mobileMode === 'navigate') {
+            openMobileBusinessSettings();
+            return;
+          }
+          setIsOpen(!isOpen);
+        }}
         className={cn(
           'group flex items-center transition-colors',
           isHeader

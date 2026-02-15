@@ -25,7 +25,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
   }, [monthScope.month, monthScope.year]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom))]">
       <header className="flex-shrink-0 border-b border-border bg-card px-3 py-3">
         <div className="text-sm font-bold text-foreground">More</div>
         <div className="text-xs text-muted-foreground">Settings & profiles</div>
@@ -54,7 +54,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                   type="button"
                   onClick={() => {
                     setActiveProfile(p);
-                    navigate(basePath);
+                    navigate(`${basePath}/more?section=business`);
                   }}
                   className={cn(
                     'w-full rounded-xl border px-3 py-2 text-left transition-colors',
@@ -92,7 +92,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                       key={id}
                       type="button"
                       disabled={disabled}
-                      onClick={() => navigate(`${rootPrefix}/${id}`)}
+                      onClick={() => navigate(`${rootPrefix}/${id}/more?section=business`)}
                       className={cn(
                         'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',
                         active
@@ -113,7 +113,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
 
             <button
               type="button"
-              onClick={() => navigate('/profiles')}
+              onClick={() => navigate('/profiles', { state: { from: `${basePath}/more?section=business` } })}
               className="w-full rounded-xl border border-border bg-card px-3 py-2 text-left hover:bg-secondary/60"
             >
               <div className="flex items-center justify-between">
@@ -130,7 +130,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
 
             <button
               type="button"
-              onClick={() => navigate('/profiles')}
+              onClick={() => navigate('/profiles', { state: { from: `${basePath}/more?section=business` } })}
               className="w-full rounded-xl bg-primary px-3 py-2 text-left text-sm font-bold text-primary-foreground"
             >
               <div className="flex items-center gap-2">

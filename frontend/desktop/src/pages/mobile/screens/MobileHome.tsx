@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers } from 'lucide-react';
+import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
@@ -13,6 +14,8 @@ import { useMobileBasePath } from '../MobileNavContext';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import type { Task } from '@/components/tasks/TaskCard';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
+import { leadsApi, signalsApi } from '@/lib/api/growth';
+import type { PipelineStage } from '@/lib/types/growth';
 
 function monthLabel(monthKey: string) {
   const [yy, mm] = monthKey.split('-').map((v) => Number(v));
@@ -42,6 +45,8 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [growthMoveOpen, setGrowthMoveOpen] = useState(false);
 
   const {
     monthKey,
@@ -102,6 +107,91 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
     }
   };
 
+  const toggleSelected = (taskId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  const bulkApprove = async () => {
+    const ids = Array.from(selectedIds);
+    for (const id of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      await updateTaskStatus(id, 'approved');
+    }
+    clearSelection();
+  };
+
+  const bulkReject = async () => {
+    const ids = Array.from(selectedIds);
+    for (const id of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      await updateTaskStatus(id, 'rejected');
+    }
+    clearSelection();
+  };
+
+  const selectedTasks = useMemo(() => {
+    if (viewMode !== 'list' || selectedIds.size === 0) return [] as Task[];
+    const sel = new Set(selectedIds);
+    return tasks.filter((t) => sel.has(t.id));
+  }, [selectedIds, tasks, viewMode]);
+
+  const growthSelected = useMemo(() => {
+    const leads: Array<{ taskId: string; leadId: string }> = [];
+    const signals: Array<{ taskId: string; signalId: string }> = [];
+    for (const t of selectedTasks) {
+      const extracted = (t.extractedData || {}) as Record<string, any>;
+      const entityType = String(extracted.growth_entity_type || '').toLowerCase();
+      const entityId = String(extracted.growth_entity_id || '').trim();
+      if (!entityType || !entityId) continue;
+      if (entityType === 'lead') leads.push({ taskId: t.id, leadId: entityId });
+      if (entityType === 'signal') signals.push({ taskId: t.id, signalId: entityId });
+    }
+    return { leads, signals };
+  }, [selectedTasks]);
+
+  const growthStageOptions: Array<{ stage: PipelineStage; label: string }> = useMemo(
+    () => [
+      { stage: 'signal', label: 'Signals' },
+      { stage: 'qualified', label: 'Qualified' },
+      { stage: 'contacted', label: 'Contacted' },
+      { stage: 'engaged', label: 'Engaged' },
+      { stage: 'demo', label: 'Demo' },
+      { stage: 'converted', label: 'Converted' },
+      { stage: 'lost', label: 'Lost' },
+    ],
+    []
+  );
+
+  const bulkDismissSignals = async () => {
+    const ids = growthSelected.signals.map((s) => s.signalId);
+    for (const id of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      await signalsApi.dismiss(id);
+    }
+    clearSelection();
+    await fetchTasks(true);
+  };
+
+  const bulkMoveLeadsToStage = async (stage: PipelineStage) => {
+    const ids = growthSelected.leads.map((l) => l.leadId);
+    for (const id of ids) {
+      // eslint-disable-next-line no-await-in-loop
+      await leadsApi.updateStage(id, { stage });
+    }
+    setGrowthMoveOpen(false);
+    clearSelection();
+    await fetchTasks(true);
+  };
+
   const headerTitle = activeProfile?.name || 'Business';
 
   return (
@@ -128,15 +218,18 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
         </div>
 
         <div className="mt-2 flex items-center gap-2">
-            <MobileSegmentedControl<MobileViewMode>
-              value={viewMode}
-              onChange={setViewMode}
-              items={[
-                { value: 'swipe', label: 'Swipe', icon: <Layers className="h-4 w-4" /> },
-                { value: 'list', label: 'List', icon: <List className="h-4 w-4" /> },
-                { value: 'kanban', label: 'Board', icon: <Columns3 className="h-4 w-4" /> },
-              ]}
-            />
+          <MobileSegmentedControl<MobileViewMode>
+            value={viewMode}
+            onChange={(next) => {
+              if (next !== 'list') clearSelection();
+              setViewMode(next);
+            }}
+            items={[
+              { value: 'swipe', label: 'Swipe', icon: <Layers className="h-4 w-4" /> },
+              { value: 'list', label: 'List', icon: <List className="h-4 w-4" /> },
+              { value: 'kanban', label: 'Board', icon: <Columns3 className="h-4 w-4" /> },
+            ]}
+          />
 
           <button
             type="button"
@@ -179,14 +272,14 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">Loading…</div>
         ) : viewMode === 'swipe' ? (
           <div className="flex h-full flex-col overflow-hidden">
-            <div className="flex-1 min-h-0 overflow-hidden px-3 py-3">
+            <div className="flex-1 min-h-0 overflow-hidden px-3 py-3 pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+var(--mobile-action-h,88px)+12px)]">
               {currentTask ? (
                 <div className="h-full">
-                    <SwipeArea
-                      task={currentTask}
-                      onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
-                      onClick={() => navigate(`${basePath}/task/${currentTask.id}`)}
-                    />
+                  <SwipeArea
+                    task={currentTask}
+                    onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
+                    onClick={() => navigate(`${basePath}/task/${currentTask.id}`)}
+                  />
                 </div>
               ) : (
                 <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -196,47 +289,74 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             </div>
           </div>
         ) : viewMode === 'list' ? (
-          <div className="h-full overflow-y-auto px-3 py-3">
+          <div
+            className={cn(
+              'h-full overflow-y-auto px-3 py-3',
+              selectedIds.size > 0
+                ? 'pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+var(--mobile-action-h,88px)+12px)]'
+                : 'pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+12px)]'
+            )}
+          >
             <div className="space-y-3">
               {tasks.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => navigate(`${basePath}/task/${t.id}`)}
-                  className="w-full text-left"
-                >
-                  <div className="rounded-2xl border border-border bg-card p-3 shadow-sm">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-foreground line-clamp-2">{t.summary}</div>
-                        <div className="mt-1 text-xs text-muted-foreground">
-                          {String(t.type || '').replaceAll('_', ' ')}
-                          {typeof t.amount === 'number' ? ` · ${t.amount}` : ''}
+                <div key={t.id} className="rounded-2xl border border-border bg-card p-3 shadow-sm">
+                  <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleSelected(t.id)}
+                      className="mt-0.5 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-border bg-card"
+                      aria-label={selectedIds.has(t.id) ? 'Deselect' : 'Select'}
+                    >
+                      {selectedIds.has(t.id) ? (
+                        <CheckSquare className="h-5 w-5 text-primary" />
+                      ) : (
+                        <Square className="h-5 w-5 text-muted-foreground" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedIds.size > 0) {
+                          toggleSelected(t.id);
+                          return;
+                        }
+                        navigate(`${basePath}/task/${t.id}`);
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-foreground line-clamp-2">{t.summary}</div>
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            {String(t.type || '').replaceAll('_', ' ')}
+                            {typeof t.amount === 'number' ? ` · ${t.amount}` : ''}
+                          </div>
+                        </div>
+                        <div className="text-xs font-bold text-muted-foreground">
+                          {typeof t.confidence === 'number' ? `${Math.round(t.confidence)}%` : '—'}
                         </div>
                       </div>
-                      <div className="text-xs font-bold text-muted-foreground">
-                        {typeof t.confidence === 'number' ? `${Math.round(t.confidence)}%` : '—'}
-                      </div>
-                    </div>
-                    {typeof t.confidence === 'number' ? (
-                      <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className={cn(
-                            'h-full rounded-full',
-                            t.confidence >= 90
-                              ? 'bg-green-500'
-                              : t.confidence >= 70
-                                ? 'bg-yellow-500'
-                                : t.confidence >= 50
-                                  ? 'bg-orange-500'
-                                  : 'bg-red-500'
-                          )}
-                          style={{ width: `${Math.max(0, Math.min(100, t.confidence))}%` }}
-                        />
-                      </div>
-                    ) : null}
+                      {typeof t.confidence === 'number' ? (
+                        <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={cn(
+                              'h-full rounded-full',
+                              t.confidence >= 90
+                                ? 'bg-green-500'
+                                : t.confidence >= 70
+                                  ? 'bg-yellow-500'
+                                  : t.confidence >= 50
+                                    ? 'bg-orange-500'
+                                    : 'bg-red-500'
+                            )}
+                            style={{ width: `${Math.max(0, Math.min(100, t.confidence))}%` }}
+                          />
+                        </div>
+                      ) : null}
+                    </button>
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           </div>
@@ -281,6 +401,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
 
       {viewMode === 'swipe' ? (
         <MobileActionBar
+          variant="fixed"
           disabled={!currentTask}
           onReject={() => currentTask && handleSwipe(currentTask.id, 'left')}
           onSkip={() => currentTask && handleSwipe(currentTask.id, 'up')}
@@ -288,6 +409,99 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
           onApprove={() => currentTask && handleSwipe(currentTask.id, 'right')}
         />
       ) : null}
+
+      {viewMode === 'list' && selectedIds.size > 0 ? (
+        opsDomain === 'growth' ? (
+          <div className="fixed inset-x-0 z-40 bottom-[calc(4rem+env(safe-area-inset-bottom))] border-t border-border bg-card px-3 py-3">
+            <div className="mx-auto flex max-w-[520px] items-center gap-2">
+              <div className="text-xs font-semibold text-muted-foreground">{selectedIds.size} selected</div>
+              <div className="ml-auto flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGrowthMoveOpen(true)}
+                  disabled={growthSelected.leads.length === 0}
+                  className="rounded-xl border border-border bg-secondary/20 px-3 py-2 text-xs font-bold text-foreground disabled:opacity-40"
+                >
+                  Move Stage
+                </button>
+                <button
+                  type="button"
+                  onClick={bulkDismissSignals}
+                  disabled={growthSelected.signals.length === 0}
+                  className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 disabled:opacity-40"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <MobileActionBar
+            variant="fixed"
+            disabled={selectedIds.size === 0}
+            onReject={bulkReject}
+            onApprove={bulkApprove}
+            onSkip={clearSelection}
+            onContext={() => {
+              const first = Array.from(selectedIds)[0];
+              if (first) navigate(`${basePath}/task/${first}?ask=1`);
+            }}
+          />
+        )
+      ) : null}
+
+      <AnimatePresence>
+        {opsDomain === 'growth' && growthMoveOpen ? (
+          <>
+            <motion.div
+              key="growth-move-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-50 bg-black/20"
+              onClick={() => setGrowthMoveOpen(false)}
+            />
+            <motion.div
+              key="growth-move-sheet"
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+              className="fixed inset-x-0 bottom-0 z-[60] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
+            >
+              <div className="flex items-center justify-between border-b border-border px-4 py-4">
+                <div>
+                  <div className="text-sm font-bold">Move Leads</div>
+                  <div className="text-xs text-muted-foreground">Choose a pipeline stage</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGrowthMoveOpen(false)}
+                  className="rounded-xl border border-border bg-card p-2 hover:bg-secondary/60"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="max-h-[60dvh] overflow-y-auto px-3 py-3">
+                <div className="space-y-2">
+                  {growthStageOptions.map((opt) => (
+                    <button
+                      key={opt.stage}
+                      type="button"
+                      onClick={() => bulkMoveLeadsToStage(opt.stage)}
+                      className="w-full rounded-2xl border border-border bg-card px-4 py-3 text-left hover:bg-secondary/40"
+                    >
+                      <div className="text-sm font-semibold">{opt.label}</div>
+                      <div className="text-xs text-muted-foreground">{opt.stage}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          </>
+        ) : null}
+      </AnimatePresence>
 
       <MobileFilterSheet
         open={filtersOpen}

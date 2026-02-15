@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useLocation, useNavigate, useRoutes } from 'react-router-dom';
 import { MobileBottomTabs } from './components/MobileBottomTabs';
 import { MobileHome } from './screens/MobileHome';
@@ -14,6 +14,24 @@ export type OpsDomain = 'finance' | 'engineering' | 'growth';
 export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; basePath?: string }) {
   const location = useLocation();
   const navigate = useNavigate();
+
+  const base = basePath || `/ops/${opsDomain}`;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('stimulir_last_ops_domain', opsDomain);
+    } catch {
+      // ignore
+    }
+  }, [opsDomain]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('stimulir_last_ops_base', base);
+    } catch {
+      // ignore
+    }
+  }, [base]);
 
   const routes = useMemo(
     () => [
@@ -34,7 +52,6 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
 
   // Normalize base path (avoid double slashes)
   const pathname = location.pathname;
-  const base = basePath || `/ops/${opsDomain}`;
   const activeTab = (() => {
     const rel = pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
     if (rel.startsWith('/inbox')) return 'inbox';
@@ -61,6 +78,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
                   : `${base}/more`;
           navigate(next);
         }}
+        variant="fixed"
       />
     </div>
   );

@@ -1,0 +1,230 @@
+import sys
+import types
+from datetime import datetime
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+if "supabase" not in sys.modules:
+    supabase_stub = types.ModuleType("supabase")
+    supabase_stub.create_client = lambda *args, **kwargs: None
+    supabase_stub.Client = object
+    sys.modules["supabase"] = supabase_stub
+
+from app.api.v1 import admin
+from app.models.notification import NotificationType
+from app.models.user import SignupStatus, User, UserRole
+from app.models.user import ProfileMember
+
+
+class _Scalars:
+    def __init__(self, rows=None):
+        self._rows = rows or []
+
+    def all(self):
+        return self._rows
+
+
+class _QueryResult:
+    def __init__(
+        self,
+        *,
+        scalar=None,
+        scalar_one_or_none=None,
+        scalars_rows=None,
+        all_rows=None,
+    ):
+        self._scalar = scalar
+        self._scalar_one_or_none = scalar_one_or_none
+        self._scalars_rows = scalars_rows
+        self._all_rows = all_rows
+
+    def scalar(self):
+        return self._scalar
+
+    def scalar_one_or_none(self):
+        return self._scalar_one_or_none
+
+    def all(self):
+        return self._all_rows if self._all_rows is not None else []
+
+    def scalars(self):
+        return _Scalars(self._scalars_rows)
+
+
+def _build_admin_app(fake_db, superadmin_user):
+    app = FastAPI()
+    app.include_router(admin.router, prefix="/api/v1/admin")
+
+    async def _fake_db():
+        yield fake_db
+
+    async def _fake_superadmin():
+        return superadmin_user
+
+    app.dependency_overrides[admin.superadmin_only] = _fake_superadmin
+    app.dependency_overrides[admin.get_db] = _fake_db
+    return app
+
+
+def test_list_console_users_includes_memberships_and_approver_email():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    owner_id = uuid4()
+    approver_id = superadmin_id
+    profile_id = uuid4()
+    now = datetime.utcnow()
+    user = User(
+        id=owner_id,
+        email="owner@example.com",
+        is_superadmin=False,
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        signup_business_name="Acme",
+        signup_industry="SaaS",
+        signup_job_role="Founder",
+        approval_requested_at=datetime.utcnow(),
+        approved_by=approver_id,
+        created_at=now,
+        updated_at=now,
+    )
+    approved_user = User(
+        id=uuid4(),
+        email="approved@example.com",
+        is_superadmin=False,
+        signup_status=SignupStatus.APPROVED.value,
+        approved_at=datetime.utcnow(),
+        approved_by=approver_id,
+        signup_requested_at=datetime.utcnow(),
+        created_at=now,
+        updated_at=now,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalars_rows=[user, approved_user]),
+            _QueryResult(
+                scalars_rows=[
+                    (owner_id, profile_id, UserRole.OWNER.value, datetime.utcnow(), "Acme"),
+                ],
+                all_rows=[
+                    (owner_id, profile_id, UserRole.OWNER.value, datetime.utcnow(), "Acme"),
+                ],
+            ),
+            _QueryResult(
+                scalars_rows=[(approver_id, "admin@example.com")],
+                all_rows=[(approver_id, "admin@example.com")],
+            ),
+        ]
+    )
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/admin/console-users")
+
+    assert response.status_code == 200
+    users = response.json()
+    assert len(users) == 2
+
+    pending = next(u for u in users if u["email"] == "owner@example.com")
+    assert pending["signup_status"] == "pending_approval"
+    assert pending["memberships"] == [
+        {
+            "profile_id": str(profile_id),
+            "profile_name": "Acme",
+            "role": UserRole.OWNER.value,
+            "joined_at": pending["memberships"][0]["joined_at"],
+        }
+    ]
+    assert pending["approved_by_email"] == "admin@example.com"
+
+
+def test_approve_signup_request_moves_user_to_approved_and_grants_owner_membership():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        signup_business_name="NewCo",
+        signup_industry="Healthcare",
+        signup_job_role="COO",
+        signup_requested_at=datetime.utcnow(),
+    )
+
+    added_entities: list[Any] = []
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+    fake_db.flush = AsyncMock()
+    fake_db.add = lambda entity: added_entities.append(entity)
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    notification_mock = AsyncMock()
+    admin.create_notification = notification_mock
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/admin/signup-requests/{candidate_id}/approve",
+            json={"approval_notes": "Looks good."},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "approved"
+    assert candidate.signup_status == SignupStatus.APPROVED.value
+    assert candidate.approved_by == superadmin_id
+    assert candidate.approved_at is not None
+    assert candidate.approval_notes == "Looks good."
+    assert candidate.approved_by == superadmin_id
+    assert candidate.signup_status == SignupStatus.APPROVED.value
+    assert any(isinstance(entity, ProfileMember) for entity in added_entities)
+    notification_mock.assert_awaited_once()
+    assert notification_mock.await_args.kwargs["user_id"] == candidate.id
+    assert notification_mock.await_args.kwargs["notification_type"] == NotificationType.USER_SIGNUP_APPROVED.value
+
+
+def test_reject_signup_request_marks_rejected():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        signup_business_name="NoGo",
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+    fake_db.add = lambda entity: None
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    notification_mock = AsyncMock()
+    admin.create_notification = notification_mock
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/admin/signup-requests/{candidate_id}/reject",
+            json={"approval_notes": "Invalid information"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "rejected"
+    assert candidate.signup_status == SignupStatus.REJECTED.value
+    assert candidate.approval_notes == "Invalid information"
+    assert candidate.approved_by == superadmin_id
+    assert candidate.approved_at is not None
+    notification_mock.assert_awaited_once()
+    assert notification_mock.await_args.kwargs["user_id"] == candidate.id
+    assert notification_mock.await_args.kwargs["notification_type"] == NotificationType.USER_SIGNUP_REJECTED.value

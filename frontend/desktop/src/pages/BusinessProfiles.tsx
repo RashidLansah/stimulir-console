@@ -9,6 +9,7 @@ import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
+import { useAuth } from '@/lib/auth/auth-context';
 import { 
   Plus, 
   Building2, 
@@ -22,7 +23,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 
 interface ProfileStats {
@@ -61,6 +62,49 @@ export function BusinessProfiles() {
   const { addToast } = useToast();
   const isMobile = useIsMobile();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const location = useLocation();
+
+  const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
+    const isOverlord = Boolean((user as any)?.is_superadmin);
+    const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+    let ops: 'finance' | 'engineering' | 'growth' = 'finance';
+    try {
+      const last = localStorage.getItem('stimulir_last_ops_domain');
+      if (last === 'finance') ops = 'finance';
+      else if (isOverlord && last === 'engineering') ops = 'engineering';
+      else if (isOverlord && last === 'growth' && growthEnabled) ops = 'growth';
+    } catch {
+      // ignore
+    }
+    return ops;
+  };
+
+  const resolveBasePrefix = (): '/ops' | '/mobile' => {
+    try {
+      const lastBase = localStorage.getItem('stimulir_last_ops_base') || '';
+      if (lastBase.startsWith('/mobile/')) return '/mobile';
+    } catch {
+      // ignore
+    }
+    return '/ops';
+  };
+
+  const resolveBasePath = (): string => {
+    const prefix = resolveBasePrefix();
+    const domain = resolveOpsDomain();
+    return `${prefix}/${domain}`;
+  };
+
+  const backToMore = () => {
+    const from = (location.state as any)?.from;
+    if (typeof from === 'string' && (from.startsWith('/ops/') || from.startsWith('/mobile/'))) {
+      navigate(from);
+      return;
+    }
+    const base = resolveBasePath();
+    navigate(`${base}/more?section=business`);
+  };
 
   useEffect(() => {
     // Ensure portals (dialogs/popovers) inherit the same theme tokens.
@@ -181,8 +225,20 @@ export function BusinessProfiles() {
         <div className="max-w-7xl mx-auto">
           {/* Mobile header: company dropdown + + button */}
           <div className="flex sm:hidden items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={backToMore}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+              aria-label="Back"
+              title="Back"
+            >
+              <ArrowLeft className="w-4 h-4 text-muted-foreground" />
+            </button>
             <div className="min-w-0 flex-1">
-              <BusinessSwitcher variant="header" subtitle="" />
+              <div>
+                <div className="text-sm font-bold text-foreground">View Profile</div>
+                <div className="text-xs text-muted-foreground">Manage all profiles</div>
+              </div>
             </div>
             <button
               onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
@@ -231,7 +287,12 @@ export function BusinessProfiles() {
         </div>
       </header>
 
-      <div className={cn('max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6', isMobile ? 'flex-1 min-h-0 overflow-y-auto' : '')}>
+      <div
+        className={cn(
+          'max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6',
+          isMobile ? 'flex-1 min-h-0 overflow-y-auto pb-[calc(4rem+env(safe-area-inset-bottom)+12px)]' : ''
+        )}
+      >
         <div className="flex flex-col lg:flex-row gap-4 lg:gap-6">
           {/* Left: Profile List */}
           <div className="w-full lg:w-96 flex-shrink-0">
@@ -512,7 +573,12 @@ export function BusinessProfiles() {
         <MobileBottomTabs
           active="more"
           onNavigate={(tab) => {
-            const base = '/ops/finance';
+            const base = resolveBasePath();
+            const from = (location.state as any)?.from;
+            const moreTarget =
+              typeof from === 'string' && (from.startsWith('/ops/') || from.startsWith('/mobile/'))
+                ? from
+                : `${base}/more?section=business`;
             const next =
               tab === 'home'
                 ? base
@@ -520,9 +586,10 @@ export function BusinessProfiles() {
                   ? `${base}/inbox`
                   : tab === 'live'
                     ? `${base}/live`
-                    : `${base}/more`;
+                    : moreTarget;
             navigate(next);
           }}
+          variant="fixed"
         />
       ) : null}
 
