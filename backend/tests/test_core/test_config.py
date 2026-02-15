@@ -72,6 +72,48 @@ class TestConfig:
         settings = Settings()
         assert settings.model_validate(settings.model_dump()) is not None
 
+    def test_public_origin_defaults_ignore_replace_me(self):
+        """REPLACE_ME values should not leak into runtime settings (break OAuth redirect_uri)."""
+        from app.core.config import Settings
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
+                "SUPABASE_URL": "https://test.supabase.co",
+                "SUPABASE_ANON_KEY": "test-key",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-key",
+                "SECRET_KEY": "test-secret-key-for-testing",
+                "CONSOLE_PUBLIC_ORIGIN": "REPLACE_ME",
+                "BACKEND_PUBLIC_ORIGIN": "",
+            },
+            clear=True,
+        ):
+            settings = Settings()
+            assert settings.CONSOLE_PUBLIC_ORIGIN == "http://localhost:5174"
+            assert settings.BACKEND_PUBLIC_ORIGIN == "http://localhost:8000"
+
+    def test_backend_public_origin_defaults_to_console_origin_in_prod(self):
+        """When backend origin isn't provided, default to console origin (prod reverse proxy)."""
+        from app.core.config import Settings
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
+                "SUPABASE_URL": "https://test.supabase.co",
+                "SUPABASE_ANON_KEY": "test-key",
+                "SUPABASE_SERVICE_ROLE_KEY": "test-service-key",
+                "SECRET_KEY": "test-secret-key-for-testing",
+                "CONSOLE_PUBLIC_ORIGIN": "https://console.stimulir.com",
+                "BACKEND_PUBLIC_ORIGIN": "",
+            },
+            clear=True,
+        ):
+            settings = Settings()
+            assert settings.CONSOLE_PUBLIC_ORIGIN == "https://console.stimulir.com"
+            assert settings.BACKEND_PUBLIC_ORIGIN == "https://console.stimulir.com"
+
     def test_config_supabase_settings(self):
         """Test Supabase configuration."""
         from app.core.config import Settings
