@@ -1019,12 +1019,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
                         const statusLabel = mcpStatusLabel(row);
                         const connected = statusLabel === 'Connected';
+                        const statusDotTone = connected ? 'bg-emerald-500' : statusLabel === 'Error' ? 'bg-red-500' : 'bg-red-500';
                         const statusTone =
                           statusLabel === 'Connected'
                             ? 'border-emerald-300 bg-emerald-100 text-emerald-700'
                             : statusLabel === 'Error'
                               ? 'border-red-300 bg-red-100 text-red-700'
-                              : 'border-border bg-secondary/40 text-muted-foreground';
+                              : 'border-red-300 bg-red-100 text-red-700';
 
                         return (
                           <div
@@ -1042,6 +1043,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                 <div className="flex items-center gap-2">
                                   <p className="font-medium text-foreground">{item.label}</p>
                                   <span className={cn("rounded-lg border px-2.5 py-1 text-[11px] font-semibold", statusTone)}>
+                                    <span className={cn("mr-1.5 inline-block h-2 w-2 rounded-full align-middle", statusDotTone)} />
                                     {loadingMcpIntegrations ? 'Loading…' : statusLabel}
                                   </span>
                                 </div>

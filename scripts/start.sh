@@ -206,6 +206,13 @@ check_env() {
         exit 1
     fi
 
+    # Non-secret: local OAuth callbacks should always point back to the local app.
+    # If the env is unset or left as a placeholder, default it here so providers
+    # don't redirect to "REPLACE_ME/...".
+    if [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] || [ "${CONSOLE_PUBLIC_ORIGIN:-}" = "REPLACE_ME" ]; then
+        export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    fi
+
     # Helpful warning: OAuth-based MCP integrations require these settings. If you
     # store them in AWS Secrets Manager (recommended), make sure your integration
     # secret id/name is included in AWS_SECRETS_MANAGER_SECRET_IDS.
