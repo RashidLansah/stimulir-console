@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { cn } from '@/lib/utils';
 import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
@@ -103,39 +103,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   // New vendor form
   const [newVendor, setNewVendor] = useState({ name: '', category: '' });
 
-  useEffect(() => {
-    if (activeTab === 'team' && profile && !isCreating) {
-      fetchMembers();
-    }
-    if (activeTab === 'integrations' && profile && !isCreating) {
-      fetchIntegrationData();
-      if (isOverlord) {
-        fetchMcpIntegrations();
-      }
-    }
-  }, [activeTab, profile, isCreating, isOverlord]);
-
-  useEffect(() => {
-    if (!isOverlord) return;
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      const data = event.data || {};
-      if (data.type === 'MCP_OAUTH_SUCCESS' || data.type === 'ENGINEERING_OAUTH_SUCCESS') {
-        void fetchMcpIntegrations();
-        addToast(`Connected ${String(data.provider || 'integration')}`, 'success');
-      } else if (data.type === 'MCP_OAUTH_ERROR' || data.type === 'ENGINEERING_OAUTH_ERROR') {
-        addToast(String(data.error || 'OAuth failed'), 'error');
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [addToast, fetchMcpIntegrations, isOverlord]);
-
-  const fetchMcpIntegrations = async () => {
-    if (!profile) return;
+  // Note: this must be defined before any hook dependency arrays reference it.
+  const fetchMcpIntegrations = useCallback(async () => {
+    const profileId = profile?.id;
+    if (!profileId) return;
     setLoadingMcpIntegrations(true);
     try {
-      const res = await apiClient.get(`/api/v1/engineering-integrations/${profile.id}`);
+      const res = await apiClient.get(`/api/v1/engineering-integrations/${profileId}`);
       const rows = (res.data || []) as McpConfig[];
       const next: Record<McpProvider, McpConfig> = {
         github_mcp: rows.find((r) => r.provider === 'github_mcp') || {
@@ -166,7 +140,35 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     } finally {
       setLoadingMcpIntegrations(false);
     }
-  };
+  }, [profile?.id]);
+
+  useEffect(() => {
+    if (activeTab === 'team' && profile && !isCreating) {
+      fetchMembers();
+    }
+    if (activeTab === 'integrations' && profile && !isCreating) {
+      fetchIntegrationData();
+      if (isOverlord) {
+        fetchMcpIntegrations();
+      }
+    }
+  }, [activeTab, profile, isCreating, isOverlord]);
+
+  useEffect(() => {
+    if (!isOverlord) return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      if (data.type === 'MCP_OAUTH_SUCCESS' || data.type === 'ENGINEERING_OAUTH_SUCCESS') {
+        void fetchMcpIntegrations();
+        addToast(`Connected ${String(data.provider || 'integration')}`, 'success');
+      } else if (data.type === 'MCP_OAUTH_ERROR' || data.type === 'ENGINEERING_OAUTH_ERROR') {
+        addToast(String(data.error || 'OAuth failed'), 'error');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [addToast, fetchMcpIntegrations, isOverlord]);
 
   const setMcpEnabled = async (provider: McpProvider, enabled: boolean) => {
     if (!profile) return;
@@ -1003,9 +1005,9 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     <div className="space-y-2">
                       {(
                         [
-                          { key: 'github_mcp' as const, label: 'GitHub' },
-                          { key: 'linear_mcp' as const, label: 'Linear' },
-                          { key: 'notion_mcp' as const, label: 'Notion' },
+                          { key: 'github_mcp' as const, label: 'GitHub', blurb: 'Repos and pull requests' },
+                          { key: 'linear_mcp' as const, label: 'Linear', blurb: 'Issues and project workflow' },
+                          { key: 'notion_mcp' as const, label: 'Notion', blurb: 'Docs and databases' },
                         ] as const
                       ).map((item) => {
                         const row = mcpIntegrations?.[item.key];
@@ -1016,21 +1018,36 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                         );
 
                         const statusLabel = mcpStatusLabel(row);
+                        const connected = statusLabel === 'Connected';
                         const statusTone =
                           statusLabel === 'Connected'
                             ? 'border-emerald-300 bg-emerald-100 text-emerald-700'
                             : statusLabel === 'Error'
                               ? 'border-red-300 bg-red-100 text-red-700'
-                              : 'border-border bg-card text-muted-foreground';
+                              : 'border-border bg-secondary/40 text-muted-foreground';
 
                         return (
                           <div
                             key={item.key}
-                            className="flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2"
+                            className={cn(
+                              "flex items-center justify-between p-4 rounded-xl border transition-all",
+                              "bg-secondary/30 border-border hover:border-primary/30"
+                            )}
                           >
-                            <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-10 h-10 bg-secondary rounded-lg flex items-center justify-center flex-shrink-0">
+                                <span className="text-sm font-semibold text-muted-foreground">{item.label.slice(0, 1)}</span>
+                              </div>
                               <div className="min-w-0">
-                                <p className="text-sm font-medium text-foreground">{item.label}</p>
+                                <div className="flex items-center gap-2">
+                                  <p className="font-medium text-foreground">{item.label}</p>
+                                  <span className={cn("rounded-lg border px-2.5 py-1 text-[11px] font-semibold", statusTone)}>
+                                    {loadingMcpIntegrations ? 'Loading…' : statusLabel}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-muted-foreground truncate">
+                                  {item.blurb}
+                                </p>
                                 <div className="mt-1 flex flex-wrap gap-1.5">
                                   {usedIn.map((domain) => (
                                     <span
@@ -1041,75 +1058,63 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                       {domain}
                                     </span>
                                   ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => openMcpModal(item.key)}
+                                    disabled={loadingMcpIntegrations || !profile || isCreating}
+                                    className="text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-2"
+                                    title="Advanced: token/config JSON"
+                                  >
+                                    Advanced
+                                  </button>
+                                  {row?.last_validated_at ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                      <Clock className="h-3 w-3" />
+                                      Validated {new Date(row.last_validated_at).toLocaleDateString()}
+                                    </span>
+                                  ) : null}
+                                  {row?.last_error ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
+                                      <AlertCircle className="h-3 w-3" />
+                                      {row.last_error}
+                                    </span>
+                                  ) : null}
                                 </div>
-                              </div>
-
-                              <div className="flex items-center gap-2">
-                                <span className={cn("rounded-lg border px-2.5 py-1 text-[11px] font-semibold", statusTone)}>
-                                  {loadingMcpIntegrations ? 'Loading…' : statusLabel}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => setMcpEnabled(item.key, !(row?.enabled ?? false))}
-                                  disabled={loadingMcpIntegrations || !profile || isCreating}
-                                  className={cn(
-                                    "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
-                                    row?.enabled
-                                      ? "border-emerald-300 bg-emerald-100 text-emerald-700"
-                                      : "border-border bg-card text-muted-foreground hover:bg-secondary"
-                                  )}
-                                >
-                                  {row?.enabled ? 'Enabled' : 'Disabled'}
-                                </button>
                               </div>
                             </div>
 
-                            <div className="flex flex-wrap gap-2">
-                              <button
-                                type="button"
-                                onClick={() => openMcpModal(item.key)}
-                                disabled={loadingMcpIntegrations || !profile || isCreating}
-                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
-                              >
-                                Settings
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => connectMcpOAuth(item.key)}
-                                disabled={loadingMcpIntegrations || !profile || isCreating}
-                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors"
-                                title="Connect via OAuth (no API key paste)"
-                              >
-                                Connect
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => validateMcp(item.key)}
-                                disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
-                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-secondary transition-colors disabled:opacity-50"
-                              >
-                                Test
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => disconnectMcp(item.key)}
-                                disabled={loadingMcpIntegrations || !row?.has_token}
-                                className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-secondary transition-colors disabled:opacity-50"
-                              >
-                                Disconnect
-                              </button>
-                              {row?.last_validated_at ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                                  <Clock className="h-3 w-3" />
-                                  Validated {new Date(row.last_validated_at).toLocaleString()}
-                                </span>
-                              ) : null}
-                              {row?.last_error ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
-                                  <AlertCircle className="h-3 w-3" />
-                                  {row.last_error}
-                                </span>
-                              ) : null}
+                            <div className="flex gap-2 flex-shrink-0">
+                              {connected ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => validateMcp(item.key)}
+                                    disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    Test Connection
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => disconnectMcp(item.key)}
+                                    disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                    className="flex items-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
+                                  >
+                                    <Link2Off className="w-4 h-4" />
+                                    Disconnect
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => connectMcpOAuth(item.key)}
+                                  disabled={loadingMcpIntegrations || !profile || isCreating}
+                                  className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  title="Connect via OAuth"
+                                >
+                                  Connect
+                                </button>
+                              )}
                             </div>
                           </div>
                         );

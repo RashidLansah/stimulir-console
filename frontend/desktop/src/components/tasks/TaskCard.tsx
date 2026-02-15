@@ -300,9 +300,12 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
             <p className={cn('text-sm line-clamp-2', description ? 'font-medium text-foreground' : 'text-muted-foreground')}>
               {description || 'No extracted context'}
             </p>
-            {(externalUrl || originalPostUrl) && (
+            {(() => {
+              const linkHref = externalUrl ?? originalPostUrl ?? undefined;
+              if (!linkHref) return null;
+              return (
               <a
-                href={externalUrl || originalPostUrl}
+                href={linkHref}
                 target="_blank"
                 rel="noreferrer"
                 className="mt-1 inline-flex max-w-full items-center gap-1 text-xs font-medium text-primary hover:underline"
@@ -311,7 +314,8 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
                 <span className="truncate">{externalUrlLabel || (isGrowthTask ? 'Open source post' : 'Open link')}</span>
                 <ExternalLink className="h-3.5 w-3.5 shrink-0" />
               </a>
-            )}
+              );
+            })()}
           </div>
         </div>
       </div>
