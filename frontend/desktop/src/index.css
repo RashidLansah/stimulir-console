@@ -91,6 +91,15 @@
     overflow-x: hidden;
   }
 
+  /* Mobile app shell: disable pull-to-refresh / overscroll chaining */
+  html.mobile-shell,
+  body.mobile-shell {
+    overscroll-behavior: none;
+  }
+  body.mobile-shell {
+    overflow: hidden;
+  }
+
   code,
   pre,
   kbd,

@@ -33,6 +33,17 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
     }
   }, [base]);
 
+  useEffect(() => {
+    // Mobile app shell should not trigger browser pull-to-refresh.
+    // Lock the document scroller and prevent overscroll chaining.
+    document.documentElement.classList.add('mobile-shell');
+    document.body.classList.add('mobile-shell');
+    return () => {
+      document.documentElement.classList.remove('mobile-shell');
+      document.body.classList.remove('mobile-shell');
+    };
+  }, []);
+
   const routes = useMemo(
     () => [
       { path: '', element: <MobileHome opsDomain={opsDomain} /> },

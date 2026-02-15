@@ -70,7 +70,22 @@ jobs:
 
       - name: Install dependencies
         working-directory: frontend/desktop
-        run: npm ci
+        env:
+          # Electron downloads can occasionally 502; retry npm ci rather than failing the release.
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_maxtimeout: "120000"
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            if npm ci; then
+              exit 0
+            fi
+            echo "npm ci failed (attempt $i/3); retrying..." >&2
+            rm -rf node_modules
+            sleep $((i * 10))
+          done
+          echo "npm ci failed after retries" >&2
+          exit 1
 
       - name: Set desktop app version (CI only)
         if: ${{ inputs.version != '' }}
