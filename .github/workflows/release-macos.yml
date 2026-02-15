@@ -141,18 +141,32 @@ jobs:
 
           aws s3 cp "s3://$DESKTOP_BUCKET/latest-mac.yml" downloads-site/.tmp/latest-mac.yml >/dev/null 2>&1 || true
 
-          DMG_KEY="$(awk -F':' '
-            BEGIN { dmg=""; path="" }
-            /^[[:space:]]*-[[:space:]]url:/ {
-              v=$2; sub(/^ /, "", v); gsub(/\r/, "", v); gsub(/^\"|\"$/, "", v); gsub(/^\x27|\x27$/, "", v);
+          DMG_KEY="$(awk '
+            BEGIN { path="" }
+            /^[[:space:]]*-[[:space:]]url:[[:space:]]*/ {
+              v=$0
+              sub(/^[[:space:]]*-[[:space:]]url:[[:space:]]*/, "", v)
+              gsub(/\r/, "", v)
+              gsub(/^\"|\"$/, "", v)
+              gsub(/^\x27|\x27$/, "", v)
               if (v ~ /\.dmg$/) { print v; exit }
             }
-            /^path:/ {
-              v=$2; sub(/^ /, "", v); gsub(/\r/, "", v); gsub(/^\"|\"$/, "", v); gsub(/^\x27|\x27$/, "", v);
+            /^[[:space:]]*path:[[:space:]]*/ {
+              v=$0
+              sub(/^[[:space:]]*path:[[:space:]]*/, "", v)
+              gsub(/\r/, "", v)
+              gsub(/^\"|\"$/, "", v)
+              gsub(/^\x27|\x27$/, "", v)
               path=v
             }
             END { if (path != "") print path }
           ' downloads-site/.tmp/latest-mac.yml | head -n 1)"
+
+          # electron-builder may URL-encode spaces (e.g. %20) in latest-mac.yml.
+          # Our S3 keys preserve the original filename, so we need to decode before head-object.
+          if [ -n "${DMG_KEY:-}" ]; then
+            DMG_KEY="$(python -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]), end="")' "$DMG_KEY")"
+          fi
 
           if [ -n "${DMG_KEY:-}" ]; then
             aws s3api head-object --bucket "$DESKTOP_BUCKET" --key "$DMG_KEY" --output json > downloads-site/.tmp/head-object.json
