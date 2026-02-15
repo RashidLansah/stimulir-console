@@ -28,7 +28,6 @@ import {
   RefreshCw,
   CheckCircle2,
   XCircle,
-  ExternalLink,
   Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -1004,9 +1003,9 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     <div className="space-y-2">
                       {(
                         [
-                          { key: 'github_mcp' as const, label: 'GitHub MCP', docs: 'https://github.com/github/github-mcp-server' },
-                          { key: 'linear_mcp' as const, label: 'Linear MCP', docs: 'https://linear.app/docs/mcp' },
-                          { key: 'notion_mcp' as const, label: 'Notion MCP', docs: 'https://mcp.notion.com' },
+                          { key: 'github_mcp' as const, label: 'GitHub' },
+                          { key: 'linear_mcp' as const, label: 'Linear' },
+                          { key: 'notion_mcp' as const, label: 'Notion' },
                         ] as const
                       ).map((item) => {
                         const row = mcpIntegrations?.[item.key];
@@ -1032,14 +1031,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                             <div className="flex items-center justify-between gap-3">
                               <div className="min-w-0">
                                 <p className="text-sm font-medium text-foreground">{item.label}</p>
-                                <a
-                                  href={item.docs}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                                >
-                                  Docs <ExternalLink className="h-3 w-3" />
-                                </a>
                                 <div className="mt-1 flex flex-wrap gap-1.5">
                                   {usedIn.map((domain) => (
                                     <span
