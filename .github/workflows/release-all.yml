@@ -1,5 +1,9 @@
 name: Release All
 
+concurrency:
+  group: release-all-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   id-token: write
@@ -66,40 +70,40 @@ jobs:
           gh release create "$TAG" --generate-notes --latest --title "$TAG"
 
   deploy-infra:
-    if: ${{ (github.event_name == 'push') || inputs.deploy_infra }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_infra == 'true' }}
     uses: ./.github/workflows/deploy-infra.yml
     with:
-      environment: ${{ (github.event_name == 'push' && 'prod') || inputs.environment }}
-      apply: ${{ (github.event_name == 'push' && false) || inputs.apply_infra }}
+      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
+      apply: ${{ github.event.inputs.apply_infra == 'true' }}
     secrets: inherit
 
   deploy-backend:
-    if: ${{ (github.event_name == 'push') || inputs.deploy_backend }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_backend == 'true' }}
     uses: ./.github/workflows/deploy-backend.yml
     with:
-      environment: ${{ (github.event_name == 'push' && 'prod') || inputs.environment }}
+      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
     secrets: inherit
 
   deploy-web:
-    if: ${{ (github.event_name == 'push') || inputs.deploy_web }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_web == 'true' }}
     uses: ./.github/workflows/deploy-web.yml
     with:
-      environment: ${{ (github.event_name == 'push' && 'prod') || inputs.environment }}
+      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
 
   release-macos:
-    if: ${{ (github.event_name == 'push') || inputs.release_macos }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.release_macos == 'true' }}
     uses: ./.github/workflows/release-macos.yml
     with:
-      environment: ${{ (github.event_name == 'push' && 'prod') || inputs.environment }}
+      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
 
   release-ios:
-    if: ${{ (github.event_name == 'push') || inputs.release_ios }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.release_ios == 'true' }}
     uses: ./.github/workflows/release-ios.yml
     with:
-      environment: ${{ (github.event_name == 'push' && 'prod') || inputs.environment }}
+      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
