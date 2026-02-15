@@ -85,12 +85,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
-  const [mcpModal, setMcpModal] = useState<{
-    open: boolean;
-    provider: McpProvider | null;
-    token: string;
-    configJson: string;
-  }>({ open: false, provider: null, token: '', configJson: '{}' });
   
   const [formData, setFormData] = useState({
     name: profile?.name || '',
@@ -208,16 +202,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
-  const openMcpModal = (provider: McpProvider) => {
-    const existing = mcpIntegrations?.[provider];
-    setMcpModal({
-      open: true,
-      provider,
-      token: '',
-      configJson: JSON.stringify(existing?.config || {}, null, 2) || '{}',
-    });
-  };
-
   const connectMcpOAuth = async (provider: McpProvider) => {
     if (!profile) return;
     try {
@@ -233,33 +217,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       }
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to start OAuth';
-      addToast(String(detail), 'error');
-    }
-  };
-
-  const saveMcpModal = async () => {
-    if (!profile) return;
-    const provider = mcpModal.provider;
-    if (!provider) return;
-    let config: Record<string, any> | undefined = undefined;
-    try {
-      config = mcpModal.configJson?.trim() ? JSON.parse(mcpModal.configJson) : {};
-    } catch {
-      addToast('Config must be valid JSON', 'error');
-      return;
-    }
-    try {
-      const res = await apiClient.put(`/api/v1/engineering-integrations/${profile.id}/${provider}`, {
-        enabled: true,
-        token: mcpModal.token?.trim() ? mcpModal.token.trim() : undefined,
-        config,
-      });
-      const row = res.data as McpConfig;
-      setMcpIntegrations((prev) => (prev ? { ...prev, [provider]: row } : prev));
-      setMcpModal({ open: false, provider: null, token: '', configJson: '{}' });
-      addToast('Saved', 'success');
-    } catch (error: any) {
-      const detail = error.response?.data?.detail || 'Failed to save integration';
       addToast(String(detail), 'error');
     }
   };
@@ -1051,15 +1008,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                     </p>
                                   </div>
 
-                                  <button
-                                    type="button"
-                                    onClick={() => openMcpModal(item.key)}
-                                    disabled={loadingMcpIntegrations || !profile || isCreating}
-                                    className="shrink-0 text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-2"
-                                    title="Advanced: token/config JSON"
-                                  >
-                                    Advanced
-                                  </button>
+                                  {/* OAuth-only: no manual token/config UI */}
                                 </div>
 
                                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -1280,85 +1229,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
           </AnimatePresence>
         </div>
 
-        <AnimatePresence>
-          {mcpModal.open ? (
-            <motion.div
-              key="mcp-modal"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
-              onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
-            >
-              <motion.div
-                initial={{ scale: 0.98, opacity: 0 }}
-                animate={{ scale: 1, opacity: 1 }}
-                exit={{ scale: 0.98, opacity: 0 }}
-                onClick={(e) => e.stopPropagation()}
-                className="w-full max-w-2xl rounded-2xl border border-border bg-card shadow-2xl overflow-hidden"
-              >
-                <div className="px-6 py-4 border-b border-border flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-semibold text-foreground">MCP Integration Settings</h3>
-                    <p className="text-xs text-muted-foreground">
-                      Provider: <span className="font-mono">{mcpModal.provider}</span>
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
-                    className="p-2 hover:bg-secondary rounded-lg transition-colors"
-                    aria-label="Close"
-                  >
-                    <X className="w-4 h-4 text-muted-foreground" />
-                  </button>
-                </div>
-
-                <div className="px-6 py-4 space-y-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-foreground mb-1">Token (advanced)</label>
-                    <p className="text-[11px] text-muted-foreground mb-2">
-                      Usually not needed. Prefer using the Connect button (OAuth). Leave blank to keep existing token. Stored server-side (encrypted) per business.
-                    </p>
-                    <input
-                      value={mcpModal.token}
-                      onChange={(e) => setMcpModal((prev) => ({ ...prev, token: e.target.value }))}
-                      placeholder="Optional token"
-                      className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-foreground mb-1">Config (JSON)</label>
-                    <textarea
-                      value={mcpModal.configJson}
-                      onChange={(e) => setMcpModal((prev) => ({ ...prev, configJson: e.target.value }))}
-                      rows={8}
-                      className="w-full px-4 py-2 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setMcpModal({ open: false, provider: null, token: '', configJson: '{}' })}
-                    className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveMcpModal}
-                    className="px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90"
-                  >
-                    Save
-                  </button>
-                </div>
-              </motion.div>
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
+        {/* OAuth-only: remove manual token/config modal */}
 
         {/* Footer */}
         <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
