@@ -12,43 +12,6 @@ on:
   push:
     tags:
       - 'v*.*.*'
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: "Target environment"
-        required: true
-        type: choice
-        options: [dev, staging, prod]
-      deploy_web:
-        description: "Deploy web (console.stimulir.com)"
-        required: true
-        type: boolean
-        default: true
-      release_macos:
-        description: "Release macOS desktop (signed + notarized)"
-        required: true
-        type: boolean
-        default: true
-      release_ios:
-        description: "Release iOS (EAS build + submit)"
-        required: true
-        type: boolean
-        default: true
-      deploy_backend:
-        description: "Deploy backend + workers (ECS + Terraform apply)"
-        required: true
-        type: boolean
-        default: true
-      deploy_infra:
-        description: "Plan/apply terraform infra (safe default: plan only)"
-        required: true
-        type: boolean
-        default: false
-      apply_infra:
-        description: "Apply infra changes (only used when deploy_infra=true)"
-        required: true
-        type: boolean
-        default: false
 
 jobs:
   github-release:
@@ -70,40 +33,40 @@ jobs:
           gh release create "$TAG" --generate-notes --latest --title "$TAG"
 
   deploy-infra:
-    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_infra == 'true' }}
+    if: ${{ false }}
     uses: ./.github/workflows/deploy-infra.yml
     with:
-      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
-      apply: ${{ github.event.inputs.apply_infra == 'true' }}
+      environment: prod
+      apply: false
     secrets: inherit
 
   deploy-backend:
-    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_backend == 'true' }}
+    if: ${{ github.event_name == 'push' }}
     uses: ./.github/workflows/deploy-backend.yml
     with:
-      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
+      environment: prod
     secrets: inherit
 
   deploy-web:
-    if: ${{ github.event_name == 'push' || github.event.inputs.deploy_web == 'true' }}
+    if: ${{ github.event_name == 'push' }}
     uses: ./.github/workflows/deploy-web.yml
     with:
-      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
+      environment: prod
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
 
   release-macos:
-    if: ${{ github.event_name == 'push' || github.event.inputs.release_macos == 'true' }}
+    if: ${{ github.event_name == 'push' }}
     uses: ./.github/workflows/release-macos.yml
     with:
-      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
+      environment: prod
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
 
   release-ios:
-    if: ${{ github.event_name == 'push' || github.event.inputs.release_ios == 'true' }}
+    if: ${{ github.event_name == 'push' }}
     uses: ./.github/workflows/release-ios.yml
     with:
-      environment: ${{ github.event_name == 'push' && 'prod' || github.event.inputs.environment }}
+      environment: prod
       version: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.ref_name || '' }}
     secrets: inherit
