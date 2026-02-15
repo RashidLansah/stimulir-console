@@ -892,7 +892,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                       </div>
                       
                       {/* Actions */}
-                      <div className="flex gap-3">
+                      <div className="flex flex-col gap-3 sm:flex-row">
                         <button
                           onClick={handleSync}
                           disabled={syncing || integration.status !== 'active'}
@@ -903,7 +903,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                         </button>
                         <button
                           onClick={handleDisconnect}
-                          className="flex items-center gap-2 px-4 py-2.5 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all"
+                          className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all"
                         >
                           <Link2Off className="w-4 h-4" />
                           Disconnect
@@ -1025,27 +1025,44 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                           <div
                             key={item.key}
                             className={cn(
-                              "flex items-center justify-between p-4 rounded-xl border transition-all",
-                              "bg-secondary/30 border-border hover:border-primary/30"
+                              "rounded-xl border transition-all",
+                              "bg-secondary/30 border-border hover:border-primary/30",
+                              "p-4"
                             )}
                           >
-                            <div className="flex items-center gap-3 min-w-0">
+                            <div className="flex items-start gap-3">
                               <div className="w-10 h-10 bg-secondary rounded-lg flex items-center justify-center flex-shrink-0">
                                 <span className="text-sm font-semibold text-muted-foreground">{item.label.slice(0, 1)}</span>
                               </div>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <p className="font-medium text-foreground">{item.label}</p>
-                                  <span
-                                    className={cn("inline-block h-2.5 w-2.5 rounded-full", statusDotTone)}
-                                    title={loadingMcpIntegrations ? 'Loading…' : statusLabel}
-                                    aria-label={loadingMcpIntegrations ? 'Loading…' : statusLabel}
-                                  />
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <p className="font-medium text-foreground">{item.label}</p>
+                                      <span
+                                        className={cn("inline-block h-2.5 w-2.5 rounded-full", statusDotTone)}
+                                        title={loadingMcpIntegrations ? 'Loading…' : statusLabel}
+                                        aria-label={loadingMcpIntegrations ? 'Loading…' : statusLabel}
+                                      />
+                                    </div>
+                                    <p className="text-xs text-muted-foreground">
+                                      {item.blurb}
+                                    </p>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => openMcpModal(item.key)}
+                                    disabled={loadingMcpIntegrations || !profile || isCreating}
+                                    className="shrink-0 text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-2"
+                                    title="Advanced: token/config JSON"
+                                  >
+                                    Advanced
+                                  </button>
                                 </div>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {item.blurb}
-                                </p>
-                                <div className="mt-1 flex flex-wrap gap-1.5">
+
+                                <div className="mt-2 flex flex-wrap gap-1.5">
                                   {usedIn.map((domain) => (
                                     <span
                                       key={domain}
@@ -1055,15 +1072,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                       {domain}
                                     </span>
                                   ))}
-                                  <button
-                                    type="button"
-                                    onClick={() => openMcpModal(item.key)}
-                                    disabled={loadingMcpIntegrations || !profile || isCreating}
-                                    className="text-[11px] text-muted-foreground hover:text-foreground underline underline-offset-2"
-                                    title="Advanced: token/config JSON"
-                                  >
-                                    Advanced
-                                  </button>
                                   {row?.last_validated_at ? (
                                     <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                                       <Clock className="h-3 w-3" />
@@ -1080,14 +1088,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                               </div>
                             </div>
 
-                            <div className="flex gap-2 flex-shrink-0">
+                            <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
                               {connected ? (
                                 <>
                                   <button
                                     type="button"
                                     onClick={() => validateMcp(item.key)}
                                     disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
-                                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                    className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
                                     Test Connection
                                   </button>
@@ -1095,7 +1103,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                     type="button"
                                     onClick={() => disconnectMcp(item.key)}
                                     disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
-                                    className="flex items-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
+                                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
                                   >
                                     <Link2Off className="w-4 h-4" />
                                     Disconnect
@@ -1106,7 +1114,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                   type="button"
                                   onClick={() => connectMcpOAuth(item.key)}
                                   disabled={loadingMcpIntegrations || !profile || isCreating}
-                                  className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   title="Connect via OAuth"
                                 >
                                   Connect
