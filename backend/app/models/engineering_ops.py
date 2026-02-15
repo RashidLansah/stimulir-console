@@ -115,7 +115,9 @@ class EngineeringOpsLink(Base):
     external_type = Column(String(32), nullable=True)  # issue | pr | comment | unknown
     external_url = Column(Text, nullable=True)
     external_updated_at = Column(DateTime, nullable=True)
-    metadata = Column(JSONB, default=dict, nullable=False)
+    # SQLAlchemy Declarative reserves attribute name "metadata"; use a distinct
+    # python attribute while keeping the column name as "metadata".
+    link_metadata = Column("metadata", JSONB, default=dict, nullable=False)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
