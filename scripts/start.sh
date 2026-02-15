@@ -517,12 +517,16 @@ start_backend() {
     log_info "Starting backend container..."
     docker-compose up -d backend
 
-    # Wait for backend to be ready
+    # Wait for backend to be ready.
+    # Use 127.0.0.1 (not localhost) to avoid occasional IPv6 resolution quirks,
+    # and allow slow cold-starts (migrations/build) without a false-negative.
     log_info "Waiting for backend to be ready..."
-    local max_attempts=30
+    local backend_health_host="${STIMULIR_BACKEND_HEALTH_HOST:-127.0.0.1}"
+    local backend_health_max_seconds="${BACKEND_HEALTH_MAX_SECONDS:-180}"
+    local max_attempts=$((backend_health_max_seconds / 2))
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$BACKEND_PORT/health > /dev/null 2>&1; then
+        if curl -fsS --connect-timeout 1 --max-time 2 "http://${backend_health_host}:${BACKEND_PORT}/health" > /dev/null 2>&1; then
             log_success "Backend is ready (API: http://localhost:$BACKEND_PORT)"
             log_info "API Docs: http://localhost:$BACKEND_PORT/docs"
             return 0
@@ -531,7 +535,7 @@ start_backend() {
         sleep 2
     done
 
-    log_error "Backend failed to start within 60 seconds"
+    log_error "Backend failed to start within ${backend_health_max_seconds} seconds"
     log_info "Check logs with: docker-compose logs backend"
     return 1
 }
