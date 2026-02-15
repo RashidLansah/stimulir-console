@@ -622,6 +622,59 @@ resource "aws_security_group_rule" "alb_to_agent_auth_ecs_novnc" {
   source_security_group_id = module.alb.alb_security_group_id
 }
 
+# Allow ECS services to talk to each other via Cloud Map service discovery.
+# Without this, the API can't reach internal dependencies like Choreo, browser-services,
+# sandbox-agent, or agent-ping, and the UI may report workers as "down".
+resource "aws_security_group_rule" "ecs_to_ecs_api" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach API tasks (8000)"
+  from_port                = 8000
+  to_port                  = 8000
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_choreo" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach Choreo (8080)"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_browser_service" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach browser-services (8888)"
+  from_port                = 8888
+  to_port                  = 8888
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_sandbox_agent" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach sandbox-agent (2468)"
+  from_port                = 2468
+  to_port                  = 2468
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
+resource "aws_security_group_rule" "ecs_to_ecs_agent_ping" {
+  type                     = "ingress"
+  description              = "Allow ECS tasks to reach agent-ping (8091)"
+  from_port                = 8091
+  to_port                  = 8091
+  protocol                 = "tcp"
+  security_group_id        = module.ecs.service_security_group_id
+  source_security_group_id = module.ecs.service_security_group_id
+}
+
 resource "aws_security_group_rule" "internet_to_alb_agent_auth_ui" {
   type              = "ingress"
   description       = "Allow internet access to ALB managed-auth UI listener (8893)"
