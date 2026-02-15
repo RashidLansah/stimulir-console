@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision = "e1ng0psmcp003"
-down_revision = "e1ng0psmcp002_add_ops_outbox_and_link_metadata"
+down_revision = "e1ng0psmcp002"
 branch_labels = None
 depends_on = None
 
@@ -44,4 +44,3 @@ def downgrade() -> None:
     op.drop_index("ix_engineering_oauth_states_provider_business_expires", table_name="engineering_oauth_states")
     op.drop_index("ix_engineering_oauth_states_state", table_name="engineering_oauth_states")
     op.drop_table("engineering_oauth_states")
-
