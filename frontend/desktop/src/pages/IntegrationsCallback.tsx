@@ -22,7 +22,7 @@ export function IntegrationsCallback() {
       
       // Nango passes these parameters after OAuth
       const connectionId = params.get('connection_id');
-      // Engineering OAuth callback (Pattern A) uses provider/status params.
+      // MCP OAuth callback (Pattern A) uses provider/status params.
       const provider = params.get('provider');
       const statusParam = params.get('status');
       const error = params.get('error');
