@@ -1054,7 +1054,11 @@ export function ContextStudio({
   }, [chat.sessionId, loadSession, session?.id]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const node = endRef.current as unknown as { scrollIntoView?: (opts?: any) => void } | null;
+    // In some environments (notably jsdom tests), `scrollIntoView` may be missing.
+    if (typeof node?.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [messages]);
 
   useEffect(() => {
