@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { createBrowserRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
+import { createBrowserRouter, createHashRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
 import App from './App'
 import { TaskFeed } from './pages/TaskFeed'
 import { DesktopSplitView } from './pages/DesktopSplitView'
@@ -41,7 +41,7 @@ function GrowthOpsContextRoute() {
   return <ContextStudio opsDomain="growth" />;
 }
 
-const router = createBrowserRouter([
+const routes = [
       {
         path: "/login",
         element: <Login />,
@@ -166,7 +166,13 @@ const router = createBrowserRouter([
       },
     ],
   },
-]);
+];
+
+// Packaged Electron builds load the UI via file://...
+// A BrowserRouter will see a pathname like /Users/.../dist/index.html which won't match app routes.
+// Hash routing works reliably for file:// while preserving BrowserRouter behavior on the hosted webapp.
+const isFileProtocol = typeof window !== 'undefined' && window.location?.protocol === 'file:';
+const router = isFileProtocol ? createHashRouter(routes) : createBrowserRouter(routes);
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

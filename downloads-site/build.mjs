@@ -354,7 +354,7 @@ function buildHtml(params) {
           </p>
           ${dmgCta}
           <footer>
-            Having trouble? Grab the full list of builds, or check <a href="/latest-mac.yml">latest-mac.yml</a> for auto-update metadata.
+            Having trouble? Check the GitHub Releases page for older versions and release notes.
           </footer>
         </section>
 
