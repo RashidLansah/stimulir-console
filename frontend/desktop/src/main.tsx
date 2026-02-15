@@ -22,6 +22,8 @@ import { RequireOverlord } from './components/auth/RequireOverlord'
 import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
+import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
+import { MobileOpsShell } from './pages/mobile/MobileOpsShell'
 
 function LegacyContextRedirect() {
   const { taskId = '' } = useParams();
@@ -32,13 +34,30 @@ function LegacyContextRedirect() {
 function GrowthOpsRoute() {
   const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
   if (!enabled) return <Navigate to="/admin/growth" replace />;
-  return <DesktopSplitView opsDomain="growth" />;
+  return <ResponsiveOpsRoute opsDomain="growth" />;
+}
+
+function MobileGrowthOpsRoute() {
+  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  if (!enabled) return <Navigate to="/admin/growth" replace />;
+  return <MobileOpsRoute opsDomain="growth" />;
 }
 
 function GrowthOpsContextRoute() {
   const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
   if (!enabled) return <Navigate to="/admin/growth" replace />;
   return <ContextStudio opsDomain="growth" />;
+}
+
+function MobileAppRedirect() {
+  const location = useLocation();
+  // Preserve any query string (e.g. deep links from native app).
+  return <Navigate to={`/mobile/finance${location.search || ''}`} replace />;
+}
+
+function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' }) {
+  // In "app mode" we always render the mobile shell, even on wide screens.
+  return <MobileOpsShell opsDomain={opsDomain} basePath={`/mobile/${opsDomain}`} />;
 }
 
 const routes = [
@@ -68,8 +87,36 @@ const routes = [
         element: <Navigate to="/ops/finance" replace />,
       },
       {
-        path: "ops/finance",
-        element: <RequireAuth><DesktopSplitView opsDomain="finance" /></RequireAuth>,
+        path: "ops/finance/*",
+        element: <RequireAuth><ResponsiveOpsRoute opsDomain="finance" /></RequireAuth>,
+      },
+      {
+        path: "mobile",
+        element: <MobileAppRedirect />,
+      },
+      {
+        path: "mobile/finance/*",
+        element: <RequireAuth><MobileOpsRoute opsDomain="finance" /></RequireAuth>,
+      },
+      {
+        path: "mobile/engineering/*",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <MobileOpsRoute opsDomain="engineering" />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "mobile/growth/*",
+        element: (
+          <RequireAuth>
+            <RequireOverlord>
+              <MobileGrowthOpsRoute />
+            </RequireOverlord>
+          </RequireAuth>
+        ),
       },
       {
         path: "ops/finance/context/:taskId",
@@ -82,11 +129,11 @@ const routes = [
         ),
       },
       {
-        path: "ops/engineering",
+        path: "ops/engineering/*",
         element: (
           <RequireAuth>
             <RequireOverlord>
-              <DesktopSplitView opsDomain="engineering" />
+              <ResponsiveOpsRoute opsDomain="engineering" />
             </RequireOverlord>
           </RequireAuth>
         ),
@@ -104,7 +151,7 @@ const routes = [
         ),
       },
       {
-        path: "ops/growth",
+        path: "ops/growth/*",
         element: (
           <RequireAuth>
             <RequireOverlord>

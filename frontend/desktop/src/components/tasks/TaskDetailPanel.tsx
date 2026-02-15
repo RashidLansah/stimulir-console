@@ -3,6 +3,7 @@ import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
 import { ManagedAuthPopover } from './ManagedAuthPopover';
 import {
+  ArrowLeft,
   X,
   FileText,
   Receipt,
@@ -51,6 +52,8 @@ interface TaskDetailPanelProps {
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
   onCancelContextRequest?: (taskId: string) => void;
+  variant?: 'panel' | 'screen';
+  headerActions?: React.ReactNode;
 }
 
 const getConfidenceColor = (score: number | null) => {
@@ -136,7 +139,14 @@ interface ExecutionDetailResponse {
   completion_gate_reason?: string | null;
 }
 
-export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: TaskDetailPanelProps) {
+export function TaskDetailPanel({
+  task,
+  onClose,
+  onStatusChange,
+  onDelete,
+  variant = 'panel',
+  headerActions,
+}: TaskDetailPanelProps) {
   const { session } = useAuth();
   const [showVideoReplay, setShowVideoReplay] = useState(false);
   const [executionDetail, setExecutionDetail] = useState<ExecutionDetailResponse | null>(null);
@@ -316,19 +326,39 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
           animate={{ opacity: 1, x: 0 }}
           exit={{ opacity: 0, x: 20 }}
           transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-          className="bg-card border-l border-border h-full flex flex-col overflow-hidden"
+          className={cn(
+            'bg-card h-full flex flex-col overflow-hidden',
+            variant === 'panel' ? 'border-l border-border' : 'border-0'
+          )}
         >
           {/* Header */}
-          <div className="px-6 py-4 border-b border-border flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className={cn("p-2 rounded-lg", getTypeColor(task.type))}>
-                {getTypeIcon(task.type)}
+          <div className={cn('border-b border-border flex items-center justify-between', variant === 'panel' ? 'px-6 py-4' : 'px-3 py-3')}>
+            {variant === 'screen' ? (
+              <button
+                type="button"
+                onClick={onClose}
+                className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold hover:bg-secondary/60"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back
+              </button>
+            ) : (
+              <div className="flex items-center gap-3">
+                <div className={cn('p-2 rounded-lg', getTypeColor(task.type))}>{getTypeIcon(task.type)}</div>
+                <div>
+                  <h2 className="text-lg font-semibold text-foreground">Task Details</h2>
+                  <p className="text-xs text-muted-foreground">ID: {task.id.slice(0, 8)}</p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-lg font-semibold text-foreground">Task Details</h2>
-                <p className="text-xs text-muted-foreground">ID: {task.id.slice(0, 8)}</p>
+            )}
+
+            {variant === 'screen' ? (
+              <div className="min-w-0 flex-1 text-center">
+                <div className="text-sm font-bold text-foreground">Task Detail</div>
+                <div className="truncate text-xs text-muted-foreground">{task.summary}</div>
               </div>
-            </div>
+            ) : null}
+
             <div className="flex items-center gap-2">
               {/* Source Disconnected Indicator */}
               {(task.sourceStatus === 'disconnected' || task.sourceStatus === 'expired') && (
@@ -347,12 +377,13 @@ export function TaskDetailPanel({ task, onClose, onStatusChange, onDelete }: Tas
                   <Trash2 className="w-5 h-5" />
                 </button>
               )}
-              <button
-                onClick={onClose}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors"
-              >
-                <X className="w-5 h-5 text-muted-foreground" />
-              </button>
+              {headerActions}
+
+              {variant === 'panel' ? (
+                <button onClick={onClose} className="p-2 hover:bg-secondary rounded-lg transition-colors">
+                  <X className="w-5 h-5 text-muted-foreground" />
+                </button>
+              ) : null}
             </div>
           </div>
 

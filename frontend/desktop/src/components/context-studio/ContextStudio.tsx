@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
-import { Beaker, ChevronsDown, ChevronsUp, GripVertical, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Beaker, ChevronLeft, ChevronRight, ChevronsDown, ChevronsUp, GripVertical, Plus, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
-import { ArtifactPane, ArtifactFullscreen } from '@/components/context-studio/ArtifactPane';
+import { AnimatePresence, motion } from 'framer-motion';
+import { ArtifactContent, ArtifactPane, ArtifactFullscreen } from '@/components/context-studio/ArtifactPane';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
@@ -142,6 +144,7 @@ function ChatInputArea({
   availableTools,
   onInvokeTool,
   activeTool,
+  isMobilePlatform,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -158,10 +161,28 @@ function ChatInputArea({
   availableTools?: ContextStudioTool[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
   activeTool?: ContextStudioTool | null;
+  isMobilePlatform: boolean;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const [composerRect, setComposerRect] = useState<DOMRect | null>(null);
+
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
+  const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
+  const toolsSearchRef = useRef<HTMLInputElement | null>(null);
+
+  const appendCommand = useCallback(
+    (command: string) => {
+      setInput((prev) => {
+        if (!prev.trim()) return `${command} `;
+        if (prev.endsWith(' ')) return `${prev}${command} `;
+        return `${prev} ${command} `;
+      });
+    },
+    [setInput]
+  );
 
   const currentMention = useMemo(() => {
     const match = input.match(/(^|\\s)(@\\S*)$/);
@@ -254,6 +275,95 @@ function ChatInputArea({
     insertSuggestion,
   ]);
 
+  const toolsDrawerSuggestions = useMemo(() => {
+    const needle = toolsDrawerQuery.trim().toLowerCase();
+    const suggestions: Array<{
+      key: string;
+      command: string;
+      label: string;
+      description?: string;
+      icon?: ReactNode;
+      onSelect: () => void;
+    }> = [];
+
+    const matches = (value: string) => {
+      if (!needle) return true;
+      return value.toLowerCase().includes(needle);
+    };
+
+    if (developerWorkerEnabled && onEnsureDeveloperWorker) {
+      if (matches('developer') || matches('worker') || matches('@developer')) {
+        suggestions.push({
+          key: 'developer_worker',
+          command: '@developer',
+          label: 'Developer Worker',
+          description: developerWorkerAttached ? 'Already attached' : 'Attach terminal/files runtime',
+          icon: (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Terminal className="h-4 w-4" />
+            </span>
+          ),
+          onSelect: () => {
+            onEnsureDeveloperWorker();
+            setMentionDismissed(false);
+            appendCommand('@developer');
+          },
+        });
+      }
+    }
+
+    if (availableTools && availableTools.length > 0) {
+      for (const descriptor of TOOL_DESCRIPTORS) {
+        if (!availableTools.includes(descriptor.tool)) continue;
+        const candidates = [descriptor.command, descriptor.label, ...(descriptor.aliases || [])];
+        if (!candidates.some((c) => matches(String(c)))) continue;
+
+        const icon =
+          descriptor.icon === 'radar' ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Radar className="h-4 w-4" />
+            </span>
+          ) : descriptor.icon === 'experiment' ? (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <Beaker className="h-4 w-4" />
+            </span>
+          ) : (
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+              <UserPlus className="h-4 w-4" />
+            </span>
+          );
+
+        suggestions.push({
+          key: descriptor.command,
+          command: descriptor.command,
+          label: descriptor.label,
+          description: descriptor.description,
+          icon,
+          onSelect: () => {
+            setMentionDismissed(false);
+            appendCommand(descriptor.command);
+          },
+        });
+      }
+    }
+
+    return suggestions;
+  }, [
+    appendCommand,
+    availableTools,
+    developerWorkerAttached,
+    developerWorkerEnabled,
+    onEnsureDeveloperWorker,
+    toolsDrawerQuery,
+  ]);
+
+  useEffect(() => {
+    if (!isMobilePlatform) return;
+    if (!toolsDrawerOpen) return;
+    const t = setTimeout(() => toolsSearchRef.current?.focus(), 60);
+    return () => clearTimeout(t);
+  }, [isMobilePlatform, toolsDrawerOpen]);
+
   useEffect(() => {
     setMentionSelectedIndex(0);
     // If the mention token changed, re-open suggestions.
@@ -262,6 +372,26 @@ function ChatInputArea({
   }, [currentMention]);
 
   const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
+
+  useEffect(() => {
+    if (!suggestionsOpen) return;
+    const update = () => {
+      if (!composerRef.current) return;
+      setComposerRect(composerRef.current.getBoundingClientRect());
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', update);
+    vv?.addEventListener('scroll', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+      vv?.removeEventListener('resize', update);
+      vv?.removeEventListener('scroll', update);
+    };
+  }, [suggestionsOpen]);
 
   return (
     <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
@@ -331,58 +461,94 @@ function ChatInputArea({
 
       <div className="mx-auto max-w-3xl">
         <div className="relative">
-          {suggestionsOpen ? (
-            <div className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
-              <div className="px-3 py-2 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                Tools
-              </div>
-              <div className="max-h-[240px] overflow-auto">
-                {mentionSuggestions.map((suggestion, idx) => (
-                  <button
-                    key={suggestion.key}
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()} // keep textarea focus
-                    onClick={() => {
-                      setMentionSelectedIndex(idx);
-                      suggestion.onSelect();
+          {!isMobilePlatform && suggestionsOpen && composerRect
+            ? createPortal(
+                <div
+                  className="z-[1000] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+                  style={{
+                    position: 'fixed',
+                    left: Math.max(12, composerRect.left),
+                    width: Math.min(composerRect.width, window.innerWidth - 24),
+                    top: Math.max(
+                      12,
+                      composerRect.top - Math.max(160, Math.min(280, composerRect.top - 24)) - 8
+                    ),
+                  }}
+                >
+                  <div className="px-3 py-2 text-[10px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                    Tools
+                  </div>
+                  <div
+                    className="overflow-auto"
+                    style={{
+                      maxHeight: Math.max(160, Math.min(280, composerRect.top - 24)),
                     }}
-                    className={cn(
-                      'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
-                      idx === mentionSelectedIndex
-                        ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
-                        : 'hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
-                    )}
                   >
-                    <div className="flex-shrink-0">
-                      {suggestion.icon || (
-                        <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
-                          <Terminal className="h-4 w-4" />
-                        </span>
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[12px] font-semibold text-foreground">{suggestion.label}</span>
-                        <span className="flex-shrink-0 font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
-                          {suggestion.command}
-                        </span>
-                      </div>
-                      {suggestion.description ? (
-                        <div className="mt-0.5 truncate text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/75">
-                          {suggestion.description}
+                    {mentionSuggestions.map((suggestion, idx) => (
+                      <button
+                        key={suggestion.key}
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()} // keep textarea focus
+                        onClick={() => {
+                          setMentionSelectedIndex(idx);
+                          suggestion.onSelect();
+                        }}
+                        className={cn(
+                          'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
+                          idx === mentionSelectedIndex
+                            ? 'bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                            : 'hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]'
+                        )}
+                      >
+                        <div className="flex-shrink-0">
+                          {suggestion.icon || (
+                            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] text-[hsl(var(--chat-accent,27_55%_63%))]">
+                              <Terminal className="h-4 w-4" />
+                            </span>
+                          )}
                         </div>
-                      ) : null}
-                    </div>
-                  </button>
-                ))}
-              </div>
-              <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 text-[10px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
-                Use ↑↓ to select, Enter to insert, Esc to close
-              </div>
-            </div>
-          ) : null}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[12px] font-semibold text-foreground">{suggestion.label}</span>
+                            <span className="flex-shrink-0 font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+                              {suggestion.command}
+                            </span>
+                          </div>
+                          {suggestion.description ? (
+                            <div className="mt-0.5 truncate text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/75">
+                              {suggestion.description}
+                            </div>
+                          ) : null}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2 text-[10px] text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+                    Use Up/Down to select, Enter to insert, Esc to close
+                  </div>
+                </div>,
+                document.body
+              )
+            : null}
 
-          <div className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]">
+          <div
+            ref={composerRef}
+            className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]"
+          >
+            {isMobilePlatform ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsDrawerQuery('');
+                  setToolsDrawerOpen(true);
+                }}
+                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+                aria-label="Open tools"
+                title="Tools"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            ) : null}
             <textarea
               value={input}
               onChange={(e) => {
@@ -443,14 +609,92 @@ function ChatInputArea({
           </div>
         </div>
 
-        {availableTools && availableTools.length > 0 ? (
-          <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-            Tip: type <code>@developer</code> to attach Developer Worker. Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
-          </p>
-        ) : developerWorkerEnabled ? (
-          <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-            Tip: type <code>@developer</code> to attach Developer Worker.
-          </p>
+        {/* Mobile: tools drawer triggered by + */}
+        <AnimatePresence>
+          {isMobilePlatform && toolsDrawerOpen ? (
+            <>
+              <motion.div
+                key="tools-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-[1000] bg-black/20"
+                onClick={() => setToolsDrawerOpen(false)}
+              />
+              <motion.div
+                key="tools-drawer"
+                initial={{ y: 40, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                exit={{ y: 40, opacity: 0 }}
+                transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+                className="fixed inset-x-0 bottom-0 z-[1010] overflow-hidden rounded-t-3xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] pb-[calc(env(safe-area-inset-bottom)+12px)]"
+              >
+                <div className="px-4 pt-3 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-bold text-foreground">Tools</div>
+                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setToolsDrawerOpen(false)}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                      aria-label="Close tools"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <input
+                    ref={toolsSearchRef}
+                    value={toolsDrawerQuery}
+                    onChange={(e) => setToolsDrawerQuery(e.target.value)}
+                    placeholder="Search tools (e.g. developer, radar, experiment, lead)"
+                    className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-sm outline-none"
+                  />
+                </div>
+                <div className="max-h-[70dvh] overflow-auto">
+                  {toolsDrawerSuggestions.length === 0 ? (
+                    <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
+                  ) : (
+                    toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
+                      <button
+                        key={suggestion.key}
+                        type="button"
+                        onClick={() => {
+                          suggestion.onSelect();
+                          setToolsDrawerOpen(false);
+                        }}
+                        className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+                      >
+                        <div className="flex-shrink-0">{suggestion.icon}</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
+                            <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
+                          </div>
+                          {suggestion.description ? (
+                            <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
+                          ) : null}
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </motion.div>
+            </>
+          ) : null}
+        </AnimatePresence>
+
+        {!isMobilePlatform ? (
+          availableTools && availableTools.length > 0 ? (
+            <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+              Tip: type <code>@developer</code> to attach Developer Worker. Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
+            </p>
+          ) : developerWorkerEnabled ? (
+            <p className="mt-2 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+              Tip: type <code>@developer</code> to attach Developer Worker.
+            </p>
+          ) : null
         ) : null}
         <p className="mt-2 text-center text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/40">
           Stimulir may make mistakes. Verify important information.
@@ -698,7 +942,7 @@ export function ContextStudio({
   }, [artifacts, mode, openArtifact, openArtifactId, openArtifactRecord]);
 
   const handleArtifactComplete = useCallback(
-    (payload: ParsedArtifactPayload, sourceMessageId?: string) => {
+    (payload: ParsedArtifactPayload, sourceMessageId?: string, options?: { autoOpen?: boolean }) => {
       const id = makeArtifactId(scopeKey, payload);
       // IMPORTANT: Don't depend on `artifacts` array identity here. If this callback
       // changes on every artifact upsert, it can cascade into useAgentChat callback
@@ -718,9 +962,17 @@ export function ContextStudio({
         sourceMessageId,
       };
       upsertArtifact(scopeKey, artifact);
-      openArtifact(artifact.id);
+
+      const autoOpen = options?.autoOpen ?? !isMobilePlatform;
+      if (autoOpen) {
+        openArtifact(artifact.id);
+        if (isMobilePlatform) {
+          // On mobile we keep the chat view and open artifacts in a bottom drawer.
+          setMode('chat_only');
+        }
+      }
     },
-    [getArtifactsForScope, openArtifact, scopeKey, upsertArtifact]
+    [getArtifactsForScope, isMobilePlatform, openArtifact, scopeKey, setMode, upsertArtifact]
   );
 
   const handleStreamEvent = useCallback(
@@ -1014,8 +1266,28 @@ export function ContextStudio({
   const chatError = localError || error || null;
 
   const handleInlineOpenArtifact = (payload: ParsedArtifactPayload) => {
-    handleArtifactComplete(payload);
+    // User explicitly tapped an artifact card -> open.
+    handleArtifactComplete(payload, undefined, { autoOpen: true });
   };
+
+  const openArtifactMobile = useCallback(
+    (artifactId: string) => {
+      openArtifact(artifactId);
+      if (isMobilePlatform) {
+        setMode('chat_only');
+      }
+    },
+    [isMobilePlatform, openArtifact, setMode]
+  );
+
+  const mobileArtifactIndex = useMemo(() => {
+    if (!openArtifactId) return -1;
+    return artifacts.findIndex((a) => a.id === openArtifactId);
+  }, [artifacts, openArtifactId]);
+
+  const mobileHasArtifacts = isMobilePlatform && Boolean(openArtifactRecord);
+  const mobileCanGoPrev = mobileHasArtifacts && artifacts.length > 1 && mobileArtifactIndex > 0;
+  const mobileCanGoNext = mobileHasArtifacts && artifacts.length > 1 && mobileArtifactIndex >= 0 && mobileArtifactIndex < artifacts.length - 1;
 
   /* Chat messages list (shared between split and chat-only) */
   const chatMessages = (
@@ -1090,10 +1362,7 @@ export function ContextStudio({
                           <button
                             type="button"
                             onClick={() => {
-                              openArtifact(artifact.id);
-                              if (isMobilePlatform) {
-                                setMode('artifact_fullscreen');
-                              }
+                              openArtifactMobile(artifact.id);
                               setArtifactMenuOpen(false);
                             }}
                             className="w-full text-left"
@@ -1146,7 +1415,7 @@ export function ContextStudio({
 
         {/* Main content */}
         <div className="min-h-0 flex-1">
-          {mode === 'artifact_fullscreen' && openArtifactRecord ? (
+          {mode === 'artifact_fullscreen' && openArtifactRecord && !isMobilePlatform ? (
             <ArtifactFullscreen
               artifact={openArtifactRecord}
               onExit={() => setMode(isMobilePlatform ? 'chat_only' : 'split_artifact')}
@@ -1187,6 +1456,7 @@ export function ContextStudio({
                     availableTools={chat.availableTools}
                     onInvokeTool={handleInvokeTool}
                     activeTool={activeTool}
+                    isMobilePlatform={isMobilePlatform}
                   />
                 </div>
               </Panel>
@@ -1223,10 +1493,92 @@ export function ContextStudio({
                 availableTools={chat.availableTools}
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}
+                isMobilePlatform={isMobilePlatform}
               />
             </div>
           )}
         </div>
+
+        {/* Mobile: artifact opens as bottom drawer (no Docs) */}
+        <AnimatePresence>
+          {mobileHasArtifacts && openArtifactRecord ? (
+            <>
+              <motion.div
+                key="artifact-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-40 bg-black/20"
+                onClick={closeArtifact}
+              />
+              <motion.div
+                key="artifact-drawer"
+                initial={{ y: 40, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                exit={{ y: 40, opacity: 0 }}
+                transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+                className="fixed inset-x-0 bottom-0 z-50 h-[88dvh] overflow-hidden rounded-t-3xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] pb-[calc(env(safe-area-inset-bottom)+12px)]"
+              >
+                <div className="flex h-full min-h-0 flex-col">
+                  <div className="flex items-center justify-between gap-2 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!mobileCanGoPrev) return;
+                        const prevId = artifacts[mobileArtifactIndex - 1]?.id;
+                        if (prevId) openArtifactMobile(prevId);
+                      }}
+                      disabled={!mobileCanGoPrev}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground disabled:opacity-40"
+                      aria-label="Previous artifact"
+                      title="Previous"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+
+                    <div className="min-w-0 flex-1 text-center">
+                      <div className="truncate text-sm font-semibold text-foreground">{openArtifactRecord.title}</div>
+                      <div className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                        {openArtifactRecord.type}
+                        {artifacts.length > 1 && mobileArtifactIndex >= 0 ? ` · ${mobileArtifactIndex + 1}/${artifacts.length}` : ''}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!mobileCanGoNext) return;
+                          const nextId = artifacts[mobileArtifactIndex + 1]?.id;
+                          if (nextId) openArtifactMobile(nextId);
+                        }}
+                        disabled={!mobileCanGoNext}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground disabled:opacity-40"
+                        aria-label="Next artifact"
+                        title="Next"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={closeArtifact}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-foreground"
+                        aria-label="Close artifact"
+                        title="Close"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <ArtifactContent artifact={openArtifactRecord} />
+                  </div>
+                </div>
+              </motion.div>
+            </>
+          ) : null}
+        </AnimatePresence>
       </div>
     </div>
   );

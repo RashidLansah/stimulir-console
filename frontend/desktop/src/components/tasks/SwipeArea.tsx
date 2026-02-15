@@ -53,7 +53,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
   };
 
   return (
-    <div className="relative w-full max-w-md h-[480px] flex items-center justify-center">
+    <div className="relative h-full w-full max-w-none flex items-center justify-center">
       {/* Swipe direction indicators (background) */}
       <motion.div 
         style={{ opacity: approveOpacity }}
@@ -108,35 +108,35 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
           className="cursor-grab active:cursor-grabbing z-10"
           whileTap={{ scale: 1.02 }}
         >
-          <TaskCard task={task} />
+          <TaskCard task={task} className="max-w-none" />
           
           {/* Swipe direction labels on the card */}
           <motion.div 
             style={{ opacity: approveOpacity, scale: approveOpacity }}
             className="absolute top-6 right-6 bg-green-500 text-white font-bold px-4 py-2 rounded-lg rotate-12 shadow-lg pointer-events-none"
           >
-            APPROVE ✓
+            APPROVE
           </motion.div>
           
           <motion.div 
             style={{ opacity: rejectOpacity, scale: rejectOpacity }}
             className="absolute top-6 left-6 bg-red-500 text-white font-bold px-4 py-2 rounded-lg -rotate-12 shadow-lg pointer-events-none"
           >
-            REJECT ✗
+            REJECT
           </motion.div>
 
           <motion.div 
             style={{ opacity: skipOpacity, scale: skipOpacity }}
             className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-gray-500 text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
           >
-            SKIP ⏭
+            SKIP
           </motion.div>
 
           <motion.div 
             style={{ opacity: contextOpacity, scale: contextOpacity }}
             className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-[hsl(var(--primary,28_41%_63%))] text-white font-bold px-4 py-2 rounded-lg shadow-lg pointer-events-none"
           >
-            NEED CONTEXT 📝
+            CONTEXT
           </motion.div>
         </motion.div>
       </AnimatePresence>

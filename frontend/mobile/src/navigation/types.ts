@@ -1,4 +1,6 @@
 export type RootStackParamList = {
+  WebApp: undefined;
+  // Legacy native screens kept for now (not linked from UI)
   SignIn: undefined;
   Main: undefined;
   TaskDetail: { taskId: string };

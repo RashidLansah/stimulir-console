@@ -543,7 +543,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-border flex items-center justify-between">
+        <div className="px-4 sm:px-6 py-4 border-b border-border flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="p-2 bg-primary/10 rounded-lg">
               <Building2 className="w-5 h-5 text-primary" />
@@ -565,31 +565,37 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
           </button>
         </div>
 
-        {/* Tabs */}
-        <div className="px-6 pt-4 flex gap-2 border-b border-border">
-          {tabs.map(tab => {
-            const Icon = tab.icon;
-            if (tab.disabled) return null;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={cn(
-                  "flex items-center gap-2 px-4 py-2 rounded-t-lg text-sm font-medium transition-colors -mb-px",
-                  activeTab === tab.id 
-                    ? "bg-card border border-border border-b-card text-foreground" 
-                    : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
-                )}
-              >
-                <Icon className="w-4 h-4" />
-                {tab.label}
-              </button>
-            );
-          })}
+        {/* Tabs (scrollable on mobile with peek/fade) */}
+        <div className="relative border-b border-border">
+          <div className="overflow-x-auto scrollbar-hide px-4 sm:px-6 pt-3">
+            <div className="flex min-w-max gap-1 sm:gap-2">
+              {tabs.map(tab => {
+                const Icon = tab.icon;
+                if (tab.disabled) return null;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={cn(
+                      "shrink-0 whitespace-nowrap flex items-center gap-1 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-t-lg text-xs sm:text-sm font-medium transition-colors -mb-px",
+                      activeTab === tab.id 
+                        ? "bg-card border border-border border-b-card text-foreground" 
+                        : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+                    )}
+                  >
+                    <Icon className="w-4 h-4" />
+                    {tab.label}
+                  </button>
+                );
+              })}
+              <div className="w-12 shrink-0" />
+            </div>
+          </div>
+          <div className="pointer-events-none absolute inset-y-0 right-0 w-14 bg-gradient-to-l from-card via-card/90 to-transparent" />
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           <AnimatePresence mode="wait">
             {activeTab === 'general' && (
               <motion.div

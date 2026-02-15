@@ -8,10 +8,13 @@ import { enableScreens } from 'react-native-screens';
 import { AuthProvider } from './src/state/auth';
 import { ProfileProvider } from './src/state/profile';
 import { RootNavigator } from './src/navigation/RootNavigator';
+import { usePushDeepLinks } from './src/hooks/usePushDeepLinks';
 
 enableScreens();
 
 export default function App() {
+  usePushDeepLinks();
+
   return (
     <SafeAreaProvider>
       <AuthProvider>

@@ -7,6 +7,8 @@ import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
 import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/lib/hooks/useIsMobile';
+import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { 
   Plus, 
   Building2, 
@@ -20,7 +22,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 
 interface ProfileStats {
@@ -57,6 +59,8 @@ export function BusinessProfiles() {
   const [searchQuery, setSearchQuery] = useState('');
   
   const { addToast } = useToast();
+  const isMobile = useIsMobile();
+  const navigate = useNavigate();
 
   useEffect(() => {
     // Ensure portals (dialogs/popovers) inherit the same theme tokens.
@@ -171,48 +175,66 @@ export function BusinessProfiles() {
   }
 
   return (
-    <div className="finance-ops-theme min-h-screen bg-background">
+    <div className={cn('finance-ops-theme bg-background', isMobile ? 'h-[100dvh] flex flex-col overflow-hidden' : 'min-h-screen')}>
       {/* Header */}
-      <header className="bg-card border-b border-border px-6 py-4 sticky top-0 z-10">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <Link 
-              to="/"
-              className="p-2 hover:bg-secondary rounded-lg transition-colors"
-            >
-              <ArrowLeft className="w-5 h-5 text-muted-foreground" />
-            </Link>
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
-                <StimulirLogo size={22} />
-              </div>
-              <div>
-                <h1 className="text-xl font-bold text-foreground">Business Profiles</h1>
-                <p className="text-sm text-muted-foreground">Manage your organization contexts</p>
-              </div>
+      <header className="bg-card border-b border-border px-3 py-3 sm:px-6 sm:py-4 sticky top-0 z-10">
+        <div className="max-w-7xl mx-auto">
+          {/* Mobile header: company dropdown + + button */}
+          <div className="flex sm:hidden items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <BusinessSwitcher variant="header" subtitle="" />
             </div>
-          </div>
-          
-          <div className="flex items-center gap-3">
-            <BusinessSwitcher />
-            <div className="h-6 w-px bg-border mx-2" />
             <button
               onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
-              className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+              aria-label="New profile"
+              title="New profile"
             >
               <Plus className="w-4 h-4" />
-              New Profile
             </button>
-            <div className="h-6 w-px bg-border" />
-            <UserProfile />
+          </div>
+
+          {/* Desktop header */}
+          <div className="hidden sm:flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-4">
+              <Link 
+                to="/"
+                className="p-2 hover:bg-secondary rounded-lg transition-colors"
+              >
+                <ArrowLeft className="w-5 h-5 text-muted-foreground" />
+              </Link>
+              <div className="flex items-center gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
+                  <StimulirLogo size={22} />
+                </div>
+                <div>
+                  <h1 className="text-xl font-bold text-foreground">Business Profiles</h1>
+                  <p className="text-sm text-muted-foreground">Manage your organization contexts</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <BusinessSwitcher />
+              <div className="h-6 w-px bg-border" />
+              <button
+                onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
+                className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                New Profile
+              </button>
+              <div className="h-6 w-px bg-border" />
+              <UserProfile />
+            </div>
           </div>
         </div>
       </header>
 
-      <div className="max-w-7xl mx-auto px-6 py-6">
-        <div className="flex gap-6">
+      <div className={cn('max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6', isMobile ? 'flex-1 min-h-0 overflow-y-auto' : '')}>
+        <div className="flex flex-col lg:flex-row gap-4 lg:gap-6">
           {/* Left: Profile List */}
-          <div className="w-96 flex-shrink-0">
+          <div className="w-full lg:w-96 flex-shrink-0">
             {/* Search */}
             <div className="relative mb-4">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -262,25 +284,25 @@ export function BusinessProfiles() {
               <motion.div
                 initial={{ opacity: 0, x: 20 }}
                 animate={{ opacity: 1, x: 0 }}
-                className="bg-card border border-border rounded-xl p-6"
+                className="bg-card border border-border rounded-xl p-4 sm:p-6"
               >
-                <div className="flex items-center justify-between mb-6">
-                  <div>
-                    <h2 className="text-2xl font-bold text-foreground">{selectedProfile.name}</h2>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-5 sm:mb-6">
+                  <div className="min-w-0">
+                    <h2 className="text-xl sm:text-2xl font-bold text-foreground truncate">{selectedProfile.name}</h2>
                     {selectedProfile.industry && (
-                      <p className="text-muted-foreground">{selectedProfile.industry}</p>
+                      <p className="text-sm text-muted-foreground truncate">{selectedProfile.industry}</p>
                     )}
                   </div>
                   <button
                     onClick={() => { setIsCreating(false); setIsEditorOpen(true); }}
-                    className="px-4 py-2 border border-border rounded-lg hover:bg-secondary transition-colors"
+                    className="w-full sm:w-auto px-4 py-2 border border-border rounded-xl hover:bg-secondary transition-colors font-semibold"
                   >
                     Edit Profile
                   </button>
                 </div>
 
                 {/* Stats Grid */}
-                <div className="grid grid-cols-4 gap-4 mb-6">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-5 sm:mb-6">
                   <StatCard 
                     label="Total Tasks" 
                     value={selectedStats.total_tasks} 
@@ -308,7 +330,7 @@ export function BusinessProfiles() {
                 </div>
 
                 {/* Top Vendors & Categories */}
-                <div className="grid grid-cols-2 gap-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
                   <div>
                     <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
                       Top Vendors
@@ -316,8 +338,8 @@ export function BusinessProfiles() {
                     {selectedStats.top_vendors.length > 0 ? (
                       <div className="space-y-2">
                         {selectedStats.top_vendors.map((vendor, i) => (
-                          <div key={vendor.name} className="flex items-center justify-between px-3 py-2 bg-secondary/50 rounded-lg">
-                            <span className="text-sm font-medium">{vendor.name}</span>
+                          <div key={vendor.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
+                            <span className="text-sm font-medium truncate">{vendor.name}</span>
                             <span className="text-xs text-muted-foreground">{vendor.count} tasks</span>
                           </div>
                         ))}
@@ -334,8 +356,8 @@ export function BusinessProfiles() {
                     {selectedStats.top_categories.length > 0 ? (
                       <div className="space-y-2">
                         {selectedStats.top_categories.map((cat, i) => (
-                          <div key={cat.name} className="flex items-center justify-between px-3 py-2 bg-secondary/50 rounded-lg">
-                            <span className="text-sm font-medium">{cat.name}</span>
+                          <div key={cat.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
+                            <span className="text-sm font-medium truncate">{cat.name}</span>
                             <span className="text-xs text-muted-foreground">{cat.count} tasks</span>
                           </div>
                         ))}
@@ -486,6 +508,24 @@ export function BusinessProfiles() {
         </div>
       </div>
 
+      {isMobile ? (
+        <MobileBottomTabs
+          active="more"
+          onNavigate={(tab) => {
+            const base = '/ops/finance';
+            const next =
+              tab === 'home'
+                ? base
+                : tab === 'inbox'
+                  ? `${base}/inbox`
+                  : tab === 'live'
+                    ? `${base}/live`
+                    : `${base}/more`;
+            navigate(next);
+          }}
+        />
+      ) : null}
+
       {/* Editor Modal */}
       <AnimatePresence>
         {isEditorOpen && (
@@ -510,12 +550,12 @@ function StatCard({ label, value, icon, color }: { label: string; value: string 
   };
   
   return (
-    <div className="bg-secondary/30 rounded-xl p-4">
+    <div className="bg-secondary/30 rounded-xl p-3 sm:p-4">
       <div className={cn("p-2 rounded-lg w-fit mb-2", colors[color as keyof typeof colors])}>
         {icon}
       </div>
-      <p className="text-2xl font-bold text-foreground">{value}</p>
-      <p className="text-sm text-muted-foreground">{label}</p>
+      <p className="text-xl sm:text-2xl font-bold text-foreground leading-tight">{value}</p>
+      <p className="text-xs sm:text-sm text-muted-foreground leading-tight">{label}</p>
     </div>
   );
 }

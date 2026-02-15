@@ -14,6 +14,67 @@ interface ArtifactPaneProps {
   onExpand: () => void;
 }
 
+export function ArtifactContent({ artifact }: { artifact: ArtifactRecord }) {
+  const sanitizedHtml = useMemo(
+    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { html: true } }),
+    [artifact.content]
+  );
+  const sanitizedSvg = useMemo(
+    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
+    [artifact.content]
+  );
+
+  return (
+    <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-4">
+      {artifact.type === 'text/markdown' && (
+        <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+            {artifact.content}
+          </ReactMarkdown>
+        </div>
+      )}
+
+      {artifact.type === 'text/html' && (
+        looksLikeMarkdownInHtml(artifact.content) ? (
+          <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+              {artifact.content}
+            </ReactMarkdown>
+          </div>
+        ) : (
+          <div
+            className="min-w-0 break-words overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-5 text-[15px] leading-7 text-foreground [&_img]:h-auto [&_img]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_th]:whitespace-nowrap"
+            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+          />
+        )
+      )}
+
+      {artifact.type === 'image/svg+xml' && (
+        <div
+          className="min-w-0 overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
+          dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
+        />
+      )}
+
+      {artifact.type === 'application/vnd.ant.mermaid' && <MermaidArtifact content={artifact.content} />}
+
+      {artifact.type === 'application/vnd.ant.react' && (
+        <div className="h-full min-h-0 min-w-0">
+          <ReactArtifactSandbox code={artifact.content} title={artifact.title} />
+        </div>
+      )}
+
+      {!['text/markdown', 'text/html', 'image/svg+xml', 'application/vnd.ant.mermaid', 'application/vnd.ant.react'].includes(
+        artifact.type
+      ) && (
+        <pre className="overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
+          {artifact.content}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 function getHumanReadableType(type: string): string {
   switch (type) {
     case 'text/markdown':
@@ -135,15 +196,6 @@ function MermaidArtifact({ content }: { content: string }) {
 }
 
 export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps) {
-  const sanitizedHtml = useMemo(
-    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { html: true } }),
-    [artifact.content]
-  );
-  const sanitizedSvg = useMemo(
-    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
-    [artifact.content]
-  );
-
   return (
     <div className="flex h-full min-h-0 flex-col bg-[hsl(var(--chat-surface,0_0%_100%))]">
       {/* Header */}
@@ -175,53 +227,7 @@ export function ArtifactPane({ artifact, onClose, onExpand }: ArtifactPaneProps)
       </div>
 
       {/* Content */}
-      <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-4">
-        {artifact.type === 'text/markdown' && (
-          <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-              {artifact.content}
-            </ReactMarkdown>
-          </div>
-        )}
-
-        {artifact.type === 'text/html' && (
-          looksLikeMarkdownInHtml(artifact.content) ? (
-            <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
-              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                {artifact.content}
-              </ReactMarkdown>
-            </div>
-          ) : (
-            <div
-              className="min-w-0 break-words overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-5 text-[15px] leading-7 text-foreground [&_img]:h-auto [&_img]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_th]:whitespace-nowrap"
-              dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-            />
-          )
-        )}
-
-        {artifact.type === 'image/svg+xml' && (
-          <div
-            className="min-w-0 overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full"
-            dangerouslySetInnerHTML={{ __html: sanitizedSvg }}
-          />
-        )}
-
-        {artifact.type === 'application/vnd.ant.mermaid' && <MermaidArtifact content={artifact.content} />}
-
-        {artifact.type === 'application/vnd.ant.react' && (
-          <div className="h-full min-h-0 min-w-0">
-            <ReactArtifactSandbox code={artifact.content} title={artifact.title} />
-          </div>
-        )}
-
-        {!['text/markdown', 'text/html', 'image/svg+xml', 'application/vnd.ant.mermaid', 'application/vnd.ant.react'].includes(
-          artifact.type
-        ) && (
-          <pre className="overflow-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] p-4 text-xs text-foreground">
-            {artifact.content}
-          </pre>
-        )}
-      </div>
+      <ArtifactContent artifact={artifact} />
     </div>
   );
 }

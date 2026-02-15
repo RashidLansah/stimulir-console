@@ -52,7 +52,7 @@ export function BusinessSwitcher({
   }
 
   const isHeader = variant === 'header';
-  const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
+   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
   const isOverlord = Boolean((user as any)?.is_superadmin);
   const activeOp = location.pathname.startsWith('/ops/growth')
     ? 'growth'
@@ -101,24 +101,26 @@ export function BusinessSwitcher({
           </div>
         ) : null}
 
-        <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
-          <p
+         <div className={cn('min-w-0 text-left', isHeader ? 'block' : 'hidden sm:block')}>
+           <p
             className={cn(
               'truncate font-semibold text-foreground',
               isHeader ? 'text-sm leading-tight' : 'max-w-[100px] text-sm leading-none lg:max-w-[120px]'
             )}
-          >
-            {activeProfile?.name || 'Select Business'}
-          </p>
-          <p
-            className={cn(
-              'mt-1 truncate text-muted-foreground',
-              isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
-            )}
-          >
-            {resolvedSubtitle}
-          </p>
-        </div>
+           >
+             {activeProfile?.name || 'Select Business'}
+           </p>
+           {resolvedSubtitle ? (
+             <p
+               className={cn(
+                 'mt-1 truncate text-muted-foreground',
+                 isHeader ? 'text-[11px] leading-none' : 'text-[10px] font-bold uppercase tracking-wider'
+               )}
+             >
+               {resolvedSubtitle}
+             </p>
+           ) : null}
+         </div>
 
         <ChevronDown
           className={cn(
