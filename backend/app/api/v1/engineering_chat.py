@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -14,13 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps, rbac
 from app.core.database import get_db
-from app.core.config import settings
-from app.models.engineering_ops import EngineeringIntegrationConfig, EngineeringSandboxSession
+from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember
-from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.sandbox_agent_service import sandbox_agent_service
-from app.services.github_app import get_installation_token
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 
 logger = logging.getLogger(__name__)
