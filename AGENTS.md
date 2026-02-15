@@ -37,6 +37,74 @@ cd backend && source venv/bin/activate && uvicorn app.main:app --reload
 cd frontend/desktop && npm run dev
 ```
 
+## Release Discipline (Source Of Truth)
+
+### Source of truth
+- Releases are cut from git tags: `vX.Y.Z` (semver).
+- Do not rely on manual version bumps in committed files for releases.
+
+### Rules
+- Agents MUST NOT manually bump versions in committed files unless explicitly requested.
+- Agents SHOULD embed build metadata into the web UI so “stale UI” reports can be verified quickly.
+  - Recommended env vars: `VITE_APP_VERSION` and `VITE_APP_COMMIT`.
+- iOS build numbers must be monotonic. Prefer CI-derived build numbers (e.g. GitHub `run_number`).
+
+### Standard commands
+```bash
+# Create a production release tag
+git tag v0.1.3
+git push origin v0.1.3
+```
+
+### Failure playbook
+- iOS TestFlight fails with “already submitted build”:
+  - Fix by increasing `buildNumber` (should be CI-derived; don’t hand-edit), then rerun release.
+- macOS auto-update/version regression:
+  - Block the release; do not publish artifacts with a lower version than the latest release.
+
+## GitHub Workflow Matrix
+
+### CI
+- Workflow: `CI`
+- Triggers: PRs, and pushes to `main`/`develop`
+- Purpose: tests/typecheck/lint only (no deploys)
+
+### Deploy Infra
+- Workflow: `Deploy Infra`
+- Trigger: pushes to `main` that touch `infra/terraform/**` (plans by default)
+- Manual: `workflow_dispatch` supports apply.
+
+### Deploy Backend (ECS)
+- Workflow: `Deploy Backend`
+- Purpose: build/push images and run Terraform apply with a new immutable image tag.
+
+### Deploy Web
+- Workflow: `Deploy Web`
+- Purpose: builds `frontend/desktop` and syncs to S3/CloudFront.
+- Note: does NOT deploy backend or infra.
+
+### Release All
+- Workflow: `Release All`
+- Trigger: push tag `v*.*.*` (production release)
+- Orchestrates: infra plan (optional), backend deploy, web deploy, macOS release, iOS release.
+
+## Platform Notes / Known Footguns
+
+### Web (S3/CloudFront)
+- If the app “looks stale”, verify `index.html` cache headers and shipped asset hashes.
+- CloudFront 403 on `console.stimulir.com` usually means alias/cert is misconfigured.
+
+### macOS (Electron)
+- Packaged apps must work under `file://`:
+  - Vite `base` must be relative for packaged builds.
+  - Router should use hash routing under `file://`.
+- `electron-updater` must be in `dependencies`, not `devDependencies`.
+
+### iOS (Expo/EAS)
+- Config plugins require dependencies installed before running `eas init`.
+- Avoid mutating EAS-hosted environment variables from CI (race-prone). Patch `eas.json` for the run.
+- Local builds require full Xcode selected via `xcode-select` (not CommandLineTools).
+
 ## Tech Stack Summary
 
 ### Backend

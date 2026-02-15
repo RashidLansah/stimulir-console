@@ -7,6 +7,10 @@ on:
         description: "Target environment"
         required: true
         type: string
+      version:
+        description: "Release version (semver), usually from git tag vX.Y.Z"
+        required: false
+        type: string
     secrets:
       AWS_DEPLOY_ROLE_ARN:
         required: true
@@ -67,6 +71,32 @@ jobs:
       - name: Install dependencies
         working-directory: frontend/desktop
         run: npm ci
+
+      - name: Set desktop app version (CI only)
+        if: ${{ inputs.version != '' }}
+        working-directory: frontend/desktop
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          let v = (process.env.RELEASE_VERSION || '').trim();
+          if (v.startsWith('v')) v = v.slice(1);
+          if (!v) process.exit(0);
+          if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(v)) {
+            console.error('Invalid semver:', v);
+            process.exit(1);
+          }
+
+          const p = path.join(process.cwd(), 'package.json');
+          const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
+          pkg.version = v;
+          fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
+          console.log('Set desktop version to', v);
+          NODE
 
       - name: Resolve web build environment
         run: |

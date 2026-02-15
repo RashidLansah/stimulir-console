@@ -7,6 +7,10 @@ on:
         description: "Target environment"
         required: true
         type: string
+      version:
+        description: "Release version (semver), usually from git tag vX.Y.Z"
+        required: false
+        type: string
     secrets:
       AWS_DEPLOY_ROLE_ARN:
         required: true
@@ -69,6 +73,52 @@ jobs:
       - name: Install mobile dependencies
         working-directory: frontend/mobile
         run: npm ci
+
+      - name: Set mobile app version/build (CI only)
+        if: ${{ inputs.version != '' }}
+        working-directory: frontend/mobile
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          let v = (process.env.RELEASE_VERSION || '').trim();
+          if (v.startsWith('v')) v = v.slice(1);
+          const build = String(process.env.BUILD_NUMBER || '').trim();
+
+          if (!v) process.exit(0);
+          if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(v)) {
+            console.error('Invalid semver:', v);
+            process.exit(1);
+          }
+          if (!/^[0-9]+$/.test(build)) {
+            console.error('Invalid build number:', build);
+            process.exit(1);
+          }
+
+          // Patch app.json
+          const appJsonPath = path.join(process.cwd(), 'app.json');
+          const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'));
+          appJson.expo = appJson.expo || {};
+          appJson.expo.version = v;
+          appJson.expo.ios = appJson.expo.ios || {};
+          appJson.expo.ios.buildNumber = build;
+          appJson.expo.android = appJson.expo.android || {};
+          appJson.expo.android.versionCode = Number(build);
+          fs.writeFileSync(appJsonPath, JSON.stringify(appJson, null, 2) + '\n');
+
+          // Patch package.json (not strictly required by Expo, but keeps metadata aligned)
+          const pkgPath = path.join(process.cwd(), 'package.json');
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          pkg.version = v;
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+
+          console.log('Set mobile version to', v, 'build', build);
+          NODE
 
       - name: Ensure EAS project is initialized
         working-directory: frontend/mobile

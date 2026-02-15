@@ -7,6 +7,10 @@ on:
         description: "Target environment"
         required: true
         type: string
+      version:
+        description: "Release version (semver), usually from git tag vX.Y.Z"
+        required: false
+        type: string
     secrets:
       AWS_DEPLOY_ROLE_ARN:
         required: true
@@ -68,6 +72,16 @@ jobs:
           VITE_ENABLE_GROWTH_OPS_INPUT: ${{ secrets.VITE_ENABLE_GROWTH_OPS }}
         run: |
           set -euo pipefail
+
+          RAW_VERSION="${{ inputs.version }}"
+          if [ -n "${RAW_VERSION:-}" ]; then
+            RAW_VERSION="${RAW_VERSION#v}"
+          fi
+          {
+            echo "VITE_APP_VERSION=${RAW_VERSION:-}"
+            echo "VITE_APP_COMMIT=${GITHUB_SHA}"
+          } >> "$GITHUB_ENV"
+
           SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
           SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
           SECRET_SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"

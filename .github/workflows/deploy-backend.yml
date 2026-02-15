@@ -1,6 +1,15 @@
 name: Deploy Backend
 
 on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: string
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
   workflow_dispatch:
     inputs:
       environment:
