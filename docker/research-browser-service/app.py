@@ -22,7 +22,7 @@ Environment Variables:
     THUMBNAIL_HEIGHT=90        # Thumbnail height
     SUPABASE_URL=              # Supabase project URL
     SUPABASE_KEY=              # Supabase service role key
-    NEBIUS_API_KEY=            # LLM API key
+    HYBRIE_API_KEY=            # LLM API key
 """
 
 import asyncio
@@ -77,9 +77,10 @@ class Config:
     STREAM_FPS = int(os.getenv("STREAM_FPS", "5"))
     THUMBNAIL_WIDTH = int(os.getenv("THUMBNAIL_WIDTH", "160"))
     THUMBNAIL_HEIGHT = int(os.getenv("THUMBNAIL_HEIGHT", "90"))
-    NEBIUS_API_KEY = os.getenv("NEBIUS_API_KEY", "")
+    HYBRIE_API_KEY = os.getenv("HYBRIE_API_KEY", "")
     SUPABASE_URL = os.getenv("SUPABASE_URL", "")
     SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+    MODEL_BASE_URL = os.getenv("AGENT_MODEL_BASE_URL", "http://localhost:9090").rstrip("/")
     RECORDINGS_DIR = Path("/tmp/research-recordings")
     SCREENSHOTS_DIR = Path("/tmp/research-screenshots")
     SESSIONS_DIR = Path("/tmp/research-browser-sessions")
@@ -92,7 +93,7 @@ class Config:
     # Database
     DATABASE_URL = os.getenv("DATABASE_URL", "")
 
-    # Model (Nebius OpenAI-compatible)
+    # Model (HybrIE OpenAI-compatible)
     # Prefer DEFAULT_AGENT_MODEL for consistency with other services; keep LLM_MODEL for override.
     _raw_model = os.getenv("LLM_MODEL") or os.getenv("DEFAULT_AGENT_MODEL") or "moonshotai/Kimi-K2.5"
     _model_aliases = {
@@ -569,8 +570,8 @@ async def execute_research_task(
         # Create agent with LLM
         llm = ChatOpenAI(
             model=config.LLM_MODEL,
-            api_key=config.NEBIUS_API_KEY,
-            base_url="https://api.studio.nebius.com/v1",
+            api_key=config.HYBRIE_API_KEY,
+            base_url=f"{config.MODEL_BASE_URL}/v1",
             timeout=config.LLM_TIMEOUT_SECONDS,
         )
 

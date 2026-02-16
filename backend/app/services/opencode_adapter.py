@@ -4,9 +4,9 @@ OpenCode Adapter for Analysis Worker
 Python wrapper for the OpenCode CLI that enables:
 - Running analysis prompts via subprocess
 - Streaming JSON output parsing
-- Model selection (default: Nebius/Kimi K2 via Token Factory)
+- Model selection (default: HybrIE/Kimi K2 via Token Factory)
 - Session management for multi-turn conversations
-- Dynamic config generation for Nebius provider
+- Dynamic config generation for HybrIE provider
 - Configurable execution modes (subprocess/docker) for cloud vs desktop
 
 Execution Modes:
@@ -16,7 +16,7 @@ Execution Modes:
 
 Usage:
     # Cloud backend (default)
-    adapter = OpenCodeAdapter(model="nebius-token-factory/moonshotai/Kimi-K2.5")
+    adapter = OpenCodeAdapter(model="hybrie-token-factory/moonshotai/Kimi-K2.5")
     result = await adapter.run("Analyze this signal: ...")
     
     # With Docker isolation
@@ -38,8 +38,8 @@ from uuid import UUID
 from app.core.config import settings
 from app.services.opencode_config import (
     ensure_opencode_config,
-    get_nebius_model_id,
-    DEFAULT_NEBIUS_MODEL,
+    get_hybrie_model_id,
+    DEFAULT_HYBRIE_MODEL,
     get_config_dir,
 )
 
@@ -103,8 +103,8 @@ class OpenCodeAdapter:
     Spawns opencode as a subprocess and parses JSON output.
     Supports both synchronous (wait for completion) and streaming modes.
     
-    Supports Nebius Token Factory for Kimi K2 model via dynamic config generation.
-    Available providers: nebius-token-factory, anthropic, openai, google, groq, opencode
+    Supports HybrIE Token Factory for Kimi K2 model via dynamic config generation.
+    Available providers: hybrie-token-factory, anthropic, openai, google, groq, opencode
     
     Execution Modes:
     - subprocess: Direct execution with optional resource limits (default)
@@ -113,10 +113,10 @@ class OpenCodeAdapter:
     
     def __init__(
         self,
-        model: str = None,  # Default to Nebius Kimi K2
+        model: str = None,  # Default to HybrIE Kimi K2
         timeout: float = 120.0,
         working_dir: Optional[str] = None,
-        use_nebius: bool = True,
+        use_hybrie: bool = True,
         execution_mode: Literal["subprocess", "docker"] = "subprocess",
         execution_config: Optional[ExecutionConfig] = None,
     ):
@@ -124,23 +124,23 @@ class OpenCodeAdapter:
         Initialize OpenCode adapter.
         
         Args:
-            model: Model to use in provider/model format. If None, uses Nebius Kimi K2.
+            model: Model to use in provider/model format. If None, uses HybrIE Kimi K2.
             timeout: Timeout in seconds for command execution
             working_dir: Working directory for opencode (defaults to temp dir)
-            use_nebius: If True and model is None, use Nebius Kimi K2 as default
+            use_hybrie: If True and model is None, use HybrIE Kimi K2 as default
             execution_mode: "subprocess" (default) or "docker" for containerized execution
             execution_config: Optional ExecutionConfig for advanced settings
         """
         # Set default model
         if model is None:
-            if use_nebius and settings.NEBIUS_API_KEY:
-                self.model = get_nebius_model_id(DEFAULT_NEBIUS_MODEL)
+            if use_hybrie and settings.HYBRIE_API_KEY:
+                self.model = get_hybrie_model_id(DEFAULT_HYBRIE_MODEL)
             else:
                 self.model = "anthropic/claude-sonnet-4-5"
         else:
-            # If model looks like a Nebius model, ensure proper format
-            if "kimi" in model.lower() or "nebius" in model.lower():
-                self.model = get_nebius_model_id(model)
+            # If model looks like a HybrIE model, ensure proper format
+            if "kimi" in model.lower() or "hybrie" in model.lower():
+                self.model = get_hybrie_model_id(model)
             else:
                 self.model = model
         
@@ -237,7 +237,7 @@ class OpenCodeAdapter:
         
         try:
             # Build environment with API keys and dynamic config
-            # This generates opencode.json with Nebius provider configured
+            # This generates opencode.json with HybrIE provider configured
             subprocess_env = ensure_opencode_config()
             
             logger.debug(f"OpenCode env configured with OPENCODE_CONFIG={subprocess_env.get('OPENCODE_CONFIG')}")
@@ -396,8 +396,8 @@ class OpenCodeAdapter:
             docker_cmd.extend(["-v", f"{config_dir}:/root/.config/opencode:ro"])
         
         # Pass environment variables
-        if settings.NEBIUS_API_KEY:
-            docker_cmd.extend(["-e", f"NEBIUS_API_KEY={settings.NEBIUS_API_KEY}"])
+        if settings.HYBRIE_API_KEY:
+            docker_cmd.extend(["-e", f"HYBRIE_API_KEY={settings.HYBRIE_API_KEY}"])
         docker_cmd.extend(["-e", "NO_COLOR=1"])
         docker_cmd.extend(["-e", "OPENCODE_CONFIG=/root/.config/opencode/opencode.json"])
         
@@ -606,22 +606,22 @@ _adapter_instance: Optional[OpenCodeAdapter] = None
 
 def get_opencode_adapter(
     model: str = None,
-    use_nebius: bool = True,
+    use_hybrie: bool = True,
     execution_mode: Literal["subprocess", "docker"] = None,
 ) -> OpenCodeAdapter:
     """
     Get or create OpenCode adapter instance.
     
     Args:
-        model: Model to use. If None, uses Nebius Kimi K2 (if available) or Claude.
-        use_nebius: Whether to prefer Nebius as default provider.
+        model: Model to use. If None, uses HybrIE Kimi K2 (if available) or Claude.
+        use_hybrie: Whether to prefer HybrIE as default provider.
         execution_mode: "subprocess" or "docker". If None, uses OPENCODE_EXECUTION_MODE from settings.
     """
     global _adapter_instance
     
     # Determine effective model
-    if model is None and use_nebius and settings.NEBIUS_API_KEY:
-        effective_model = get_nebius_model_id(DEFAULT_NEBIUS_MODEL)
+    if model is None and use_hybrie and settings.HYBRIE_API_KEY:
+        effective_model = get_hybrie_model_id(DEFAULT_HYBRIE_MODEL)
     elif model is None:
         effective_model = "anthropic/claude-sonnet-4-5"
     else:
@@ -648,7 +648,7 @@ def get_opencode_adapter(
     if needs_new:
         _adapter_instance = OpenCodeAdapter(
             model=effective_model, 
-            use_nebius=use_nebius,
+            use_hybrie=use_hybrie,
             execution_mode=effective_mode,
             execution_config=exec_config,
         )
@@ -659,7 +659,7 @@ async def analyze_with_opencode(
     prompt: str,
     context: Optional[Dict[str, Any]] = None,
     model: str = None,
-    use_nebius: bool = True,
+    use_hybrie: bool = True,
 ) -> Dict[str, Any]:
     """
     Convenience function to run analysis with OpenCode.
@@ -667,13 +667,13 @@ async def analyze_with_opencode(
     Args:
         prompt: The analysis prompt
         context: Optional context dict to include in prompt
-        model: Model to use. If None, uses Nebius Kimi K2 (if available) or Claude.
-        use_nebius: Whether to prefer Nebius as default provider.
+        model: Model to use. If None, uses HybrIE Kimi K2 (if available) or Claude.
+        use_hybrie: Whether to prefer HybrIE as default provider.
         
     Returns:
         Dict with analysis result or error
     """
-    adapter = get_opencode_adapter(model, use_nebius=use_nebius)
+    adapter = get_opencode_adapter(model, use_hybrie=use_hybrie)
     
     # Build full prompt with context
     full_prompt = prompt

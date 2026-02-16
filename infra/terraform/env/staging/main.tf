@@ -29,6 +29,7 @@ locals {
   sandbox_agent_internal_url      = "http://stimulir-sandbox-agent.${local.service_discovery_namespace}:2468"
   choreo_internal_url             = "http://stimulir-choreo.${local.service_discovery_namespace}:8080"
   agent_ping_internal_url         = "http://stimulir-agent-ping.${local.service_discovery_namespace}:8091"
+  hybrie_internal_url             = "http://stimulir-hybrie.${local.service_discovery_namespace}:8080"
   growth_browser_internal_url     = "http://stimulir-growth-browser-service.${local.service_discovery_namespace}:8888"
   agent_browser_internal_url      = "http://stimulir-agent-browser-service.${local.service_discovery_namespace}:8888"
   bookkeeper_browser_internal_url = "http://stimulir-bookkeeper-browser-service.${local.service_discovery_namespace}:8888"
@@ -56,7 +57,7 @@ locals {
   runtime_secret_arns = compact([
     try(module.secrets_manager.secret_arns["backend/supabase"], null),
     try(module.secrets_manager.secret_arns["backend/nango"], null),
-    try(module.secrets_manager.secret_arns["backend/nebius"], null),
+    try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
   ])
   choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
@@ -78,6 +79,8 @@ locals {
     EXPERIMENT_SCHEDULER_ENABLED                  = var.enable_experiment_scheduler ? "true" : "false"
     ENGINEERING_OPS_ENABLED                       = "true"
     SANDBOX_AGENT_BASE_URL                        = local.sandbox_agent_internal_url
+    HYBRIE_API_URL                                = local.hybrie_internal_url
+    HYBRIE_ENDPOINT                               = local.hybrie_internal_url
     GROWTH_BROWSER_SERVICE_URL                    = local.growth_browser_internal_url
     AGENT_BROWSER_SERVICE_URL                     = local.agent_browser_internal_url
     BOOKKEEPER_BROWSER_SERVICE_URL                = local.bookkeeper_browser_internal_url
@@ -185,6 +188,26 @@ locals {
         CHOREO__DATABASE__PATH = "/tmp/choreo.db"
       }
     }
+    "stimulir-hybrie" = {
+      image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.7-ci"
+      cpu           = 1024
+      memory        = 2048
+      port          = 8080
+      ports         = [8080, 9090]
+      desired_count = var.hybrie_desired_count
+      environment = {
+        RUST_LOG                      = "info"
+        RUST_BACKTRACE                = "1"
+        HYBRIE_INFERENCE_API_ENABLED  = "true"
+        HYBRIE_INFERENCE_API_BIND     = "0.0.0.0:8080"
+        INFERENCE_DEFAULT_PROVIDER    = "hybrie"
+        INFERENCE_ALLOWED_PROVIDERS   = "hybrie"
+        INFERENCE_STRICT_PROVIDER_MODE = "true"
+      }
+      secrets = {
+        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+      }
+    }
     "stimulir-agent-ping" = {
       image         = local.agent_ping_image_effective
       cpu           = 512
@@ -243,7 +266,7 @@ locals {
         THUMBNAIL_HEIGHT    = "90"
       }
       secrets = {
-        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
+        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
       }
     }
     "stimulir-agent-browser-service" = {
@@ -260,7 +283,7 @@ locals {
         DEFAULT_AGENT_MODEL = "minimax-m2.1"
       }
       secrets = {
-        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
+        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
       }
     }
     "stimulir-bookkeeper-browser-service" = {
@@ -277,7 +300,7 @@ locals {
         DEFAULT_AGENT_MODEL = "minimax-m2.1"
       }
       secrets = {
-        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
+        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
       }
     }
     "stimulir-research-browser-service" = {
@@ -299,7 +322,7 @@ locals {
         DATABASE_URL   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
         SUPABASE_URL   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:SUPABASE_URL::"
         SUPABASE_KEY   = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:SUPABASE_SERVICE_ROLE_KEY::"
-        NEBIUS_API_KEY = "${try(module.secrets_manager.secret_arns["backend/nebius"], "")}:NEBIUS_API_KEY::"
+        HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
       }
     }
   }
@@ -717,8 +740,11 @@ module "secrets_manager" {
   secret_names = [
     "backend/supabase",
     "backend/nango",
+    # Legacy secret kept to avoid destructive deletes; no longer used by runtime.
     "backend/nebius",
+    "backend/hybrie",
     "backend/notification",
+    "frontend/public",
     "apple/signing",
   ]
   tags = local.tags

@@ -32,7 +32,7 @@ async def generate_society_profile(
     signals: List[DemandSignal],
     leads: List[GrowthLead],
 ) -> Dict[str, Any]:
-    if not settings.NEBIUS_API_KEY:
+    if not settings.HYBRIE_API_KEY:
         return _fallback_profile(platforms, personas)
 
     persona_summary = [

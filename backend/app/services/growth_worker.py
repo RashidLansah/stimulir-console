@@ -4,7 +4,7 @@ Growth Engine Worker Service
 Handles background tasks for the Growth Engine:
 - Demand radar batch processing (daily)
 - Lead enrichment via browser agent
-- Artifact generation via LLM (Nebius AI Studio)
+- Artifact generation via LLM (HybrIE AI Studio)
 
 All operations are traced via context types:
 - growth_radar: Demand radar signal capture
@@ -900,7 +900,7 @@ async def generate_artifact_content(
     """
     Generate artifact content using LLM based on playbook and/or lead context.
     
-    Uses Nebius AI Studio for content generation.
+    Uses HybrIE AI Studio for content generation.
     Falls back to template-based generation if LLM is unavailable.
     
     Args:

@@ -16,6 +16,8 @@ import Constants from 'expo-constants';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
+import { useAuth } from '../state/auth';
+import { colors, radii } from '../lib/theme';
 
 type WebInboundMessage =
   | { type: 'open-url'; url: string }
@@ -44,6 +46,29 @@ function mapDeepLinkToConsolePath(url: string): string | null {
 
     if (!suffix) return null;
 
+    // Normalize ops deep links into the app-mode shell for consistency.
+    // e.g. stimulir://ops/finance/more -> /mobile/finance/more
+    if (suffix.startsWith('ops/')) {
+      return `mobile/${suffix.slice('ops/'.length)}`;
+    }
+
+    // Convenience: map "context/<taskId>" into the mobile task detail with ask mode.
+    // (Context Studio is a desktop-first route.)
+    if (host === 'context') {
+      const taskId = path.split('/')[0] || '';
+      if (!taskId) return null;
+      const qs = new URLSearchParams(u.searchParams);
+      qs.set('ask', '1');
+      const q = qs.toString();
+      return `mobile/finance/task/${encodeURIComponent(taskId)}${q ? `?${q}` : ''}${u.hash || ''}`;
+    }
+
+    if (host === 'task') {
+      const taskId = path.split('/')[0] || '';
+      if (!taskId) return null;
+      return `mobile/finance/task/${encodeURIComponent(taskId)}${u.search || ''}${u.hash || ''}`;
+    }
+
     // If the deep link already points at a full route, keep it.
     const first = suffix.split(/[/?#]/)[0] || '';
     const passthrough = new Set(['mobile', 'ops', 'context', 'login', 'profiles', 'admin', 'auth']);
@@ -67,12 +92,43 @@ function isConsoleHost(url: string): boolean {
   }
 }
 
+function isSafeWebViewUrl(url: string, baseUrl: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('about:')) return true;
+  if (url.startsWith('data:')) return true;
+  if (url.startsWith('blob:')) return true;
+  if (url.startsWith('file:')) return false;
+
+  // Route native deep links through the OS.
+  if (url.startsWith('stimulir://')) return false;
+
+  try {
+    const u = new URL(url);
+    const base = new URL(baseUrl);
+    return u.host === base.host;
+  } catch {
+    return false;
+  }
+}
+
 export function WebAppScreen() {
+  const { session, signOut } = useAuth();
   const webRef = useRef<WebView>(null);
   const baseUrl = useMemo(() => getConsoleUrl(), []);
   const [ready, setReady] = useState(false);
 
   const [currentUrl, setCurrentUrl] = useState<string>(() => safeJoinUrl(baseUrl, 'mobile/finance'));
+
+  const pendingMessagesRef = useRef<string[]>([]);
+
+  const flushMessages = useCallback(() => {
+    const msgs = pendingMessagesRef.current;
+    if (!msgs.length) return;
+    pendingMessagesRef.current = [];
+    for (const m of msgs) {
+      webRef.current?.postMessage(m);
+    }
+  }, []);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [lockEnabled, setLockEnabled] = useState(false);
@@ -133,6 +189,9 @@ export function WebAppScreen() {
     // Deep links: stimulir://...
     const apply = (incoming: string | null | undefined) => {
       if (!incoming) return;
+      // Auth callbacks are handled by AuthProvider (native) and should not
+      // trigger WebView navigation.
+      if (incoming.startsWith('stimulir://auth/callback')) return;
       const mapped = mapDeepLinkToConsolePath(incoming);
       if (!mapped) return;
       setCurrentUrl(safeJoinUrl(baseUrl, mapped));
@@ -151,9 +210,44 @@ export function WebAppScreen() {
       try {
         window.__STIMULIR_NATIVE__ = true;
         window.__STIMULIR_PLATFORM__ = ${JSON.stringify(Platform.OS)};
+
+        // Ensure consistent viewport sizing + prevent iOS text autoscaling.
+        // This avoids "zoomed" layouts in WKWebView on some devices.
+        var meta = document.querySelector('meta[name=viewport]');
+        var content = 'width=device-width, initial-scale=1, viewport-fit=cover';
+        if (!meta) {
+          meta = document.createElement('meta');
+          meta.setAttribute('name', 'viewport');
+          document.head.appendChild(meta);
+        }
+        meta.setAttribute('content', content);
+
+        var style = document.createElement('style');
+        style.innerHTML = 'html{-webkit-text-size-adjust:100%}';
+        document.head.appendChild(style);
       } catch (e) {}
     })(); true;`;
   }, []);
+
+  // Inject native session into the web app (so the responsive UI is logged in).
+  useEffect(() => {
+    const access = session?.access_token || '';
+    const refresh = session?.refresh_token || '';
+    if (!access || !refresh) return;
+
+    const msg = JSON.stringify({
+      type: 'native:set-session',
+      access_token: access,
+      refresh_token: refresh,
+    });
+
+    if (!ready) {
+      pendingMessagesRef.current.push(msg);
+      return;
+    }
+
+    webRef.current?.postMessage(msg);
+  }, [ready, session?.access_token, session?.refresh_token]);
 
   const openHiddenMenuTap = useCallback(() => {
     tapCountRef.current += 1;
@@ -194,7 +288,35 @@ export function WebAppScreen() {
         <WebView
           ref={webRef}
           source={{ uri: currentUrl }}
-          onLoadEnd={() => setReady(true)}
+          automaticallyAdjustContentInsets={false}
+          contentInsetAdjustmentBehavior="never"
+          onNavigationStateChange={(nav) => {
+            const next = String((nav as any)?.url || '');
+            // Only track the console host; everything else is kicked out to Safari.
+            if (next && isConsoleHost(next)) {
+              setCurrentUrl(next);
+            }
+          }}
+          onShouldStartLoadWithRequest={(req) => {
+            const nextUrl = String(req?.url || '');
+
+            // Keep navigation on the console host only.
+            if (isSafeWebViewUrl(nextUrl, baseUrl)) return true;
+
+            if (nextUrl.startsWith('stimulir://')) {
+              Linking.openURL(nextUrl).catch(() => undefined);
+              return false;
+            }
+
+            if (nextUrl) {
+              Linking.openURL(nextUrl).catch(() => undefined);
+            }
+            return false;
+          }}
+          onLoadEnd={() => {
+            setReady(true);
+            flushMessages();
+          }}
           onMessage={handleMessage}
           injectedJavaScriptBeforeContentLoaded={injectedJavaScriptBeforeContentLoaded}
           sharedCookiesEnabled
@@ -203,19 +325,11 @@ export function WebAppScreen() {
           domStorageEnabled
           allowsBackForwardNavigationGestures
           setSupportMultipleWindows={false}
-          onShouldStartLoadWithRequest={(req) => {
-            // Keep navigation inside the console, kick everything else to Safari.
-            // This prevents WebView from becoming a full browser.
-            if (!req?.url) return true;
-            if (isConsoleHost(req.url)) return true;
-            Linking.openURL(req.url).catch(() => undefined);
-            return false;
-          }}
         />
 
         {!ready ? (
           <View pointerEvents="none" style={styles.loadingOverlay}>
-            <ActivityIndicator />
+            <ActivityIndicator color={colors.primary} />
           </View>
         ) : null}
 
@@ -231,6 +345,9 @@ export function WebAppScreen() {
           <Pressable style={styles.modalBackdrop} onPress={() => setMenuOpen(false)}>
             <View style={styles.menuCard}>
               <Text style={styles.menuTitle}>Stimulir Console</Text>
+              <Text style={styles.menuUrl} selectable>
+                {currentUrl}
+              </Text>
 
               <Pressable
                 onPress={async () => {
@@ -263,11 +380,14 @@ export function WebAppScreen() {
 
               <Pressable
                 onPress={() => {
-                  // Best-effort web logout: clear storage and send to login.
-                  webRef.current?.injectJavaScript(
-                    "(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} window.location.href = '/login'; })(); true;"
-                  );
-                  setMenuOpen(false);
+                  // Logout natively, then clear web session best-effort.
+                  void (async () => {
+                    await signOut();
+                    webRef.current?.injectJavaScript(
+                      "(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} window.location.href = '/login'; })(); true;"
+                    );
+                    setMenuOpen(false);
+                  })();
                 }}
                 style={styles.menuItem}
               >
@@ -300,7 +420,7 @@ export function WebAppScreen() {
 const styles = StyleSheet.create({
   safe: {
     flex: 1,
-    backgroundColor: '#ffffff',
+    backgroundColor: colors.background,
   },
   container: {
     flex: 1,
@@ -313,7 +433,7 @@ const styles = StyleSheet.create({
     bottom: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.6)',
+    backgroundColor: 'rgba(251, 250, 248, 0.75)',
   },
   hotCorner: {
     position: 'absolute',
@@ -330,10 +450,10 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   menuCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
+    backgroundColor: colors.card,
+    borderRadius: radii.lg,
     borderWidth: 1,
-    borderColor: 'rgba(15,23,42,0.10)',
+    borderColor: colors.border,
     overflow: 'hidden',
   },
   menuTitle: {
@@ -342,20 +462,26 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     fontSize: 14,
     fontWeight: '700',
-    color: '#0f172a',
+    color: colors.foreground,
+  },
+  menuUrl: {
+    paddingHorizontal: 14,
+    paddingBottom: 10,
+    fontSize: 12,
+    color: 'rgba(15, 23, 42, 0.60)',
   },
   menuItem: {
     paddingHorizontal: 14,
     paddingVertical: 12,
     borderTopWidth: 1,
-    borderTopColor: 'rgba(15,23,42,0.06)',
+    borderTopColor: 'rgba(15, 23, 42, 0.06)',
   },
   menuItemText: {
     fontSize: 14,
-    color: '#0f172a',
+    color: colors.foreground,
   },
   menuCloseItem: {
-    backgroundColor: 'rgba(15,23,42,0.04)',
+    backgroundColor: colors.secondary,
   },
   menuCloseText: {
     fontWeight: '700',
@@ -366,7 +492,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: 'rgba(255,255,255,0.92)',
+    backgroundColor: 'rgba(251, 250, 248, 0.94)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
@@ -374,32 +500,32 @@ const styles = StyleSheet.create({
   lockCard: {
     width: '100%',
     maxWidth: 420,
-    borderRadius: 16,
+    borderRadius: radii.lg,
     borderWidth: 1,
-    borderColor: 'rgba(15,23,42,0.10)',
-    backgroundColor: '#ffffff',
+    borderColor: colors.border,
+    backgroundColor: colors.card,
     padding: 16,
   },
   lockTitle: {
     fontSize: 16,
     fontWeight: '800',
-    color: '#0f172a',
+    color: colors.foreground,
   },
   lockBody: {
     marginTop: 6,
     fontSize: 13,
-    color: '#475569',
+    color: colors.mutedForeground,
   },
   lockButton: {
     marginTop: 12,
-    borderRadius: 12,
+    borderRadius: radii.md,
     paddingVertical: 12,
     alignItems: 'center',
-    backgroundColor: '#0f172a',
+    backgroundColor: colors.primary,
   },
   lockButtonText: {
     fontSize: 14,
     fontWeight: '800',
-    color: '#ffffff',
+    color: colors.primaryForeground,
   },
 });

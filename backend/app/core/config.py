@@ -34,7 +34,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
     
     # HybrIE
-    HYBRIE_ENDPOINT: str = "localhost:9090"
+    # Local dev default points to docker-compose port mapping (hybrie:8080 -> localhost:8001).
+    HYBRIE_ENDPOINT: str = "http://localhost:8001"
     HYBRIE_MEMORY_URL: str = "http://localhost:3000"
     
     # Supabase Auth
@@ -55,9 +56,13 @@ class Settings(BaseSettings):
     # ============================================
     # Global LLM API Keys (used when business settings have "use_global")
     # ============================================
-    NEBIUS_API_KEY: str = ""  # Nebius AI Studio - Kimi K2 Thinking model
-    HYBRIE_API_URL: str = "http://localhost:9090"  # Local HybrIE server
     HYBRIE_API_KEY: str = "hybrie"  # Default key for local HybrIE
+    HYBRIE_API_URL: str = "http://localhost:8001"  # Local HybrIE inference API base
+    INFERENCE_ROUTER_DEFAULT_PROVIDER: str = "hybrie"
+    INFERENCE_ROUTER_ALLOWED_PROVIDERS: str = "hybrie"
+    INFERENCE_ROUTER_FALLBACK_PROVIDERS: str = ""
+    INFERENCE_ROUTER_REQUEST_TIMEOUT_SECONDS: int = 60
+    INFERENCE_ROUTER_STREAM_TIMEOUT_SECONDS: int = 120
 
     # ============================================
     # Browser-Use / noVNC Configuration
@@ -149,7 +154,7 @@ class Settings(BaseSettings):
     # ============================================
     # OASIS Multi-Agent Simulation Configuration
     # ============================================
-    # OASIS uses Nebius AI Studio with Kimi K2 Thinking model
+    # OASIS routes through HybrIE
     # Enable OASIS simulation (if False, uses deterministic fallback)
     OASIS_ENABLED: bool = True
     # Dedicated OASIS simulation service URL
@@ -299,7 +304,7 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_BASE_URL: str = ""
     SANDBOX_AGENT_API_KEY: str = ""
     SANDBOX_AGENT_DEFAULT_AGENT: str = "opencode"
-    SANDBOX_AGENT_DEFAULT_MODEL: str = "nebius-token-factory/moonshotai/Kimi-K2.5"
+    SANDBOX_AGENT_DEFAULT_MODEL: str = "hybrie-token-factory/moonshotai/Kimi-K2.5"
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
@@ -332,10 +337,9 @@ class Settings(BaseSettings):
     # Unified Agent Container Configuration
     # ============================================
     # Default model for agent tasks (browser + code modes)
-    # Available: kimi-k2.5 (default), minimax-m2.1 (fallback), glm-4.7
     DEFAULT_AGENT_MODEL: str = "kimi-k2.5"
-    # All models accessed via Nebius AI Studio
-    AGENT_MODEL_BASE_URL: str = "https://api.studio.nebius.com/v1"
+    # All models accessed via HybrIE relay
+    AGENT_MODEL_BASE_URL: str = "http://localhost:9090"
     
     # ============================================
     # Lightpanda Browser Service (for bookkeeper worker)

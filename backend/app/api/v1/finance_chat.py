@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -20,6 +19,10 @@ from app.services.trace_logger import ChatTraceLogger
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _is_llm_ready() -> bool:
+    return bool(get_growth_llm().is_configured())
 
 MANDATORY_OPERATION_TYPES = {
     "month_end_close",
@@ -173,7 +176,7 @@ def _parse_session_summary_json(raw: str, fallback: Dict[str, str]) -> Dict[str,
 def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     """Flatten chat history into a single prompt.
 
-    Our Nebius client currently accepts a single user prompt + system prompt (not a full message array).
+    Our HybrIE client currently accepts a single user prompt + system prompt (not a full message array).
     This ensures pinned/system context and prior turns are visible to the model.
     """
 
@@ -931,14 +934,13 @@ async def finance_chat_session_summary(
         request.context,
     )
 
-    nebius_key = os.getenv("NEBIUS_API_KEY")
-    if not nebius_key:
+    if not _is_llm_ready():
         return SessionSummaryResponse(
             success=True,
             title=fallback["title"],
             summary=fallback["summary"],
             model="fallback",
-            error="NEBIUS_API_KEY missing",
+            error="HYBRIE_API_KEY missing",
         )
 
     llm = get_growth_llm()
@@ -1021,11 +1023,10 @@ async def finance_chat_completion(
     await trace.start()
     await trace.log_user_message(last_user_message)
 
-    nebius_key = os.getenv("NEBIUS_API_KEY")
-    if not nebius_key:
+    if not _is_llm_ready():
         fallback = (
             f"I received your message: \"{last_user_message}\"\n\n"
-            "The AI assistant is not fully configured yet (missing NEBIUS_API_KEY)."
+            "The AI assistant is not fully configured yet (missing HYBRIE_API_KEY)."
         )
         artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type)
         fallback_with_artifact = f"{fallback}\n\n{_serialize_artifact_block(artifact)}" if require_artifact else fallback
@@ -1095,7 +1096,7 @@ async def finance_chat_completion(
                     chat_part = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
                 content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
 
-            trace.set_model(result.get("model") or "unknown", "nebius")
+            trace.set_model(result.get("model") or "unknown", "hybrie")
             await trace.log_assistant_message(content)
             await trace.complete(success=True)
             return ChatResponse(success=True, content=content, model=result.get("model"))
@@ -1134,12 +1135,11 @@ async def finance_chat_stream(
     await trace.start()
     await trace.log_user_message(last_user_message)
 
-    nebius_key = os.getenv("NEBIUS_API_KEY")
-    if not nebius_key:
+    if not _is_llm_ready():
         async def fallback_stream():
             fallback = (
                 f"I received your message: \"{last_user_message}\"\n\n"
-                "The AI assistant is not fully configured yet (missing NEBIUS_API_KEY)."
+                "The AI assistant is not fully configured yet (missing HYBRIE_API_KEY)."
             )
             for word in fallback.split(" "):
                 yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"

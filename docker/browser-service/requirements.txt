@@ -4,7 +4,7 @@
 browser-use==0.11.9
 playwright>=1.42.0
 
-# LLM provider runtime (Nebius via OpenAI-compatible API)
+# LLM provider runtime (HybrIE via OpenAI-compatible API)
 openai>=2.7.2,<3.0.0
 
 # API server

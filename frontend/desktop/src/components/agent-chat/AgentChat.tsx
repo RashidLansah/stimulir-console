@@ -99,7 +99,7 @@ const MODE_CONFIG = {
   },
 };
 
-// Model configuration for Nebius AI models
+// Model configuration for HybrIE AI models
 const MODEL_CONFIG = {
   'kimi-k2.5': {
     label: 'Kimi K2.5',

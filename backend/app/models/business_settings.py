@@ -60,7 +60,7 @@ class BusinessSettings(Base):
     {
         "Cloud": {
             "api_key": "encrypted_key_or_use_global",
-            "base_url": "https://api.studio.nebius.com/v1",
+            "base_url": "http://localhost:9090/v1",
             "models": ["moonshotai/Kimi-K2-Thinking", "Qwen/Qwen3-Coder-480B-A35B-Instruct"]
         },
         "Hybrie": {
@@ -142,13 +142,21 @@ def get_default_settings() -> dict:
         "llm_providers": {
             "Cloud": {
                 "api_key": "use_global",
-                "base_url": "https://api.studio.nebius.com/v1",
-                "models": ["moonshotai/Kimi-K2-Thinking", "Qwen/Qwen3-Coder-480B-A35B-Instruct", "Qwen/Qwen2.5-72B-Instruct"]
+                "preferred": False,
+                "base_url": "http://localhost:9090/v1",
+                "models": ["moonshotai/Kimi-K2-Thinking", "Qwen/Qwen3-Coder-480B-A35B-Instruct", "Qwen/Qwen2.5-72B-Instruct"],
+                "supports_vision": False,
+                "supports_tools": False,
+                "max_context_tokens": 32768,
             },
             "Hybrie": {
                 "api_key": "hybrie",
+                "preferred": True,
                 "base_url": "http://localhost:9090",
-                "models": ["qwen3-4b", "qwen3-8b", "qwen2.5-coder-7b"]
+                "models": ["qwen3-4b", "qwen3-8b", "qwen2.5-coder-7b"],
+                "supports_vision": True,
+                "supports_tools": True,
+                "max_context_tokens": 32768,
             }
         },
         "agent_models": {
@@ -156,13 +164,21 @@ def get_default_settings() -> dict:
                 "provider": "Cloud",
                 "model": "moonshotai/Kimi-K2-Thinking",
                 "temperature": 0.7,
-                "top_p": 0.9
+                "top_p": 0.9,
+                "required_capabilities": ["tool_calling", "json"],
+                "priority": 60,
+                "cost_mode": "balanced",
+                "latency_mode": "balanced",
             },
             "navigator": {
                 "provider": "Cloud",
                 "model": "moonshotai/Kimi-K2-Thinking",
                 "temperature": 0.3,
-                "top_p": 0.85
+                "top_p": 0.85,
+                "required_capabilities": ["text"],
+                "priority": 40,
+                "cost_mode": "balanced",
+                "latency_mode": "balanced",
             }
         },
         "auto_approve_threshold": 0.95,
@@ -170,4 +186,3 @@ def get_default_settings() -> dict:
         "require_human_review": True,
         "worker_queue_paused": False
     }
-

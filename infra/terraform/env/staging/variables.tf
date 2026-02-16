@@ -68,6 +68,11 @@ variable "agent_ping_image" {
   default = ""
 }
 
+variable "hybrie_image" {
+  type    = string
+  default = ""
+}
+
 variable "environment" {
   type    = string
   default = "staging"
@@ -129,6 +134,11 @@ variable "choreo_desired_count" {
 }
 
 variable "agent_ping_desired_count" {
+  type    = number
+  default = 1
+}
+
+variable "hybrie_desired_count" {
   type    = number
   default = 1
 }

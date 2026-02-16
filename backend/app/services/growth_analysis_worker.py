@@ -390,7 +390,7 @@ async def analyze_signal(
         
         prompt = build_analysis_prompt(signal, playbook_context, config)
         
-        # Call OpenCode - uses Nebius Kimi K2 by default if NEBIUS_API_KEY is set
+        # Call OpenCode - uses HybrIE Kimi K2 by default if HYBRIE_API_KEY is set
         adapter = OpenCodeAdapter(model=config.model_name)  # None = auto-select best model
         result = await adapter.run(prompt)
         

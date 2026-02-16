@@ -217,7 +217,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
           </button>
         </div>
 
-        <div className="mt-2 flex items-center gap-2">
+        <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
           <MobileSegmentedControl<MobileViewMode>
             value={viewMode}
             onChange={(next) => {
@@ -250,13 +250,13 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} />
           </button>
 
-          <div className="ml-auto flex items-center gap-2">
+          <div className="basis-full flex items-center justify-end gap-2 overflow-x-auto whitespace-nowrap pr-1 [-webkit-overflow-scrolling:touch]">
             {stats.map((s) => (
               <button
                 key={s.id}
                 type="button"
                 onClick={() => setFilters({ ...filters, status: [s.id] })}
-                className={cn('inline-flex items-center gap-1 rounded-xl border px-2.5 py-2 text-xs font-bold', s.tone)}
+                className={cn('inline-flex shrink-0 items-center gap-1 rounded-xl border px-2.5 py-2 text-xs font-bold', s.tone)}
                 title={s.id}
               >
                 <span className="opacity-80">{s.value}</span>

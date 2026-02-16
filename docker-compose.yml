@@ -34,6 +34,31 @@ services:
       timeout: 10s
       retries: 3
 
+  # HybrIE - Primary inference layer (LLM/VLM/img-gen routing)
+  # HybrIE is the only inference surface Stimulir Console talks to. Any cloud backend
+  # credentials are handled inside HybrIE.
+  hybrie:
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.7-ci}
+    platform: linux/amd64
+    environment:
+      - RUST_LOG=info
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - HYBRIE_INFERENCE_API_ENABLED=true
+      - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
+      - INFERENCE_DEFAULT_PROVIDER=hybrie
+      - INFERENCE_ALLOWED_PROVIDERS=hybrie
+      - INFERENCE_STRICT_PROVIDER_MODE=true
+    ports:
+      - "8001:8080"  # HTTP inference API (OpenAI-style /v1/*)
+      - "9090:9090"  # gRPC (optional; reserved for future Stimulir integrations)
+    networks:
+      - stimulir-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
   # Agent-Ping - Channel transport daemon
   agent-ping:
     image: ghcr.io/tosi-n/agent-ping:0.1.0
@@ -58,7 +83,7 @@ services:
       dockerfile: Dockerfile
     environment:
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     command:
@@ -103,23 +128,25 @@ services:
       # IMPORTANT: Use ./scripts/start.sh to load backend/.env and/or hydrate from AWS Secrets
       # Manager into the shell environment before starting docker-compose. We intentionally
       # do not rely on env_file here because this repo keeps scrubbed .env values.
-      - DATABASE_URL=${DATABASE_URL}
-      - SUPABASE_URL=${SUPABASE_URL}
-      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
-      - SECRET_KEY=${SECRET_KEY}
-      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - SECRET_KEY=${SECRET_KEY:-}
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
+      - HYBRIE_API_URL=http://hybrie:8080
+      - HYBRIE_ENDPOINT=http://hybrie:8080
       # OAuth-based MCP integrations (Pattern A). Values are hydrated on the host
       # (./scripts/start.sh) then passed through explicitly to containers.
-      - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN}
-      - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY}
-      - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID}
-      - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET}
-      - LINEAR_OAUTH_CLIENT_ID=${LINEAR_OAUTH_CLIENT_ID}
-      - LINEAR_OAUTH_CLIENT_SECRET=${LINEAR_OAUTH_CLIENT_SECRET}
-      - NOTION_OAUTH_CLIENT_ID=${NOTION_OAUTH_CLIENT_ID}
-      - NOTION_OAUTH_CLIENT_SECRET=${NOTION_OAUTH_CLIENT_SECRET}
+      - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
+      - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
+      - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID:-}
+      - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET:-}
+      - LINEAR_OAUTH_CLIENT_ID=${LINEAR_OAUTH_CLIENT_ID:-}
+      - LINEAR_OAUTH_CLIENT_SECRET=${LINEAR_OAUTH_CLIENT_SECRET:-}
+      - NOTION_OAUTH_CLIENT_ID=${NOTION_OAUTH_CLIENT_ID:-}
+      - NOTION_OAUTH_CLIENT_SECRET=${NOTION_OAUTH_CLIENT_SECRET:-}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
       # Local compose containers should not fetch secrets themselves (they typically
@@ -146,7 +173,7 @@ services:
       - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
       - SANDBOX_AGENT_DEFAULT_AGENT=opencode
-      - SANDBOX_AGENT_DEFAULT_MODEL=nebius-token-factory/moonshotai/Kimi-K2.5
+      - SANDBOX_AGENT_DEFAULT_MODEL=hybrie-token-factory/moonshotai/Kimi-K2.5
       - SANDBOX_AGENT_DEFAULT_PERMISSION_MODE=bypass
       - SANDBOX_AGENT_DEFAULT_AGENT_MODE=build
       # Lightpanda (DISABLED - using bookkeeper-browser-service instead)
@@ -162,6 +189,7 @@ services:
       - ./backend:/app
     depends_on:
       - choreo
+      - hybrie
       - agent-ping
       - sandbox-agent
       - research-browser-service
@@ -182,23 +210,23 @@ services:
       dockerfile: Dockerfile
     environment:
       # See note in backend service about secrets/materialized values.
-      - DATABASE_URL=${DATABASE_URL}
-      - SUPABASE_URL=${SUPABASE_URL}
-      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
-      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
-      - SECRET_KEY=${SECRET_KEY}
-      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - SECRET_KEY=${SECRET_KEY:-}
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
-      - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN}
-      - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY}
-      - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID}
-      - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET}
-      - LINEAR_OAUTH_CLIENT_ID=${LINEAR_OAUTH_CLIENT_ID}
-      - LINEAR_OAUTH_CLIENT_SECRET=${LINEAR_OAUTH_CLIENT_SECRET}
-      - NOTION_OAUTH_CLIENT_ID=${NOTION_OAUTH_CLIENT_ID}
-      - NOTION_OAUTH_CLIENT_SECRET=${NOTION_OAUTH_CLIENT_SECRET}
+      - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
+      - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
+      - GITHUB_OAUTH_CLIENT_ID=${GITHUB_OAUTH_CLIENT_ID:-}
+      - GITHUB_OAUTH_CLIENT_SECRET=${GITHUB_OAUTH_CLIENT_SECRET:-}
+      - LINEAR_OAUTH_CLIENT_ID=${LINEAR_OAUTH_CLIENT_ID:-}
+      - LINEAR_OAUTH_CLIENT_SECRET=${LINEAR_OAUTH_CLIENT_SECRET:-}
+      - NOTION_OAUTH_CLIENT_ID=${NOTION_OAUTH_CLIENT_ID:-}
+      - NOTION_OAUTH_CLIENT_SECRET=${NOTION_OAUTH_CLIENT_SECRET:-}
       - USE_AWS_SECRETS_MANAGER=false
       - AWS_SECRETS_MANAGER_SECRET_IDS=
       - APP_ROLE=scheduler
@@ -226,7 +254,8 @@ services:
       context: ./docker/browser-service
       dockerfile: Dockerfile
     environment:
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY}
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=growth-engine
@@ -263,7 +292,8 @@ services:
       context: ./docker/research-browser-service
       dockerfile: Dockerfile
     environment:
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY}
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
       - SERVICE_NAME=research
       # Single worker, headless - sequential research tasks
       - HEADLESS=true
@@ -295,7 +325,8 @@ services:
       context: ./docker/browser-service
       dockerfile: Dockerfile
     environment:
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY}
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
       - DISPLAY=:99
       - SERVICE_NAME=bookkeeper
       # Single worker, headless - sequential bookkeeping tasks
@@ -322,13 +353,14 @@ services:
 
   # Unified Agent Container (Browser + Code Terminal)
   # Dedicated single-worker container with noVNC showing browser + terminal split view
-  # Supports multi-model via Nebius AI: Kimi-K2.5 (primary), MiniMax-M2.1 (fallback), GLM-4.7
+  # Supports multi-model via HybrIE AI: Kimi-K2.5 (primary), MiniMax-M2.1 (fallback), GLM-4.7
   agent-browser-service:
     build:
       context: ./docker/browser-service
       dockerfile: Dockerfile
     environment:
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY}
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
       - DISPLAY=:99
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=agent-worker
@@ -404,8 +436,8 @@ services:
       context: .
       dockerfile: ./docker/oasis-simulation-service/Dockerfile
     environment:
-      - DATABASE_URL=${DATABASE_URL}
-      - NEBIUS_API_KEY=${NEBIUS_API_KEY}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
       - OASIS_ENABLED=true
     volumes:
       - ./backend:/app

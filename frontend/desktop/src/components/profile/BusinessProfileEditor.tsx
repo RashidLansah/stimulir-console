@@ -535,7 +535,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.95, opacity: 0 }}
         onClick={(e) => e.stopPropagation()}
-        className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+        className="bg-card border border-border rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90dvh] flex flex-col overflow-hidden"
       >
         {/* Header */}
         <div className="px-4 sm:px-6 py-4 border-b border-border flex items-center justify-between">
@@ -590,7 +590,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 [-webkit-overflow-scrolling:touch]">
           <AnimatePresence mode="wait">
             {activeTab === 'general' && (
               <motion.div
@@ -1232,7 +1232,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         {/* OAuth-only: remove manual token/config modal */}
 
         {/* Footer */}
-        <div className="px-6 py-4 border-t border-border flex items-center justify-end gap-3">
+        <div className="px-4 sm:px-6 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-border flex items-center justify-end gap-3">
           <button
             onClick={onClose}
             className="px-4 py-2 text-muted-foreground hover:text-foreground transition-colors"

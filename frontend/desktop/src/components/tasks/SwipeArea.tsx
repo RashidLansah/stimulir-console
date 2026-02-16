@@ -105,7 +105,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.8, opacity: 0 }}
           transition={{ type: "spring", stiffness: 300, damping: 25 }}
-          className="cursor-grab active:cursor-grabbing z-10 w-full max-w-md touch-none"
+          className="cursor-grab active:cursor-grabbing z-10 h-full min-h-0 w-full max-w-md touch-none"
           whileTap={{ scale: 1.02 }}
         >
           {/*
@@ -115,7 +115,7 @@ export function SwipeArea({ task, onSwipe, onClick }: SwipeAreaProps) {
             Disabling pointer events on the card ensures the drag gesture is captured by the
             motion wrapper instead.
           */}
-          <div className="pointer-events-none">
+          <div className="pointer-events-none h-full min-h-0">
             <TaskCard task={task} className="max-w-none" />
           </div>
           

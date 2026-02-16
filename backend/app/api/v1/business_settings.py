@@ -49,8 +49,13 @@ class AgentSettingsIn(BaseModel):
 class LLMProviderConfig(BaseModel):
     """Single LLM provider configuration"""
     api_key: str = Field(default="use_global", description="API key or 'use_global' to use env var")
+    preferred: bool = Field(default=False, description="Whether this provider is enabled by default")
     base_url: Optional[str] = None
     models: List[str] = Field(default_factory=list)
+    aliases: Dict[str, str] = Field(default_factory=dict, description="User-facing aliases to internal provider model IDs")
+    supports_vision: bool = Field(default=False, description="Whether provider supports vision/image input")
+    supports_tools: bool = Field(default=False, description="Whether provider supports tool calling")
+    max_context_tokens: Optional[int] = Field(default=None, description="Optional context window hint")
 
 
 class AgentModelConfig(BaseModel):
@@ -59,6 +64,10 @@ class AgentModelConfig(BaseModel):
     model: str
     temperature: float = Field(default=0.5, ge=0, le=2)
     top_p: float = Field(default=0.9, ge=0, le=1)
+    required_capabilities: List[str] = Field(default_factory=list)
+    priority: int = Field(default=50, ge=0, le=100)
+    cost_mode: str = Field(default="balanced", description="balance|low_cost|high_quality")
+    latency_mode: str = Field(default="balanced", description="fast|balanced|high_quality")
 
 
 class AutomationSettingsIn(BaseModel):
@@ -543,4 +552,3 @@ async def reset_to_defaults(
     settings = await get_or_create_settings(db, business_profile_id)
     
     return settings
-

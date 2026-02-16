@@ -24,9 +24,9 @@ from app.services import durable_sessions as ds
 
 logger = logging.getLogger(__name__)
 
-# Nebius AI Studio configuration (OpenAI-compatible API)
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
+# HybrIE-compatible OpenAI-style endpoint
+HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
+HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
 
 # Limits based on intuition
 MAX_STEPS_DEFAULT = 30  # Reasonable for most Xero tasks
@@ -249,8 +249,8 @@ class LightpandaBrowserAgent:
         
         # Initialize LLM client
         client = AsyncOpenAI(
-            api_key=settings.NEBIUS_API_KEY,
-            base_url=NEBIUS_BASE_URL,
+            api_key=settings.HYBRIE_API_KEY,
+            base_url=HYBRIE_API_URL,
         )
         
         messages = [
@@ -264,7 +264,7 @@ class LightpandaBrowserAgent:
             # Call LLM
             try:
                 response = await client.chat.completions.create(
-                    model=NEBIUS_MODEL,
+                    model=HYBRIE_MODEL,
                     messages=messages,
                     temperature=0.3,
                     max_tokens=2048,

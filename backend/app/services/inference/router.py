@@ -1,0 +1,613 @@
+"""
+Inference abstraction layer for Stimulir.
+
+Provides a single, provider-agnostic request/response model and router that can
+route chat-completion requests. Stimulir Console runs HybrIE-only: HybrIE is the
+single inference endpoint and is responsible for routing to any cloud backends
+(e.g. Nebius) or future heterogeneous execution (Metal/CUDA/NPU/CPU).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from abc import ABC, abstractmethod
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+import httpx
+
+from app.core.config import settings
+
+
+class InferenceRequest:
+    def __init__(
+        self,
+        messages: List[Dict[str, Any]],
+        model_hint: Optional[str] = None,
+        provider_hint: Optional[str] = None,
+        features: Optional[List[str]] = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.7,
+        stream: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        images: Optional[List[Dict[str, Any]]] = None,
+        response_format: Optional[str] = None,
+        required_capabilities: Optional[List[str]] = None,
+        cost_mode: Optional[str] = None,
+        latency_mode: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.messages = messages
+        self.model_hint = model_hint
+        self.provider_hint = provider_hint
+        self.features = features or []
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.stream = stream
+        self.tools = tools
+        self.images = images
+        self.response_format = response_format
+        self.required_capabilities = required_capabilities or []
+        self.cost_mode = cost_mode
+        self.latency_mode = latency_mode
+        self.metadata = metadata or {}
+
+
+class InferenceResponse:
+    def __init__(
+        self,
+        *,
+        success: bool,
+        text: Optional[str] = None,
+        usage: Optional[Dict[str, Any]] = None,
+        latency_ms: Optional[int] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        stop_reason: Optional[str] = None,
+        raw_error: Optional[str] = None,
+    ) -> None:
+        self.success = success
+        self.text = text
+        self.usage = usage or {}
+        self.latency_ms = latency_ms
+        self.provider = provider
+        self.model = model
+        self.stop_reason = stop_reason
+        self.raw_error = raw_error
+
+    def to_legacy_dict(self, fallback_model: str = "unknown") -> Dict[str, Any]:
+        if self.success:
+            return {
+                "success": True,
+                "content": self.text,
+                "model": self.model or fallback_model,
+                "usage": self.usage,
+                "provider": self.provider or "unknown",
+                "latency_ms": self.latency_ms,
+                "stop_reason": self.stop_reason,
+            }
+        return {
+            "success": False,
+            "error": "api_error",
+            "message": self.raw_error or "LLM request failed",
+            "model": self.model or fallback_model,
+            "provider": self.provider or "unknown",
+            "latency_ms": self.latency_ms,
+            "stop_reason": self.stop_reason,
+        }
+
+
+class IInferenceProvider(ABC):
+    provider_name: str = ""
+
+    @abstractmethod
+    def has_credentials(self) -> bool:
+        ...
+
+    @abstractmethod
+    def supports(self, request: InferenceRequest) -> bool:
+        ...
+
+    @abstractmethod
+    async def chat(self, request: InferenceRequest) -> InferenceResponse:
+        ...
+
+    @abstractmethod
+    async def chat_stream(self, request: InferenceRequest) -> AsyncGenerator[Dict[str, Any], None]:
+        ...
+
+    @abstractmethod
+    async def list_models(self) -> List[Dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    async def health(self) -> bool:
+        ...
+
+
+def _normalize_provider_hint(provider_hint: Optional[str]) -> Optional[str]:
+    if not provider_hint:
+        return None
+    value = provider_hint.strip().lower()
+    if not value:
+        return None
+    value = value.replace("-", "_")
+    if value in {"hybrie", "hybrie_token_factory", "cloud", "provider"}:
+        return "hybrie"
+    return value
+
+
+def _extract_model_provider_hint(model_hint: Optional[str]) -> Optional[str]:
+    if not model_hint:
+        return None
+    if "/" in model_hint:
+        head, _ = model_hint.split("/", 1)
+        # Only treat the prefix as a provider if it's a known provider alias.
+        # Many model ids also contain "/" (e.g. "moonshotai/Kimi-K2.5"),
+        # which must NOT be interpreted as "provider/model".
+        normalized = _normalize_provider_hint(head.strip())
+        if normalized in {"hybrie"}:
+            return normalized
+        return None
+    return None
+
+
+def _canonical_model(model_hint: Optional[str]) -> Optional[str]:
+    if not model_hint:
+        return None
+    if "/" in model_hint:
+        head, rest = model_hint.split("/", 1)
+        # Strip provider prefix only when it is actually a provider alias.
+        normalized = _normalize_provider_hint(head.strip())
+        if normalized in {"hybrie"}:
+            return rest
+        # Otherwise keep the full model id (vendor/model style).
+        return model_hint
+    return model_hint
+
+
+def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not messages:
+        return []
+    return list(messages)
+
+
+class _OpenAICompatMixin:
+    async def _post_chat_completion(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: List[Dict[str, Any]],
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        stream: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        response_format: Optional[str] = None,
+        timeout_seconds: int = 30,
+    ) -> tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "top_p": 0.9,
+            "stream": stream,
+        }
+
+        if tools:
+            payload["tools"] = tools
+
+        if response_format == "json":
+            payload["response_format"] = {"type": "json_object"}
+
+        try:
+            timeout = float(timeout_seconds)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+                if response.status_code != 200:
+                    return False, None, response.text
+                return True, response.json(), None
+        except Exception as exc:  # noqa: BLE001
+            return False, None, str(exc)
+
+    async def _stream_chat_completion(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: List[Dict[str, Any]],
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        timeout_seconds: int = 30,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "top_p": 0.9,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+
+        try:
+            async with httpx.AsyncClient(timeout=float(timeout_seconds)) as client:
+                async with client.stream(
+                    "POST",
+                    f"{base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                ) as response:
+                    if response.status_code != 200:
+                        error = await response.aread()
+                        yield {"type": "error", "error": str(error)}
+                        return
+
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data: "):
+                            continue
+
+                        data = line[6:].strip()
+                        if data == "[DONE]":
+                            yield {"type": "done"}
+                            return
+
+                        try:
+                            payload_json = json.loads(data)
+                        except Exception:  # noqa: BLE001
+                            continue
+
+                        choices = payload_json.get("choices", [])
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
+                        content = (delta or {}).get("content") if isinstance(delta, dict) else None
+                        if content:
+                            yield {"type": "content", "content": content}
+                            continue
+
+                        # Some providers stream "reasoning" before "content".
+                        # For streaming UX parity, forward it as content with a hint.
+                        if isinstance(delta, dict):
+                            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                            if reasoning:
+                                yield {"type": "content", "content": reasoning, "content_kind": "reasoning"}
+        except Exception as exc:  # noqa: BLE001
+            yield {"type": "error", "error": str(exc)}
+
+
+class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
+    provider_name = "hybrie"
+
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        default_model: Optional[str] = None,
+        timeout_seconds: int = settings.INFERENCE_ROUTER_REQUEST_TIMEOUT_SECONDS,
+    ) -> None:
+        self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
+        self.api_key = api_key or settings.HYBRIE_API_KEY
+        # Keep parity with existing Stimulir defaults (do not silently switch to Qwen).
+        self.default_model = default_model or "moonshotai/Kimi-K2.5"
+        self.timeout_seconds = timeout_seconds
+
+    def has_credentials(self) -> bool:
+        return bool(self.base_url and self.api_key)
+
+    def supports(self, request: InferenceRequest) -> bool:
+        if not self.has_credentials():
+            return False
+        provider_hint = _normalize_provider_hint(request.provider_hint)
+        model_provider = _extract_model_provider_hint(request.model_hint)
+        if provider_hint and provider_hint not in (self.provider_name, "hybrie"):
+            return False
+        if model_provider and model_provider not in (self.provider_name, "hybrie"):
+            return False
+        return True
+
+    async def chat(self, request: InferenceRequest) -> InferenceResponse:
+        model = _canonical_model(request.model_hint) or self.default_model
+        start = time.time()
+        ok, payload, error = await self._post_chat_completion(
+            base_url=f"{self.base_url}/v1",
+            api_key=self.api_key,
+            model=model,
+            messages=_normalize_messages(request.messages),
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            stream=False,
+            tools=request.tools,
+            response_format=request.response_format,
+            timeout_seconds=self.timeout_seconds,
+        )
+        latency_ms = int((time.time() - start) * 1000)
+        if not ok or payload is None:
+            return InferenceResponse(
+                success=False,
+                provider=self.provider_name,
+                model=model,
+                raw_error=error or "chat request failed",
+                latency_ms=latency_ms,
+            )
+        try:
+            content = payload["choices"][0]["message"]["content"]
+            return InferenceResponse(
+                success=True,
+                text=content,
+                usage=payload.get("usage", {}),
+                latency_ms=latency_ms,
+                provider=self.provider_name,
+                model=payload.get("model") or model,
+                stop_reason=payload.get("choices", [{}])[0].get("finish_reason"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return InferenceResponse(
+                success=False,
+                provider=self.provider_name,
+                model=model,
+                raw_error=f"Malformed response: {exc}",
+                latency_ms=latency_ms,
+            )
+
+    async def chat_stream(self, request: InferenceRequest) -> AsyncGenerator[Dict[str, Any], None]:
+        if not self.has_credentials():
+            yield {"type": "error", "error": "Missing HybrIE credentials"}
+            return
+        model = _canonical_model(request.model_hint) or self.default_model
+        async for chunk in self._stream_chat_completion(
+            base_url=f"{self.base_url}/v1",
+            api_key=self.api_key,
+            model=model,
+            messages=_normalize_messages(request.messages),
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            tools=request.tools,
+            timeout_seconds=self.timeout_seconds,
+        ):
+            yield chunk
+
+    async def list_models(self) -> List[Dict[str, Any]]:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(f"{self.base_url}/v1/models")
+                if response.status_code != 200:
+                    return []
+                data = response.json()
+                models = data.get("data") if isinstance(data, dict) else None
+                if isinstance(models, list):
+                    return models
+                return []
+        except Exception:  # noqa: BLE001
+            return []
+
+    async def health(self) -> bool:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"{self.base_url}/v1/health")
+                return response.status_code == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+
+class InferenceRouter:
+    def __init__(
+        self,
+        providers: List[IInferenceProvider],
+        default_provider: str = "hybrie",
+        fallback_providers: Optional[List[str]] = None,
+        allowed_providers: Optional[List[str]] = None,
+        strict_mode: bool = True,
+    ) -> None:
+        self.providers = {p.provider_name: p for p in providers}
+        self.default_provider = _normalize_provider_hint(default_provider) or "hybrie"
+        self.fallback_providers = [
+            _normalize_provider_hint(p) or p
+            for p in (fallback_providers or [])
+            if p
+        ]
+        self.allowed_providers = set(
+            _normalize_provider_hint(provider) or provider
+            for provider in (allowed_providers or [self.default_provider])
+            if _normalize_provider_hint(provider) or provider
+        )
+        self.strict_mode = strict_mode
+
+    def _normalized_requested_provider(self, request: InferenceRequest) -> Optional[str]:
+        return (
+            _normalize_provider_hint(request.provider_hint)
+            or _extract_model_provider_hint(request.model_hint)
+        )
+
+    def _is_unknown_provider(self, provider_hint: Optional[str]) -> bool:
+        if provider_hint is None:
+            return False
+        if not self.strict_mode:
+            return False
+        return provider_hint not in self.allowed_providers
+
+    def _validation_error_message(
+        self,
+        request: InferenceRequest,
+    ) -> Optional[str]:
+        requested = self._normalized_requested_provider(request)
+        if not self._is_unknown_provider(requested):
+            return None
+
+        supported = sorted(self.allowed_providers)
+        configured = sorted(self.providers.keys())
+        return (
+            f"Unsupported provider/model hint '{requested}'. "
+            f"Allowed providers: {supported}. "
+            f"Configured providers: {configured}."
+        )
+
+    def _provider_order(self, request: InferenceRequest) -> List[str]:
+        order: List[str] = []
+        explicit_provider = self._normalized_requested_provider(request)
+        if explicit_provider:
+            order.append(explicit_provider)
+
+        if self.default_provider not in order:
+            order.append(self.default_provider)
+
+        for candidate in self.fallback_providers:
+            if candidate not in order:
+                order.append(candidate)
+
+        return [n for n in order if n in self.providers]
+
+    async def list_models(self, provider_name: Optional[str] = None) -> List[Dict[str, Any]]:
+        if provider_name:
+            provider = self.providers.get(_normalize_provider_hint(provider_name))
+            if not provider:
+                return []
+            return await provider.list_models()
+
+        models: List[Dict[str, Any]] = []
+        for provider in self.providers.values():
+            try:
+                models.extend(await provider.list_models())
+            except Exception:
+                continue
+        return models
+
+    async def health(self, provider_name: Optional[str] = None) -> bool:
+        if provider_name:
+            provider = self.providers.get(_normalize_provider_hint(provider_name))
+            if not provider:
+                return False
+            return await provider.health()
+
+        for provider in self.providers.values():
+            if await provider.health():
+                return True
+        return False
+
+    def has_configured_provider(self, request: Optional[InferenceRequest] = None) -> bool:
+        probe = request or InferenceRequest(messages=[])
+        validation = self._validation_error_message(probe)
+        if validation:
+            return False
+        provider_order = self._provider_order(probe)
+        for provider_name in provider_order:
+            provider = self.providers.get(provider_name)
+            if provider and provider.has_credentials():
+                return True
+        return False
+
+    async def chat(self, request: InferenceRequest) -> InferenceResponse:
+        validation_error = self._validation_error_message(request)
+        if validation_error:
+            return InferenceResponse(
+                success=False,
+                provider=self.default_provider,
+                model=_canonical_model(request.model_hint),
+                raw_error=validation_error,
+            )
+
+        provider_order = self._provider_order(request)
+        if not provider_order:
+            return InferenceResponse(
+                success=False,
+                model=_canonical_model(request.model_hint),
+                raw_error="No inference providers available for request.",
+            )
+
+        last_error: Optional[str] = None
+        for provider_name in provider_order:
+            provider = self.providers.get(provider_name)
+            if not provider or not provider.has_credentials() or not provider.supports(request):
+                continue
+
+            response = await provider.chat(request)
+            if response.success:
+                return response
+            last_error = response.raw_error
+
+        return InferenceResponse(
+            success=False,
+            model=_canonical_model(request.model_hint),
+            raw_error=last_error or "All providers failed",
+        )
+
+    async def chat_stream(self, request: InferenceRequest) -> AsyncGenerator[Dict[str, Any], None]:
+        validation_error = self._validation_error_message(request)
+        if validation_error:
+            yield {"type": "error", "error": validation_error}
+            return
+
+        provider_order = self._provider_order(request)
+        if not provider_order:
+            yield {"type": "error", "error": "No inference providers configured"}
+            return
+
+        for provider_name in provider_order:
+            provider = self.providers.get(provider_name)
+            if not provider or not provider.has_credentials() or not provider.supports(request):
+                continue
+
+            try:
+                async for chunk in provider.chat_stream(request):
+                    yield chunk
+                return
+            except Exception as exc:  # noqa: BLE001
+                yield {"type": "error", "error": f"{provider_name} stream failed: {exc}"}
+
+        yield {"type": "error", "error": "No provider stream could satisfy request"}
+
+
+def get_default_router() -> InferenceRouter:
+    valid_providers = {"hybrie"}
+
+    fallback = [
+        candidate.strip()
+        for candidate in settings.INFERENCE_ROUTER_FALLBACK_PROVIDERS.split(",")
+        if candidate.strip() and _normalize_provider_hint(candidate) in valid_providers
+    ]
+    allowed = [
+        candidate.strip()
+        for candidate in getattr(settings, "INFERENCE_ROUTER_ALLOWED_PROVIDERS", "hybrie").split(",")
+        if candidate.strip() and _normalize_provider_hint(candidate) in valid_providers
+    ]
+    if not allowed:
+        allowed = ["hybrie"]
+
+    return InferenceRouter(
+        providers=[
+            HybrIEProvider(),
+        ],
+        default_provider=_normalize_provider_hint(settings.INFERENCE_ROUTER_DEFAULT_PROVIDER) or "hybrie",
+        fallback_providers=fallback,
+        allowed_providers=allowed,
+        strict_mode=True,
+    )
+
+
+_router: Optional[InferenceRouter] = None
+
+
+def get_inference_router() -> InferenceRouter:
+    global _router
+    if _router is None:
+        _router = get_default_router()
+    return _router

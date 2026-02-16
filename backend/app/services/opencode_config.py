@@ -3,7 +3,7 @@ OpenCode Config Generator
 
 Dynamically generates opencode.json configuration at runtime.
 This approach (inspired by OpenWork) allows us to:
-- Configure Nebius Token Factory provider without manual user setup
+- Configure HybrIE Token Factory provider without manual user setup
 - Pass API keys via environment variables
 - Generate config files programmatically for isolated execution
 
@@ -27,13 +27,13 @@ logger = logging.getLogger(__name__)
 # Default config directory
 CONFIG_DIR = Path(tempfile.gettempdir()) / "stimulir-opencode"
 
-# Nebius Token Factory configuration
-NEBIUS_PROVIDER_ID = "nebius-token-factory"
-# Nebius AI Studio API endpoint (OpenAI-compatible)
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
+# HybrIE provider configuration (backed by OpenCode-compatible OpenAI interface)
+HYBRIE_PROVIDER_ID = "hybrie"
+# HybrIE API endpoint (OpenAI-compatible)
+HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
 
-# Available Nebius models (via Token Factory)
-NEBIUS_MODELS = {
+# Available HybrIE models (via Token Factory)
+HYBRIE_MODELS = {
     "moonshotai/Kimi-K2.5": {
         "name": "Kimi K2.5",
         "limit": {
@@ -58,7 +58,7 @@ NEBIUS_MODELS = {
 }
 
 # Default model for analysis
-DEFAULT_NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
+DEFAULT_HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
 
 
 def get_config_dir() -> Path:
@@ -72,10 +72,10 @@ def generate_opencode_config(
     custom_models: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """
-    Generate OpenCode configuration file with Nebius provider.
+    Generate OpenCode configuration file with HybrIE provider.
     
     Args:
-        enabled_providers: List of providers to enable (defaults to nebius + anthropic)
+        enabled_providers: List of providers to enable (defaults to hybrie + anthropic)
         custom_models: Additional models to add to providers
         
     Returns:
@@ -86,7 +86,7 @@ def generate_opencode_config(
     
     # Default providers
     if enabled_providers is None:
-        enabled_providers = ["nebius-token-factory", "anthropic", "openai"]
+        enabled_providers = ["hybrie", "anthropic", "openai"]
     
     # Build config
     config: Dict[str, Any] = {
@@ -98,30 +98,28 @@ def generate_opencode_config(
     # Add provider configurations
     providers: Dict[str, Any] = {}
     
-    # Configure Nebius Token Factory
-    # This is a custom provider using OpenAI-compatible API
-    if "nebius-token-factory" in enabled_providers:
-        nebius_config = {
+    # Configure HybrIE
+    # This is an OpenAI-compatible provider endpoint
+    if "hybrie" in enabled_providers:
+        hybrie_config = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": "Nebius Token Factory",
+            "name": "HybrIE",
             "options": {
-                "baseURL": NEBIUS_BASE_URL,
+                "baseURL": HYBRIE_API_URL,
             },
-            "models": NEBIUS_MODELS,
+            "models": HYBRIE_MODELS,
         }
         
         # Add API key from settings if available (via env var reference)
         # OpenCode supports {env:VAR_NAME} syntax for env vars
-        if settings.NEBIUS_API_KEY:
-            nebius_config["options"]["apiKey"] = "{env:NEBIUS_API_KEY}"
+        if settings.HYBRIE_API_KEY:
+            hybrie_config["options"]["apiKey"] = "{env:HYBRIE_API_KEY}"
         
-        providers["nebius-token-factory"] = nebius_config
+        providers["hybrie"] = hybrie_config
         
-        # If custom models provided for nebius, merge them
-        if custom_models and "nebius-token-factory" in custom_models:
-            providers["nebius-token-factory"]["models"].update(
-                custom_models["nebius-token-factory"]
-            )
+        # If custom models provided for HybrIE, merge them
+        if custom_models and "hybrie" in custom_models:
+            providers["hybrie"]["models"].update(custom_models["hybrie"])
     
     # Add other provider configs if needed
     if providers:
@@ -150,11 +148,11 @@ def generate_auth_json() -> str:
     
     auth: Dict[str, Any] = {}
     
-    # Add Nebius credentials if available
-    if settings.NEBIUS_API_KEY:
-        auth["nebius-token-factory"] = {
+    # Add HybrIE credentials if available
+    if settings.HYBRIE_API_KEY:
+        auth["hybrie"] = {
             "type": "api_key",
-            "api_key": settings.NEBIUS_API_KEY,
+            "api_key": settings.HYBRIE_API_KEY,
         }
     
     # Write auth file
@@ -184,9 +182,9 @@ def get_opencode_env() -> Dict[str, str]:
     config_path = generate_opencode_config()
     env["OPENCODE_CONFIG"] = config_path
     
-    # Nebius Token Factory uses NEBIUS_API_KEY
-    if settings.NEBIUS_API_KEY:
-        env["NEBIUS_API_KEY"] = settings.NEBIUS_API_KEY
+    # HybrIE uses HYBRIE_API_KEY
+    if settings.HYBRIE_API_KEY:
+        env["HYBRIE_API_KEY"] = settings.HYBRIE_API_KEY
     
     # Also support standard provider keys
     # OpenCode auto-detects these for built-in providers
@@ -194,9 +192,9 @@ def get_opencode_env() -> Dict[str, str]:
     return env
 
 
-def get_nebius_model_id(model_name: str = None) -> str:
+def get_hybrie_model_id(model_name: str = None) -> str:
     """
-    Get the full model ID for Nebius.
+    Get the full model ID for HybrIE.
     
     Args:
         model_name: Short model name or None for default
@@ -205,23 +203,23 @@ def get_nebius_model_id(model_name: str = None) -> str:
         Full model ID in provider/model format
     """
     if model_name is None:
-        model_name = DEFAULT_NEBIUS_MODEL
+        model_name = DEFAULT_HYBRIE_MODEL
     
     # If already has provider prefix, return as-is
-    if "/" in model_name and model_name.startswith("nebius-token-factory/"):
+    if "/" in model_name and model_name.startswith("hybrie-token-factory/"):
         return model_name
     
-    # Check if it's a known Nebius model
-    if model_name in NEBIUS_MODELS:
-        return f"nebius-token-factory/{model_name}"
+    # Check if it's a known HybrIE model
+    if model_name in HYBRIE_MODELS:
+        return f"hybrie-token-factory/{model_name}"
     
     # Check partial matches
-    for model_id in NEBIUS_MODELS:
+    for model_id in HYBRIE_MODELS:
         if model_name.lower() in model_id.lower():
-            return f"nebius-token-factory/{model_id}"
+            return f"hybrie-token-factory/{model_id}"
     
-    # Return with Nebius prefix if unknown
-    return f"nebius-token-factory/{model_name}"
+    # Return with HybrIE prefix if unknown
+    return f"hybrie-token-factory/{model_name}"
 
 
 def ensure_opencode_config() -> Dict[str, str]:

@@ -715,7 +715,7 @@ export const playbooksApi = {
   },
 
   /**
-   * Generate a playbook using LLM (Nebius Kimi K2).
+   * Generate a playbook using LLM (HybrIE Kimi K2).
    * Creates value props, objection handlers, discovery questions, and competitive positioning.
    */
   generate: async (data: PlaybookGenerateRequest): Promise<GrowthPlaybook> => {

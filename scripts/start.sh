@@ -39,6 +39,7 @@ GROWTH_BROWSER_NOVNC_PORT=6081
 CHOREO_PORT=8080
 SANDBOX_AGENT_PORT=2468
 AGENT_BROWSER_NOVNC_PORT=6082
+HYBRIE_INFERENCE_PORT=8001
 
 # Utilities
 is_port_listening() {
@@ -63,6 +64,33 @@ is_true() {
         1|true|yes|on) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# Resolve HybrIE server image tag for docker-compose.
+# Strategy:
+# - If HYBRIE_SERVER_IMAGE_TAG is set and not "auto", trust it.
+# - Else try GHCR via gh CLI (latest version tag).
+# - Else fall back to a pinned known-good tag.
+resolve_hybrie_server_image_tag() {
+    local tag=""
+
+    if command -v gh > /dev/null 2>&1; then
+        # GHCR package tags (most recent versions first).
+        # NOTE: The GitHub Packages API requires `read:packages` scope. If the
+        # local `gh` auth token lacks it (common), this must safely fall back.
+        tag="$(
+            gh api -H "Accept: application/vnd.github+json" \
+                "users/tosi-n/packages/container/hybrie-server/versions?per_page=30" \
+                --jq '.[].metadata.container.tags[]' 2>/dev/null \
+            | tr -d '\r' \
+            | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+(-ci)?$' \
+            | grep -v '^latest$' \
+            | head -n1 \
+            || true
+        )"
+    fi
+
+    printf '%s' "$tag"
 }
 
 # Hydrate runtime env from AWS Secrets Manager ARNs/IDs when enabled.
@@ -173,8 +201,10 @@ check_docker() {
     log_success "Docker is running"
 }
 
-# Check if .env file exists and load it
-check_env() {
+# Load backend/.env (and optionally hydrate from AWS Secrets Manager).
+# This does NOT enforce backend-required secrets; use `require_backend_secrets`
+# for commands that actually start the backend/workers.
+load_env() {
     log_info "Checking environment configuration..."
     if [ ! -f "$PROJECT_ROOT/backend/.env" ]; then
         log_error "backend/.env file not found!"
@@ -190,20 +220,18 @@ check_env() {
 
     hydrate_secrets_from_aws
 
-    # Fail fast if required secrets are still missing after sourcing/hydration.
-    # This prevents "no-op" UIs where takeover clicks do nothing because the backend never booted.
-    local missing=()
-    [ -z "${DATABASE_URL:-}" ] && missing+=("DATABASE_URL")
-    [ -z "${SUPABASE_URL:-}" ] && missing+=("SUPABASE_URL")
-    [ -z "${SUPABASE_ANON_KEY:-}" ] && missing+=("SUPABASE_ANON_KEY")
-    [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ] && missing+=("SUPABASE_SERVICE_ROLE_KEY")
-    [ -z "${SECRET_KEY:-}" ] && missing+=("SECRET_KEY")
-    if [ "${#missing[@]}" -gt 0 ]; then
-        log_error "Missing required secrets: ${missing[*]}"
-        log_info "Set them in backend/.env, or enable AWS materialization:"
-        log_info "  USE_AWS_SECRETS_MANAGER=true"
-        log_info "  AWS_SECRETS_MANAGER_SECRET_IDS=comma,separated,secret,ids"
-        exit 1
+    # HybrIE server image tag for docker-compose.
+    # Allow users to keep backend/.env scrubbed and let start.sh resolve the tag.
+    if [ -z "${HYBRIE_SERVER_IMAGE_TAG:-}" ] || [ "${HYBRIE_SERVER_IMAGE_TAG:-}" = "auto" ]; then
+        local resolved_tag
+        resolved_tag="$(resolve_hybrie_server_image_tag)"
+        if [ -n "$resolved_tag" ]; then
+            export HYBRIE_SERVER_IMAGE_TAG="$resolved_tag"
+            log_info "Resolved HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG} from GHCR"
+        else
+            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.7-ci}"
+            log_info "Defaulting HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG}"
+        fi
     fi
 
     # Non-secret: local OAuth callbacks should always point back to the local app.
@@ -249,8 +277,8 @@ check_env() {
     fi
 
     # Check for required env vars
-    if [ -z "$NEBIUS_API_KEY" ]; then
-        log_warn "NEBIUS_API_KEY is not set in backend/.env"
+    if [ -z "$HYBRIE_API_KEY" ]; then
+        log_warn "HYBRIE_API_KEY is not set in backend/.env"
     fi
     
     if [ -z "$GROWTH_BROWSER_SERVICE_URL" ]; then
@@ -276,6 +304,51 @@ check_env() {
     fi
 
     log_success "Environment file loaded"
+}
+
+require_backend_secrets() {
+    # Fail fast if required backend secrets are still missing after sourcing/hydration.
+    # This prevents "no-op" UIs where takeover clicks do nothing because the backend never booted.
+    local missing=()
+    [ -z "${DATABASE_URL:-}" ] && missing+=("DATABASE_URL")
+    [ -z "${SUPABASE_URL:-}" ] && missing+=("SUPABASE_URL")
+    [ -z "${SUPABASE_ANON_KEY:-}" ] && missing+=("SUPABASE_ANON_KEY")
+    [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ] && missing+=("SUPABASE_SERVICE_ROLE_KEY")
+    [ -z "${SECRET_KEY:-}" ] && missing+=("SECRET_KEY")
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_error "Missing required secrets: ${missing[*]}"
+        log_info "Set them in backend/.env, or enable AWS materialization:"
+        log_info "  USE_AWS_SECRETS_MANAGER=true"
+        log_info "  AWS_SECRETS_MANAGER_SECRET_IDS=comma,separated,secret,ids"
+        exit 1
+    fi
+}
+
+start_hybrie() {
+    log_section "HybrIE Inference"
+    log_info "Starting HybrIE server container..."
+    cd "$PROJECT_ROOT"
+
+    export HYBRIE_API_KEY HYBRIE_SERVER_IMAGE_TAG
+
+    docker-compose up -d hybrie
+
+    log_info "Waiting for HybrIE inference API to be ready..."
+    local max_attempts=30
+    local attempt=0
+    local health_url="http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health"
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -fsS --connect-timeout 1 --max-time 2 "$health_url" > /dev/null 2>&1; then
+            log_success "HybrIE is ready (API: http://localhost:${HYBRIE_INFERENCE_PORT})"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "HybrIE failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs hybrie"
+    return 1
 }
 
 # Start Choreo orchestration server
@@ -317,7 +390,7 @@ start_sandbox_agent() {
     log_info "Starting sandbox-agent service..."
     cd "$PROJECT_ROOT"
 
-    export SANDBOX_AGENT_API_KEY NEBIUS_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
+    export SANDBOX_AGENT_API_KEY HYBRIE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
 
     docker-compose build sandbox-agent
     docker-compose up -d sandbox-agent
@@ -347,7 +420,7 @@ start_growth_browser_service() {
     cd "$PROJECT_ROOT"
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY SANDBOX_AGENT_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY SANDBOX_AGENT_API_KEY
 
     # Build the growth-browser-service
     docker-compose build growth-browser-service
@@ -386,7 +459,7 @@ start_oasis_simulation_service() {
     log_info "Building oasis-simulation-service container..."
     cd "$PROJECT_ROOT"
 
-    export DATABASE_URL NEBIUS_API_KEY
+    export DATABASE_URL HYBRIE_API_KEY
 
     docker-compose build oasis-simulation-service
 
@@ -417,7 +490,7 @@ start_agent_browser_service() {
     cd "$PROJECT_ROOT"
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
     # Build the agent-browser-service
     docker-compose build agent-browser-service
@@ -451,7 +524,7 @@ start_bookkeeper_browser_service() {
     cd "$PROJECT_ROOT"
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
     # Build and start the bookkeeper-browser-service
     docker-compose build bookkeeper-browser-service
@@ -481,7 +554,7 @@ start_research_browser_service() {
     cd "$PROJECT_ROOT"
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
     # Build and start the research-browser-service
     docker-compose build research-browser-service
@@ -534,7 +607,7 @@ start_backend() {
     kill_stale_processes
 
     # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY NEBIUS_API_KEY
+    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
     # Build the backend container
     log_info "Building backend container..."
@@ -687,6 +760,13 @@ show_status() {
         fi
     fi
 
+    # HybrIE status
+    if curl -s "http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health" > /dev/null 2>&1; then
+        echo -e "  HybrIE Inference:     ${GREEN}✓ Running${NC} (http://localhost:${HYBRIE_INFERENCE_PORT})"
+    else
+        echo -e "  HybrIE Inference:     ${RED}✗ Not running${NC}"
+    fi
+
     local sandbox_token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
     if curl -sf -H "Authorization: Bearer ${sandbox_token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
         echo -e "  Sandbox Agent:        ${GREEN}✓ Running${NC} (http://localhost:${SANDBOX_AGENT_PORT})"
@@ -800,6 +880,7 @@ usage() {
     echo "  logs          Show logs (add service name to filter)"
     echo ""
     echo "Individual Services:"
+    echo "  hybrie        Start HybrIE inference server"
     echo "  choreo        Start Choreo orchestration server"
     echo "  growth        Start only growth-browser-service (demand radar)"
     echo "  browsers      Start all browser services"
@@ -832,7 +913,9 @@ main() {
     case "${1:-start}" in
         start)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
+            start_hybrie
             start_choreo
             start_sandbox_agent
             start_bookkeeper_browser_service
@@ -851,7 +934,9 @@ main() {
             stop_services
             sleep 2
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
+            start_hybrie
             start_choreo
             start_sandbox_agent
             start_bookkeeper_browser_service
@@ -870,63 +955,77 @@ main() {
             shift
             show_logs "$@"
             ;;
+        hybrie)
+            check_docker
+            load_env
+            start_hybrie
+            show_status
+            ;;
         growth)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_growth_browser_service
             show_status
             ;;
         browsers)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_all_browser_services
             show_status
             ;;
         sandbox)
             check_docker
-            check_env
+            load_env
             start_sandbox_agent
             show_status
             ;;
         agent)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_agent_browser_service
             show_status
             ;;
         lightpanda)
             log_warn "Lightpanda is deprecated. Use 'bookkeeper' instead."
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_bookkeeper_browser_service
             show_status
             ;;
         bookkeeper)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_bookkeeper_browser_service
             show_status
             ;;
         research)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_research_browser_service
             show_status
             ;;
         oasis)
             check_docker
-            check_env
+            load_env
+            require_backend_secrets
             start_oasis_simulation_service
             show_status
             ;;
         choreo)
             check_docker
-            check_env
+            load_env
             CHOREO_ENABLED=true start_choreo
             show_status
             ;;
         backend)
-            check_env
+            load_env
+            require_backend_secrets
             start_backend
             show_status
             ;;

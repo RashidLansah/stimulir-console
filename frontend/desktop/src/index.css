@@ -100,6 +100,15 @@
     overflow: hidden;
   }
 
+  /* iOS WKWebView/Safari zooms when focusing inputs with < 16px font-size. */
+  @supports (-webkit-touch-callout: none) {
+    html.mobile-shell input,
+    html.mobile-shell textarea,
+    html.mobile-shell select {
+      font-size: 16px;
+    }
+  }
+
   code,
   pre,
   kbd,

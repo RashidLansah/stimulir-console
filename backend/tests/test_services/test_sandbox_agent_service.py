@@ -19,7 +19,7 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
     monkeypatch.setattr(settings, "ENGINEERING_OPS_ENABLED", True)
     monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
     monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")
-    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "nebius-token-factory/moonshotai/Kimi-K2.5")
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5")
     monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass")
     monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build")
 
@@ -51,7 +51,7 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
         "agent": "opencode",
         "agentMode": "build",
         "permissionMode": "bypass",
-        "model": "nebius-token-factory/moonshotai/Kimi-K2.5",
+        "model": "hybrie-token-factory/moonshotai/Kimi-K2.5",
     }
 
 

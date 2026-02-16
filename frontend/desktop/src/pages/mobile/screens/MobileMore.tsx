@@ -1,8 +1,9 @@
 import { useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ChevronRight, Plus, Settings, Building2, Calendar } from 'lucide-react';
+import { ChevronRight, Plus, Settings, Building2, Calendar, LogOut } from 'lucide-react';
 import type { OpsDomain } from '../MobileOpsShell';
 import { useBusiness } from '@/lib/business-context';
+import { useAuth } from '@/lib/auth/auth-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { useMobileBasePath } from '../MobileNavContext';
@@ -10,6 +11,7 @@ import { useMobileBasePath } from '../MobileNavContext';
 export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
+  const { signOut } = useAuth();
   const { profiles, activeProfile, setActiveProfile } = useBusiness();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
@@ -31,7 +33,7 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
         <div className="text-xs text-muted-foreground">Settings & profiles</div>
       </header>
 
-      <main className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4">
+      <main className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4 [-webkit-overflow-scrolling:touch]">
         <section className="rounded-2xl border border-border bg-card p-3 shadow-sm">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -175,6 +177,22 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
               );
             })}
           </div>
+        </section>
+
+        <section className="rounded-2xl border border-border bg-card p-3 shadow-sm">
+          <button
+            type="button"
+            onClick={async () => {
+              await signOut();
+              navigate('/login', { replace: true });
+            }}
+            className="w-full rounded-xl border border-destructive/20 bg-destructive/5 px-3 py-3 text-left hover:bg-destructive/10"
+          >
+            <div className="flex items-center gap-2 text-sm font-bold text-destructive">
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </div>
+          </button>
         </section>
       </main>
     </div>

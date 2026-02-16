@@ -1,9 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
+import { Linking } from 'react-native';
 
 import { supabase } from '../lib/supabase';
-import { fetchMe, login, logout, syncUser } from '../lib/api';
+import { fetchMe, login, logout, signUpWithPassword, syncUser } from '../lib/api';
 import { usePushRegistration } from '../hooks/usePushRegistration';
+import { handleAuthCallbackUrl } from '../lib/auth/native-oauth';
 
 export type AuthUser = {
   id: string;
@@ -20,6 +22,13 @@ type AuthContextValue = {
   user: AuthUser | null;
   isOverlord: boolean;
   signIn: (email: string, password: string) => Promise<void>;
+  signUp: (params: {
+    email: string;
+    password: string;
+    signupBusinessName: string;
+    signupIndustry: string;
+    signupJobRole: string;
+  }) => Promise<void>;
   signOut: () => Promise<void>;
   refreshUser: () => Promise<void>;
   push: {
@@ -79,9 +88,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setIsAuthenticated(Boolean(nextSession));
     });
 
+    const onUrl = async (incoming: string | null | undefined) => {
+      if (!incoming) return;
+      try {
+        await handleAuthCallbackUrl(incoming);
+      } catch {
+        // ignore; UI will show error on next attempted action
+      }
+    };
+
+    void Linking.getInitialURL().then(onUrl);
+    const linkSub = Linking.addEventListener('url', ({ url }) => {
+      void onUrl(url);
+    });
+
     return () => {
       mounted = false;
       sub.subscription.unsubscribe();
+      linkSub.remove();
     };
   }, []);
 
@@ -99,6 +123,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // onAuthStateChange will update the state.
   }, []);
 
+  const signUp = useCallback(async (params: {
+    email: string;
+    password: string;
+    signupBusinessName: string;
+    signupIndustry: string;
+    signupJobRole: string;
+  }) => {
+    await signUpWithPassword(params);
+    // A session may not be returned until email verification completes.
+  }, []);
+
   const signOut = useCallback(async () => {
     await logout();
     // onAuthStateChange will update the state.
@@ -106,21 +141,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<AuthContextValue>(() => {
     const isOverlord = Boolean(user?.is_superadmin);
-    return {
-      ready,
-      session,
-      isAuthenticated,
-      user,
-      isOverlord,
-      signIn,
-      signOut,
-      refreshUser,
-      push: {
-        registered: pushRegistered,
-        error: pushError,
-      },
-    };
-  }, [ready, session, isAuthenticated, user, signIn, signOut, refreshUser, pushRegistered, pushError]);
+      return {
+        ready,
+        session,
+        isAuthenticated,
+        user,
+        isOverlord,
+        signIn,
+        signUp,
+        signOut,
+        refreshUser,
+        push: {
+          registered: pushRegistered,
+          error: pushError,
+        },
+      };
+  }, [ready, session, isAuthenticated, user, signIn, signUp, signOut, refreshUser, pushRegistered, pushError]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

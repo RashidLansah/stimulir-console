@@ -69,8 +69,8 @@ async def simulate(request: SimulationRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="experiment_id must be a valid UUID") from exc
 
-    if not settings.NEBIUS_API_KEY:
-        raise HTTPException(status_code=500, detail="NEBIUS_API_KEY is not configured")
+    if not settings.HYBRIE_API_KEY:
+        raise HTTPException(status_code=500, detail="HYBRIE_API_KEY is not configured")
 
     result = await run_oasis_experiment(experiment_uuid)
     if "error" in result:

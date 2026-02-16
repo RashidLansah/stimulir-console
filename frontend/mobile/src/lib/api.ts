@@ -64,6 +64,29 @@ export async function login(email: string, password: string) {
   if (error) throw error;
 }
 
+export async function signUpWithPassword(params: {
+  email: string;
+  password: string;
+  signupBusinessName: string;
+  signupIndustry: string;
+  signupJobRole: string;
+}) {
+  const redirectTo = 'stimulir://auth/callback';
+  const { error } = await supabase.auth.signUp({
+    email: params.email,
+    password: params.password,
+    options: {
+      emailRedirectTo: redirectTo,
+      data: {
+        signup_business_name: params.signupBusinessName.trim(),
+        signup_industry: params.signupIndustry.trim(),
+        signup_job_role: params.signupJobRole.trim(),
+      },
+    },
+  });
+  if (error) throw error;
+}
+
 export async function logout() {
   await supabase.auth.signOut();
 }

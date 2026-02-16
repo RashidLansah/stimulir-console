@@ -21,11 +21,13 @@ export function RootNavigator() {
 
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
-      {/* Hybrid approach: render the responsive web UI inside a WebView. */}
-      <Stack.Screen name="WebApp" component={WebAppScreen} />
+      {!isAuthenticated ? (
+        <Stack.Screen name="SignIn" component={SignInScreen} />
+      ) : (
+        <Stack.Screen name="WebApp" component={WebAppScreen} />
+      )}
 
-      {/* Legacy native flows (kept as fallback while transitioning) */}
-      {!isAuthenticated ? <Stack.Screen name="SignIn" component={SignInScreen} /> : null}
+      {/* Legacy native screens (debug/fallback only) */}
       <Stack.Screen name="Main" component={MainTabs} />
       <Stack.Screen
         name="TaskDetail"

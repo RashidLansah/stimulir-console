@@ -113,7 +113,7 @@ stimulir-console/
 ### External Services
 - **Supabase:** Authentication & user management
 - **Nango:** Third-party integrations (Xero, QuickBooks, etc.)
-- **Nebius AI Studio:** LLM inference (cloud)
+- **HybrIE AI Studio:** LLM inference (cloud)
 - **HybrIE:** Local inference engine
 
 ## Development Commands
@@ -258,7 +258,7 @@ SUPABASE_URL=https://xxx.supabase.co
 SUPABASE_ANON_KEY=...
 SUPABASE_SERVICE_ROLE_KEY=...
 NANGO_SECRET_KEY=...
-NEBIUS_API_KEY=...            # Cloud LLM
+HYBRIE_API_KEY=...            # Cloud LLM
 SECRET_KEY=...
 ```
 

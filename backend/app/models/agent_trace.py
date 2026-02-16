@@ -63,7 +63,7 @@ class AgentChat(Base):
 
     # Model info
     model_name = Column(String(255), nullable=True)  # e.g., "gpt-4o", "kimi-k2-thinking"
-    model_provider = Column(String(100), nullable=True)  # e.g., "openai", "nebius"
+    model_provider = Column(String(100), nullable=True)  # e.g., "openai", "hybrie"
 
     # Chat metadata
     title = Column(String(500), nullable=True)  # Auto-generated summary

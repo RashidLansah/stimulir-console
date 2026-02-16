@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 MODEL_ALIASES: Dict[str, str] = {
     "minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
     "minimaxai/minimax-m2.1": "MiniMaxAI/MiniMax-M2.1",
-    # Kimi (Nebius). Prefer K2.5 as the default; keep older aliases for compatibility.
+    # Kimi (HybrIE). Prefer K2.5 as the default; keep older aliases for compatibility.
     "kimi-k2.5": "moonshotai/Kimi-K2.5",
     "kimi-k2": "moonshotai/Kimi-K2.5",
     "moonshotai/kimi-k2.5": "moonshotai/Kimi-K2.5",
@@ -38,13 +38,13 @@ class WorkerRuntimeConfig:
         self.headless = os.getenv("HEADLESS", "false").lower() == "true"
         self.sessions_dir = Path("/tmp/browser-sessions")
         self.recordings_dir = Path("/tmp/recordings")
-        self.nebius_api_key = os.getenv("NEBIUS_API_KEY", "")
-        self.model_base_url = os.getenv("AGENT_MODEL_BASE_URL", "https://api.studio.nebius.com/v1")
-        # Some Nebius models can be slower under load; keep this configurable.
+        self.hybrie_api_key = os.getenv("HYBRIE_API_KEY", "")
+        self.model_base_url = os.getenv("AGENT_MODEL_BASE_URL", "http://localhost:9090/v1")
+        # Some HybrIE models can be slower under load; keep this configurable.
         self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
         self.fallback_llm_model = self._resolve_model(os.getenv("FALLBACK_LLM_MODEL", DEFAULT_FALLBACK_MODEL))
 
-        # Keep backward-compat defaults, but normalize alias to a Nebius-valid model id.
+        # Keep backward-compat defaults, but normalize alias to a HybrIE-valid model id.
         requested_model = (
             os.getenv("LLM_MODEL")
             or os.getenv("DEFAULT_AGENT_MODEL")
@@ -171,7 +171,7 @@ class WorkerRuntime:
         if self.config.fallback_llm_model and self.config.fallback_llm_model != self.config.llm_model:
             kwargs["fallback_llm"] = ChatOpenAI(
                 model=self.config.fallback_llm_model,
-                api_key=self.config.nebius_api_key,
+                api_key=self.config.hybrie_api_key,
                 base_url=self.config.model_base_url,
                 timeout=self.config.llm_timeout_seconds,
             )
@@ -197,7 +197,7 @@ class WorkerRuntime:
         )
         return ChatOpenAI(
             model=model,
-            api_key=self.config.nebius_api_key,
+            api_key=self.config.hybrie_api_key,
             base_url=self.config.model_base_url,
             timeout=self.config.llm_timeout_seconds,
         )

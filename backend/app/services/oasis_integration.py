@@ -96,9 +96,9 @@ except ImportError as e:
     class ModelType:  # type: ignore
         pass
 
-# Nebius AI Studio configuration for Kimi K2
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
+# HybrIE endpoint configuration for OASIS simulation
+HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
+HYBRIE_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
 
 
 # =============================================================================
@@ -229,35 +229,35 @@ class OASISSimulator:
         self.db_path = None
         
     async def initialize(self):
-        """Initialize the LLM model for OASIS using Nebius Kimi K2."""
+        """Initialize the LLM model for OASIS using HybrIE Kimi K2."""
         if not self.use_oasis:
             logger.info("Using fallback simulation (OASIS not available)")
             return
         
         try:
-            # Use Nebius AI Studio with Kimi K2 via OpenAI-compatible API
-            nebius_api_key = getattr(settings, "NEBIUS_API_KEY", "")
-            if not nebius_api_key:
-                raise ValueError("NEBIUS_API_KEY is required for OASIS simulations")
+            # Use HybrIE AI Studio with Kimi K2 via OpenAI-compatible API
+            hybrie_api_key = settings.HYBRIE_API_KEY
+            if not hybrie_api_key:
+                raise ValueError("HYBRIE_API_KEY is required for OASIS simulations")
             
             # CAMEL/OASIS supports OpenAI-compatible endpoints
-            # Configure to use Nebius AI Studio
-            os.environ["OPENAI_API_KEY"] = nebius_api_key
-            os.environ["OPENAI_API_BASE"] = NEBIUS_BASE_URL
+            # Configure to use HybrIE
+            os.environ["OPENAI_API_KEY"] = hybrie_api_key
+            os.environ["OPENAI_API_BASE"] = HYBRIE_API_URL
             
-            # Create model using Nebius Kimi K2 (thinking model)
+            # Create model using HybrIE Kimi K2 (thinking model)
             self.model = ModelFactory.create(
                 model_platform=ModelPlatformType.OPENAI,  # OpenAI-compatible interface
                 model_type=ModelType.GPT_4O_MINI,  # Placeholder type, actual model specified below
                 model_config_dict={
-                    "model": NEBIUS_KIMI_K2_MODEL,
-                    "api_key": nebius_api_key,
-                    "base_url": NEBIUS_BASE_URL,
+                    "model": HYBRIE_KIMI_K2_MODEL,
+                    "api_key": hybrie_api_key,
+                    "base_url": HYBRIE_API_URL,
                     "temperature": 0.7,
                     "max_tokens": 4096,
                 }
             )
-            logger.info(f"OASIS model initialized: Nebius Kimi K2 Thinking ({NEBIUS_KIMI_K2_MODEL})")
+            logger.info(f"OASIS model initialized: HybrIE ({HYBRIE_KIMI_K2_MODEL})")
             
         except Exception as e:
             logger.error(f"Failed to initialize OASIS model: {e}")

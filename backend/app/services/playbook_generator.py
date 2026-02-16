@@ -1,7 +1,7 @@
 """
 LLM Playbook Generator Service
 
-Uses Nebius Kimi K2 Thinking model to generate:
+Uses HybrIE Kimi K2 Thinking model to generate:
 - Value propositions tailored to ICP
 - Objection handlers based on common concerns
 - Discovery questions for sales conversations
@@ -31,9 +31,9 @@ from app.services.trace_logger import ChatTraceLogger
 
 logger = logging.getLogger(__name__)
 
-# Nebius AI Studio configuration
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
+# HybrIE inference (OpenAI-compatible) configuration
+HYBRIE_API_URL = settings.HYBRIE_API_URL.rstrip("/")
+HYBRIE_KIMI_K2_MODEL = "moonshotai/Kimi-K2.5"
 
 # Trace context type
 GROWTH_PLAYBOOK_CONTEXT = "growth_playbook"
@@ -50,23 +50,23 @@ async def call_kimi_k2(
     max_tokens: int = 4096,
 ) -> Dict[str, Any]:
     """
-    Call Nebius Kimi K2 Thinking model.
+    Call HybrIE Kimi K2 Thinking model.
     
     Returns parsed JSON response or raw text.
     """
-    api_key = settings.NEBIUS_API_KEY
+    api_key = settings.HYBRIE_API_KEY
     if not api_key:
-        raise ValueError("NEBIUS_API_KEY is required for playbook generation")
+        raise ValueError("HYBRIE_API_KEY is required for playbook generation")
     
     async with httpx.AsyncClient(timeout=120.0) as client:
         response = await client.post(
-            f"{NEBIUS_BASE_URL}/chat/completions",
+            f"{HYBRIE_API_URL}/chat/completions",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             json={
-                "model": NEBIUS_KIMI_K2_MODEL,
+                "model": HYBRIE_KIMI_K2_MODEL,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -447,7 +447,7 @@ async def generate_full_playbook(
         "icp_id": str(icp.id),
         "icp_name": icp.name,
         "generated_at": datetime.utcnow().isoformat(),
-        "model": NEBIUS_KIMI_K2_MODEL,
+        "model": HYBRIE_KIMI_K2_MODEL,
     }
     
     # Generate each section

@@ -355,7 +355,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: 40, opacity: 0 }}
               transition={{ type: 'spring', stiffness: 320, damping: 32 }}
-              className="fixed inset-x-0 bottom-0 z-[80] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
+              className="fixed inset-x-0 bottom-0 z-[80] flex h-[min(52svh,460px)] flex-col overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
             >
               <div className="flex items-center justify-between px-4 py-4 border-b border-border">
                 <div>
@@ -377,11 +377,11 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
                   value={toolQuery}
                   onChange={(e) => setToolQuery(e.target.value)}
                   placeholder="Search tools"
-                  className="w-full rounded-xl border border-border bg-secondary/20 px-3 py-2 text-sm outline-none"
+                  className="w-full rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[16px] outline-none"
                 />
               </div>
 
-              <div className="max-h-[60dvh] overflow-y-auto">
+              <div className="min-h-0 flex-1 overflow-y-auto">
                 {tools.map((t) => (
                   <button
                     key={t.key}

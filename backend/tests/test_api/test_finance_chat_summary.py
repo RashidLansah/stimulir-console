@@ -32,7 +32,7 @@ def finance_chat_client():
 
 
 def test_session_summary_endpoint_returns_fallback_when_key_missing(finance_chat_client, monkeypatch):
-    monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    monkeypatch.delenv("HYBRIE_API_KEY", raising=False)
 
     response = finance_chat_client.post(
         "/api/v1/finance-chat/session-summary",
@@ -52,7 +52,7 @@ def test_session_summary_endpoint_returns_fallback_when_key_missing(finance_chat
 
 
 def test_session_summary_endpoint_uses_llm_output_when_available(finance_chat_client, monkeypatch):
-    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    monkeypatch.setenv("HYBRIE_API_KEY", "test-key")
 
     fake_llm = AsyncMock()
     fake_llm.generate = AsyncMock(

@@ -177,7 +177,7 @@ class SandboxAgentService:
             "model": getattr(
                 settings,
                 "SANDBOX_AGENT_DEFAULT_MODEL",
-                "nebius-token-factory/moonshotai/Kimi-K2.5",
+                "hybrie-token-factory/moonshotai/Kimi-K2.5",
             ),
         }
 
@@ -351,7 +351,7 @@ class SandboxAgentService:
                 "model": getattr(
                     settings,
                     "SANDBOX_AGENT_DEFAULT_MODEL",
-                    "nebius-token-factory/moonshotai/Kimi-K2.5",
+                    "hybrie-token-factory/moonshotai/Kimi-K2.5",
                 ),
             },
             "agents": upstream.agents,
@@ -410,7 +410,7 @@ class SandboxAgentService:
             "model": getattr(
                 settings,
                 "SANDBOX_AGENT_DEFAULT_MODEL",
-                "nebius-token-factory/moonshotai/Kimi-K2.5",
+                "hybrie-token-factory/moonshotai/Kimi-K2.5",
             ),
         }
         try:

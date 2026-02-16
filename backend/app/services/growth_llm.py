@@ -1,39 +1,27 @@
 """
 Growth Engine LLM Service
 
-Provides LLM-powered content generation for the Growth Engine using Nebius AI Studio.
-Uses the same OpenAI-compatible API pattern as browser_use.py.
+Provides LLM-powered content generation for the Growth Engine via the shared
+HybrIE inference router.
 """
 import json
 import logging
-import os
 from typing import Dict, Any, Optional, List
 
-import httpx
-from pydantic import BaseModel
-
 from app.core.config import settings
+from app.services.inference.router import (
+    InferenceRequest,
+    get_inference_router,
+)
 
 logger = logging.getLogger(__name__)
 
 # =============================================================================
-# NEBIUS AI STUDIO CONFIGURATION
+# HybrIE configuration
 # =============================================================================
 
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-
-# Default model for chat
-NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
-
-# Vision model for image processing
-NEBIUS_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
-
-# Alternative models available on Nebius (as of Jan 2026):
-# - "moonshotai/Kimi-K2.5" - Default
-# - "MiniMaxAI/MiniMax-M2.1" - Fallback (fast)
-# - "Qwen/Qwen2.5-VL-72B-Instruct" - Multimodal (vision + language), 32K context (VISION)
-# - "moonshotai/Kimi-K2-Thinking" - Deep reasoning, slower but more thoughtful
-# - "Qwen/Qwen3-Coder-480B-A35B-Instruct" - Best for code generation
+HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
+HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 
 
 # =============================================================================
@@ -43,7 +31,7 @@ NEBIUS_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 class GrowthLLMClient:
     """
     LLM client for Growth Engine content generation.
-    Uses Nebius AI Studio via OpenAI-compatible API.
+    Uses HybrIE unified inference endpoint via shared router.
     
     Supports two models:
     - Default (Kimi K2.5): General chat with reasoning and tool calling
@@ -52,18 +40,35 @@ class GrowthLLMClient:
     
     def __init__(
         self,
-        api_key: Optional[str] = None,
-        base_url: str = NEBIUS_BASE_URL,
-        model: str = NEBIUS_MODEL,
-        vision_model: str = NEBIUS_VISION_MODEL,
+        model: str = HYBRIE_MODEL,
+        vision_model: str = HYBRIE_VISION_MODEL,
+        provider_hint: Optional[str] = None,
     ):
-        self.api_key = api_key or os.getenv('NEBIUS_API_KEY') or getattr(settings, 'NEBIUS_API_KEY', None)
-        self.base_url = base_url
         self.model = model
         self.vision_model = vision_model
-        
-        if not self.api_key:
-            logger.warning("No Nebius API key configured - LLM features will be disabled")
+        self.provider_hint = provider_hint
+        self._router = get_inference_router()
+
+    @staticmethod
+    def _try_parse_json(content: Any) -> Any:
+        if not isinstance(content, str):
+            return content
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            # Best effort for non-strict JSON in model output
+            import re
+
+            json_match = re.search(r'(\{[\s\S]*\}|\[[\s\S]*\])', content)
+            if json_match:
+                try:
+                    return json.loads(json_match.group(1))
+                except Exception:
+                    return content
+        return content
+
+    def is_configured(self) -> bool:
+        return self._router.has_configured_provider()
     
     async def generate(
         self,
@@ -86,91 +91,79 @@ class GrowthLLMClient:
         Returns:
             Dict with 'success', 'content', and optionally 'error'
         """
-        if not self.api_key:
+        if not self.is_configured():
             return {
                 "success": False,
                 "error": "no_api_key",
-                "message": "Nebius API key not configured. Set NEBIUS_API_KEY env var.",
+                "message": "HybrIE is not configured. Set HYBRIE_API_URL and HYBRIE_API_KEY.",
             }
-        
+
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
-        
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "top_p": 0.9,
-        }
-        
-        # Add JSON mode if requested
+
+        request = InferenceRequest(
+            messages=messages,
+            model_hint=self.model,
+            provider_hint=self.provider_hint,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            response_format=response_format,
+        )
+
+        response = await self._router.chat(request)
+
+        if not response.success:
+            return {
+                "success": False,
+                "error": "api_error",
+                "message": response.raw_error or "API request failed",
+                "details": response.raw_error,
+                "provider": response.provider,
+                "model": response.model,
+            }
+
+        content = response.text
         if response_format == "json":
-            payload["response_format"] = {"type": "json_object"}
-        
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
+            content = self._try_parse_json(response.text)
+
+        return {
+            "success": True,
+            "content": content,
+            "model": response.model,
+            "usage": response.usage,
+            "provider": response.provider,
+            "latency_ms": response.latency_ms,
         }
-        
-        try:
-            logger.info(f"Calling Nebius API: model={self.model}, prompt_len={len(prompt)}")
-            async with httpx.AsyncClient(timeout=30.0) as client:  # 30s timeout
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    content = data["choices"][0]["message"]["content"]
-                    
-                    # Try to parse as JSON if requested
-                    if response_format == "json":
-                        try:
-                            content = json.loads(content)
-                        except json.JSONDecodeError:
-                            # Try to extract JSON from response
-                            import re
-                            json_match = re.search(r'(\{[\s\S]*\}|\[[\s\S]*\])', content)
-                            if json_match:
-                                try:
-                                    content = json.loads(json_match.group(1))
-                                except:
-                                    pass
-                    
-                    return {
-                        "success": True,
-                        "content": content,
-                        "model": self.model,
-                        "usage": data.get("usage", {}),
-                    }
-                else:
-                    logger.error(f"Nebius API error: {response.status_code} - {response.text}")
-                    return {
-                        "success": False,
-                        "error": "api_error",
-                        "message": f"API returned {response.status_code}",
-                        "details": response.text,
-                    }
-                    
-        except httpx.RequestError as e:
-            logger.error(f"Failed to connect to Nebius API: {e}")
+
+    async def generate_image_response(
+        self,
+        message: str,
+        image_payload: Optional[Dict[str, Any]] = None,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        response_format: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Alias kept for backward compatibility; delegates to analyze_image."""
+        if not image_payload:
             return {
                 "success": False,
-                "error": "connection_error",
-                "message": str(e),
+                "error": "no_image",
+                "message": "No image payload provided.",
             }
-        except Exception as e:
-            logger.error(f"LLM generation failed: {e}")
-            return {
-                "success": False,
-                "error": "generation_error",
-                "message": str(e),
-            }
+        image_url = image_payload.get("image_url") if isinstance(image_payload, dict) else None
+        image_base64 = image_payload.get("image_base64") if isinstance(image_payload, dict) else None
+        return await self.analyze_image(
+            prompt=message,
+            system_prompt=system_prompt,
+            image_url=image_url,
+            image_base64=image_base64,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
 
     async def analyze_image(
         self,
@@ -195,11 +188,11 @@ class GrowthLLMClient:
         Returns:
             Dict with 'success', 'content', and optionally 'error'
         """
-        if not self.api_key:
+        if not self.is_configured():
             return {
                 "success": False,
                 "error": "no_api_key",
-                "message": "Nebius API key not configured.",
+                "message": "HybrIE is not configured.",
             }
         
         if not image_url and not image_base64:
@@ -239,59 +232,34 @@ class GrowthLLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": content})
         
-        payload = {
-            "model": self.vision_model,  # Use vision model for images
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        
-        try:
-            logger.info(f"Analyzing image with vision model: {self.vision_model}")
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    content = data["choices"][0]["message"]["content"]
-                    return {
-                        "success": True,
-                        "content": content,
-                        "model": self.vision_model,
-                        "usage": data.get("usage", {}),
-                    }
-                else:
-                    logger.error(f"Vision API error: {response.status_code} - {response.text}")
-                    return {
-                        "success": False,
-                        "error": "api_error",
-                        "message": f"API returned {response.status_code}",
-                        "details": response.text,
-                    }
-                    
-        except httpx.RequestError as e:
-            logger.error(f"Failed to connect to Nebius API: {e}")
+        request = InferenceRequest(
+            messages=messages,
+            model_hint=self.vision_model,
+            provider_hint=self.provider_hint,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            features=["vision"],
+        )
+
+        response = await self._router.chat(request)
+        if not response.success:
             return {
                 "success": False,
-                "error": "connection_error",
-                "message": str(e),
+                "error": "api_error",
+                "message": response.raw_error or "API request failed",
+                "details": response.raw_error,
+                "provider": response.provider,
+                "model": response.model,
             }
-        except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
-            return {
-                "success": False,
-                "error": "analysis_error",
-                "message": str(e),
-            }
+
+        return {
+            "success": True,
+            "content": response.text,
+            "model": response.model,
+            "usage": response.usage,
+            "provider": response.provider,
+            "latency_ms": response.latency_ms,
+        }
 
     async def generate_stream(
         self,
@@ -314,10 +282,10 @@ class GrowthLLMClient:
         Yields:
             Dict with 'type' (content/done/error) and 'content' or 'error'
         """
-        if not self.api_key:
+        if not self.is_configured():
             yield {
                 "type": "error",
-                "error": "Nebius API key not configured. Set NEBIUS_API_KEY env var.",
+                "error": "HybrIE is not configured. Set HYBRIE_API_URL and HYBRIE_API_KEY.",
             }
             return
         
@@ -326,81 +294,17 @@ class GrowthLLMClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
         
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "top_p": 0.9,
-            "stream": True,  # Enable streaming
-        }
-        
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        
-        try:
-            logger.info(f"Calling Nebius API (streaming): model={self.model}, prompt_len={len(prompt)}")
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self.base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                ) as response:
-                    if response.status_code != 200:
-                        error_text = await response.aread()
-                        logger.error(f"Nebius API error: {response.status_code} - {error_text}")
-                        yield {
-                            "type": "error",
-                            "error": f"API returned {response.status_code}",
-                        }
-                        return
-                    
-                    # Process SSE stream
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        
-                        # SSE format: "data: {...}"
-                        if line.startswith("data: "):
-                            data_str = line[6:]  # Remove "data: " prefix
-                            
-                            if data_str.strip() == "[DONE]":
-                                yield {"type": "done"}
-                                return
-                            
-                            try:
-                                data = json.loads(data_str)
-                                choices = data.get("choices", [])
-                                if choices:
-                                    delta = choices[0].get("delta", {})
-                                    content = delta.get("content", "")
-                                    if content:
-                                        yield {
-                                            "type": "content",
-                                            "content": content,
-                                        }
-                            except json.JSONDecodeError:
-                                # Skip malformed lines
-                                continue
-                    
-                    # Stream ended
-                    yield {"type": "done"}
-                    
-        except httpx.RequestError as e:
-            logger.error(f"Failed to connect to Nebius API: {e}")
-            yield {
-                "type": "error",
-                "error": str(e),
-            }
-        except Exception as e:
-            logger.error(f"LLM streaming failed: {e}")
-            yield {
-                "type": "error",
-                "error": str(e),
-            }
+        request = InferenceRequest(
+            messages=messages,
+            model_hint=self.model,
+            provider_hint=self.provider_hint,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+        )
+
+        async for chunk in self._router.chat_stream(request):
+            yield chunk
 
 
 # =============================================================================

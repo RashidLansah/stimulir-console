@@ -9,7 +9,7 @@
 # - Python 3.11 with browser-use and playwright
 # - Xvfb virtual display for headed browser (optional)
 # - noVNC for live viewing (agent mode)
-# - Multi-model support via Nebius AI Studio
+# - Multi-model support via HybrIE AI Studio
 
 FROM python:3.11-slim
 
@@ -83,7 +83,7 @@ COPY . .
 
 # Environment variables
 ENV DISPLAY=:99
-ENV NEBIUS_API_KEY=""
+ENV HYBRIE_API_KEY=""
 ENV VNC_PASSWORD="none"
 ENV VNC_PORT=5900
 ENV NOVNC_PORT=6080

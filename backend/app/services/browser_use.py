@@ -5,7 +5,7 @@ Self-hosted browser-use with storage_state injection for executing browser mode 
 
 Key features:
 - Uses browser-use library for browser automation
-- Uses Nebius AI Studio with Kimi K2.5 model (default)
+- Uses HybrIE AI Studio with Kimi K2.5 model (default)
 - Injects storage_state (cookies + localStorage) from extension
 - Runs headed browser with Xvfb for noVNC live view
 - Disables highlight elements for cleaner UX
@@ -15,12 +15,12 @@ Key features:
 Reference:
 - browser-use docs: https://docs.browser-use.com/customize/browser-settings
 - storage_state support: GitHub issue #702 (CLOSED as COMPLETED)
-- Nebius AI Studio: https://studio.nebius.ai
+- HybrIE AI Studio: https://studio.hybrie.ai
 """
 
-# Nebius AI Studio configuration
-NEBIUS_BASE_URL = "https://api.studio.nebius.com/v1"
-NEBIUS_MODEL = "moonshotai/Kimi-K2.5"
+# HybrIE inference endpoint (OpenAI-compatible)
+HYBRIE_API_URL = settings.HYBRIE_API_URL
+HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
 
 # Agent GUI Protocol: System prompt for dynamic input requests
 # The agent can request user input by outputting a special JSON structure
@@ -482,7 +482,7 @@ class BrowserUseService:
         """
         Internal method to execute task with browser-use.
 
-        Uses Nebius AI Studio with Kimi K2 Thinking model.
+        Uses HybrIE AI Studio with Kimi K2 Thinking model.
         Supports Agent GUI Protocol for dynamic user input requests.
 
         Args:
@@ -494,13 +494,13 @@ class BrowserUseService:
         Returns:
             Execution result dict
         """
-        # Get Nebius API key from environment
-        nebius_api_key = os.getenv('NEBIUS_API_KEY') or getattr(settings, 'nebius_api_key', None)
-        if not nebius_api_key:
+        # Get HybrIE API key from environment
+        hybrie_api_key = settings.HYBRIE_API_KEY
+        if not hybrie_api_key:
             return {
                 'success': False,
-                'reason': 'no_nebius_api_key',
-                'message': 'Nebius API key not configured for browser-use execution. Set NEBIUS_API_KEY env var.',
+                'reason': 'no_hybrie_api_key',
+                'message': 'HybrIE API not configured for browser-use execution. Set HYBRIE_API_KEY env var.',
             }
 
         # Configure browser:
@@ -512,12 +512,12 @@ class BrowserUseService:
             highlight_elements=False,  # Disable red boundary highlighting
         )
 
-        # Create LLM for agent using Nebius AI Studio (OpenAI-compatible API)
+        # Create LLM for agent using HybrIE (OpenAI-compatible API)
         # Uses Kimi K2 Thinking model
         llm = self._ChatOpenAI(
-            model=NEBIUS_MODEL,
-            api_key=nebius_api_key,
-            base_url=NEBIUS_BASE_URL,
+            model=HYBRIE_MODEL,
+            api_key=hybrie_api_key,
+            base_url=HYBRIE_API_URL,
             temperature=0.3,  # Lower temperature for more deterministic browser actions
             top_p=0.85,
             max_tokens=8192,  # Ensure response isn't truncated
@@ -868,9 +868,9 @@ class BrowserUseService:
         except ImportError:
             dependencies['playwright'] = False
 
-        # Check Nebius API key (required for LLM)
-        nebius_api_key = os.getenv('NEBIUS_API_KEY') or getattr(settings, 'nebius_api_key', None)
-        dependencies['nebius_api_key'] = bool(nebius_api_key)
+        # Check HybrIE API key (required for LLM)
+        hybrie_api_key = settings.HYBRIE_API_KEY
+        dependencies['hybrie_api_key'] = bool(hybrie_api_key)
 
         # browser-use 0.11.x includes ChatOpenAI, no need for langchain_openai
         all_healthy = all(dependencies.values())
@@ -879,8 +879,8 @@ class BrowserUseService:
             'healthy': all_healthy,
             'message': 'All dependencies available' if all_healthy else 'Some dependencies missing',
             'dependencies': dependencies,
-            'model': NEBIUS_MODEL,
-            'base_url': NEBIUS_BASE_URL,
+            'model': HYBRIE_MODEL,
+            'base_url': HYBRIE_API_URL,
         }
 
 

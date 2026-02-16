@@ -3178,7 +3178,7 @@ async def generate_playbook(
     current_user: dict = Depends(superadmin_only),
 ):
     """
-    Generate a playbook using LLM (Nebius Kimi K2 Thinking).
+    Generate a playbook using LLM (HybrIE Kimi K2 Thinking).
     
     This will use AI to generate:
     - Value propositions tailored to the ICP
@@ -6239,11 +6239,9 @@ async def chat_completion(
 ):
     """
     Simple chat completion endpoint for the Growth Agent Chat.
-    Uses the Nebius AI (Qwen) model for fast responses.
+    Uses the HybrIE AI (Qwen) model for fast responses.
     Falls back to a helpful message if LLM is unavailable.
     """
-    import os
-    
     logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     
     # Get the last user message
@@ -6256,22 +6254,20 @@ async def chat_completion(
     logger.info(f"User message: {last_user_message[:100]}...")
 
     # Check if LLM is configured
-    nebius_key = os.getenv('NEBIUS_API_KEY')
-    if not nebius_key:
-        logger.warning("No NEBIUS_API_KEY configured, returning fallback response")
+    from app.services.growth_llm import get_growth_llm
+    if not get_growth_llm().is_configured():
+        logger.warning("No HYBRIE_API_KEY configured, returning fallback response")
         return ChatResponse(
             success=True,
-            content=f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses.",
+            content=f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing HYBRIE_API_KEY). Please configure it in your .env file to enable AI responses.",
             model="fallback",
         )
-    
-    from app.services.growth_llm import get_growth_llm
     
     llm = get_growth_llm()
     system_prompt = get_chat_system_prompt(request.mode, request.context)
     
     try:
-        logger.info(f"Calling Nebius LLM...")
+        logger.info(f"Calling HybrIE LLM...")
         result = await llm.generate(
             prompt=prompt,
             system_prompt=system_prompt,
@@ -6332,17 +6328,15 @@ async def chat_completion_stream(
     logger.info(f"User message (stream): {last_user_message[:100]}...")
 
     # Check if LLM is configured
-    nebius_key = os.getenv('NEBIUS_API_KEY')
-    if not nebius_key:
+    from app.services.growth_llm import get_growth_llm
+    if not get_growth_llm().is_configured():
         async def fallback_stream():
-            fallback_msg = f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing NEBIUS_API_KEY). Please configure it in your .env file to enable AI responses."
+            fallback_msg = f"I received your message: \"{last_user_message}\"\n\nThe AI assistant is not fully configured yet (missing HYBRIE_API_KEY). Please configure it in your .env file to enable AI responses."
             # Stream word by word for demo effect
             for word in fallback_msg.split(' '):
                 yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         return StreamingResponse(fallback_stream(), media_type="text/event-stream")
-    
-    from app.services.growth_llm import get_growth_llm
     
     llm = get_growth_llm()
     system_prompt = get_chat_system_prompt(request.mode, request.context)
@@ -6650,15 +6644,13 @@ async def action_aware_chat(
     logger.info(f"Detected intent: {intent}")
     
     # Check if LLM is configured
-    nebius_key = os.getenv('NEBIUS_API_KEY')
-    if not nebius_key:
+    from app.services.growth_llm import get_growth_llm
+    if not get_growth_llm().is_configured():
         return ActionChatResponse(
             success=True,
-            content="AI assistant not configured (missing NEBIUS_API_KEY). Cannot process action requests.",
+            content="AI assistant not configured (missing HYBRIE_API_KEY). Cannot process action requests.",
             model="fallback",
         )
-    
-    from app.services.growth_llm import get_growth_llm
     
     llm = get_growth_llm()
     system_prompt = get_action_system_prompt(request.mode, request.attachments)

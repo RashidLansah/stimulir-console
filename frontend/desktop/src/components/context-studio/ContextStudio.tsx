@@ -693,7 +693,7 @@ function ChatInputArea({
                 animate={{ y: 0, opacity: 1 }}
                 exit={{ y: 40, opacity: 0 }}
                 transition={{ type: 'spring', stiffness: 320, damping: 32 }}
-                className="fixed inset-x-0 bottom-0 z-[1010] overflow-hidden rounded-t-3xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] pb-[calc(env(safe-area-inset-bottom)+12px)]"
+                className="fixed inset-x-0 bottom-0 z-[1010] flex h-[min(52svh,460px)] flex-col overflow-hidden rounded-t-3xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)] pb-[calc(env(safe-area-inset-bottom)+12px)]"
               >
                 <div className="px-4 pt-3 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
                   <div className="flex items-center justify-between">
@@ -715,10 +715,10 @@ function ChatInputArea({
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
                       placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
-                      className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-sm outline-none"
+                      className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   </div>
-                <div className="max-h-[70dvh] overflow-auto">
+                <div className="min-h-0 flex-1 overflow-y-auto">
                   {toolsDrawerSuggestions.length === 0 ? (
                     <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
                   ) : (

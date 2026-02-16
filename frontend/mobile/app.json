@@ -14,7 +14,9 @@
         "CFBundleDisplayName": "Stimulir Console",
         "CFBundleName": "Stimulir Console",
         "NSFaceIDUsageDescription": "Unlock Stimulir Console using Face ID.",
-        "UIBackgroundModes": ["remote-notification"]
+        "UIBackgroundModes": [
+          "remote-notification"
+        ]
       }
     },
     "android": {
@@ -27,7 +29,11 @@
       "versionCode": 5,
       "permissions": []
     },
-    "plugins": ["./plugins/withPodfileProject"],
+    "plugins": [
+      "./plugins/withPodfileProject",
+      "expo-web-browser",
+      "expo-asset"
+    ],
     "extra": {
       "apiUrl": "https://api.stimulir.com",
       "consoleUrl": "https://console.stimulir.com",

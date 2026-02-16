@@ -116,10 +116,19 @@ jobs:
       - name: Resolve web build environment
         run: |
           set -euo pipefail
-          SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
-          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$SUPABASE_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
+          PUBLIC_SUPABASE_SECRET_ID="stimulir-${TARGET_ENV}/frontend/public"
+          SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$PUBLIC_SUPABASE_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
           SECRET_SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
           SECRET_SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
+
+          # Backwards-compat: older envs may still store these in backend/supabase.
+          if [ -z "${SECRET_SUPABASE_URL:-}" ] || [ -z "${SECRET_SUPABASE_ANON_KEY:-}" ]; then
+            FALLBACK_SECRET_ID="stimulir-${TARGET_ENV}/backend/supabase"
+            echo "WARN: Missing SUPABASE_URL/ANON_KEY in $PUBLIC_SUPABASE_SECRET_ID; falling back to $FALLBACK_SECRET_ID" >&2
+            SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id "$FALLBACK_SECRET_ID" --query SecretString --output text 2>/dev/null || printf '{}')"
+            SECRET_SUPABASE_URL="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_URL // empty')"
+            SECRET_SUPABASE_ANON_KEY="$(printf '%s' "$SECRET_JSON" | jq -r '.SUPABASE_ANON_KEY // empty')"
+          fi
 
           VITE_API_URL="${{ secrets.VITE_API_URL }}"
           if [ -z "${VITE_API_URL:-}" ]; then
@@ -127,7 +136,7 @@ jobs:
           fi
 
           if [ -z "$SECRET_SUPABASE_URL" ] || [ -z "$SECRET_SUPABASE_ANON_KEY" ]; then
-            echo "Missing required Supabase build variables; expected Secrets Manager: $SUPABASE_SECRET_ID" >&2
+            echo "Missing required Supabase build variables; expected Secrets Manager: $PUBLIC_SUPABASE_SECRET_ID" >&2
             exit 1
           fi
 
