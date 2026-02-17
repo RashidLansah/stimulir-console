@@ -13,6 +13,7 @@
       "infoPlist": {
         "CFBundleDisplayName": "Stimulir",
         "CFBundleName": "Stimulir",
+        "ITSAppUsesNonExemptEncryption": false,
         "NSFaceIDUsageDescription": "Unlock Stimulir using Face ID.",
         "UIBackgroundModes": [
           "remote-notification"
