@@ -6176,8 +6176,10 @@ from app.services.context_studio_artifacts import (  # noqa: E402
     extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
     find_likely_html_start,
+    looks_like_html_style_fragment,
     looks_like_meta_chat,
     strip_artifact_markup_for_stream,
+    strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
     wrap_bare_html_as_artifact,
 )
@@ -6395,9 +6397,12 @@ async def chat_completion(
 
             artifact: Optional[Dict[str, Any]] = None
             chat_part_override: Optional[str] = None
+            salvage_attempted = False
+            salvage_success = False
 
             wants_artifact = require_artifact or candidate is not None
             if wants_artifact and candidate is None and preferred_type == "text/html":
+                salvage_attempted = True
                 ctx = request.context or {}
                 month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
                 operation = str(ctx.get("operation_type") or "growth").replace("_", " ").title()
@@ -6409,18 +6414,46 @@ async def chat_completion(
                 )
                 if salvaged:
                     chat_part_override, artifact = salvaged
+                    salvage_success = True
 
-            if wants_artifact and artifact is None:
-                if candidate:
-                    ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
-                    if ok and (not require_artifact or candidate.get("type") == preferred_type):
-                        artifact = candidate
+                if wants_artifact and artifact is None:
+                    if candidate:
+                        ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                        if ok and (not require_artifact or candidate.get("type") == preferred_type):
+                            artifact = candidate
 
-                if artifact is None and require_artifact:
-                    artifact = build_deterministic_task_fallback_artifact(
-                        context=request.context,
-                        tasks=pinned_tasks,
-                        preferred_type=preferred_type,
+                    if artifact is None and require_artifact:
+                        try:
+                            ctx = request.context or {}
+                            candidate_type = (candidate or {}).get("type") if candidate else None
+                            candidate_state = "missing"
+                            if candidate_type:
+                                if require_artifact and candidate_type != preferred_type:
+                                    candidate_state = f"type_mismatch:{candidate_type}"
+                                else:
+                                    ok, reason = artifact_is_valid(
+                                        str(candidate_type), str((candidate or {}).get("content") or "")
+                                    )
+                                    candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                            logger.warning(
+                                "growth_chat artifact fallback used require_artifact=%s preferred_type=%s candidate=%s "
+                                "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
+                                require_artifact,
+                                preferred_type,
+                                candidate_state,
+                                salvage_attempted,
+                                salvage_success,
+                                str(ctx.get("domain") or ""),
+                                str(ctx.get("operation_type") or ""),
+                                str(ctx.get("month_key") or ""),
+                            )
+                        except Exception:
+                            pass
+                        artifact = build_deterministic_task_fallback_artifact(
+                            context=request.context,
+                            tasks=pinned_tasks,
+                            preferred_type=preferred_type,
                         source_text=strip_artifact_markup_for_stream(content) or content,
                     )
 
@@ -6428,7 +6461,10 @@ async def chat_completion(
                 chat_part = (chat_part_override or strip_artifact_markup_for_stream(content)).strip()
                 if require_artifact:
                     chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
-                if looks_like_meta_chat(chat_part) or not chat_part:
+                    chat_part = strip_meta_lines(chat_part)
+                    if looks_like_html_style_fragment(chat_part):
+                        chat_part = ""
+                if looks_like_meta_chat(chat_part) or looks_like_html_style_fragment(chat_part) or not chat_part:
                     chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
                 content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
 
@@ -6520,8 +6556,8 @@ async def chat_completion_stream(
                 async for chunk in llm.generate_stream(
                     prompt=prompt,
                     system_prompt=system_prompt,
-                    temperature=0.7,
-                    max_tokens=1024,
+                    temperature=0.5,
+                    max_tokens=2048,
                 ):
                     await queue.put(chunk)
             finally:
@@ -6579,6 +6615,9 @@ async def chat_completion_stream(
                     visible = strip_artifact_markup_for_stream(accumulated)
                     if require_artifact:
                         visible = truncate_visible_at_first_angle_bracket(visible)
+                        visible = strip_meta_lines(visible)
+                        if looks_like_html_style_fragment(visible):
+                            visible = ""
 
                     if visible.startswith(streamed_visible):
                         delta = visible[len(streamed_visible) :]
@@ -6593,6 +6632,10 @@ async def chat_completion_stream(
 
                 if chunk_type == "error":
                     reason = chunk.get("error") or "Streaming error"
+                    if reason == "No streamable content received from provider":
+                        # Provider streamed only non-user-visible tokens (e.g. reasoning). Allow
+                        # deterministic fallback generation after the stream closes.
+                        continue
                     terminated_early = True
                     async for line in _cancel(reason):
                         yield line
@@ -6616,12 +6659,15 @@ async def chat_completion_stream(
                 artifact: Optional[Dict[str, Any]] = None
                 chat_part_override: Optional[str] = None
                 wants_artifact = require_artifact or candidate is not None
+                salvage_attempted = False
+                salvage_success = False
 
                 if wants_artifact and candidate is None and preferred_type == "text/html":
                     ctx = request.context or {}
                     month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
                     operation = str(ctx.get("operation_type") or "growth").replace("_", " ").title()
                     salvage_title = f"{month_key} {operation} Summary".strip()
+                    salvage_attempted = True
                     salvaged = wrap_bare_html_as_artifact(
                         accumulated,
                         title=salvage_title,
@@ -6629,6 +6675,7 @@ async def chat_completion_stream(
                     )
                     if salvaged:
                         chat_part_override, artifact = salvaged
+                        salvage_success = True
 
                 if wants_artifact and artifact is None and candidate:
                     ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
@@ -6636,6 +6683,31 @@ async def chat_completion_stream(
                         artifact = candidate
 
                 if wants_artifact and artifact is None and require_artifact:
+                    try:
+                        ctx = request.context or {}
+                        candidate_type = (candidate or {}).get("type") if candidate else None
+                        candidate_state = "missing"
+                        if candidate_type:
+                            if require_artifact and candidate_type != preferred_type:
+                                candidate_state = f"type_mismatch:{candidate_type}"
+                            else:
+                                ok, reason = artifact_is_valid(str(candidate_type), str((candidate or {}).get("content") or ""))
+                                candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                        logger.warning(
+                            "growth_chat_stream artifact fallback used require_artifact=%s preferred_type=%s candidate=%s "
+                            "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
+                            require_artifact,
+                            preferred_type,
+                            candidate_state,
+                            salvage_attempted,
+                            salvage_success,
+                            str(ctx.get("domain") or ""),
+                            str(ctx.get("operation_type") or ""),
+                            str(ctx.get("month_key") or ""),
+                        )
+                    except Exception:
+                        pass
                     artifact = build_deterministic_task_fallback_artifact(
                         context=request.context,
                         tasks=pinned_tasks,
@@ -6650,6 +6722,32 @@ async def chat_completion_stream(
                             streamed_visible = chat_summary
                             yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
                     yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+
+            else:
+                # No user-visible content was produced; fall back deterministically so the
+                # UI doesn't get stuck with an empty stream.
+                chat_summary = build_deterministic_task_summary(request.context, pinned_tasks).strip()
+                if chat_summary:
+                    yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+
+                if require_artifact:
+                    artifact = build_deterministic_task_fallback_artifact(
+                        context=request.context,
+                        tasks=pinned_tasks,
+                        preferred_type=preferred_type,
+                        source_text=chat_summary or last_user_message,
+                    )
+                    yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+
+                try:
+                    logger.warning(
+                        "growth_chat_stream empty LLM output; used deterministic fallback domain=%s operation=%s month=%s",
+                        str((request.context or {}).get("domain") or ""),
+                        str((request.context or {}).get("operation_type") or ""),
+                        str((request.context or {}).get("month_key") or ""),
+                    )
+                except Exception:
+                    pass
 
             # Always terminate with a canonical done marker so clients can finalize UI state.
             yield f"data: {json.dumps({'type': 'done'})}\n\n"

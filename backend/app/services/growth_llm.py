@@ -20,7 +20,10 @@ logger = logging.getLogger(__name__)
 # HybrIE configuration
 # =============================================================================
 
-HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
+# Context Studio relies on streaming content. "Thinking"/reasoning models can emit long
+# reasoning-only streams that never produce `delta.content`, resulting in empty chat
+# streams and poor UX. Prefer an instruct model that streams visible content directly.
+HYBRIE_MODEL = "moonshotai/Kimi-K2-Instruct"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 
 
@@ -34,7 +37,7 @@ class GrowthLLMClient:
     Uses HybrIE unified inference endpoint via shared router.
     
     Supports two models:
-    - Default (Kimi K2.5): General chat with reasoning and tool calling
+    - Default (Kimi K2 Instruct): General chat and artifact generation with reliable streaming
     - Vision (Qwen2.5-VL): Image understanding and multimodal tasks
     """
     

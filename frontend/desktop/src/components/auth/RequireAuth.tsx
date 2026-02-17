@@ -18,6 +18,10 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
+  const needsBusinessDetails =
+    user.signup_status === 'pending_approval' &&
+    (!user.signup_business_name || !user.signup_industry || !user.signup_job_role);
+
   const pendingOrRejected =
     user.signup_status === 'pending_approval' || user.signup_status === 'rejected';
 
@@ -29,7 +33,15 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     );
   }
 
-  if (pendingOrRejected && location.pathname !== '/signup/status') {
+  if (needsBusinessDetails && location.pathname !== '/signup/details') {
+    return <Navigate to="/signup/details" state={{ from: location }} replace />;
+  }
+
+  if (
+    pendingOrRejected &&
+    location.pathname !== '/signup/status' &&
+    location.pathname !== '/signup/details'
+  ) {
     return <Navigate to="/signup/status" state={{ from: location }} replace />;
   }
 

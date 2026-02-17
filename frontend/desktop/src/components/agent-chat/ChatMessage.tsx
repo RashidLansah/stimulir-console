@@ -433,18 +433,32 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
             </a>
           );
         },
+        p({ children, ...props }) {
+          return (
+            <p className="my-2 leading-relaxed first:mt-0 last:mb-0" {...props}>
+              {children}
+            </p>
+          );
+        },
         ul({ children, ...props }) {
           return (
-            <ul className="list-disc list-inside space-y-1" {...props}>
+            <ul className="my-2 list-disc list-outside pl-6 space-y-1.5" {...props}>
               {children}
             </ul>
           );
         },
         ol({ children, ...props }) {
           return (
-            <ol className="list-decimal list-inside space-y-1" {...props}>
+            <ol className="my-2 list-decimal list-outside pl-6 space-y-1.5" {...props}>
               {children}
             </ol>
+          );
+        },
+        li({ children, ...props }) {
+          return (
+            <li className="leading-relaxed" {...props}>
+              {children}
+            </li>
           );
         },
         blockquote({ children, ...props }) {

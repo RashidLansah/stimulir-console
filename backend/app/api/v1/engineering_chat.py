@@ -27,8 +27,10 @@ from app.services.context_studio_artifacts import (
     build_deterministic_task_summary,
     extract_artifacts_from_text,
     extract_pinned_tasks_from_messages,
+    looks_like_html_style_fragment,
     looks_like_meta_chat,
     strip_artifact_markup_for_stream,
+    strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
     wrap_bare_html_as_artifact,
 )
@@ -225,6 +227,8 @@ async def engineering_chat(
 
         artifact: Optional[Dict[str, Any]] = None
         chat_part_override: Optional[str] = None
+        salvage_attempted = False
+        salvage_success = False
 
         if candidate:
             ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
@@ -236,11 +240,36 @@ async def engineering_chat(
             month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
             operation = str(ctx.get("operation_type") or "engineering").replace("_", " ").title()
             salvage_title = f"{month_key} {operation} Summary".strip()
+            salvage_attempted = True
             salvaged = wrap_bare_html_as_artifact(content, title=salvage_title, preferred_type="text/html")
             if salvaged:
                 chat_part_override, artifact = salvaged
+                salvage_success = True
 
         if artifact is None:
+            try:
+                ctx = request.context or {}
+                candidate_type = (candidate or {}).get("type") if candidate else None
+                candidate_state = "missing"
+                if candidate_type:
+                    if candidate_type != preferred_type:
+                        candidate_state = f"type_mismatch:{candidate_type}"
+                    else:
+                        ok, reason = artifact_is_valid(str(candidate_type), str((candidate or {}).get("content") or ""))
+                        candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                logger.warning(
+                    "engineering_chat artifact fallback used preferred_type=%s candidate=%s salvage_attempted=%s salvage_success=%s "
+                    "operation=%s month=%s",
+                    preferred_type,
+                    candidate_state,
+                    salvage_attempted,
+                    salvage_success,
+                    str(ctx.get("operation_type") or ""),
+                    str(ctx.get("month_key") or ""),
+                )
+            except Exception:
+                pass
             artifact = build_deterministic_task_fallback_artifact(
                 context=request.context,
                 tasks=pinned_tasks,
@@ -250,7 +279,10 @@ async def engineering_chat(
 
         chat_part = (chat_part_override or strip_artifact_markup_for_stream(content)).strip()
         chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
-        if looks_like_meta_chat(chat_part) or not chat_part:
+        chat_part = strip_meta_lines(chat_part)
+        if looks_like_html_style_fragment(chat_part):
+            chat_part = ""
+        if looks_like_meta_chat(chat_part) or looks_like_html_style_fragment(chat_part) or not chat_part:
             chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
         content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
 
@@ -343,6 +375,9 @@ async def engineering_chat_stream(
                 # Artifact-required: never stream tags/HTML; keep accumulating for final extraction.
                 visible = strip_artifact_markup_for_stream(accumulated)
                 visible = truncate_visible_at_first_angle_bracket(visible)
+                visible = strip_meta_lines(visible)
+                if looks_like_html_style_fragment(visible):
+                    visible = ""
                 if visible.startswith(streamed_visible):
                     delta = visible[len(streamed_visible) :]
                 else:
@@ -354,35 +389,64 @@ async def engineering_chat_stream(
                     payload = {"type": "content", "content": delta}
                     yield f"data: {json.dumps(payload)}\n\n"
 
-            if require_artifact and accumulated.strip():
-                preferred_type = _preferred_artifact_type(request.context, model_content=accumulated)
-                raw_artifacts = extract_artifacts_from_text(accumulated)
-                candidate = raw_artifacts[0] if raw_artifacts else None
+                if require_artifact and accumulated.strip():
+                    preferred_type = _preferred_artifact_type(request.context, model_content=accumulated)
+                    raw_artifacts = extract_artifacts_from_text(accumulated)
+                    candidate = raw_artifacts[0] if raw_artifacts else None
 
-                artifact: Optional[Dict[str, Any]] = None
-                chat_part_override: Optional[str] = None
+                    artifact: Optional[Dict[str, Any]] = None
+                    chat_part_override: Optional[str] = None
+                    salvage_attempted = False
+                    salvage_success = False
 
-                if candidate:
-                    ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
-                    if ok and candidate.get("type") == preferred_type:
-                        artifact = candidate
+                    if candidate:
+                        ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                        if ok and candidate.get("type") == preferred_type:
+                            artifact = candidate
 
-                if artifact is None and preferred_type == "text/html":
-                    ctx = request.context or {}
-                    month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
-                    operation = str(ctx.get("operation_type") or "engineering").replace("_", " ").title()
-                    salvage_title = f"{month_key} {operation} Summary".strip()
-                    salvaged = wrap_bare_html_as_artifact(accumulated, title=salvage_title, preferred_type="text/html")
-                    if salvaged:
-                        chat_part_override, artifact = salvaged
+                    if artifact is None and preferred_type == "text/html":
+                        ctx = request.context or {}
+                        month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
+                        operation = str(ctx.get("operation_type") or "engineering").replace("_", " ").title()
+                        salvage_title = f"{month_key} {operation} Summary".strip()
+                        salvage_attempted = True
+                        salvaged = wrap_bare_html_as_artifact(accumulated, title=salvage_title, preferred_type="text/html")
+                        if salvaged:
+                            chat_part_override, artifact = salvaged
+                            salvage_success = True
 
-                if artifact is None:
-                    artifact = build_deterministic_task_fallback_artifact(
-                        context=request.context,
-                        tasks=pinned_tasks,
-                        preferred_type=preferred_type,
-                        source_text=strip_artifact_markup_for_stream(accumulated) or accumulated,
-                    )
+                    if artifact is None:
+                        try:
+                            ctx = request.context or {}
+                            candidate_type = (candidate or {}).get("type") if candidate else None
+                            candidate_state = "missing"
+                            if candidate_type:
+                                if candidate_type != preferred_type:
+                                    candidate_state = f"type_mismatch:{candidate_type}"
+                                else:
+                                    ok, reason = artifact_is_valid(
+                                        str(candidate_type), str((candidate or {}).get("content") or "")
+                                    )
+                                    candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                            logger.warning(
+                                "engineering_chat_stream artifact fallback used preferred_type=%s candidate=%s "
+                                "salvage_attempted=%s salvage_success=%s operation=%s month=%s",
+                                preferred_type,
+                                candidate_state,
+                                salvage_attempted,
+                                salvage_success,
+                                str(ctx.get("operation_type") or ""),
+                                str(ctx.get("month_key") or ""),
+                            )
+                        except Exception:
+                            pass
+                        artifact = build_deterministic_task_fallback_artifact(
+                            context=request.context,
+                            tasks=pinned_tasks,
+                            preferred_type=preferred_type,
+                            source_text=strip_artifact_markup_for_stream(accumulated) or accumulated,
+                        )
 
                 if not streamed_visible.strip():
                     chat_summary = build_deterministic_task_summary(request.context, pinned_tasks)

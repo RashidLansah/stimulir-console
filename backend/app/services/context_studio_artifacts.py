@@ -31,7 +31,69 @@ _LIKELY_HTML_TAG_RE = re.compile(
 )
 
 _META_CHAT_RE = re.compile(
-    r"(?i)\b(the user wants me|looking at the data|prepared\s+[a-z0-9 _-]+|open the artifact card|scope:\s*\d{4}-\d{2})\b"
+    r"(?i)\b("
+    r"the user wants me|"
+    r"looking at the data|"
+    r"prepared\s+[a-z0-9 _-]+|"
+    r"open the artifact card|"
+    r"scope:\s*\d{4}-\d{2}|"
+    r"i need to|"
+    r"i will\b|"
+    r"format contract|"
+    r"chat summary first|"
+    r"artifact xml"
+    r")\b"
+)
+
+_META_LINE_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:[-*]\s+|\d+[.)]\s+)?("
+    r"the user\b|"
+    r"looking at\b|"
+    r"i need\b|"
+    r"i will\b|"
+    r"here('?s)?\s+(the\s+)?plan\b|"
+    r"plan\s*:|"
+    r"format contract\b|"
+    r"response mode\b|"
+    r"artifact wrapper\b|"
+    r"wrapper rules\b|"
+    r"type-specific rules\b|"
+    r"chat summary\b|"
+    r"first provide\b|"
+    r"then provide\b"
+    r")"
+)
+
+_META_LINE_CONTAINS_RE = re.compile(
+    r"(?i)\b("
+    r"format contract|"
+    r"artifact xml|"
+    r"chat summary first|"
+    r"wrapper rules|"
+    r"type-specific rules|"
+    r"pinned context:\s*attachments"
+    r")\b"
+)
+
+_HTML_STYLE_FRAGMENT_RE = re.compile(
+    r"(?i)\b("
+    r"style\s*=|"
+    r"font-size\s*:|"
+    r"font-weight\s*:|"
+    r"grid-template-columns|"
+    r"display\s*:\s*grid|"
+    r"border-radius\s*:|"
+    r"border-collapse|"
+    r"white-space\s*:|"
+    r"color\s*:\s*#|"
+    r"background(?:-color)?\s*:\s*#|"
+    r"\d+px\b"
+    r")"
+)
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
 )
 
 
@@ -75,7 +137,8 @@ def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated art
         "identifier": identifier,
         "title": title,
         "type": artifact_type,
-        "content": clean_artifact_body(str(raw.get("content") or "")),
+        # Never leak full UUIDs into user-visible artifacts.
+        "content": redact_uuids(clean_artifact_body(str(raw.get("content") or ""))),
     }
 
 
@@ -218,7 +281,7 @@ def strip_artifact_markup_for_stream(content: str) -> str:
     cleaned = re.sub(r"</?antArtifact[^>]*>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned
+    return redact_uuids(cleaned)
 
 
 def truncate_visible_at_first_angle_bracket(text: str) -> str:
@@ -340,9 +403,13 @@ def extract_pinned_tasks_from_messages(messages: Iterable[Any]) -> List[Dict[str
         if not isinstance(data, dict):
             continue
 
+        raw_id = str(data.get("id") or att.get("id") or "").strip()
+        raw_ref = str(att.get("ref") or "").strip() or short_ref(raw_id, 8)
+
         tasks.append(
             {
-                "id": str(data.get("id") or att.get("id") or "").strip(),
+                "id": raw_id,
+                "ref": raw_ref,
                 "summary": str(data.get("summary") or data.get("title") or att.get("name") or "").strip(),
                 "status": str(data.get("status") or (att.get("metadata") or {}).get("status") or "").strip(),
                 "type": str(data.get("type") or (att.get("metadata") or {}).get("taskType") or "").strip(),
@@ -391,6 +458,56 @@ def looks_like_meta_chat(text: str) -> bool:
     return bool(_META_CHAT_RE.search(cleaned))
 
 
+def strip_meta_lines(text: str) -> str:
+    """Remove common "meta" / planning / contract-regurgitation lines.
+
+    IMPORTANT: This is used during streaming. It must be monotonic with respect to
+    newly appended tokens, so it uses prefix-based removal to avoid emitting a
+    partial line that later becomes removable.
+    """
+    if not text:
+        return ""
+    normalized = (text or "").replace("\r\n", "\n")
+    lines = normalized.splitlines()
+    kept: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if kept and kept[-1] != "":
+                kept.append("")
+            continue
+        if _META_LINE_PREFIX_RE.search(stripped) or _META_LINE_CONTAINS_RE.search(stripped):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def looks_like_html_style_fragment(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_HTML_STYLE_FRAGMENT_RE.search(cleaned))
+
+
+def short_ref(value: str, length: int = 8) -> str:
+    """Short, human-friendly reference for internal identifiers.
+
+    We never want to show full UUIDs in user-visible output. A short prefix is
+    usually enough for disambiguation when the user explicitly asks.
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    return text[: max(1, int(length))]
+
+
+def redact_uuids(text: str) -> str:
+    """Replace UUID-like identifiers with short refs in user-visible content."""
+    if not text:
+        return ""
+    return _UUID_RE.sub(lambda m: short_ref(m.group(0), 8), text)
+
+
 def build_deterministic_task_summary(context: Optional[Dict[str, Any]], tasks: List[Dict[str, Any]]) -> str:
     ctx = context or {}
     month_key = str(ctx.get("month_key") or ctx.get("monthKey") or "").strip()
@@ -401,19 +518,37 @@ def build_deterministic_task_summary(context: Optional[Dict[str, Any]], tasks: L
         key = _status_key(str(task.get("status") or ""))
         counts[key] = counts.get(key, 0) + 1
 
-    bits: List[str] = []
-    if task_total:
-        bits.append(f"{task_total} tasks")
-    for label in ("failed", "needs_context", "pending", "completed"):
-        if counts.get(label):
-            bits.append(f"{counts[label]} {label.replace('_', ' ')}")
-    if month_key:
-        bits.append(month_key)
+    failed = counts.get("failed", 0)
+    needs_ctx = counts.get("needs_context", 0)
+    pending = counts.get("pending", 0)
 
-    if not bits:
-        return "Prepared a deterministic fallback artifact."
-    head = ": ".join([bits[0], ", ".join(bits[1:])]) if len(bits) > 1 else bits[0]
-    return f"{head}. Artifact includes a ranked stack, chart, and next actions."
+    scope_bits: List[str] = []
+    if month_key:
+        scope_bits.append(month_key)
+    if task_total:
+        scope_bits.append(f"{task_total} tasks")
+
+    risk_bits: List[str] = []
+    if failed:
+        risk_bits.append(f"{failed} failed")
+    if needs_ctx:
+        risk_bits.append(f"{needs_ctx} needs context")
+    if not risk_bits and pending:
+        risk_bits.append(f"{pending} pending")
+
+    next_action = "Open the artifact for the ranked stack and chart."
+    if failed:
+        next_action = "Triage failed tasks first, then resolve context gaps."
+    elif needs_ctx:
+        next_action = "Resolve missing context first, then work through pending tasks."
+
+    bullets: List[str] = []
+    if scope_bits:
+        bullets.append(f"- **Scope:** {' · '.join(scope_bits)}")
+    if risk_bits:
+        bullets.append(f"- **Top risks:** {' · '.join(risk_bits)}")
+    bullets.append(f"- **Next action:** {next_action}")
+    return "\n".join(bullets[:3]).strip() or "- Open the artifact for details."
 
 
 def build_deterministic_task_fallback_artifact(
@@ -433,7 +568,11 @@ def build_deterministic_task_fallback_artifact(
     if not tasks:
         raw_ids = ctx.get("task_ids") or ctx.get("taskIds") or []
         if isinstance(raw_ids, list):
-            tasks = [{"id": str(v), "summary": "", "status": "", "type": ""} for v in raw_ids if str(v).strip()]
+            tasks = [
+                {"id": str(v), "ref": short_ref(str(v), 8), "summary": "", "status": "", "type": ""}
+                for v in raw_ids
+                if str(v).strip()
+            ]
 
     if preferred_type != "text/html":
         # Plain markdown fallback (still deterministic).
@@ -445,10 +584,18 @@ def build_deterministic_task_fallback_artifact(
             for task in tasks[:20]:
                 status = _status_key(str(task.get("status") or ""))
                 ttype = _type_key(str(task.get("type") or ""))
-                label = task.get("summary") or task.get("id") or "task"
+                summary_label = str(task.get("summary") or "").strip()
+                ref = str(task.get("ref") or "").strip() or short_ref(str(task.get("id") or ""), 8)
+                if summary_label:
+                    label = summary_label
+                elif ref:
+                    label = f"Task (Ref: {ref})"
+                else:
+                    label = "Task"
                 lines.append(f"- [{status}] {label} ({ttype})")
         notes = (source_text or "").strip()
         if notes and not looks_like_meta_chat(notes):
+            notes = redact_uuids(notes)
             lines.append("")
             lines.append("Notes:")
             lines.append(notes)
@@ -502,7 +649,7 @@ def build_deterministic_task_fallback_artifact(
         severity = _severity(sk)
         amount = _to_float(task.get("amount"), default=0.0)
         conf = _to_float(task.get("confidence"), default=0.6)
-        label = str(task.get("summary") or task.get("id") or "")
+        label = str(task.get("summary") or task.get("ref") or task.get("id") or "")
         return (severity, -amount, conf, label)
 
     ranked = sorted(tasks, key=_priority_key)
@@ -522,6 +669,7 @@ def build_deterministic_task_fallback_artifact(
     notes = (source_text or "").strip()
     if looks_like_meta_chat(notes):
         notes = ""
+    notes = redact_uuids(notes)
 
     # Build status bar segments.
     segments: List[str] = []
@@ -567,8 +715,14 @@ def build_deterministic_task_fallback_artifact(
         conf_raw = task.get("confidence")
         conf = _to_float(conf_raw, default=0.0)
         conf_label = "-" if conf_raw in (None, "") else f"{conf * 100:.0f}%"
-        label = str(task.get("summary") or task.get("id") or "task")
-        task_id = str(task.get("id") or "")
+        summary_label = str(task.get("summary") or "").strip()
+        ref = str(task.get("ref") or "").strip() or short_ref(str(task.get("id") or ""), 8)
+        if summary_label:
+            label = summary_label
+            show_ref_line = False
+        else:
+            label = "Task"
+            show_ref_line = bool(ref)
         rows.append(
             "<tr>"
             "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#0f172a\">"
@@ -578,8 +732,8 @@ def build_deterministic_task_fallback_artifact(
             f"{_escape(label)}"
             + (
                 f"<div style=\"margin-top:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
-                f"font-size:11px;color:#64748b\">{_escape(task_id)}</div>"
-                if task_id
+                f"font-size:11px;color:#64748b\">Ref: {_escape(ref)}</div>"
+                if show_ref_line
                 else ""
             )
             + "</td>"

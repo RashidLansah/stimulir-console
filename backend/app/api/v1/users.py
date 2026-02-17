@@ -220,8 +220,17 @@ async def sync_user(
         db.add(db_user)
         should_sync_avatar = bool(original_avatar_url)
 
+    # Only notify superadmins once we have the minimum context needed to review.
+    # This prevents OAuth users (Google) from triggering an incomplete approval request
+    # before they fill in business details.
+    has_required_signup_details = bool(
+        (db_user.signup_business_name or "").strip()
+        and (db_user.signup_industry or "").strip()
+        and (db_user.signup_job_role or "").strip()
+    )
     if (
-        db_user.signup_status == SignupStatus.PENDING_APPROVAL.value
+        has_required_signup_details
+        and db_user.signup_status == SignupStatus.PENDING_APPROVAL.value
         and db_user.approval_requested_at is None
     ):
         await _request_signup_admin_review(db, db_user)

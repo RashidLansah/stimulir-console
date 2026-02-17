@@ -8,6 +8,7 @@ import { SessionReplay } from './pages/SessionReplay'
 import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
 import { SignupStatus } from './pages/SignupStatus'
+import { SignupBusinessDetails } from './pages/SignupBusinessDetails'
 import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
@@ -69,6 +70,10 @@ const routes = [
       {
         path: "/signup/status",
         element: <RequireAuth><SignupStatus /></RequireAuth>,
+      },
+      {
+        path: "/signup/details",
+        element: <RequireAuth><SignupBusinessDetails /></RequireAuth>,
       },
       {
         path: "/auth/callback",

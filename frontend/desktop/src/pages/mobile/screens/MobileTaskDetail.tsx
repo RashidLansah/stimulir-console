@@ -318,7 +318,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               value={askText}
               onChange={(e) => setAskText(e.target.value)}
               placeholder="Ask AI about this task"
-              className="w-full bg-transparent text-sm font-medium text-foreground outline-none placeholder:text-primary/50"
+              className="w-full bg-transparent text-[16px] font-medium text-foreground outline-none placeholder:text-primary/50"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();

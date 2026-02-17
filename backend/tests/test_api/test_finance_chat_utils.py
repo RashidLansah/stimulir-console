@@ -1,5 +1,7 @@
 """Unit tests for finance chat helpers."""
 
+import app.services.context_studio_artifacts as csa
+
 from app.api.v1.finance_chat import (
     _artifact_is_valid,
     _artifact_required,
@@ -13,6 +15,8 @@ from app.api.v1.finance_chat import (
     _strip_artifact_markup_for_stream,
 )
 from app.services.context_studio_artifacts import (
+    looks_like_html_style_fragment,
+    strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
     wrap_bare_html_as_artifact,
 )
@@ -136,6 +140,51 @@ def test_stream_visible_text_never_leaks_angle_bracket_when_artifact_required():
     safe = truncate_visible_at_first_angle_bracket(visible)
     assert "<" not in safe
     assert "Summary line" in safe
+
+
+def test_strip_meta_lines_removes_contract_regurgitation():
+    text = "The user wants me to do X\nI need to:\n1. First provide\n2. Then provide\n\nAll good."
+    stripped = strip_meta_lines(text)
+    assert "The user wants me" not in stripped
+    assert "I need to" not in stripped
+    assert "First provide" not in stripped
+    assert "All good." in stripped
+
+
+def test_strip_meta_lines_does_not_strip_normal_line():
+    assert csa._META_LINE_PREFIX_RE.search("All good.") is None
+    assert csa._META_LINE_CONTAINS_RE.search("All good.") is None
+    assert strip_meta_lines("All good.") == "All good."
+
+
+def test_looks_like_html_style_fragment_catches_css_but_not_finance_margin():
+    assert looks_like_html_style_fragment('0 10px;font-size:22px">Finance Ops') is True
+    assert looks_like_html_style_fragment("Margin: 10%") is False
+
+
+def test_strip_artifact_markup_redacts_uuid_to_short_ref():
+    raw = "Task 45a71d6d-54cc-4fca-a3c6-44df4de95eb6 is blocked"
+    cleaned = _strip_artifact_markup_for_stream(raw)
+    assert "45a71d6d-54cc-4fca-a3c6-44df4de95eb6" not in cleaned
+    assert "45a71d6d" in cleaned
+
+
+def test_deterministic_fallback_artifact_never_includes_full_uuid():
+    artifact = csa.build_deterministic_task_fallback_artifact(
+        context={"month_key": "2026-02", "operation_type": "reporting"},
+        tasks=[
+            {
+                "id": "45a71d6d-54cc-4fca-a3c6-44df4de95eb6",
+                "ref": "45a71d6d",
+                "summary": "Anthropic reconciliation",
+                "status": "failed",
+                "type": "reconciliation",
+            }
+        ],
+        preferred_type="text/html",
+        source_text="note mentions 45a71d6d-54cc-4fca-a3c6-44df4de95eb6",
+    )
+    assert csa._UUID_RE.search(artifact.get("content") or "") is None
 
 
 def test_bare_html_is_salvaged_into_artifact_without_wrapper():

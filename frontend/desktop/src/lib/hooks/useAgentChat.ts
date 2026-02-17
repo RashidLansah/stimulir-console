@@ -144,6 +144,9 @@ function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleC
 
     return {
       id: att.id,
+      // A short, human-friendly reference you can use if an identifier is needed.
+      // Avoid using raw UUIDs in user-visible output.
+      ref: att.id?.slice(0, 8),
       type: att.type,
       name: att.name,
       metadata: att.metadata ?? undefined,
@@ -155,7 +158,7 @@ function buildPinnedContextSystemMessage(attachments: ChatAttachment[]): SimpleC
     role: 'system',
     content:
       'Pinned context: attachments\n' +
-      'Instruction: Treat pinned items as source of truth; reference their IDs when you mention them.\n\n' +
+      'Instruction: Treat pinned items as source of truth. When referencing pinned items, use their names/summaries and key fields. Avoid raw IDs/UUIDs unless the user explicitly asks.\n\n' +
       JSON.stringify(payload, null, 2),
   };
 }
@@ -1569,7 +1572,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               if (event.type === 'status' && event.status === 'starting') {
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
-                    ? { ...msg, content: msg.content || 'Working...', status: 'streaming' as MessageStatus }
+                    ? { ...msg, status: 'streaming' as MessageStatus }
                     : msg
                 ));
               }

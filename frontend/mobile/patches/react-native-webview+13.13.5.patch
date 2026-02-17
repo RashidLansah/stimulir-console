@@ -1,0 +1,32 @@
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.m b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+index d2923ed..596a46d 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.m
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+@@ -536,6 +536,27 @@ RCTAutoInsetsProtocol>
+     _webView.scrollView.showsHorizontalScrollIndicator = _showsHorizontalScrollIndicator;
+     _webView.scrollView.showsVerticalScrollIndicator = _showsVerticalScrollIndicator;
+     _webView.scrollView.directionalLockEnabled = _directionalLockEnabled;
++
++    // Hard-disable zoom (pinch + double-tap) for hybrid app shells.
++    // Web-layer guards (viewport meta, JS gesture handlers) are not sufficient
++    // to reliably prevent zoom in WKWebView across iOS versions.
++#if TARGET_OS_IOS
++    _webView.scrollView.minimumZoomScale = 1.0;
++    _webView.scrollView.maximumZoomScale = 1.0;
++    _webView.scrollView.zoomScale = 1.0;
++    _webView.scrollView.bouncesZoom = NO;
++    if (_webView.scrollView.pinchGestureRecognizer) {
++      _webView.scrollView.pinchGestureRecognizer.enabled = NO;
++    }
++    for (UIGestureRecognizer *gr in _webView.scrollView.gestureRecognizers) {
++      if ([gr isKindOfClass:[UITapGestureRecognizer class]]) {
++        UITapGestureRecognizer *tap = (UITapGestureRecognizer *)gr;
++        if (tap.numberOfTapsRequired == 2) {
++          tap.enabled = NO;
++        }
++      }
++    }
++#endif // TARGET_OS_IOS
+ #endif // !TARGET_OS_OSX
+     _webView.allowsLinkPreview = _allowsLinkPreview;
+     [_webView addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew context:nil];

@@ -16,6 +16,33 @@ export function Login() {
   const [signupBusinessName, setSignupBusinessName] = useState('');
   const [signupIndustry, setSignupIndustry] = useState('');
   const [signupJobRole, setSignupJobRole] = useState('');
+
+  const industrySuggestions = useMemo(
+    () => [
+      'SaaS',
+      'Agency',
+      'E-commerce',
+      'Professional Services',
+      'Accounting / Bookkeeping',
+      'Marketplace',
+      'Real Estate',
+      'Construction',
+    ],
+    []
+  );
+
+  const roleSuggestions = useMemo(
+    () => [
+      'Founder / Operator',
+      'Founder / Operator (Finance)',
+      'Founder / Operator (Growth)',
+      'Founder / Operator (Engineering)',
+      'Operations Lead',
+      'Finance Manager',
+      'Bookkeeper / Accountant',
+    ],
+    []
+  );
   
   const {
     signInWithPassword,
@@ -249,10 +276,16 @@ export function Login() {
                       type="text"
                       value={signupIndustry}
                       onChange={(e) => setSignupIndustry(e.target.value)}
+                      list="signup-industry-options"
                       className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
-                      placeholder="SaaS, Retail, Healthcare"
+                      placeholder="SaaS, Agency, E-commerce"
                       required={isSignUp}
                     />
+                    <datalist id="signup-industry-options">
+                      {industrySuggestions.map((item) => (
+                        <option key={item} value={item} />
+                      ))}
+                    </datalist>
                   </div>
 
                   <div>
@@ -263,10 +296,16 @@ export function Login() {
                       type="text"
                       value={signupJobRole}
                       onChange={(e) => setSignupJobRole(e.target.value)}
+                      list="signup-role-options"
                       className="w-full px-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
-                      placeholder="Founder / Finance Manager"
+                      placeholder="Founder / Operator"
                       required={isSignUp}
                     />
+                    <datalist id="signup-role-options">
+                      {roleSuggestions.map((item) => (
+                        <option key={item} value={item} />
+                      ))}
+                    </datalist>
                   </div>
                 </>
               )}

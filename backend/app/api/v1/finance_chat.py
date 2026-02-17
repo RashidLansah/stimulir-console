@@ -20,8 +20,12 @@ from app.services.context_studio_prompts import load_context_studio_system_promp
 from app.services.context_studio_artifacts import (
     build_deterministic_task_fallback_artifact,
     build_deterministic_task_summary,
+    redact_uuids,
     extract_pinned_tasks_from_messages,
+    find_likely_html_start,
+    looks_like_html_style_fragment,
     looks_like_meta_chat,
+    strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
     wrap_bare_html_as_artifact,
 )
@@ -32,6 +36,24 @@ router = APIRouter()
 
 def _is_llm_ready() -> bool:
     return bool(get_growth_llm().is_configured())
+
+
+def _context_with_task_ids_from_pins(
+    context: Optional[Dict[str, Any]], pinned_tasks: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Augment context with task_ids when tasks are only present via pinned attachments."""
+    ctx: Dict[str, Any] = dict(context or {})
+    if not pinned_tasks:
+        return ctx
+
+    task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+    if task_ids:
+        return ctx
+
+    pinned_ids = [str(t.get("id") or "").strip() for t in pinned_tasks if str(t.get("id") or "").strip()]
+    if pinned_ids:
+        ctx["task_ids"] = pinned_ids
+    return ctx
 
 MANDATORY_OPERATION_TYPES = {
     "month_end_close",
@@ -725,7 +747,7 @@ def _strip_artifact_markup_for_stream(content: str) -> str:
     cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
 
-    return cleaned
+    return redact_uuids(cleaned)
 
 
 def _build_trace_kwargs(context: Optional[Dict[str, Any]], current_user: Optional[dict]) -> Dict[str, Any]:
@@ -806,17 +828,16 @@ def _build_finance_system_prompt(
         "- Never claim you fetched/updated external systems unless the result is explicitly present in the conversation.\n"
     )
     artifact_wrapper_contract = (
-        "ARTIFACT WRAPPER (only if you include an artifact):\n"
         "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">\n"
         "...content...\n"
         "</antArtifact>\n"
-        "Wrapper rules:\n"
-        "- Required attributes: identifier, type, title (double quotes)\n"
-        "- The closing tag </antArtifact> MUST be present (on its own line)\n"
-        "- No antArtifactContent tags\n"
-        "- No ``` code fences anywhere\n"
+        "Artifact rules (do not repeat these rules in your answer):\n"
+        "- Output exactly ONE <antArtifact> block when an artifact is required.\n"
+        "- Required attributes: identifier, type, title (double quotes).\n"
+        "- Always include the closing </antArtifact> tag.\n"
+        "- No antArtifactContent tags.\n"
+        "- No ``` code fences anywhere.\n"
         f"- For this request, type MUST be {preferred_artifact_type}\n"
-        "Type-specific rules:\n"
         "- If type=\"text/html\": content MUST be raw HTML (inline CSS allowed). "
         "FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers.\n"
         "- If type=\"text/markdown\": content MUST be markdown only. "
@@ -825,17 +846,17 @@ def _build_finance_system_prompt(
 
     if require_artifact:
         format_contract = (
-            "FORMAT CONTRACT (must follow exactly):\n"
-            "1) CHAT SUMMARY FIRST: 3-4 bullets max, <=120 words. No headings. No tables.\n"
-            "   - Never start your response with '<'. Always output the chat summary first.\n"
-            "2) ARTIFACT XML: output exactly ONE block and nothing else:\n"
+            "OUTPUT FORMAT (do not restate these rules in your answer):\n"
+            "- Chat summary first: 3-4 Markdown bullets, <=120 words, no headings, no tables.\n"
+            "- Never start your response with '<'. Never include raw HTML/CSS fragments in chat.\n"
+            "- Then output the artifact block and nothing else.\n"
             f"{artifact_wrapper_contract}"
-            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
+            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>.\n"
         )
 
         artifact_rules = (
             "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
-            "You MUST include one artifact block and it must follow the FORMAT CONTRACT.\n"
+            "When an artifact is required, include exactly one artifact block after the chat summary.\n"
         )
     else:
         format_contract = (
@@ -1035,10 +1056,11 @@ async def finance_chat_completion(
         (request.context or {}).get("domain"),
     )
     prompt = _build_prompt_from_messages(request.messages)
-    require_artifact = _artifact_required(request.context, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
-    visualization_required = bool((request.context or {}).get("visualization_required"))
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    visualization_required = bool(ctx_for_policy.get("visualization_required"))
 
     trace = ChatTraceLogger(db, context_type="finance_chat", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
@@ -1069,7 +1091,7 @@ async def finance_chat_completion(
     except Exception:
         pass
     system_prompt = _build_finance_system_prompt(
-        request.context,
+        ctx_for_policy,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
@@ -1080,8 +1102,8 @@ async def finance_chat_completion(
         result = await llm.generate(
             prompt=prompt or last_user_message,
             system_prompt=system_prompt,
-            temperature=0.7,
-            max_tokens=1400,
+            temperature=0.4,
+            max_tokens=4096,
         )
         if result.get("success"):
             content = str(result.get("content") or "")
@@ -1099,6 +1121,8 @@ async def finance_chat_completion(
             artifact: Optional[Dict[str, Any]] = None
             chat_part_override: Optional[str] = None
             wants_artifact = require_artifact or candidate is not None
+            salvage_attempted = False
+            salvage_success = False
 
             # Salvage: if the model emitted bare HTML without an <antArtifact> wrapper, auto-wrap it.
             if (
@@ -1108,6 +1132,7 @@ async def finance_chat_completion(
                 and require_artifact
                 and preferred_artifact_type == "text/html"
             ):
+                salvage_attempted = True
                 ctx = request.context or {}
                 month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
                 operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
@@ -1120,6 +1145,7 @@ async def finance_chat_completion(
                 )
                 if salvaged:
                     chat_part_override, artifact = salvaged
+                    salvage_success = True
 
             if wants_artifact and artifact is None:
                 if _needs_repair(candidate):
@@ -1137,6 +1163,47 @@ async def finance_chat_completion(
                                 artifact = candidate
 
                         if not artifact:
+                            try:
+                                ctx = request.context or {}
+                                candidate_type = (candidate or {}).get("type") if candidate else None
+                                candidate_state = "missing"
+                                if candidate_type:
+                                    if require_artifact and candidate_type != preferred_artifact_type:
+                                        candidate_state = f"type_mismatch:{candidate_type}"
+                                    else:
+                                        ok, reason = _artifact_is_valid(
+                                            str(candidate_type), str((candidate or {}).get("content") or "")
+                                        )
+                                        candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                                repaired_type = (repaired or {}).get("type") if repaired else None
+                                repaired_state = "missing"
+                                if repaired_type:
+                                    if require_artifact and repaired_type != preferred_artifact_type:
+                                        repaired_state = f"type_mismatch:{repaired_type}"
+                                    else:
+                                        ok, reason = _artifact_is_valid(
+                                            str(repaired_type), str((repaired or {}).get("content") or "")
+                                        )
+                                        repaired_state = "ok" if ok else f"invalid:{reason}"
+
+                                logger.warning(
+                                    "finance_chat artifact fallback used "
+                                    "trace_id=%s require_artifact=%s preferred_type=%s candidate=%s repaired=%s "
+                                    "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
+                                    str(trace.chat.id) if trace.chat else None,
+                                    require_artifact,
+                                    preferred_artifact_type,
+                                    candidate_state,
+                                    repaired_state,
+                                    salvage_attempted,
+                                    salvage_success,
+                                    str(ctx.get("domain") or ""),
+                                    str(ctx.get("operation_type") or ""),
+                                    str(ctx.get("month_key") or ""),
+                                )
+                            except Exception:
+                                pass
                             artifact = _fallback_artifact(
                                 request.context,
                                 _strip_artifact_markup_for_stream(content) or content,
@@ -1151,7 +1218,8 @@ async def finance_chat_completion(
                 chat_part = (chat_part_override or _strip_artifact_markup_for_stream(content)).strip()
                 if require_artifact:
                     chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
-                if looks_like_meta_chat(chat_part):
+                    chat_part = strip_meta_lines(chat_part)
+                if require_artifact and (looks_like_meta_chat(chat_part) or looks_like_html_style_fragment(chat_part) or not chat_part.strip()):
                     chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
                 if not chat_part:
                     chat_part = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
@@ -1189,10 +1257,11 @@ async def finance_chat_stream(
 
     last_user_message = user_messages[-1].content
     prompt = _build_prompt_from_messages(request.messages)
-    require_artifact = _artifact_required(request.context, last_user_message)
-    preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
-    visualization_required = bool((request.context or {}).get("visualization_required"))
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    visualization_required = bool(ctx_for_policy.get("visualization_required"))
     trace = ChatTraceLogger(db, context_type="finance_chat_stream", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
     await trace.log_user_message(last_user_message)
@@ -1228,7 +1297,7 @@ async def finance_chat_stream(
     except Exception:
         pass
     system_prompt = _build_finance_system_prompt(
-        request.context,
+        ctx_for_policy,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
@@ -1238,48 +1307,48 @@ async def finance_chat_stream(
     async def generate_stream():
         accumulated = ""
         streamed_visible = ""
-        try:
-            # First byte immediately (prevents client/proxies from waiting silently).
-            yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+        no_streamable_content = False
 
-            keepalive_seconds = 10
-            first_token_timeout_seconds = 30
-            total_timeout_seconds = 180
-            started_at = time.monotonic()
-            saw_any_token = False
+        # First byte immediately (prevents client/proxies from waiting silently).
+        yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
 
-            queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+        keepalive_seconds = 10
+        first_token_timeout_seconds = 30
+        total_timeout_seconds = 180
+        started_at = time.monotonic()
+        saw_any_token = False
 
-            async def _producer():
+        queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+
+        async def _producer():
+            try:
+                async for chunk in llm.generate_stream(
+                    prompt=prompt or last_user_message,
+                    system_prompt=system_prompt,
+                    temperature=0.4,
+                    max_tokens=4096,
+                ):
+                    await queue.put(chunk)
+            finally:
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+
+        async def _drain_and_cancel(reason: str):
+            if not producer_task.done():
+                producer_task.cancel()
                 try:
-                    async for chunk in llm.generate_stream(
-                        prompt=prompt or last_user_message,
-                        system_prompt=system_prompt,
-                        temperature=0.7,
-                        max_tokens=1400,
-                    ):
-                        await queue.put(chunk)
-                finally:
-                    await queue.put(None)
-
-            producer_task = asyncio.create_task(_producer())
-
-            async def _drain_and_cancel(reason: str):
-                if not producer_task.done():
-                    producer_task.cancel()
-                    try:
-                        await producer_task
-                    except Exception:
-                        pass
-                try:
-                    await trace.complete(success=False, error=reason)
+                    await producer_task
                 except Exception:
                     pass
-                yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                return
+            try:
+                await trace.complete(success=False, error=reason)
+            except Exception:
+                pass
+            yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
-            # Consume queued chunks with keepalive + timeouts.
+        try:
             while True:
                 now = time.monotonic()
                 if now - started_at > total_timeout_seconds:
@@ -1287,7 +1356,6 @@ async def finance_chat_stream(
                         yield line
                     return
 
-                # Keepalive: if no activity, emit ping and continue.
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
                 except asyncio.TimeoutError:
@@ -1307,10 +1375,19 @@ async def finance_chat_stream(
                 if chunk_type == "content" and chunk.get("content"):
                     if chunk.get("content_kind") == "reasoning":
                         continue
-                    accumulated += chunk.get("content")
+
+                    accumulated += str(chunk.get("content") or "")
+
+                    force_html_artifact = (not require_artifact) and (find_likely_html_start(accumulated) is not None)
+                    artifact_mode = require_artifact or force_html_artifact
+
                     visible = _strip_artifact_markup_for_stream(accumulated)
-                    if require_artifact:
+                    if artifact_mode:
                         visible = truncate_visible_at_first_angle_bracket(visible)
+                        visible = strip_meta_lines(visible)
+                        if looks_like_html_style_fragment(visible):
+                            visible = ""
+
                     if visible.startswith(streamed_visible):
                         delta = visible[len(streamed_visible) :]
                     else:
@@ -1323,10 +1400,15 @@ async def finance_chat_stream(
                     continue
 
                 if chunk_type == "error":
-                    reason = chunk.get("error") or "Streaming error"
+                    reason = str(chunk.get("error") or "Streaming error")
+                    if reason == "No streamable content received from provider":
+                        no_streamable_content = True
+                        continue
+
                     async for line in _drain_and_cancel(reason):
                         yield line
                     return
+
             try:
                 if not producer_task.done():
                     await producer_task
@@ -1334,37 +1416,68 @@ async def finance_chat_stream(
                 pass
 
             if not accumulated.strip():
-                reason = "No streamable content received from provider. Please retry."
+                chat_summary = build_deterministic_task_summary(request.context, pinned_tasks).strip()
+                if chat_summary:
+                    yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+
+                if require_artifact:
+                    artifact = _fallback_artifact(
+                        request.context,
+                        chat_summary or last_user_message,
+                        preferred_artifact_type,
+                        pinned_tasks=pinned_tasks,
+                    )
+                    yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+
                 try:
-                    await trace.complete(success=False, error=reason)
+                    logger.warning(
+                        "finance_chat_stream empty LLM output; used deterministic fallback no_streamable=%s domain=%s operation=%s month=%s",
+                        no_streamable_content,
+                        str((request.context or {}).get("domain") or ""),
+                        str((request.context or {}).get("operation_type") or ""),
+                        str((request.context or {}).get("month_key") or ""),
+                    )
                 except Exception:
                     pass
-                yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+
+                try:
+                    await trace.log_assistant_message(chat_summary)
+                    await trace.complete(success=True)
+                except Exception:
+                    pass
+
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
             raw_artifacts = _extract_artifacts_from_text(accumulated)
             candidate = raw_artifacts[0] if raw_artifacts else None
 
+            force_html_artifact_final = find_likely_html_start(accumulated) is not None
+            require_artifact_effective = require_artifact or force_html_artifact_final
+            preferred_type_effective = "text/html" if force_html_artifact_final else preferred_artifact_type
+
             def _needs_repair(artifact: Optional[Dict[str, Any]]) -> bool:
                 if not artifact:
                     return True
-                if require_artifact and artifact.get("type") != preferred_artifact_type:
+                if require_artifact_effective and artifact.get("type") != preferred_type_effective:
                     return True
                 ok, _reason = _artifact_is_valid(artifact.get("type") or "", artifact.get("content") or "")
                 return not ok
 
             artifact: Optional[Dict[str, Any]] = None
             chat_part_override: Optional[str] = None
-            wants_artifact = require_artifact or candidate is not None
+            wants_artifact = require_artifact_effective or candidate is not None
+            salvage_attempted = False
+            salvage_success = False
 
             if (
                 wants_artifact
                 and artifact is None
                 and candidate is None
-                and require_artifact
-                and preferred_artifact_type == "text/html"
+                and require_artifact_effective
+                and preferred_type_effective == "text/html"
             ):
+                salvage_attempted = True
                 ctx = request.context or {}
                 month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
                 operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
@@ -1377,27 +1490,74 @@ async def finance_chat_stream(
                 )
                 if salvaged:
                     chat_part_override, artifact = salvaged
+                    salvage_success = True
 
+            repaired: Optional[Dict[str, Any]] = None
             if wants_artifact and artifact is None:
                 if _needs_repair(candidate):
                     repaired = await _repair_artifact_with_llm(
-                        llm, last_user_message, accumulated, request.context, preferred_artifact_type
+                        llm,
+                        last_user_message,
+                        accumulated,
+                        request.context,
+                        preferred_type_effective,
                     )
                     if repaired and not _needs_repair(repaired):
                         artifact = repaired
                     else:
                         if candidate:
-                            ok, _reason = _artifact_is_valid(
-                                candidate.get("type") or "", candidate.get("content") or ""
-                            )
-                            if ok and candidate.get("type") == preferred_artifact_type:
+                            ok, _reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                            if ok and candidate.get("type") == preferred_type_effective:
                                 artifact = candidate
 
-                        if not artifact:
+                        if not artifact and require_artifact_effective:
+                            try:
+                                ctx = request.context or {}
+                                candidate_type = (candidate or {}).get("type") if candidate else None
+                                candidate_state = "missing"
+                                if candidate_type:
+                                    if require_artifact_effective and candidate_type != preferred_type_effective:
+                                        candidate_state = f"type_mismatch:{candidate_type}"
+                                    else:
+                                        ok, reason = _artifact_is_valid(
+                                            str(candidate_type),
+                                            str((candidate or {}).get("content") or ""),
+                                        )
+                                        candidate_state = "ok" if ok else f"invalid:{reason}"
+
+                                repaired_type = (repaired or {}).get("type") if repaired else None
+                                repaired_state = "missing"
+                                if repaired_type:
+                                    if require_artifact_effective and repaired_type != preferred_type_effective:
+                                        repaired_state = f"type_mismatch:{repaired_type}"
+                                    else:
+                                        ok, reason = _artifact_is_valid(
+                                            str(repaired_type),
+                                            str((repaired or {}).get("content") or ""),
+                                        )
+                                        repaired_state = "ok" if ok else f"invalid:{reason}"
+
+                                logger.warning(
+                                    "finance_chat_stream artifact fallback used trace_id=%s require_artifact=%s preferred_type=%s candidate=%s repaired=%s "
+                                    "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
+                                    str(trace.chat.id) if trace.chat else None,
+                                    require_artifact_effective,
+                                    preferred_type_effective,
+                                    candidate_state,
+                                    repaired_state,
+                                    salvage_attempted,
+                                    salvage_success,
+                                    str(ctx.get("domain") or ""),
+                                    str(ctx.get("operation_type") or ""),
+                                    str(ctx.get("month_key") or ""),
+                                )
+                            except Exception:
+                                pass
+
                             artifact = _fallback_artifact(
                                 request.context,
                                 _strip_artifact_markup_for_stream(accumulated) or accumulated,
-                                preferred_artifact_type,
+                                preferred_type_effective,
                                 pinned_tasks=pinned_tasks,
                             )
                 else:
@@ -1405,12 +1565,12 @@ async def finance_chat_stream(
 
             if artifact:
                 if not streamed_visible.strip():
-                    chat_summary = build_deterministic_task_summary(request.context, pinned_tasks)
-                    if not chat_summary.strip():
+                    chat_summary = build_deterministic_task_summary(request.context, pinned_tasks).strip()
+                    if not chat_summary:
                         chat_summary = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
                     if chat_summary:
-                        streamed_visible = chat_summary
                         yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+
                 yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
@@ -1419,8 +1579,20 @@ async def finance_chat_stream(
             await trace.complete(success=True)
         except Exception as exc:
             logger.exception("Finance chat stream error: %s", exc)
-            await trace.complete(success=False, error=str(exc))
+            try:
+                await trace.complete(success=False, error=str(exc))
+            except Exception:
+                pass
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except Exception:
+                    pass
+
 
     return StreamingResponse(
         generate_stream(),

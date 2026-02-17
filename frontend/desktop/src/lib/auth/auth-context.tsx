@@ -180,6 +180,11 @@ interface AuthContextType {
     signupIndustry: string,
     signupJobRole: string,
   ) => Promise<void>
+  completeSignupBusinessDetails: (
+    signupBusinessName: string,
+    signupIndustry: string,
+    signupJobRole: string,
+  ) => Promise<void>
   signInWithGoogle: () => Promise<void>
   signInWithMagicLink: (email: string) => Promise<void>
   syncUserWithBackend: () => Promise<void>
@@ -449,6 +454,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (error) throw error;
   }
 
+  const completeSignupBusinessDetails = async (
+    signupBusinessName: string,
+    signupIndustry: string,
+    signupJobRole: string,
+  ) => {
+    if (!session?.user) {
+      throw new Error('No active session. Please sign in again.')
+    }
+
+    const cleanedBusinessName = signupBusinessName.trim()
+    const cleanedIndustry = signupIndustry.trim()
+    const cleanedJobRole = signupJobRole.trim()
+
+    if (!cleanedBusinessName || !cleanedIndustry || !cleanedJobRole) {
+      throw new Error('Please provide business name, industry, and role.')
+    }
+
+    const { data, error } = await supabase.auth.updateUser({
+      data: {
+        signup_business_name: cleanedBusinessName,
+        signup_industry: cleanedIndustry,
+        signup_job_role: cleanedJobRole,
+      },
+    })
+    if (error) throw error
+
+    // Ensure the JWT (used by backend auth) includes the latest metadata.
+    const refreshed = await supabase.auth.refreshSession()
+    if (refreshed.error) throw refreshed.error
+
+    const nextSession = refreshed.data.session ?? null
+    setSession(nextSession)
+    setUser(prevUser => (nextSession?.user ? buildSyncedUser(nextSession.user, prevUser) : null))
+    setLoading(false)
+    setIsSynced(false)
+    await syncUserWithBackend()
+
+    // Broadcast updated session to the extension.
+    if (nextSession) {
+      broadcastSessionToExtension(nextSession)
+    }
+
+    // Keep local state consistent even if refresh didn't return a session.
+    if (!nextSession && data.user) {
+      setUser(prevUser => buildSyncedUser(data.user, prevUser))
+    }
+  }
+
   const signInWithGoogle = async () => {
     const w = window as any
     const redirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
@@ -495,6 +548,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isSynced,
         signInWithPassword,
         signUpWithPassword, 
+        completeSignupBusinessDetails,
         syncUserWithBackend,
         signInWithGoogle, 
         signInWithMagicLink,
