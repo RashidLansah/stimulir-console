@@ -196,12 +196,12 @@ locals {
       ports         = [8080, 9090]
       desired_count = var.hybrie_desired_count
       environment = {
-        RUST_LOG                      = "info"
-        RUST_BACKTRACE                = "1"
-        HYBRIE_INFERENCE_API_ENABLED  = "true"
-        HYBRIE_INFERENCE_API_BIND     = "0.0.0.0:8080"
-        INFERENCE_DEFAULT_PROVIDER    = "hybrie"
-        INFERENCE_ALLOWED_PROVIDERS   = "hybrie"
+        RUST_LOG                       = "info"
+        RUST_BACKTRACE                 = "1"
+        HYBRIE_INFERENCE_API_ENABLED   = "true"
+        HYBRIE_INFERENCE_API_BIND      = "0.0.0.0:8080"
+        INFERENCE_DEFAULT_PROVIDER     = "hybrie"
+        INFERENCE_ALLOWED_PROVIDERS    = "hybrie"
         INFERENCE_STRICT_PROVIDER_MODE = "true"
       }
       secrets = {
@@ -749,8 +749,7 @@ module "secrets_manager" {
   secret_names = [
     "backend/supabase",
     "backend/nango",
-    # Legacy secret kept to avoid destructive deletes; no longer used by runtime.
-    "backend/nebius",
+    # Nebius is no longer used; do not manage its legacy secret.
     "backend/hybrie",
     "backend/notification",
     "frontend/public",
