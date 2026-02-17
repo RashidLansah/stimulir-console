@@ -83,7 +83,7 @@ services:
       dockerfile: Dockerfile
     environment:
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
-      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     command:
@@ -134,7 +134,7 @@ services:
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
       - SECRET_KEY=${SECRET_KEY:-}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
-      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - HYBRIE_API_URL=http://hybrie:8080
       - HYBRIE_ENDPOINT=http://hybrie:8080
       # OAuth-based MCP integrations (Pattern A). Values are hydrated on the host
@@ -166,6 +166,14 @@ services:
       - OASIS_SIMULATION_SERVICE_URL=http://oasis-simulation-service:9010
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
+      # Tool-services (internal executors)
+      # NOTE: mailcli/accountingcli/doccli are disabled in local compose for now.
+      # - MAILCLI_URL=http://mailcli:8000
+      # - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
+      # - ACCOUNTINGCLI_URL=http://accountingcli:8000
+      # - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
+      # - DOCCLI_URL=http://doccli:8000
+      # - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
       # Choreo worker throughput (defaults are conservative; bump for local debugging)
       - CHOREO_MAX_CONCURRENT=${CHOREO_MAX_CONCURRENT:-4}
       - CHOREO_BATCH_SIZE=${CHOREO_BATCH_SIZE:-4}
@@ -192,6 +200,9 @@ services:
       - hybrie
       - agent-ping
       - sandbox-agent
+      # - mailcli
+      # - accountingcli
+      # - doccli
       - research-browser-service
       - bookkeeper-browser-service
       - agent-auth-service
@@ -216,7 +227,7 @@ services:
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
       - SECRET_KEY=${SECRET_KEY:-}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
-      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
@@ -437,7 +448,7 @@ services:
       dockerfile: ./docker/oasis-simulation-service/Dockerfile
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
-      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - OASIS_ENABLED=true
     volumes:
       - ./backend:/app
@@ -445,6 +456,173 @@ services:
       - "9010:9010"
     networks:
       - stimulir-network
+
+  # Tool-services (mailcli/accountingcli/doccli) are intentionally disabled in this repo for now.
+  #
+  # mailcli:
+  #   build:
+  #     context: ../mailcli
+  #     dockerfile: service/Dockerfile
+  #   environment:
+  #     - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
+  #     - MAILCLI_TOKEN_ENCRYPTION_KEY=${MAILCLI_TOKEN_ENCRYPTION_KEY:-iu6SKclrmwsvh1jwTF-QYK4ahkFGu9lKe-_RpHhm3E4=}
+  #     - MAILCLI_DATABASE_URL=sqlite+aiosqlite:////data/mailcli.db
+  #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
+  #     - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
+  #     - GMAIL_CLIENT_ID=${GMAIL_CLIENT_ID:-}
+  #     - GMAIL_CLIENT_SECRET=${GMAIL_CLIENT_SECRET:-}
+  #     - GMAIL_SCOPE=${GMAIL_SCOPE:-https://www.googleapis.com/auth/gmail.readonly}
+  #     - GMAIL_AUTHORIZATION_URL=${GMAIL_AUTHORIZATION_URL:-https://accounts.google.com/o/oauth2/v2/auth}
+  #     - GMAIL_TOKEN_URL=${GMAIL_TOKEN_URL:-https://oauth2.googleapis.com/token}
+  #     - GMAIL_BASE_URL=${GMAIL_BASE_URL:-https://gmail.googleapis.com}
+  #     - GMAIL_SUBSCRIPTION_TOPIC=${GMAIL_SUBSCRIPTION_TOPIC:-}
+  #     - MICROSOFT_CLIENT_ID=${MICROSOFT_CLIENT_ID:-}
+  #     - MICROSOFT_CLIENT_SECRET=${MICROSOFT_CLIENT_SECRET:-}
+  #     - MICROSOFT_SCOPE=${MICROSOFT_SCOPE:-User.Read Mail.Read offline_access}
+  #     - MICROSOFT_AUTHORIZATION_URL=${MICROSOFT_AUTHORIZATION_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize}
+  #     - MICROSOFT_TOKEN_URL=${MICROSOFT_TOKEN_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/token}
+  #     - MICROSOFT_BASE_URL=${MICROSOFT_BASE_URL:-https://graph.microsoft.com}
+  #     - MICROSOFT_CLIENT_STATE=${MICROSOFT_CLIENT_STATE:-}
+  #     - AWS_SES_REGION=${AWS_SES_REGION:-}
+  #     - AWS_SES_S3_BUCKET_NAME=${AWS_SES_S3_BUCKET_NAME:-}
+  #     - AWS_SES_ACCESS_KEY_ID=${AWS_SES_ACCESS_KEY_ID:-}
+  #     - AWS_SES_SECRET_ACCESS_KEY=${AWS_SES_SECRET_ACCESS_KEY:-}
+  #     - EMAIL_FORWARD_PREFIX=${EMAIL_FORWARD_PREFIX:-documents}
+  #     - EMAIL_FORWARD_DOMAIN=${EMAIL_FORWARD_DOMAIN:-}
+  #   volumes:
+  #     - mailcli-data:/data
+  #   networks:
+  #     - stimulir-network
+  #
+  # accountingcli:
+  #   build:
+  #     context: ../accountingcli
+  #     dockerfile: service/Dockerfile
+  #   environment:
+  #     - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
+  #     - ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY=${ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY:-ECy6sNSFCkfzGZtSiqQnCNvHivfSwcY7ZLokPmqTVhM=}
+  #     - ACCOUNTINGCLI_DATABASE_URL=sqlite+aiosqlite:////data/accountingcli.db
+  #     - CHOREO_SERVER_URL=http://choreo:8080
+  #     - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
+  #     - XERO_CLIENT_ID=${XERO_CLIENT_ID:-}
+  #     - XERO_CLIENT_SECRET=${XERO_CLIENT_SECRET:-}
+  #     - XERO_SCOPE=${XERO_SCOPE:-offline_access}
+  #     - XERO_AUTHORIZATION_URL=${XERO_AUTHORIZATION_URL:-https://login.xero.com/identity/connect/authorize}
+  #     - XERO_TOKEN_URL=${XERO_TOKEN_URL:-https://identity.xero.com/connect/token}
+  #     - XERO_REVOKE_TOKEN_URL=${XERO_REVOKE_TOKEN_URL:-}
+  #     - XERO_BASE_URL=${XERO_BASE_URL:-https://api.xero.com}
+  #     - QUICKBOOKS_CLIENT_ID=${QUICKBOOKS_CLIENT_ID:-}
+  #     - QUICKBOOKS_CLIENT_SECRET=${QUICKBOOKS_CLIENT_SECRET:-}
+  #     - QUICKBOOKS_SCOPE=${QUICKBOOKS_SCOPE:-com.intuit.quickbooks.accounting}
+  #     - QUICKBOOKS_AUTHORIZATION_URL=${QUICKBOOKS_AUTHORIZATION_URL:-https://appcenter.intuit.com/connect/oauth2}
+  #     - QUICKBOOKS_TOKEN_URL=${QUICKBOOKS_TOKEN_URL:-https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer}
+  #     - QUICKBOOKS_BASE_URL=${QUICKBOOKS_BASE_URL:-https://sandbox-quickbooks.api.intuit.com}
+  #     - QUICKBOOKS_ENV=${QUICKBOOKS_ENV:-sandbox}
+  #     - SAGE_CLIENT_ID=${SAGE_CLIENT_ID:-}
+  #     - SAGE_CLIENT_SECRET=${SAGE_CLIENT_SECRET:-}
+  #     - SAGE_SCOPE=${SAGE_SCOPE:-full_access}
+  #     - SAGE_AUTHORIZATION_URL=${SAGE_AUTHORIZATION_URL:-https://central.uk.sageone.com/oauth2/auth}
+  #     - SAGE_TOKEN_URL=${SAGE_TOKEN_URL:-https://oauth.accounting.sage.com/token}
+  #     - SAGE_REVOKE_TOKEN_URL=${SAGE_REVOKE_TOKEN_URL:-}
+  #     - SAGE_BASE_URL=${SAGE_BASE_URL:-https://api.accounting.sage.com}
+  #     - FREE_AGENT_CLIENT_ID=${FREE_AGENT_CLIENT_ID:-}
+  #     - FREE_AGENT_CLIENT_SECRET=${FREE_AGENT_CLIENT_SECRET:-}
+  #     - FREE_AGENT_AUTHORIZATION_URL=${FREE_AGENT_AUTHORIZATION_URL:-https://api.sandbox.freeagent.com/v2/approve_app}
+  #     - FREE_AGENT_TOKEN_URL=${FREE_AGENT_TOKEN_URL:-https://api.sandbox.freeagent.com/v2/token_endpoint}
+  #     - FREE_AGENT_REVOKE_TOKEN_URL=${FREE_AGENT_REVOKE_TOKEN_URL:-}
+  #     - FREE_AGENT_BASE_URL=${FREE_AGENT_BASE_URL:-https://api.sandbox.freeagent.com}
+  #   volumes:
+  #     - accountingcli-data:/data
+  #   networks:
+  #     - stimulir-network
+  #   depends_on:
+  #     - choreo
+  #
+  # accountingcli-worker:
+  #   build:
+  #     context: ../accountingcli
+  #     dockerfile: worker/Dockerfile
+  #   environment:
+  #     - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
+  #     - ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY=${ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY:-ECy6sNSFCkfzGZtSiqQnCNvHivfSwcY7ZLokPmqTVhM=}
+  #     - ACCOUNTINGCLI_DATABASE_URL=sqlite+aiosqlite:////data/accountingcli.db
+  #     - CHOREO_SERVER_URL=http://choreo:8080
+  #     - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
+  #     - XERO_CLIENT_ID=${XERO_CLIENT_ID:-}
+  #     - XERO_CLIENT_SECRET=${XERO_CLIENT_SECRET:-}
+  #     - XERO_SCOPE=${XERO_SCOPE:-offline_access}
+  #     - XERO_AUTHORIZATION_URL=${XERO_AUTHORIZATION_URL:-https://login.xero.com/identity/connect/authorize}
+  #     - XERO_TOKEN_URL=${XERO_TOKEN_URL:-https://identity.xero.com/connect/token}
+  #     - XERO_REVOKE_TOKEN_URL=${XERO_REVOKE_TOKEN_URL:-}
+  #     - XERO_BASE_URL=${XERO_BASE_URL:-https://api.xero.com}
+  #     - QUICKBOOKS_CLIENT_ID=${QUICKBOOKS_CLIENT_ID:-}
+  #     - QUICKBOOKS_CLIENT_SECRET=${QUICKBOOKS_CLIENT_SECRET:-}
+  #     - QUICKBOOKS_SCOPE=${QUICKBOOKS_SCOPE:-com.intuit.quickbooks.accounting}
+  #     - QUICKBOOKS_AUTHORIZATION_URL=${QUICKBOOKS_AUTHORIZATION_URL:-https://appcenter.intuit.com/connect/oauth2}
+  #     - QUICKBOOKS_TOKEN_URL=${QUICKBOOKS_TOKEN_URL:-https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer}
+  #     - QUICKBOOKS_BASE_URL=${QUICKBOOKS_BASE_URL:-https://sandbox-quickbooks.api.intuit.com}
+  #     - QUICKBOOKS_ENV=${QUICKBOOKS_ENV:-sandbox}
+  #     - SAGE_CLIENT_ID=${SAGE_CLIENT_ID:-}
+  #     - SAGE_CLIENT_SECRET=${SAGE_CLIENT_SECRET:-}
+  #     - SAGE_SCOPE=${SAGE_SCOPE:-full_access}
+  #     - SAGE_AUTHORIZATION_URL=${SAGE_AUTHORIZATION_URL:-https://central.uk.sageone.com/oauth2/auth}
+  #     - SAGE_TOKEN_URL=${SAGE_TOKEN_URL:-https://oauth.accounting.sage.com/token}
+  #     - SAGE_REVOKE_TOKEN_URL=${SAGE_REVOKE_TOKEN_URL:-}
+  #     - SAGE_BASE_URL=${SAGE_BASE_URL:-https://api.accounting.sage.com}
+  #     - FREE_AGENT_CLIENT_ID=${FREE_AGENT_CLIENT_ID:-}
+  #     - FREE_AGENT_CLIENT_SECRET=${FREE_AGENT_CLIENT_SECRET:-}
+  #     - FREE_AGENT_AUTHORIZATION_URL=${FREE_AGENT_AUTHORIZATION_URL:-https://api.sandbox.freeagent.com/v2/approve_app}
+  #     - FREE_AGENT_TOKEN_URL=${FREE_AGENT_TOKEN_URL:-https://api.sandbox.freeagent.com/v2/token_endpoint}
+  #     - FREE_AGENT_REVOKE_TOKEN_URL=${FREE_AGENT_REVOKE_TOKEN_URL:-}
+  #     - FREE_AGENT_BASE_URL=${FREE_AGENT_BASE_URL:-https://api.sandbox.freeagent.com}
+  #   volumes:
+  #     - accountingcli-data:/data
+  #   networks:
+  #     - stimulir-network
+  #   depends_on:
+  #     - choreo
+  #     - accountingcli
+  #
+  # doccli:
+  #   build:
+  #     context: ../doccli
+  #     dockerfile: service/Dockerfile
+  #   environment:
+  #     - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
+  #     - DOCCLI_DATABASE_URL=sqlite+aiosqlite:////data/doccli.db
+  #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
+  #     - CHOREO_SERVER_URL=http://choreo:8080
+  #     - HYBRIE_API_URL=http://hybrie:8080
+  #     - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+  #     - DOCCLI_VISION_MODEL=${DOCCLI_VISION_MODEL:-Qwen/Qwen2.5-VL-72B-Instruct}
+  #   volumes:
+  #     - doccli-data:/data
+  #   networks:
+  #     - stimulir-network
+  #   depends_on:
+  #     - choreo
+  #     - hybrie
+  #
+  # doccli-worker:
+  #   build:
+  #     context: ../doccli
+  #     dockerfile: worker/Dockerfile
+  #   environment:
+  #     - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
+  #     - DOCCLI_DATABASE_URL=sqlite+aiosqlite:////data/doccli.db
+  #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
+  #     - CHOREO_SERVER_URL=http://choreo:8080
+  #     - HYBRIE_API_URL=http://hybrie:8080
+  #     - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+  #     - DOCCLI_VISION_MODEL=${DOCCLI_VISION_MODEL:-Qwen/Qwen2.5-VL-72B-Instruct}
+  #   volumes:
+  #     - doccli-data:/data
+  #   networks:
+  #     - stimulir-network
+  #   depends_on:
+  #     - choreo
+  #     - hybrie
+  #     - doccli
 
   # PostgreSQL Database (for local development)
   # Comment out if using Supabase hosted
@@ -474,3 +652,6 @@ volumes:
   choreo-data:
   agent-ping-data:
   sandbox-agent-data:
+  # mailcli-data:
+  # accountingcli-data:
+  # doccli-data:

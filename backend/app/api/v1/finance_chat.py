@@ -847,8 +847,10 @@ def _build_finance_system_prompt(
     if require_artifact:
         format_contract = (
             "OUTPUT FORMAT (do not restate these rules in your answer):\n"
-            "- Chat summary first: 3-4 Markdown bullets, <=120 words, no headings, no tables.\n"
-            "- Never start your response with '<'. Never include raw HTML/CSS fragments in chat.\n"
+            "- Chat summary first: ≤120 words, no headings, no tables. "
+            "Use 1-3 sentences of prose OR 2-4 key bullets — choose what best fits the finding. "
+            "Lead with the single most important number or conclusion. "
+            "Never start your response with '<'. Never include raw HTML/CSS fragments in chat.\n"
             "- Then output the artifact block and nothing else.\n"
             f"{artifact_wrapper_contract}"
             "- If you are running out of space, shorten details but ALWAYS include </antArtifact>.\n"
@@ -871,17 +873,26 @@ def _build_finance_system_prompt(
             "If you include an artifact, it must be standalone and reusable; otherwise reply in chat only.\n"
         )
     response_quality_rules = (
-        "For analysis/prioritization asks, the artifact should include: executive summary, ranked stack, "
-        "assumptions, confidence signals, risks, and next actions."
+        "For analysis/prioritization asks, the artifact MUST include:\n"
+        "- Executive summary: 2-3 sentences, total £/$ exposure, key risk drivers.\n"
+        "- Ranked P1/P2/P3 stack: table with rank badge, task name/vendor, status pill, type, amount. "
+        "  P1=failed/blocking (red badge bg:#fee2e2 text:#dc2626), "
+        "  P2=needs_context/at-risk (amber badge bg:#fef3c7 text:#d97706), "
+        "  P3=pending/review (blue badge bg:#eff6ff text:#3b82f6).\n"
+        "- Confidence signals and assumptions section.\n"
+        "- Next actions: numbered list, most urgent first, each ≤ 15 words.\n"
+        "Layout order for HTML artifacts: (1) metric summary cards row → "
+        "(2) status distribution bar → (3) ranked table → (4) next actions list."
     )
     context_questions_rule = (
         "When confidence is low or data is missing, include a short 'Needs context' section listing concrete questions."
     )
     visualization_rule = (
-        "This request needs visual output. Include at least one clear visualization section "
-        "(for example: horizontal bars, comparison chart block, or distribution chart)."
+        "This request needs visual output. Include a status distribution bar (horizontal colored segments "
+        "showing failed/needs-context/pending/completed proportions) and at least one ranked table or chart. "
+        "Use status colors: failed #ef4444, needs-context #f59e0b, pending #3b82f6, completed #22c55e."
         if visualization_required
-        else "Visual section is optional unless user asks for it."
+        else "Visual section is optional unless user asks for it; if included, use the status color palette."
     )
 
     if require_artifact:

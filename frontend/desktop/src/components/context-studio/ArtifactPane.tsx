@@ -14,11 +14,30 @@ interface ArtifactPaneProps {
   onExpand: () => void;
 }
 
-export function ArtifactContent({ artifact }: { artifact: ArtifactRecord }) {
-  const sanitizedHtml = useMemo(
-    () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { html: true } }),
-    [artifact.content]
+function HtmlArtifactFrame({ content, title }: { content: string; title: string }) {
+  const ref = useRef<HTMLIFrameElement>(null);
+
+  const handleLoad = () => {
+    const frame = ref.current;
+    if (!frame?.contentDocument?.body) return;
+    const height = frame.contentDocument.documentElement.scrollHeight;
+    frame.style.height = `${Math.max(height, 200)}px`;
+  };
+
+  return (
+    <iframe
+      ref={ref}
+      srcDoc={content}
+      sandbox="allow-same-origin allow-popups"
+      className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))]"
+      style={{ minHeight: 200, display: 'block' }}
+      onLoad={handleLoad}
+      title={title}
+    />
   );
+}
+
+export function ArtifactContent({ artifact }: { artifact: ArtifactRecord }) {
   const sanitizedSvg = useMemo(
     () => DOMPurify.sanitize(artifact.content, { USE_PROFILES: { svg: true, svgFilters: true } }),
     [artifact.content]
@@ -42,10 +61,7 @@ export function ArtifactContent({ artifact }: { artifact: ArtifactRecord }) {
             </ReactMarkdown>
           </div>
         ) : (
-          <div
-            className="min-w-0 break-words overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-5 text-[15px] leading-7 text-foreground [&_img]:h-auto [&_img]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:w-full [&_table]:border-collapse [&_th]:whitespace-nowrap"
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-          />
+          <HtmlArtifactFrame content={artifact.content} title={artifact.title} />
         )
       )}
 

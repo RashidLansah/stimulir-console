@@ -22,6 +22,10 @@ from app.api.v1 import (
     users,
     webhooks,
     worker,
+    internal_media,
+    tool_accounting,
+    tool_doc,
+    tool_mail,
 )
 
 api_router = APIRouter()
@@ -47,3 +51,7 @@ api_router.include_router(engineering_integrations.router, prefix="/engineering-
 api_router.include_router(engineering_chat.router, prefix="/engineering-chat", tags=["engineering-chat"])
 api_router.include_router(engineering_oauth.router, prefix="/engineering-oauth", tags=["engineering-oauth"])
 api_router.include_router(notion_tools.router)
+api_router.include_router(internal_media.router, prefix="/internal/media", tags=["internal-media"])
+api_router.include_router(tool_mail.router, prefix="/tool-mail", tags=["tool-mail"])
+api_router.include_router(tool_accounting.router, prefix="/tool-accounting", tags=["tool-accounting"])
+api_router.include_router(tool_doc.router, prefix="/tool-doc", tags=["tool-doc"])

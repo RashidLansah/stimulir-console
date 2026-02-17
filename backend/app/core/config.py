@@ -48,6 +48,18 @@ class Settings(BaseSettings):
     NANGO_SECRET_KEY: str = ""
     NANGO_BASE_URL: str = "https://api.nango.dev"
     NANGO_WEBHOOK_SECRET: str = ""
+
+    # ============================================
+    # Tool-Services (internal microservices)
+    # ============================================
+    MAILCLI_URL: str = "http://mailcli:8000"
+    MAILCLI_INTERNAL_API_KEY: str = ""
+
+    ACCOUNTINGCLI_URL: str = "http://accountingcli:8000"
+    ACCOUNTINGCLI_INTERNAL_API_KEY: str = ""
+
+    DOCCLI_URL: str = "http://doccli:8000"
+    DOCCLI_INTERNAL_API_KEY: str = ""
     
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
