@@ -17,6 +17,14 @@ from app.core.database import get_db
 from app.services.growth_llm import get_growth_llm
 from app.services.trace_logger import ChatTraceLogger
 from app.services.context_studio_prompts import load_context_studio_system_prompt
+from app.services.context_studio_artifacts import (
+    build_deterministic_task_fallback_artifact,
+    build_deterministic_task_summary,
+    extract_pinned_tasks_from_messages,
+    looks_like_meta_chat,
+    truncate_visible_at_first_angle_bracket,
+    wrap_bare_html_as_artifact,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -354,8 +362,8 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
     task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
     task_count = len(task_ids or [])
 
-    # Avoid forcing artifacts for "small talk" or capability questions.
-    if task_count == 0 and _looks_like_trivial_chat(prompt):
+    # Avoid forcing artifacts for "small talk" or capability questions even when tasks are attached.
+    if _looks_like_trivial_chat(prompt):
         return False
 
     # If many tasks are attached, a standalone artifact is usually the right UX.
@@ -428,105 +436,16 @@ def _preferred_artifact_type(
 
 
 def _fallback_artifact(
-    context: Optional[Dict[str, Any]], source_text: str, preferred_type: str = "text/markdown"
+    context: Optional[Dict[str, Any]],
+    source_text: str,
+    preferred_type: str = "text/markdown",
+    pinned_tasks: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    ctx = context or {}
-    month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
-    operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
-    title = f"{month_key} {operation} Summary"
-    body = source_text.strip() or "No additional detail was provided by the model."
-
-    if preferred_type == "text/html":
-        task_ids = ctx.get("task_ids") or []
-        if not isinstance(task_ids, list):
-            task_ids = []
-
-        safe_body = _escape_html(_strip_markdown_markers(body))
-        safe_title = _escape_html(title)
-        safe_month = _escape_html(str(month_key))
-        safe_operation = _escape_html(str(operation))
-        task_count = len(task_ids)
-
-        rows = "".join(
-            "<tr>"
-            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;"
-            "font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px\">"
-            f"{_escape_html(str(task_id))}</td>"
-            "</tr>"
-            for task_id in task_ids[:25]
-        )
-        empty_row = (
-            "<tr><td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#64748b\">"
-            "No tasks attached.</td></tr>"
-        )
-        tasks_table = (
-            "<div style=\"margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
-            "<h2 style=\"margin:0 0 10px;font-size:14px\">Attached Tasks</h2>"
-            "<table style=\"width:100%;border-collapse:collapse\">"
-            "<thead><tr>"
-            "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;"
-            "border-bottom:1px solid #e2e8f0\">Task ID</th>"
-            "</tr></thead>"
-            f"<tbody>{rows or empty_row}</tbody>"
-            "</table>"
-            "</div>"
-        )
-
-        html = (
-            "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
-            "color:#0f172a;line-height:1.5\">"
-            "<div style=\"display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:14px\">"
-            "<div>"
-            f"<h1 style=\"margin:0 0 4px;font-size:22px\">{safe_title}</h1>"
-            f"<div style=\"font-size:12px;color:#64748b\">{safe_month} · {safe_operation}</div>"
-            "</div>"
-            "<div style=\"font-size:11px;color:#64748b;text-align:right\">Fallback artifact</div>"
-            "</div>"
-            "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px\">"
-            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
-            "<div style=\"font-size:11px;color:#64748b\">Attached tasks</div>"
-            f"<div style=\"margin-top:6px;font-size:20px;font-weight:700\">{task_count}</div>"
-            "<div style=\"margin-top:10px;height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
-            f"<div style=\"height:8px;width:{'100%' if task_count else '0%'};background:#c9a07a\"></div>"
-            "</div>"
-            "</div>"
-            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
-            "<div style=\"font-size:11px;color:#64748b\">Artifact type</div>"
-            "<div style=\"margin-top:6px;font-size:16px;font-weight:700\">text/html</div>"
-            "<div style=\"margin-top:10px;font-size:12px;color:#64748b\">Generated deterministically for display reliability.</div>"
-            "</div>"
-            "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
-            "<div style=\"font-size:11px;color:#64748b\">Next step</div>"
-            "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">Re-run / refine request</div>"
-            "<div style=\"margin-top:10px;font-size:12px;color:#64748b\">Ask for a dashboard with charts to get a richer artifact.</div>"
-            "</div>"
-            "</div>"
-            "<div style=\"padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff\">"
-            "<h2 style=\"margin:0 0 10px;font-size:14px\">Notes</h2>"
-            f"<p style=\"margin:0;white-space:pre-wrap;color:#334155\">{safe_body}</p>"
-            "</div>"
-            f"{tasks_table}"
-            "</section>"
-        )
-        return _normalize_artifact(
-            {
-                "identifier": _slugify(title),
-                "title": title,
-                "type": "text/html",
-                "content": html,
-            },
-            fallback_title=title,
-        )
-
-    markdown = f"## {title}\n\n{body}\n"
-    return _normalize_artifact(
-        {
-            "identifier": _slugify(title),
-            "title": title,
-            "type": "text/markdown",
-            "content": markdown,
-        },
-        fallback_title=title,
+    return build_deterministic_task_fallback_artifact(
+        context=context,
+        tasks=pinned_tasks or [],
+        preferred_type=preferred_type,
+        source_text=source_text,
     )
 
 
@@ -886,38 +805,6 @@ def _build_finance_system_prompt(
         f"- Session tool tags (hints only, not direct access): {tool_tags_line}\n"
         "- Never claim you fetched/updated external systems unless the result is explicitly present in the conversation.\n"
     )
-    html_skeleton = (
-        "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
-        "color:#0f172a;line-height:1.5\">"
-        "<h1 style=\"margin:0 0 10px;font-size:22px\">(Title)</h1>"
-        "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0\">"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">Top priority</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">At risk</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">Next action</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "</div>"
-        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Priority stack</h2>"
-        "<table style=\"width:100%;border-collapse:collapse\">...</table>"
-        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Visualization</h2>"
-        "<div style=\"display:grid;gap:10px\">"
-        "<div style=\"display:flex;align-items:center;gap:10px\">"
-        "<div style=\"width:140px;font-size:12px;color:#334155\">Critical</div>"
-        "<div style=\"flex:1;height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
-        "<div style=\"height:10px;width:60%;background:#c9a07a\"></div>"
-        "</div>"
-        "<div style=\"width:42px;text-align:right;font-size:12px;color:#64748b\">(n)</div>"
-        "</div>"
-        "</div>"
-        "</section>"
-    )
     artifact_wrapper_contract = (
         "ARTIFACT WRAPPER (only if you include an artifact):\n"
         "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">\n"
@@ -945,12 +832,6 @@ def _build_finance_system_prompt(
             f"{artifact_wrapper_contract}"
             "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
         )
-        if preferred_artifact_type == "text/html":
-            format_contract = (
-                f"{format_contract}\n"
-                "HTML artifact skeleton (fill values, keep structure):\n"
-                f"{html_skeleton}\n"
-            )
 
         artifact_rules = (
             "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
@@ -1157,6 +1038,7 @@ async def finance_chat_completion(
     require_artifact = _artifact_required(request.context, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
     visualization_required = bool((request.context or {}).get("visualization_required"))
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
 
     trace = ChatTraceLogger(db, context_type="finance_chat", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
@@ -1167,7 +1049,7 @@ async def finance_chat_completion(
             f"I received your message: \"{last_user_message}\"\n\n"
             "The AI assistant is not fully configured yet (missing HYBRIE_API_KEY)."
         )
-        artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type)
+        artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type, pinned_tasks=pinned_tasks)
         fallback_with_artifact = f"{fallback}\n\n{_serialize_artifact_block(artifact)}" if require_artifact else fallback
         await trace.log_assistant_message(fallback)
         await trace.complete(success=True)
@@ -1215,9 +1097,31 @@ async def finance_chat_completion(
                 return not ok
 
             artifact: Optional[Dict[str, Any]] = None
+            chat_part_override: Optional[str] = None
             wants_artifact = require_artifact or candidate is not None
 
-            if wants_artifact:
+            # Salvage: if the model emitted bare HTML without an <antArtifact> wrapper, auto-wrap it.
+            if (
+                wants_artifact
+                and artifact is None
+                and candidate is None
+                and require_artifact
+                and preferred_artifact_type == "text/html"
+            ):
+                ctx = request.context or {}
+                month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
+                operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
+                salvage_title = f"{month_key} {operation} Summary".strip()
+                salvaged = wrap_bare_html_as_artifact(
+                    content,
+                    title=salvage_title,
+                    preferred_type="text/html",
+                    identifier=_slugify(salvage_title),
+                )
+                if salvaged:
+                    chat_part_override, artifact = salvaged
+
+            if wants_artifact and artifact is None:
                 if _needs_repair(candidate):
                     repaired = await _repair_artifact_with_llm(
                         llm, last_user_message, content, request.context, preferred_artifact_type
@@ -1237,13 +1141,18 @@ async def finance_chat_completion(
                                 request.context,
                                 _strip_artifact_markup_for_stream(content) or content,
                                 preferred_artifact_type,
+                                pinned_tasks=pinned_tasks,
                             )
                 else:
                     artifact = candidate
 
             # Ensure a single canonical artifact block at the end (and no duplicated/invalid blocks).
             if artifact:
-                chat_part = _strip_artifact_markup_for_stream(content).strip()
+                chat_part = (chat_part_override or _strip_artifact_markup_for_stream(content)).strip()
+                if require_artifact:
+                    chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
+                if looks_like_meta_chat(chat_part):
+                    chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
                 if not chat_part:
                     chat_part = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
                 content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
@@ -1283,6 +1192,7 @@ async def finance_chat_stream(
     require_artifact = _artifact_required(request.context, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(request.context, last_user_message)
     visualization_required = bool((request.context or {}).get("visualization_required"))
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     trace = ChatTraceLogger(db, context_type="finance_chat_stream", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
     await trace.log_user_message(last_user_message)
@@ -1296,7 +1206,7 @@ async def finance_chat_stream(
             for word in fallback.split(" "):
                 yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"
             if require_artifact:
-                artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type)
+                artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type, pinned_tasks=pinned_tasks)
                 yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             await trace.log_assistant_message(fallback)
@@ -1395,8 +1305,12 @@ async def finance_chat_stream(
                 chunk_type = chunk.get("type")
 
                 if chunk_type == "content" and chunk.get("content"):
+                    if chunk.get("content_kind") == "reasoning":
+                        continue
                     accumulated += chunk.get("content")
                     visible = _strip_artifact_markup_for_stream(accumulated)
+                    if require_artifact:
+                        visible = truncate_visible_at_first_angle_bracket(visible)
                     if visible.startswith(streamed_visible):
                         delta = visible[len(streamed_visible) :]
                     else:
@@ -1441,9 +1355,30 @@ async def finance_chat_stream(
                 return not ok
 
             artifact: Optional[Dict[str, Any]] = None
+            chat_part_override: Optional[str] = None
             wants_artifact = require_artifact or candidate is not None
 
-            if wants_artifact:
+            if (
+                wants_artifact
+                and artifact is None
+                and candidate is None
+                and require_artifact
+                and preferred_artifact_type == "text/html"
+            ):
+                ctx = request.context or {}
+                month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
+                operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
+                salvage_title = f"{month_key} {operation} Summary".strip()
+                salvaged = wrap_bare_html_as_artifact(
+                    accumulated,
+                    title=salvage_title,
+                    preferred_type="text/html",
+                    identifier=_slugify(salvage_title),
+                )
+                if salvaged:
+                    chat_part_override, artifact = salvaged
+
+            if wants_artifact and artifact is None:
                 if _needs_repair(candidate):
                     repaired = await _repair_artifact_with_llm(
                         llm, last_user_message, accumulated, request.context, preferred_artifact_type
@@ -1463,13 +1398,16 @@ async def finance_chat_stream(
                                 request.context,
                                 _strip_artifact_markup_for_stream(accumulated) or accumulated,
                                 preferred_artifact_type,
+                                pinned_tasks=pinned_tasks,
                             )
                 else:
                     artifact = candidate
 
             if artifact:
                 if not streamed_visible.strip():
-                    chat_summary = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
+                    chat_summary = build_deterministic_task_summary(request.context, pinned_tasks)
+                    if not chat_summary.strip():
+                        chat_summary = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
                     if chat_summary:
                         streamed_visible = chat_summary
                         yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"

@@ -1,0 +1,703 @@
+"""Context Studio artifact and streaming safety helpers.
+
+These helpers provide a hardcoded reliability layer around "artifact"-style
+responses:
+- Parse Claude-style <antArtifact> wrappers (including common malformed variants).
+- Strip artifact markup for streaming-safe chat text.
+- Salvage bare HTML into an artifact when the model forgets the wrapper.
+- Deterministic, task-aware fallback artifacts (no LLM repair).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+
+SUPPORTED_ARTIFACT_TYPES = {
+    "text/markdown",
+    "text/html",
+    "application/vnd.ant.react",
+    "image/svg+xml",
+    "application/vnd.ant.mermaid",
+}
+
+
+_LIKELY_HTML_TAG_RE = re.compile(
+    r"<\s*(div|section|table|style|svg|canvas|html|head|body|main|header|footer|article|aside|nav|h1|h2|h3|p|ul|ol|li)\b",
+    re.IGNORECASE,
+)
+
+_META_CHAT_RE = re.compile(
+    r"(?i)\b(the user wants me|looking at the data|prepared\s+[a-z0-9 _-]+|open the artifact card|scope:\s*\d{4}-\d{2})\b"
+)
+
+
+def slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", (value or "artifact").strip().lower()).strip("-")
+    return slug or "artifact"
+
+
+def strip_code_fences(text: str) -> str:
+    """Remove triple-backtick code fences from a string."""
+    if not text:
+        return ""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+    cleaned = re.sub(r"(?m)^```[a-zA-Z0-9_-]*\s*$", "", cleaned)
+    return cleaned.strip()
+
+
+def clean_artifact_body(content: str) -> str:
+    cleaned = (content or "").strip()
+    cleaned = strip_code_fences(cleaned)
+    cleaned = re.sub(r"^<!\[CDATA\[\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*\]\]>\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^<\/?antArtifactContent>\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*<\/?antArtifactContent>$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*/\s*<antArtifact>\s*$", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
+    return cleaned.strip()
+
+
+def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated artifact") -> Dict[str, Any]:
+    title = (raw.get("title") or fallback_title).strip()
+    identifier = (raw.get("identifier") or raw.get("id") or slugify(title)).strip()
+    artifact_type = (raw.get("type") or "text/markdown").strip()
+    if artifact_type not in SUPPORTED_ARTIFACT_TYPES:
+        artifact_type = "text/markdown"
+
+    return {
+        "id": raw.get("id") or identifier,
+        "identifier": identifier,
+        "title": title,
+        "type": artifact_type,
+        "content": clean_artifact_body(str(raw.get("content") or "")),
+    }
+
+
+def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
+    body = (content or "").strip()
+    if not body:
+        return False, "empty"
+
+    if artifact_type == "text/html":
+        markdown_patterns = [
+            r"(?m)^#{1,6}\s",  # headings
+            r"\*\*[^*]+\*\*",  # bold
+            r"(?m)^\s*[-*]\s+",  # list markers
+            r"(?m)^\s*\|.*\|\s*$",  # table rows
+            r"```",  # code fences
+        ]
+        for pattern in markdown_patterns:
+            if re.search(pattern, body):
+                return False, f"markdown_token:{pattern}"
+
+        if not re.search(r"<[a-zA-Z][^>]*>", body):
+            return False, "missing_html_tags"
+
+        return True, "ok"
+
+    if artifact_type == "text/markdown":
+        if re.search(r"(?i)<\s*(div|section|table|html|body|style|head|script)\b", body):
+            return False, "html_tag_in_markdown"
+        if "```" in body:
+            return False, "code_fence_in_markdown"
+        return True, "ok"
+
+    return True, "ok"
+
+
+def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any]]:
+    if not content:
+        return None
+
+    open_pattern = re.compile(r"<antArtifact([^>]*)>", re.IGNORECASE)
+    matches = list(open_pattern.finditer(content))
+    if not matches:
+        return None
+
+    match = matches[-1]
+    attrs = match.group(1) or ""
+    tail = content[match.end() :]
+
+    if re.search(r"</antArtifact>", tail, flags=re.IGNORECASE):
+        return None
+
+    def _attr(name: str) -> Optional[str]:
+        found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
+        return found.group(1) if found else None
+
+    body = tail.strip()
+    if not body:
+        return None
+
+    return normalize_artifact(
+        {
+            "id": _attr("id"),
+            "identifier": _attr("identifier") or _attr("id"),
+            "title": _attr("title") or "Generated artifact",
+            "type": _attr("type") or "text/markdown",
+            "content": body,
+        }
+    )
+
+
+def extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
+    if not content:
+        return []
+
+    artifacts: List[Dict[str, Any]] = []
+    ant_pattern = re.compile(r"<antArtifact([^>]*)>([\s\S]*?)</antArtifact>", re.IGNORECASE)
+    for match in ant_pattern.finditer(content):
+        attrs = match.group(1) or ""
+        body = (match.group(2) or "").strip()
+
+        def _attr(name: str) -> Optional[str]:
+            found = re.search(rf"\b{name}=\"([^\"]+)\"", attrs, flags=re.IGNORECASE)
+            return found.group(1) if found else None
+
+        artifacts.append(
+            normalize_artifact(
+                {
+                    "id": _attr("id"),
+                    "identifier": _attr("identifier") or _attr("id"),
+                    "title": _attr("title") or "Generated artifact",
+                    "type": _attr("type") or "text/markdown",
+                    "content": body,
+                }
+            )
+        )
+
+    if not artifacts:
+        malformed = re.search(r"<antArtifactContent>([\s\S]*?)</antArtifactContent>", content, re.IGNORECASE)
+        if malformed:
+            artifacts.append(
+                normalize_artifact(
+                    {
+                        "identifier": "artifact-content",
+                        "title": "Generated artifact",
+                        "type": "text/markdown",
+                        "content": malformed.group(1),
+                    }
+                )
+            )
+
+    if not artifacts:
+        unclosed = _extract_unclosed_artifact_from_text(content)
+        if unclosed:
+            artifacts.append(unclosed)
+
+    return artifacts
+
+
+def strip_artifact_markup_for_stream(content: str) -> str:
+    if not content:
+        return ""
+
+    cleaned = re.sub(r"<antArtifact\b[^>]*>[\s\S]*?</antArtifact>", "", content, flags=re.IGNORECASE)
+
+    lowered = cleaned.lower()
+    last_close = lowered.rfind("</antartifact>")
+    last_partial = lowered.rfind("<ant")
+    if last_partial != -1 and last_partial > last_close:
+        cleaned = cleaned[:last_partial]
+
+    lowered = cleaned.lower()
+    last_close = lowered.rfind("</antartifact>")
+    last_lt = lowered.rfind("<")
+    if last_lt != -1 and last_lt > last_close:
+        tail = lowered[last_lt:]
+        candidates = ("<antartifact", "</antartifact", "<antartifactcontent", "</antartifactcontent")
+        if any(candidate.startswith(tail) for candidate in candidates):
+            cleaned = cleaned[:last_lt]
+
+    cleaned = re.sub(r"</?antArtifact[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\[Image\s+\d+\]\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def truncate_visible_at_first_angle_bracket(text: str) -> str:
+    """Hard stop at first '<' to avoid leaking HTML/artifact markup into the chat stream."""
+    if not text:
+        return ""
+    idx = text.find("<")
+    return text if idx == -1 else text[:idx]
+
+
+def find_likely_html_start(text: str) -> Optional[int]:
+    if not text:
+        return None
+    if re.search(r"<\s*antArtifact\b", text, flags=re.IGNORECASE):
+        return None
+    match = _LIKELY_HTML_TAG_RE.search(text)
+    if match:
+        return match.start()
+    generic = re.search(r"<[a-zA-Z][^>]*>", text)
+    return generic.start() if generic else None
+
+
+def split_bare_html(text: str) -> Optional[Tuple[str, str]]:
+    idx = find_likely_html_start(text)
+    if idx is None:
+        return None
+    return text[:idx].rstrip(), text[idx:].lstrip()
+
+
+def wrap_bare_html_as_artifact(
+    content: str,
+    *,
+    title: str,
+    preferred_type: str = "text/html",
+    identifier: Optional[str] = None,
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """If content contains bare HTML (no wrapper), split it and return (chat_part, artifact)."""
+    if preferred_type != "text/html":
+        return None
+    split = split_bare_html(content or "")
+    if not split:
+        return None
+    chat_part, html_body = split
+
+    # Validate the body as HTML after cleaning fences, CDATA, etc.
+    cleaned_body = clean_artifact_body(html_body)
+    ok, _reason = artifact_is_valid("text/html", cleaned_body)
+    if not ok:
+        return None
+
+    normalized = normalize_artifact(
+        {
+            "identifier": identifier or slugify(title),
+            "title": title,
+            "type": "text/html",
+            "content": html_body,
+        },
+        fallback_title=title,
+    )
+    return chat_part.strip(), normalized
+
+
+def parse_pinned_attachments_from_messages(messages: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Parse the Context Studio pinned attachments system message (if present)."""
+    if not messages:
+        return []
+
+    for msg in reversed(list(messages)):
+        role = str(getattr(msg, "role", None) or (msg.get("role") if isinstance(msg, dict) else "")).lower().strip()
+        if role != "system":
+            continue
+        content = str(getattr(msg, "content", None) or (msg.get("content") if isinstance(msg, dict) else "") or "")
+        if not content:
+            continue
+        if not re.search(r"(?i)\bpinned\s+context:\s*attachments\b", content):
+            continue
+
+        # JSON is expected after the first blank line, but be tolerant.
+        candidate = content
+        blank = candidate.find("\n\n")
+        if blank != -1:
+            candidate = candidate[blank:].strip()
+
+        # Trim to the first JSON token.
+        starts = [i for i in (candidate.find("["), candidate.find("{")) if i != -1]
+        if starts:
+            candidate = candidate[min(starts) :].strip()
+
+        try:
+            parsed = json.loads(candidate)
+        except Exception:
+            match = re.search(r"(\[[\s\S]*\]|\{[\s\S]*\})", candidate)
+            if not match:
+                return []
+            try:
+                parsed = json.loads(match.group(1))
+            except Exception:
+                return []
+
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+        return []
+
+    return []
+
+
+def extract_pinned_tasks_from_messages(messages: Iterable[Any]) -> List[Dict[str, Any]]:
+    attachments = parse_pinned_attachments_from_messages(messages)
+    tasks: List[Dict[str, Any]] = []
+    for att in attachments:
+        if str(att.get("type") or "").strip().lower() != "task":
+            continue
+        data = att.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            continue
+
+        tasks.append(
+            {
+                "id": str(data.get("id") or att.get("id") or "").strip(),
+                "summary": str(data.get("summary") or data.get("title") or att.get("name") or "").strip(),
+                "status": str(data.get("status") or (att.get("metadata") or {}).get("status") or "").strip(),
+                "type": str(data.get("type") or (att.get("metadata") or {}).get("taskType") or "").strip(),
+                "amount": data.get("amount"),
+                "currency": str(data.get("currency") or "").strip() or None,
+                "confidence": data.get("confidence"),
+                "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
+            }
+        )
+    return tasks
+
+
+def _status_key(status: str) -> str:
+    value = (status or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if value in {"needscontext"}:
+        value = "needs_context"
+    return value or "unknown"
+
+
+def _type_key(value: str) -> str:
+    return (value or "").strip().lower().replace(" ", "_").replace("-", "_") or "unknown"
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def _format_money(amount: Any, currency: Optional[str]) -> str:
+    amt = _to_float(amount, default=0.0)
+    if not amt:
+        return "-"
+    cur = (currency or "").strip().upper() or ""
+    prefix = f"{cur} " if cur else ""
+    return f"{prefix}{amt:,.2f}"
+
+
+def looks_like_meta_chat(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_META_CHAT_RE.search(cleaned))
+
+
+def build_deterministic_task_summary(context: Optional[Dict[str, Any]], tasks: List[Dict[str, Any]]) -> str:
+    ctx = context or {}
+    month_key = str(ctx.get("month_key") or ctx.get("monthKey") or "").strip()
+    task_total = len(tasks)
+
+    counts: Dict[str, int] = {}
+    for task in tasks:
+        key = _status_key(str(task.get("status") or ""))
+        counts[key] = counts.get(key, 0) + 1
+
+    bits: List[str] = []
+    if task_total:
+        bits.append(f"{task_total} tasks")
+    for label in ("failed", "needs_context", "pending", "completed"):
+        if counts.get(label):
+            bits.append(f"{counts[label]} {label.replace('_', ' ')}")
+    if month_key:
+        bits.append(month_key)
+
+    if not bits:
+        return "Prepared a deterministic fallback artifact."
+    head = ": ".join([bits[0], ", ".join(bits[1:])]) if len(bits) > 1 else bits[0]
+    return f"{head}. Artifact includes a ranked stack, chart, and next actions."
+
+
+def build_deterministic_task_fallback_artifact(
+    *,
+    context: Optional[Dict[str, Any]],
+    tasks: List[Dict[str, Any]],
+    preferred_type: str,
+    source_text: str = "",
+) -> Dict[str, Any]:
+    ctx = context or {}
+    month_key = str(ctx.get("month_key") or ctx.get("monthKey") or datetime.utcnow().strftime("%Y-%m")).strip()
+    operation_raw = str(ctx.get("operation_type") or ctx.get("operationType") or "reporting")
+    operation = operation_raw.replace("_", " ").strip().title()
+    title = f"{month_key} {operation} Summary".strip()
+
+    # Derive tasks from context.task_ids when pinned payload is missing.
+    if not tasks:
+        raw_ids = ctx.get("task_ids") or ctx.get("taskIds") or []
+        if isinstance(raw_ids, list):
+            tasks = [{"id": str(v), "summary": "", "status": "", "type": ""} for v in raw_ids if str(v).strip()]
+
+    if preferred_type != "text/html":
+        # Plain markdown fallback (still deterministic).
+        summary = build_deterministic_task_summary(ctx, tasks)
+        lines = [f"## {title}", "", summary]
+        if tasks:
+            lines.append("")
+            lines.append("Top tasks:")
+            for task in tasks[:20]:
+                status = _status_key(str(task.get("status") or ""))
+                ttype = _type_key(str(task.get("type") or ""))
+                label = task.get("summary") or task.get("id") or "task"
+                lines.append(f"- [{status}] {label} ({ttype})")
+        notes = (source_text or "").strip()
+        if notes and not looks_like_meta_chat(notes):
+            lines.append("")
+            lines.append("Notes:")
+            lines.append(notes)
+        return normalize_artifact(
+            {
+                "identifier": slugify(title),
+                "title": title,
+                "type": "text/markdown",
+                "content": "\n".join(lines).strip() + "\n",
+            },
+            fallback_title=title,
+        )
+
+    # -----------------------------
+    # HTML fallback (task-aware)
+    # -----------------------------
+    statuses = ["failed", "needs_context", "pending", "completed", "unknown"]
+    status_colors = {
+        "failed": "#ef4444",
+        "needs_context": "#f59e0b",
+        "pending": "#3b82f6",
+        "completed": "#22c55e",
+        "unknown": "#94a3b8",
+    }
+
+    status_counts: Dict[str, int] = {k: 0 for k in statuses}
+    type_counts: Dict[str, int] = {}
+    for task in tasks:
+        sk = _status_key(str(task.get("status") or ""))
+        if sk not in status_counts:
+            sk = "unknown"
+        status_counts[sk] += 1
+        tk = _type_key(str(task.get("type") or ""))
+        type_counts[tk] = type_counts.get(tk, 0) + 1
+
+    total = max(1, sum(status_counts.values()))
+
+    def _severity(status: str) -> int:
+        if status == "failed":
+            return 0
+        if status in {"needs_context", "blocked"}:
+            return 1
+        if status == "pending":
+            return 2
+        if status == "completed":
+            return 9
+        return 5
+
+    def _priority_key(task: Dict[str, Any]) -> Tuple[int, float, float, str]:
+        sk = _status_key(str(task.get("status") or ""))
+        severity = _severity(sk)
+        amount = _to_float(task.get("amount"), default=0.0)
+        conf = _to_float(task.get("confidence"), default=0.6)
+        label = str(task.get("summary") or task.get("id") or "")
+        return (severity, -amount, conf, label)
+
+    ranked = sorted(tasks, key=_priority_key)
+    top_n = ranked[: min(25, len(ranked))]
+
+    def _escape(text: Any) -> str:
+        return (
+            str(text or "")
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#x27;")
+        )
+
+    # Optional notes from source_text, but avoid meta.
+    notes = (source_text or "").strip()
+    if looks_like_meta_chat(notes):
+        notes = ""
+
+    # Build status bar segments.
+    segments: List[str] = []
+    legend: List[str] = []
+    for sk in statuses:
+        count = status_counts.get(sk, 0)
+        if count <= 0:
+            continue
+        pct = (count / total) * 100.0
+        segments.append(
+            f'<div style="height:10px;width:{pct:.2f}%;background:{status_colors[sk]};'
+            'transform-origin:left;animation:csGrow 650ms ease-out both"></div>'
+        )
+        legend.append(
+            "<div style=\"display:flex;align-items:center;gap:8px;font-size:12px;color:#334155\">"
+            f"<span style=\"width:10px;height:10px;border-radius:999px;background:{status_colors[sk]}\"></span>"
+            f"<span style=\"text-transform:capitalize\">{_escape(sk.replace('_', ' '))}</span>"
+            f"<span style=\"color:#64748b\">{count}</span>"
+            "</div>"
+        )
+
+    # Summary cards.
+    failed = status_counts.get("failed", 0)
+    needs_ctx = status_counts.get("needs_context", 0)
+    pending = status_counts.get("pending", 0)
+
+    # Next actions.
+    actions: List[str] = []
+    if failed:
+        actions.append(f"Triage {failed} failed tasks first (blocking / high risk).")
+    if needs_ctx:
+        actions.append(f"Resolve missing context for {needs_ctx} tasks to unblock progress.")
+    if pending and not failed:
+        actions.append(f"Review {pending} pending tasks in priority order.")
+    if not actions:
+        actions.append("Review the ranked task stack and confirm the next actions.")
+
+    rows = []
+    for i, task in enumerate(top_n, start=1):
+        status = _status_key(str(task.get("status") or ""))
+        ttype = _type_key(str(task.get("type") or ""))
+        amount = _format_money(task.get("amount"), task.get("currency"))
+        conf_raw = task.get("confidence")
+        conf = _to_float(conf_raw, default=0.0)
+        conf_label = "-" if conf_raw in (None, "") else f"{conf * 100:.0f}%"
+        label = str(task.get("summary") or task.get("id") or "task")
+        task_id = str(task.get("id") or "")
+        rows.append(
+            "<tr>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#0f172a\">"
+            + str(i)
+            + "</td>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#0f172a\">"
+            f"{_escape(label)}"
+            + (
+                f"<div style=\"margin-top:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"
+                f"font-size:11px;color:#64748b\">{_escape(task_id)}</div>"
+                if task_id
+                else ""
+            )
+            + "</td>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#334155;text-transform:capitalize\">"
+            f"{_escape(status.replace('_', ' '))}"
+            "</td>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#334155\">"
+            f"{_escape(ttype)}"
+            "</td>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#334155;text-align:right\">"
+            f"{_escape(amount)}"
+            "</td>"
+            "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0;color:#334155;text-align:right\">"
+            f"{_escape(conf_label)}"
+            "</td>"
+            "</tr>"
+        )
+
+    parts: List[str] = []
+    parts.append(
+        '<section style="font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;'
+        'color:#0f172a;line-height:1.5">'
+    )
+    parts.append(
+        "<style>"
+        "@keyframes csGrow{from{transform:scaleX(0)}to{transform:scaleX(1)}}"
+        "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}"
+        "</style>"
+    )
+    parts.append(
+        '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:14px">'
+        "<div>"
+        f'<h1 style="margin:0 0 4px;font-size:22px">{_escape(title)}</h1>'
+        f'<div style="font-size:12px;color:#64748b">{_escape(month_key)} · {_escape(operation)}</div>'
+        "</div>"
+        '<div style="font-size:11px;color:#64748b;text-align:right">Deterministic fallback</div>'
+        "</div>"
+    )
+    parts.append(
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px">'
+        '<div style="padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<div style="font-size:11px;color:#64748b">Total tasks</div>'
+        f'<div style="margin-top:6px;font-size:20px;font-weight:700">{len(tasks)}</div>'
+        '<div style="margin-top:10px;height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden">'
+        '<div style="height:8px;width:100%;background:#c9a07a"></div>'
+        "</div>"
+        "</div>"
+        '<div style="padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<div style="font-size:11px;color:#64748b">Top risks</div>'
+        f'<div style="margin-top:6px;font-size:14px;font-weight:700">{failed} failed · {needs_ctx} needs context</div>'
+        '<div style="margin-top:10px;height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden">'
+        f'<div style="height:8px;width:{min(100.0, ((failed + needs_ctx) / max(1, len(tasks))) * 100.0):.2f}%;background:#ffb700"></div>'
+        "</div>"
+        "</div>"
+        '<div style="padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<div style="font-size:11px;color:#64748b">Next action</div>'
+        f'<div style="margin-top:6px;font-size:14px;font-weight:700">{_escape(actions[0])}</div>'
+        '<div style="margin-top:10px;font-size:12px;color:#64748b">Review the artifact for the full stack.</div>'
+        "</div>"
+        "</div>"
+    )
+    parts.append(
+        '<div style="padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<h2 style="margin:0 0 10px;font-size:14px">Status distribution</h2>'
+        '<div style="height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden;display:flex">'
+        + "".join(segments)
+        + "</div>"
+        '<div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:12px">'
+        + "".join(legend)
+        + "</div>"
+        "</div>"
+    )
+    parts.append(
+        '<div style="margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<h2 style="margin:0 0 10px;font-size:14px">Priority stack (top)</h2>'
+        '<table style="width:100%;border-collapse:collapse">'
+        "<thead><tr>"
+        '<th style="text-align:left;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">#</th>'
+        '<th style="text-align:left;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">Task</th>'
+        '<th style="text-align:left;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">Status</th>'
+        '<th style="text-align:left;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">Type</th>'
+        '<th style="text-align:right;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">Amount</th>'
+        '<th style="text-align:right;padding:8px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0">Conf</th>'
+        "</tr></thead>"
+        "<tbody>"
+        + (
+            "".join(rows)
+            if rows
+            else '<tr><td colspan="6" style="padding:10px 12px;border-top:1px solid #e2e8f0;color:#64748b">No tasks attached.</td></tr>'
+        )
+        + "</tbody></table>"
+        "</div>"
+    )
+    parts.append(
+        '<div style="margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+        '<h2 style="margin:0 0 10px;font-size:14px">Next actions</h2>'
+        '<ul style="margin:0;padding-left:18px;color:#334155">'
+        + "".join([f"<li>{_escape(a)}</li>" for a in actions[:6]])
+        + "</ul>"
+        "</div>"
+    )
+    if notes:
+        parts.append(
+            '<div style="margin-top:14px;padding:14px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
+            '<h2 style="margin:0 0 10px;font-size:14px">Notes</h2>'
+            f'<p style="margin:0;white-space:pre-wrap;color:#334155">{_escape(notes)}</p>'
+            "</div>"
+        )
+    parts.append("</section>")
+
+    html = "".join(parts)
+
+    return normalize_artifact(
+        {
+            "identifier": slugify(title),
+            "title": title,
+            "type": "text/html",
+            "content": html,
+        },
+        fallback_title=title,
+    )

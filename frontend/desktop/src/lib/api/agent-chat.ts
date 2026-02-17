@@ -143,6 +143,8 @@ export const simpleChatApi = {
               const data = JSON.parse(dataStr.trim());
               
               if (data.type === 'content' && data.content) {
+                // Belt-and-suspenders: backend should not emit reasoning, but ignore defensively.
+                if (data.content_kind === 'reasoning') continue;
                 onChunk(data.content);
               } else if (data.type === 'done') {
                 onDone();
@@ -254,6 +256,7 @@ export const growthSimpleChatApi = {
           try {
             const data = JSON.parse(dataStr.trim());
             if (data.type === 'content' && data.content) {
+              if (data.content_kind === 'reasoning') continue;
               onChunk(data.content);
             } else if (data.type === 'done') {
               onDone();

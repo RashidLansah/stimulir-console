@@ -216,7 +216,7 @@ export function WebAppScreen() {
         var meta = document.querySelector('meta[name=viewport]');
         // Disable pinch/double-tap zoom for the hybrid app shell.
         // (We still keep inputs at >=16px to avoid iOS focus-zoom.)
-        var content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
+        var content = 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
         if (!meta) {
           meta = document.createElement('meta');
           meta.setAttribute('name', 'viewport');
@@ -225,8 +225,39 @@ export function WebAppScreen() {
         meta.setAttribute('content', content);
 
         var style = document.createElement('style');
-        style.innerHTML = 'html{-webkit-text-size-adjust:100%}';
+        style.innerHTML = [
+          'html{-webkit-text-size-adjust:100%}',
+          // Reduce double-tap zoom likelihood; iOS still needs JS handlers below.
+          'html,body{touch-action:manipulation}',
+        ].join('');
         document.head.appendChild(style);
+
+        // WKWebView/Safari: prevent gesture-based zoom.
+        // These events are non-standard but present on iOS.
+        var prevent = function (e) {
+          try { e.preventDefault(); } catch (_) {}
+        };
+        document.addEventListener('gesturestart', prevent, { passive: false });
+        document.addEventListener('gesturechange', prevent, { passive: false });
+        document.addEventListener('gestureend', prevent, { passive: false });
+
+        // Prevent double-tap to zoom.
+        var lastTouchEnd = 0;
+        document.addEventListener('touchend', function (e) {
+          var now = Date.now();
+          if (now - lastTouchEnd <= 300) {
+            prevent(e);
+          }
+          lastTouchEnd = now;
+        }, { passive: false });
+
+        // Best-effort: if something mutated the viewport after load, re-apply.
+        window.addEventListener('load', function () {
+          try {
+            var m = document.querySelector('meta[name=viewport]');
+            if (m) m.setAttribute('content', content);
+          } catch (_) {}
+        });
       } catch (e) {}
     })(); true;`;
   }, []);
@@ -326,6 +357,7 @@ export function WebAppScreen() {
           javaScriptEnabled
           domStorageEnabled
           allowsBackForwardNavigationGestures
+          scalesPageToFit={false}
           setSupportMultipleWindows={false}
         />
 

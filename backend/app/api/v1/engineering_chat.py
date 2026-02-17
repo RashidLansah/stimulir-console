@@ -21,6 +21,17 @@ from app.models.user import ProfileMember
 from app.services.context_studio_prompts import load_context_studio_system_prompt
 from app.services.sandbox_agent_service import sandbox_agent_service
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+from app.services.context_studio_artifacts import (
+    artifact_is_valid,
+    build_deterministic_task_fallback_artifact,
+    build_deterministic_task_summary,
+    extract_artifacts_from_text,
+    extract_pinned_tasks_from_messages,
+    looks_like_meta_chat,
+    strip_artifact_markup_for_stream,
+    truncate_visible_at_first_angle_bracket,
+    wrap_bare_html_as_artifact,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -67,6 +78,41 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
         parts.append(f"{role_labels[role]}:\\n{content}")
     prompt = "\\n\\n".join(parts).strip()
     return prompt[-30_000:] if len(prompt) > 30_000 else prompt
+
+
+def _explicit_artifact_required(context: Optional[Dict[str, Any]]) -> bool:
+    ctx = context or {}
+    for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
+        if key in ctx:
+            return bool(ctx.get(key))
+    return False
+
+
+def _preferred_artifact_type(context: Optional[Dict[str, Any]], model_content: str = "") -> str:
+    ctx = context or {}
+    explicit = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
+    if explicit in {"text/html", "text/markdown"}:
+        return explicit
+
+    if bool(ctx.get("visualization_required")):
+        return "text/html"
+    if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
+        return "text/html"
+    if re.search(r"(?i)<[a-z][^>]*>", model_content or ""):
+        return "text/html"
+    return "text/markdown"
+
+
+def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
+    def _attr(value: Any) -> str:
+        return str(value or "").replace('"', "'").replace("\\n", " ").strip()
+
+    return (
+        f"<antArtifact identifier=\"{_attr(artifact.get('identifier'))}\" type=\"{_attr(artifact.get('type'))}\" "
+        f"title=\"{_attr(artifact.get('title'))}\">\\n"
+        f"{artifact.get('content') or ''}\\n"
+        "</antArtifact>"
+    )
 
 
 async def _require_business_access_or_superadmin(
@@ -168,7 +214,47 @@ async def engineering_chat(
     async for chunk in _engineering_chat_stream_impl(request, db, current_user, db_user):
         chunks.append(chunk)
 
-    return ChatResponse(success=True, content="".join(chunks))
+    content = "".join(chunks)
+
+    if _explicit_artifact_required(request.context):
+        pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+        preferred_type = _preferred_artifact_type(request.context, model_content=content)
+
+        raw_artifacts = extract_artifacts_from_text(content)
+        candidate = raw_artifacts[0] if raw_artifacts else None
+
+        artifact: Optional[Dict[str, Any]] = None
+        chat_part_override: Optional[str] = None
+
+        if candidate:
+            ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+            if ok and candidate.get("type") == preferred_type:
+                artifact = candidate
+
+        if artifact is None and preferred_type == "text/html":
+            ctx = request.context or {}
+            month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
+            operation = str(ctx.get("operation_type") or "engineering").replace("_", " ").title()
+            salvage_title = f"{month_key} {operation} Summary".strip()
+            salvaged = wrap_bare_html_as_artifact(content, title=salvage_title, preferred_type="text/html")
+            if salvaged:
+                chat_part_override, artifact = salvaged
+
+        if artifact is None:
+            artifact = build_deterministic_task_fallback_artifact(
+                context=request.context,
+                tasks=pinned_tasks,
+                preferred_type=preferred_type,
+                source_text=strip_artifact_markup_for_stream(content) or content,
+            )
+
+        chat_part = (chat_part_override or strip_artifact_markup_for_stream(content)).strip()
+        chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
+        if looks_like_meta_chat(chat_part) or not chat_part:
+            chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
+        content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
+
+    return ChatResponse(success=True, content=content)
 
 
 @router.post("/chat/stream")
@@ -192,6 +278,10 @@ async def engineering_chat_stream(
         total_timeout_seconds = 180
         started_at = time.monotonic()
         saw_any_token = False
+        require_artifact = _explicit_artifact_required(request.context)
+        pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+        accumulated = ""
+        streamed_visible = ""
 
         # First byte immediately.
         yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
@@ -239,10 +329,67 @@ async def engineering_chat_stream(
                 if item is None:
                     break
 
-                if item:
+                if not item:
+                    continue
+
+                accumulated += item
+
+                if not require_artifact:
                     saw_any_token = True
                     payload = {"type": "content", "content": item}
                     yield f"data: {json.dumps(payload)}\n\n"
+                    continue
+
+                # Artifact-required: never stream tags/HTML; keep accumulating for final extraction.
+                visible = strip_artifact_markup_for_stream(accumulated)
+                visible = truncate_visible_at_first_angle_bracket(visible)
+                if visible.startswith(streamed_visible):
+                    delta = visible[len(streamed_visible) :]
+                else:
+                    delta = ""
+                streamed_visible = visible
+
+                if delta:
+                    saw_any_token = True
+                    payload = {"type": "content", "content": delta}
+                    yield f"data: {json.dumps(payload)}\n\n"
+
+            if require_artifact and accumulated.strip():
+                preferred_type = _preferred_artifact_type(request.context, model_content=accumulated)
+                raw_artifacts = extract_artifacts_from_text(accumulated)
+                candidate = raw_artifacts[0] if raw_artifacts else None
+
+                artifact: Optional[Dict[str, Any]] = None
+                chat_part_override: Optional[str] = None
+
+                if candidate:
+                    ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                    if ok and candidate.get("type") == preferred_type:
+                        artifact = candidate
+
+                if artifact is None and preferred_type == "text/html":
+                    ctx = request.context or {}
+                    month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
+                    operation = str(ctx.get("operation_type") or "engineering").replace("_", " ").title()
+                    salvage_title = f"{month_key} {operation} Summary".strip()
+                    salvaged = wrap_bare_html_as_artifact(accumulated, title=salvage_title, preferred_type="text/html")
+                    if salvaged:
+                        chat_part_override, artifact = salvaged
+
+                if artifact is None:
+                    artifact = build_deterministic_task_fallback_artifact(
+                        context=request.context,
+                        tasks=pinned_tasks,
+                        preferred_type=preferred_type,
+                        source_text=strip_artifact_markup_for_stream(accumulated) or accumulated,
+                    )
+
+                if not streamed_visible.strip():
+                    chat_summary = build_deterministic_task_summary(request.context, pinned_tasks)
+                    if chat_summary:
+                        yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+
+                yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             yield "data: [DONE]\n\n"
@@ -250,6 +397,7 @@ async def engineering_chat_stream(
             msg = str(exc) or "Engineering chat failed"
             yield f"data: {json.dumps({'type': 'error', 'error': msg})}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
         finally:
             if not producer_task.done():
                 producer_task.cancel()

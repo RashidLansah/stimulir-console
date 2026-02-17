@@ -41,3 +41,25 @@ async def test_openai_compat_sse_done_without_content_yields_error():
     assert chunks[0]["error"]
     assert chunks[1] == {"type": "done"}
 
+
+@pytest.mark.asyncio
+async def test_openai_compat_sse_ignores_reasoning_deltas():
+    from app.services.inference.router import _iter_openai_compat_sse_chunks
+
+    chunks = [
+        chunk
+        async for chunk in _iter_openai_compat_sse_chunks(
+            _lines(
+                [
+                    'data: {"choices":[{"delta":{"reasoning":"step 1"}}]}',
+                    'data: {"choices":[{"delta":{"content":"Hello"}}]}',
+                    "data:[DONE]",
+                ]
+            )
+        )
+    ]
+
+    assert chunks == [
+        {"type": "content", "content": "Hello"},
+        {"type": "done"},
+    ]

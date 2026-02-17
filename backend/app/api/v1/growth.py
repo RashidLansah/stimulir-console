@@ -6167,6 +6167,79 @@ class ChatResponse(BaseModel):
     error: Optional[str] = None
     model: Optional[str] = None
 
+
+# Context Studio artifact safety helpers (shared, hardcoded reliability layer).
+from app.services.context_studio_artifacts import (  # noqa: E402
+    artifact_is_valid,
+    build_deterministic_task_fallback_artifact,
+    build_deterministic_task_summary,
+    extract_artifacts_from_text,
+    extract_pinned_tasks_from_messages,
+    find_likely_html_start,
+    looks_like_meta_chat,
+    strip_artifact_markup_for_stream,
+    truncate_visible_at_first_angle_bracket,
+    wrap_bare_html_as_artifact,
+)
+
+
+def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
+    def _attr(value: Any) -> str:
+        return str(value or "").replace('"', "'").replace("\n", " ").strip()
+
+    return (
+        f"<antArtifact identifier=\"{_attr(artifact.get('identifier'))}\" type=\"{_attr(artifact.get('type'))}\" "
+        f"title=\"{_attr(artifact.get('title'))}\">\n"
+        f"{artifact.get('content') or ''}\n"
+        "</antArtifact>"
+    )
+
+
+def _growth_artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
+    ctx = context or {}
+    for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
+        if key in ctx:
+            return bool(ctx.get(key))
+
+    text = f"{user_prompt}\n{model_content or ''}"
+    if re.search(r"\b(no|without)\s+(an?\s+)?artifact\b", text, flags=re.IGNORECASE):
+        return False
+    if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
+        return True
+
+    if bool(ctx.get("visualization_required")):
+        return True
+    if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
+        return True
+
+    # Deliverable intent: report/plan/checklist/dashboard/presentation.
+    if re.search(r"\b(report|plan|checklist|dashboard|presentation|deck|board\s+update|summary)\b", text, flags=re.IGNORECASE) and re.search(
+        r"\b(generate|create|draft|produce|build|prepare|write)\b", text, flags=re.IGNORECASE
+    ):
+        return True
+
+    # If the model starts emitting HTML, force artifact mode to prevent leaking tags into chat.
+    if find_likely_html_start(model_content or "") is not None:
+        return True
+
+    return False
+
+
+def _growth_preferred_artifact_type(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> str:
+    ctx = context or {}
+    explicit = str(ctx.get("artifact_type") or ctx.get("artifactType") or "").strip()
+    if explicit in {"text/html", "text/markdown"}:
+        return explicit
+
+    text = f"{user_prompt}\n{model_content or ''}"
+    if bool(ctx.get("visualization_required")):
+        return "text/html"
+    if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
+        return "text/html"
+    if re.search(r"\b(chart|graph|plot|visual|dashboard|html)\b", text, flags=re.IGNORECASE):
+        return "text/html"
+    return "text/markdown"
+
 def get_chat_system_prompt(mode: str, context: Optional[Dict[str, Any]] = None) -> str:
     """Get the system prompt for a chat mode."""
     system_prompts = {
@@ -6312,11 +6385,54 @@ async def chat_completion(
         logger.info(f"LLM result: success={result.get('success')}, model={result.get('model')}")
         
         if result.get("success"):
-            return ChatResponse(
-                success=True,
-                content=result.get("content"),
-                model=result.get("model"),
-            )
+            content = str(result.get("content") or "")
+            pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+            require_artifact = _growth_artifact_required(request.context, last_user_message, model_content=content)
+            preferred_type = _growth_preferred_artifact_type(request.context, last_user_message, model_content=content)
+
+            raw_artifacts = extract_artifacts_from_text(content)
+            candidate = raw_artifacts[0] if raw_artifacts else None
+
+            artifact: Optional[Dict[str, Any]] = None
+            chat_part_override: Optional[str] = None
+
+            wants_artifact = require_artifact or candidate is not None
+            if wants_artifact and candidate is None and preferred_type == "text/html":
+                ctx = request.context or {}
+                month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
+                operation = str(ctx.get("operation_type") or "growth").replace("_", " ").title()
+                salvage_title = f"{month_key} {operation} Summary".strip()
+                salvaged = wrap_bare_html_as_artifact(
+                    content,
+                    title=salvage_title,
+                    preferred_type="text/html",
+                )
+                if salvaged:
+                    chat_part_override, artifact = salvaged
+
+            if wants_artifact and artifact is None:
+                if candidate:
+                    ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                    if ok and (not require_artifact or candidate.get("type") == preferred_type):
+                        artifact = candidate
+
+                if artifact is None and require_artifact:
+                    artifact = build_deterministic_task_fallback_artifact(
+                        context=request.context,
+                        tasks=pinned_tasks,
+                        preferred_type=preferred_type,
+                        source_text=strip_artifact_markup_for_stream(content) or content,
+                    )
+
+            if artifact:
+                chat_part = (chat_part_override or strip_artifact_markup_for_stream(content)).strip()
+                if require_artifact:
+                    chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
+                if looks_like_meta_chat(chat_part) or not chat_part:
+                    chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
+                content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
+
+            return ChatResponse(success=True, content=content, model=result.get("model"))
         else:
             error_msg = result.get("message", "LLM generation failed")
             logger.error(f"LLM failed: {error_msg}")
@@ -6374,6 +6490,9 @@ async def chat_completion_stream(
     
     llm = get_growth_llm()
     system_prompt = await get_context_studio_system_prompt(db, request.mode, request.context)
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    initial_require_artifact = _growth_artifact_required(request.context, last_user_message)
+    initial_preferred_type = _growth_preferred_artifact_type(request.context, last_user_message)
     
     async def generate_stream():
         """Generator that yields SSE events with keepalive and timeouts."""
@@ -6390,6 +6509,11 @@ async def chat_completion_stream(
         yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
 
         queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+        accumulated = ""
+        streamed_visible = ""
+        require_artifact = initial_require_artifact
+        preferred_type = initial_preferred_type
+        terminated_early = False
 
         async def _producer():
             try:
@@ -6419,6 +6543,7 @@ async def chat_completion_stream(
             while True:
                 now = time.monotonic()
                 if now - started_at > total_timeout_seconds:
+                    terminated_early = True
                     async for line in _cancel("Request timed out (server). Please retry."):
                         yield line
                     return
@@ -6428,6 +6553,7 @@ async def chat_completion_stream(
                 except asyncio.TimeoutError:
                     yield f"data: {json.dumps({'type': 'ping'})}\n\n"
                     if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
+                        terminated_early = True
                         async for line in _cancel("No response from AI service (timeout). Please retry."):
                             yield line
                         return
@@ -6437,9 +6563,40 @@ async def chat_completion_stream(
                     break
 
                 chunk = item
-                if chunk.get("type") == "content" and chunk.get("content"):
-                    saw_any_token = True
-                yield f"data: {json.dumps(chunk)}\n\n"
+                chunk_type = chunk.get("type")
+
+                if chunk_type == "content" and chunk.get("content"):
+                    if chunk.get("content_kind") == "reasoning":
+                        continue
+
+                    accumulated += chunk.get("content")
+
+                    # If the model begins emitting HTML, force artifact mode and stop streaming tags.
+                    if not require_artifact and find_likely_html_start(accumulated) is not None:
+                        require_artifact = True
+                        preferred_type = "text/html"
+
+                    visible = strip_artifact_markup_for_stream(accumulated)
+                    if require_artifact:
+                        visible = truncate_visible_at_first_angle_bracket(visible)
+
+                    if visible.startswith(streamed_visible):
+                        delta = visible[len(streamed_visible) :]
+                    else:
+                        delta = ""
+                    streamed_visible = visible
+
+                    if delta:
+                        saw_any_token = True
+                        yield f"data: {json.dumps({'type': 'content', 'content': delta})}\n\n"
+                    continue
+
+                if chunk_type == "error":
+                    reason = chunk.get("error") or "Streaming error"
+                    terminated_early = True
+                    async for line in _cancel(reason):
+                        yield line
+                    return
         except Exception as e:
             logger.exception(f"Streaming error: {e}")
             yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
@@ -6450,6 +6607,50 @@ async def chat_completion_stream(
                     await producer_task
                 except Exception:
                     pass
+            if terminated_early:
+                return
+            if accumulated.strip():
+                raw_artifacts = extract_artifacts_from_text(accumulated)
+                candidate = raw_artifacts[0] if raw_artifacts else None
+
+                artifact: Optional[Dict[str, Any]] = None
+                chat_part_override: Optional[str] = None
+                wants_artifact = require_artifact or candidate is not None
+
+                if wants_artifact and candidate is None and preferred_type == "text/html":
+                    ctx = request.context or {}
+                    month_key = str(ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m"))
+                    operation = str(ctx.get("operation_type") or "growth").replace("_", " ").title()
+                    salvage_title = f"{month_key} {operation} Summary".strip()
+                    salvaged = wrap_bare_html_as_artifact(
+                        accumulated,
+                        title=salvage_title,
+                        preferred_type="text/html",
+                    )
+                    if salvaged:
+                        chat_part_override, artifact = salvaged
+
+                if wants_artifact and artifact is None and candidate:
+                    ok, _reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                    if ok and (not require_artifact or candidate.get("type") == preferred_type):
+                        artifact = candidate
+
+                if wants_artifact and artifact is None and require_artifact:
+                    artifact = build_deterministic_task_fallback_artifact(
+                        context=request.context,
+                        tasks=pinned_tasks,
+                        preferred_type=preferred_type,
+                        source_text=strip_artifact_markup_for_stream(accumulated) or accumulated,
+                    )
+
+                if artifact:
+                    if not streamed_visible.strip():
+                        chat_summary = build_deterministic_task_summary(request.context, pinned_tasks)
+                        if chat_summary:
+                            streamed_visible = chat_summary
+                            yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+                    yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+
             # Always terminate with a canonical done marker so clients can finalize UI state.
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 

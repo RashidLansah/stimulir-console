@@ -12,6 +12,10 @@ from app.api.v1.finance_chat import (
     _preferred_artifact_type,
     _strip_artifact_markup_for_stream,
 )
+from app.services.context_studio_artifacts import (
+    truncate_visible_at_first_angle_bracket,
+    wrap_bare_html_as_artifact,
+)
 
 
 def test_parse_artifacts_from_text_extracts_artifact_payload():
@@ -80,6 +84,11 @@ def test_artifact_required_when_multiple_tasks_attached():
     assert required is True
 
 
+def test_artifact_not_required_for_trivial_chat_even_with_tasks_attached():
+    required = _artifact_required({"task_ids": ["a", "b", "c"]}, "Hi there")
+    assert required is False
+
+
 def test_artifact_required_general_heuristic_for_substantial_prompt():
     required = _artifact_required({}, "Generate a board update summary and plan")
     assert required is True
@@ -119,6 +128,37 @@ def test_fallback_artifact_can_render_html_when_preferred():
     )
     assert artifact["type"] == "text/html"
     assert "<section" in artifact["content"]
+
+
+def test_stream_visible_text_never_leaks_angle_bracket_when_artifact_required():
+    accumulated = "Summary line\\n<div style='color:red'>Oops</div>"
+    visible = _strip_artifact_markup_for_stream(accumulated)
+    safe = truncate_visible_at_first_angle_bracket(visible)
+    assert "<" not in safe
+    assert "Summary line" in safe
+
+
+def test_bare_html_is_salvaged_into_artifact_without_wrapper():
+    content = "Summary first\\n<section><h1>Hello</h1></section>"
+    chat_part, artifact = wrap_bare_html_as_artifact(content, title="Test Artifact", preferred_type="text/html")
+    assert "Summary first" in chat_part
+    assert artifact["type"] == "text/html"
+    assert "<section" in artifact["content"]
+
+
+def test_deterministic_fallback_artifact_avoids_meta_notes():
+    artifact = _fallback_artifact(
+        {"month_key": "2026-02", "operation_type": "reporting"},
+        "The user wants me to do things. Looking at the data:",
+        preferred_type="text/html",
+        pinned_tasks=[
+            {"id": "1", "summary": "Task A", "status": "failed", "type": "reconciliation", "amount": 100.0, "currency": "GBP", "confidence": 0.8},
+            {"id": "2", "summary": "Task B", "status": "needs_context", "type": "bookkeeping", "amount": 10.0, "currency": "GBP", "confidence": 0.2},
+        ],
+    )
+    assert artifact["type"] == "text/html"
+    assert "Priority stack" in artifact["content"]
+    assert "The user wants me" not in artifact["content"]
 
 
 def test_strip_artifact_markup_for_stream_removes_artifact_blocks():

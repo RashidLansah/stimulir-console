@@ -55,11 +55,6 @@ def _extract_openai_compat_delta(payload_json: Any) -> tuple[Optional[str], Opti
         if isinstance(content, str) and content:
             return content, None
 
-        # Some providers stream "reasoning" before "content".
-        reasoning = delta.get("reasoning") or delta.get("reasoning_content")
-        if isinstance(reasoning, str) and reasoning:
-            return reasoning, "reasoning"
-
     # Fallback for completion-style payloads (`choices[0].text`).
     text = choice0.get("text")
     if isinstance(text, str) and text:
