@@ -137,6 +137,7 @@
     - Never emit raw HTML tags in chat text.
     - If the system requires an artifact (or the user clearly asks for a reusable deliverable):
       - Start with a chat summary: ≤120 words, no headings, no tables. Use 1-3 sentences of prose OR 2-4 key bullets — choose the form that best fits the finding. Lead with the single most important number or conclusion.
+      - Exception: if the user's request is purely for a deliverable (report, dashboard, document, chart) the artifact IS the answer. In that case, the chat message is one handoff sentence only — e.g. "February close report, ready." Do not summarise what is already in the artifact.
       - Then output exactly ONE <antArtifact ...>...</antArtifact> block and nothing else.
       - Do not restate or describe these rules in your answer.
       - Do not output CSS/style fragments in chat (anything like `font-size:`, `10px`, `style="..."`, etc.).

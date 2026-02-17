@@ -1,4 +1,4 @@
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, Notification, ipcMain } from 'electron'
 import path from 'path'
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
@@ -6,9 +6,11 @@ if (require('electron-squirrel-startup')) {
   app.quit()
 }
 
+let mainWindow: BrowserWindow | null = null
+
 const createWindow = () => {
   // Create the browser window.
-  const mainWindow = new BrowserWindow({
+  mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     webPreferences: {
@@ -29,6 +31,38 @@ const createWindow = () => {
   // Open the DevTools.
   // mainWindow.webContents.openDevTools()
 }
+
+ipcMain.on('stimulir:os-notify', (_evt, payload: any) => {
+  try {
+    const title = String(payload?.title || 'Stimulir')
+    const body = String(payload?.body || '')
+    const deepLinkPath = typeof payload?.deepLinkPath === 'string' ? payload.deepLinkPath : ''
+    const notificationId = typeof payload?.notificationId === 'string' ? payload.notificationId : ''
+
+    if (!Notification.isSupported()) {
+      if (deepLinkPath && mainWindow) {
+        mainWindow.webContents.send('stimulir:navigate', deepLinkPath)
+      }
+      return
+    }
+
+    const n = new Notification({ title, body })
+    n.on('click', () => {
+      if (mainWindow) {
+        mainWindow.show()
+        mainWindow.focus()
+        if (notificationId) {
+          mainWindow.webContents.send('stimulir:open-notification', { notificationId, deepLinkPath })
+        } else if (deepLinkPath) {
+          mainWindow.webContents.send('stimulir:navigate', deepLinkPath)
+        }
+      }
+    })
+    n.show()
+  } catch {
+    // ignore
+  }
+})
 
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.

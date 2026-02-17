@@ -49,9 +49,11 @@ WORKER_HEARTBEAT: Optional[datetime] = None
 WORKER_LAST_ERROR: Optional[str] = None
 
 # Configuration
-POLL_INTERVAL_SECONDS = 60
+POLL_INTERVAL_SECONDS = 5  # Poll frequently; tasks are long-running so this is low overhead
 CONTEXT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
 LEASE_DURATION_SECONDS = 600  # 10 minutes - browser tasks can take a while
+# Max tasks to run concurrently in legacy mode (ignored when CHOREO_ENABLED=True)
+LEGACY_MAX_CONCURRENT = 3
 
 # Leader election lock ID (PostgreSQL advisory lock)
 # This ensures only ONE WorkerExecutor instance runs across all uvicorn workers
@@ -89,6 +91,8 @@ class WorkerExecutor:
         self.running = False
         self._current_task: Optional[Task] = None
         self._last_cleanup_at: Optional[datetime] = None
+        self._active_tasks: set[asyncio.Task] = set()
+        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(LEGACY_MAX_CONCURRENT)
 
     async def run_loop(self):
         """Main worker loop that continuously processes tasks."""
@@ -141,14 +145,22 @@ class WorkerExecutor:
             while self.running:
                 try:
                     await self._cleanup_stale_leases_if_due()
-                    await self._process_next_task()
+
+                    # Fan out: spawn up to LEGACY_MAX_CONCURRENT concurrent task slots.
+                    # Each slot acquires the semaphore, leases one task, and runs it
+                    # as a background asyncio.Task so the poll loop stays unblocked.
+                    slots_available = LEGACY_MAX_CONCURRENT - len(self._active_tasks)
+                    for _ in range(max(0, slots_available)):
+                        t = asyncio.create_task(self._run_one_task_slot())
+                        self._active_tasks.add(t)
+                        t.add_done_callback(self._active_tasks.discard)
+
                 except Exception as e:
                     global WORKER_LAST_ERROR
                     WORKER_LAST_ERROR = str(e)
                     logger.exception(f"Error in worker loop: {e}")
 
                 WORKER_HEARTBEAT = datetime.utcnow()
-                # Wait before polling again
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
             WORKER_RUNNING = False
@@ -207,6 +219,16 @@ class WorkerExecutor:
         # Legacy: BROWSER_SERVICE_URL is no longer used
         # Research now uses RESEARCH_BROWSER_SERVICE_URL via choreo_worker
         return True  # Skip service check - choreo handles browser service selection
+
+    async def _run_one_task_slot(self):
+        """Acquire the concurrency semaphore, lease one task, execute it, then release."""
+        async with self._semaphore:
+            try:
+                await self._process_next_task()
+            except Exception as e:
+                global WORKER_LAST_ERROR
+                WORKER_LAST_ERROR = str(e)
+                logger.exception(f"Error in task slot: {e}")
 
     async def stop(self):
         """Stop the worker loop gracefully."""

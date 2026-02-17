@@ -22,6 +22,7 @@ import { RequireAuth } from './components/auth/RequireAuth'
 import { RequireOverlord } from './components/auth/RequireOverlord'
 import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import { installNativeBridge } from './lib/native/native-bridge'
+import apiClient from './lib/api/client'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
@@ -227,6 +228,40 @@ const routes = [
 const isFileProtocol = typeof window !== 'undefined' && window.location?.protocol === 'file:';
 installNativeBridge();
 const router = isFileProtocol ? createHashRouter(routes) : createBrowserRouter(routes);
+
+// Electron: OS notification click -> route navigation.
+try {
+  const electron = (window as any)?.electron;
+  if (electron?.ipcRenderer?.on) {
+    electron.ipcRenderer.on('stimulir:navigate', (path: string) => {
+      if (typeof path === 'string' && path.trim()) {
+        router.navigate(path);
+      }
+    });
+
+    electron.ipcRenderer.on('stimulir:open-notification', async (payload: { notificationId?: string; deepLinkPath?: string }) => {
+      const notificationId = String(payload?.notificationId || '').trim();
+      const fallbackPath = String(payload?.deepLinkPath || '').trim();
+      try {
+        if (notificationId) {
+          const resp = await apiClient.post(`/api/v1/notifications/${encodeURIComponent(notificationId)}/open`);
+          const deepLinkPath: string | undefined = resp?.data?.deep_link_path;
+          const path = (deepLinkPath || fallbackPath || '').trim();
+          if (path) router.navigate(path);
+          return;
+        }
+      } catch {
+        // ignore
+      }
+
+      if (fallbackPath) {
+        router.navigate(fallbackPath);
+      }
+    });
+  }
+} catch {
+  // ignore
+}
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

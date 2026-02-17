@@ -85,7 +85,7 @@ describe('ArtifactPane', () => {
       expect(prose).toBeTruthy();
     });
 
-    it('renders actual HTML artifacts with dangerouslySetInnerHTML', () => {
+    it('renders actual HTML artifacts in an iframe', () => {
       const { container } = render(
         <ArtifactPane
           artifact={makeArtifact({
@@ -95,7 +95,10 @@ describe('ArtifactPane', () => {
           {...defaultProps}
         />
       );
-      expect(container.textContent).toContain('Rendered HTML');
+      const iframe = container.querySelector('iframe');
+      expect(iframe).toBeTruthy();
+      const srcdoc = iframe?.getAttribute('srcdoc') || '';
+      expect(srcdoc).toContain('Rendered HTML');
     });
 
     it('falls back to markdown rendering for markdown-in-HTML artifacts', () => {

@@ -672,7 +672,8 @@ async def handle_reconciliation(ctx, step):
     logger.info(f"Creating reconciliation task from {source_task_id}")
 
     # Step 1: Create reconciliation task in database
-    reconciliation_id = await step.run(
+    reconciliation_id = await _run_step(
+        step,
         "create-reconciliation",
         lambda: _create_reconciliation_task(
             source_task_id,
@@ -680,13 +681,14 @@ async def handle_reconciliation(ctx, step):
             research_results,
             ctx.data.get("confidence_score"),
             ctx.data.get("recording_url"),
-        )
+        ),
     )
 
     # Step 2: Notify relevant parties
-    await step.run(
+    await _run_step(
+        step,
         "notify",
-        lambda: _notify_reconciliation_ready(reconciliation_id)
+        lambda: _notify_reconciliation_ready(reconciliation_id),
     )
 
     return {"reconciliation_id": reconciliation_id}
@@ -1237,10 +1239,25 @@ Look for pricing pages or invoices that match {currency} {amount}."""
                 business_profile_id,
                 reason=f"auth_failure_in_result: {result.get('reason', 'unknown')[:200]}",
             )
-        return result or {}
+        # If the browser agent failed (success: False), raise so the step is NOT persisted by
+        # choreo. This prevents the "instant-retry loop" where a cached failure is replayed on
+        # every retry attempt instead of re-running the browser agent fresh.
+        # Exemptions:
+        #   needs_input  — human-in-the-loop signal, not a terminal failure
+        #   needs_reauth — handled downstream by _handle_auth_wall_retry_policy (which raises)
+        if not result or (
+            result.get("success") is False
+            and not result.get("needs_input")
+            and not result.get("needs_reauth")
+        ):
+            reason = (result or {}).get("reason") or (result or {}).get("message") or "agent stopped"
+            raise RuntimeError(f"Browser research failed for task {task_id}: {reason}")
+        return result
+    except RuntimeError:
+        raise
     except Exception as e:
         error_str = str(e).lower()
-        # Detect auth failures and trigger re-auth flow
+        # Detect auth failures and trigger re-auth flow before re-raising
         auth_keywords = ['authentication', 'login', 'sign in', '2fa', 'verify', 'captcha', 'session expired']
         if business_profile_id and any(kw in error_str for kw in auth_keywords):
             logger.warning(f"Task {task_id}: auth failure detected, requesting cookie refresh")
@@ -1249,7 +1266,7 @@ Look for pricing pages or invoices that match {currency} {amount}."""
                 reason=f"session_expired: {str(e)[:200]}",
             )
         logger.error(f"Browser research failed for task {task_id}: {e}")
-        return {"error": str(e), "needs_reauth": any(kw in error_str for kw in auth_keywords)}
+        raise RuntimeError(f"Browser research failed for task {task_id}: {e}") from e
 
 
 def _validate_output(raw_output: Any) -> bool:

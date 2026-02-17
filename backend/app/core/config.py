@@ -213,9 +213,11 @@ class Settings(BaseSettings):
     CHOREO_SERVER_URL: str = "http://localhost:8080"
     # Enable Choreo-based worker (replaces legacy WorkerExecutor)
     CHOREO_ENABLED: bool = False  # Set to True to use Choreo instead of legacy worker
-    # Choreo SDK worker polling/execution (keep conservative for local + Supabase)
-    CHOREO_BATCH_SIZE: int = 1
-    CHOREO_MAX_CONCURRENT: int = 1
+    # Choreo SDK worker polling/execution.
+    # CHOREO_BATCH_SIZE: tasks leased per poll cycle.
+    # CHOREO_MAX_CONCURRENT: active runs allowed in parallel (must be >= BATCH_SIZE to prevent starvation).
+    CHOREO_BATCH_SIZE: int = 3
+    CHOREO_MAX_CONCURRENT: int = 3
     # Worker recovery configuration
     CHOREO_WORKER_MAX_RESTARTS: int = 5  # Max restart attempts before giving up
     CHOREO_WORKER_RESTART_DELAY_SECONDS: int = 5  # Seconds to wait between restarts

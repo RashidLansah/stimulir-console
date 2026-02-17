@@ -857,7 +857,10 @@ def _build_finance_system_prompt(
         )
 
         artifact_rules = (
-            "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
+            "Artifacts are the full deliverable. The chat summary must NOT repeat the artifact.\n"
+            "If the user asked for a report, dashboard, or document — the artifact IS the answer. "
+            "In that case, the chat message is a single handoff sentence only (e.g. 'February close report, ready.' "
+            "or 'Here's the priority dashboard.'). Do not summarise what is already in the artifact.\n"
             "When an artifact is required, include exactly one artifact block after the chat summary.\n"
         )
     else:

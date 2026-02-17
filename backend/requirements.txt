@@ -27,6 +27,5 @@ playwright>=1.40.0
 # Requires Python >=3.10,<3.12
 
 # Choreo - Durable workflow orchestration (enable with CHOREO_ENABLED=true)
-# Local dev override: pip install -e ../../choreo/sdks/python
-# Public fallback (source archive): avoids missing wheel assets on releases.
-choreo-sdk @ https://github.com/tosi-n/choreo/archive/refs/tags/v0.1.2.tar.gz#subdirectory=sdks/python
+# v0.1.4: fix await response.json() -> response.json() (httpx json() is sync)
+choreo-sdk @ https://github.com/tosi-n/choreo/archive/refs/heads/main.tar.gz#subdirectory=sdks/python

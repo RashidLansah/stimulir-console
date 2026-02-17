@@ -7,6 +7,8 @@ type DeepLinkPayload = {
   path?: unknown;
   taskId?: unknown;
   contextId?: unknown;
+  notificationId?: unknown;
+  stimulir?: unknown;
 };
 
 function asString(v: unknown): string | null {
@@ -20,6 +22,14 @@ function buildDeepLink(data: DeepLinkPayload): string | null {
   const path = asString(data.path);
   if (path) {
     const trimmed = path.replace(/^\/+/, '');
+    return `stimulir://${trimmed}`;
+  }
+
+  // Back-compat: some payloads nest under `stimulir`.
+  const stimulirObj = (data.stimulir && typeof data.stimulir === 'object') ? (data.stimulir as any) : null;
+  const nestedPath = stimulirObj ? asString(stimulirObj.deep_link_path) : null;
+  if (nestedPath) {
+    const trimmed = nestedPath.replace(/^\/+/, '');
     return `stimulir://${trimmed}`;
   }
 

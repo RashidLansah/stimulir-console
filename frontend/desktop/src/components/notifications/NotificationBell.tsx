@@ -99,7 +99,11 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const [loading, setLoading] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const lastVisibleFetchAtRef = useRef(0);
+  const lastUnreadCountRef = useRef<number | null>(null);
+  const lastNotifiedIdRef = useRef<string | null>(null);
   const { activeProfile } = useBusiness();
+
+  const isElectron = typeof window !== 'undefined' && Boolean((window as any).electron?.ipcRenderer?.send);
 
   // Agent Input Modal state
   const [showAgentInputModal, setShowAgentInputModal] = useState(false);
@@ -160,7 +164,35 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
         params.business_profile_id = activeProfile.id;
       }
       const response = await apiClient.get('/api/v1/notifications/unread-count', { params });
-      setUnreadCount(response.data.count);
+
+      const nextCount = Number(response.data.count || 0);
+      const prevCount = lastUnreadCountRef.current;
+      lastUnreadCountRef.current = nextCount;
+      setUnreadCount(nextCount);
+
+      // Desktop (Electron): show OS notification when unread increases and app is not visible.
+      if (isElectron && prevCount !== null && nextCount > prevCount && document.visibilityState !== 'visible') {
+        try {
+          const listResp = await apiClient.get('/api/v1/notifications/', { params: { ...params, limit: 1 } });
+          const newest = listResp?.data?.notifications?.[0];
+          const newestId = newest?.id ? String(newest.id) : null;
+          if (newestId && newestId !== lastNotifiedIdRef.current) {
+            lastNotifiedIdRef.current = newestId;
+            const deepLinkPath: string | undefined =
+              newest?.data?.deep_link_path ||
+              newest?.data?.continuation_context?.deep_link_path ||
+              undefined;
+            (window as any).electron.ipcRenderer.send('stimulir:os-notify', {
+              title: String(newest?.title || 'Stimulir'),
+              body: String(newest?.message || ''),
+              deepLinkPath: deepLinkPath || '',
+              notificationId: newestId,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
     } catch (error) {
       console.log('Failed to fetch unread count:', error);
     }

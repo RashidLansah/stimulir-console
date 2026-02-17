@@ -216,6 +216,13 @@ async def _ensure_sns_endpoint(endpoint: NotificationEndpoint) -> str:
 
 async def _send_apns(notification: Notification, endpoint: NotificationEndpoint) -> Dict[str, Any]:
     endpoint_arn = await _ensure_sns_endpoint(endpoint)
+    deep_link_path = None
+    try:
+        if isinstance(notification.data, dict):
+            deep_link_path = notification.data.get("deep_link_path")
+    except Exception:
+        deep_link_path = None
+
     aps_payload = {
         "aps": {
             "alert": {
@@ -224,6 +231,10 @@ async def _send_apns(notification: Notification, endpoint: NotificationEndpoint)
             },
             "sound": "default",
         },
+        # Flattened fields for client SDKs that surface only top-level data.
+        # Mobile (Expo) expects `data.path` or similar to construct a deep link.
+        "path": deep_link_path,
+        "notificationId": str(notification.id),
         "stimulir": {
             "notification_id": str(notification.id),
             "type": notification.type,
@@ -231,7 +242,7 @@ async def _send_apns(notification: Notification, endpoint: NotificationEndpoint)
             "context_request_id": str(notification.context_request_id) if notification.context_request_id else None,
             "target_type": (notification.data or {}).get("target_type") if isinstance(notification.data, dict) else None,
             "target_id": (notification.data or {}).get("target_id") if isinstance(notification.data, dict) else None,
-            "deep_link_path": (notification.data or {}).get("deep_link_path") if isinstance(notification.data, dict) else None,
+            "deep_link_path": deep_link_path,
         },
     }
 

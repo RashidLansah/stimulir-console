@@ -25,20 +25,25 @@ def _candidate_sdk_paths() -> list[str]:
 
 
 def _try_import() -> Tuple[Type, Type]:
+    # Prefer local sibling SDK when available — it has the concurrent WorkerLoop
+    # (asyncio.gather-based) vs the installed package which may be a sequential version.
+    for path in _candidate_sdk_paths():
+        local_init = Path(path) / "choreo" / "__init__.py"
+        if local_init.exists():
+            if path not in sys.path:
+                sys.path.insert(0, path)
+            try:
+                from choreo import Choreo, ChoreoConfig
+                logger.info("Using Choreo SDK from local path (concurrent worker): %s", path)
+                return Choreo, ChoreoConfig
+            except Exception:
+                continue
+
+    # Fall back to installed package
     try:
         from choreo import Choreo, ChoreoConfig
         return Choreo, ChoreoConfig
     except Exception:
-        for path in _candidate_sdk_paths():
-            if os.path.isdir(path):
-                if path not in sys.path:
-                    sys.path.insert(0, path)
-                try:
-                    from choreo import Choreo, ChoreoConfig
-                    logger.warning("Using Choreo SDK from local path: %s", path)
-                    return Choreo, ChoreoConfig
-                except Exception:
-                    continue
         raise
 
 

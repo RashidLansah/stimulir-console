@@ -11,7 +11,8 @@ services:
   # Choreo - Durable Workflow Orchestration
   # Replaces the hacky WorkerExecutor with proper step-level checkpointing
   choreo:
-    image: ghcr.io/tosi-n/choreo:0.1.2
+    image: ghcr.io/tosi-n/choreo:0.1.4
+    platform: linux/amd64
     # Local dev override (uncomment to build from source):
     # build:
     #   context: ../choreo
@@ -304,12 +305,15 @@ services:
       dockerfile: Dockerfile
     environment:
       - HYBRIE_API_KEY=${HYBRIE_API_KEY}
-      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080
       - SERVICE_NAME=research
-      # Single worker, headless - sequential research tasks
+      # Worker pool matches CHOREO_BATCH_SIZE so concurrent Choreo runs get concurrent browser slots
       - HEADLESS=true
-      - ENABLE_WORKER_POOL=false
-      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - ENABLE_WORKER_POOL=true
+      - WORKER_POOL_MIN=1
+      - WORKER_POOL_MAX=${CHOREO_BATCH_SIZE:-4}
+      - WORKER_IDLE_TIMEOUT=120
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
       - LLM_TIMEOUT_SECONDS=180
       # Screenshot retention for timeline display (90 days)
       - SCREENSHOT_RETENTION_DAYS=90
@@ -323,11 +327,11 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '2'
-          memory: 4G
+          cpus: '4'
+          memory: 8G
         reservations:
-          cpus: '0.5'
-          memory: 1G
+          cpus: '1'
+          memory: 2G
 
   # Bookkeeper Browser Service - Dedicated headless browser for Xero automation
   # Single-worker mode, simpler config than growth service
@@ -344,7 +348,7 @@ services:
       - HEADLESS=true
       - ENABLE_WORKER_POOL=false
       - VNC_ENABLED=false
-      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
       - LLM_TIMEOUT_SECONDS=180
     ports:
       - "8891:8888"  # Dedicated port for bookkeeper
@@ -380,7 +384,7 @@ services:
       - ENABLE_WORKER_POOL=false
       - VNC_ENABLED=true
       # Default model for agent tasks
-      - DEFAULT_AGENT_MODEL=kimi-k2.5
+      - DEFAULT_AGENT_MODEL=minimax-m2.1
       - LLM_TIMEOUT_SECONDS=180
     ports:
       - "8890:8888"  # Unified agent API (browser + code endpoints)
