@@ -740,7 +740,7 @@ module "secrets_manager" {
   secret_names = [
     "backend/supabase",
     "backend/nango",
-    # Nebius is no longer used; do not manage its legacy secret.
+    # Do not manage legacy provider secrets.
     "backend/hybrie",
     "backend/notification",
     "frontend/public",
