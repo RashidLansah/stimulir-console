@@ -18,6 +18,21 @@ Reference:
 - HybrIE AI Studio: https://studio.hybrie.ai
 """
 
+import json
+import re
+import logging
+import os
+import tempfile
+import httpx
+from typing import Any
+from datetime import datetime, timezone
+
+from app.services.storage_state import convert_to_storage_state, validate_storage_state
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+_BROWSER_USE_BRANDING_PATCHED = False
+
 # HybrIE inference endpoint (OpenAI-compatible)
 HYBRIE_API_URL = settings.HYBRIE_API_URL
 HYBRIE_MODEL = "moonshotai/Kimi-K2.5"
@@ -76,21 +91,6 @@ IMPORTANT:
 - Use clear, user-friendly labels and descriptions
 - After receiving input, continue your task without re-requesting the same information
 """
-
-import json
-import re
-import logging
-import os
-import tempfile
-import httpx
-from typing import Any
-from datetime import datetime, timezone
-
-from app.services.storage_state import convert_to_storage_state, validate_storage_state
-from app.core.config import settings
-
-logger = logging.getLogger(__name__)
-_BROWSER_USE_BRANDING_PATCHED = False
 
 
 def disable_browser_use_branding() -> None:
@@ -632,10 +632,6 @@ class BrowserUseService:
         from app.services.supabase_storage import supabase_storage_service
 
         service_url = (browser_service_url or settings.RESEARCH_BROWSER_SERVICE_URL or "").rstrip("/")
-        execute_url = f"{browser_service_url}/execute"
-        health_url = f"{browser_service_url}/health"
-
-        browser_service_url = service_url
 
         # Quick health check before attempting task (fail fast if service is down)
         try:
@@ -802,7 +798,6 @@ class BrowserUseService:
                     return result
 
                 except httpx.TimeoutException as timeout_error:
-                    last_error = timeout_error
                     logger.warning(
                         f"Browser-service timeout (attempt {attempt + 1}/{max_retries + 1}): {timeout_error}"
                     )
@@ -828,7 +823,6 @@ class BrowserUseService:
                         "message": http_error.response.text,
                     }
                 except httpx.RequestError as request_error:
-                    last_error = request_error
                     logger.warning(
                         f"Browser-service request failed (attempt {attempt + 1}/{max_retries + 1}): {request_error}"
                     )

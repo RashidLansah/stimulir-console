@@ -65,8 +65,18 @@ def test_build_trace_kwargs_maps_finance_ops_domain_and_defaults():
     assert kwargs["created_by"] is None
 
 
-def test_artifact_required_for_mandatory_operations():
+def test_artifact_not_required_for_quick_answer_even_in_reporting_context():
     required = _artifact_required({"operation_type": "reporting"}, "quick answer")
+    assert required is False
+
+
+def test_artifact_not_required_for_trivial_chat_in_reporting_context():
+    required = _artifact_required({"operation_type": "reporting"}, "Hi there")
+    assert required is False
+
+
+def test_artifact_required_when_multiple_tasks_attached():
+    required = _artifact_required({"task_ids": ["a", "b", "c"]}, "quick answer")
     assert required is True
 
 

@@ -229,7 +229,7 @@ load_env() {
             export HYBRIE_SERVER_IMAGE_TAG="$resolved_tag"
             log_info "Resolved HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG} from GHCR"
         else
-            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.7-ci}"
+            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.8-ci}"
             log_info "Defaulting HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG}"
         fi
     fi
@@ -609,9 +609,15 @@ start_backend() {
     # Export env vars for docker-compose
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
-    # Build the backend container
-    log_info "Building backend container..."
-    docker-compose build backend
+    # Build the backend container (optional).
+    # In some local setups Docker credential helpers can fail to pull base images.
+    # Default to NOT building and let users opt-in when they need a rebuild.
+    if is_true "${STIMULIR_BUILD_BACKEND:-false}"; then
+        log_info "Building backend container (STIMULIR_BUILD_BACKEND=true)..."
+        docker-compose build backend
+    else
+        log_info "Skipping backend build (set STIMULIR_BUILD_BACKEND=true to rebuild)"
+    fi
 
     # Start backend container
     log_info "Starting backend container..."

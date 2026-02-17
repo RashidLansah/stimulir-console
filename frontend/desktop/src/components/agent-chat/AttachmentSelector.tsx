@@ -509,6 +509,7 @@ interface AttachmentChipProps {
 export function AttachmentChip({ attachment, onRemove }: AttachmentChipProps) {
   const getIcon = () => {
     switch (attachment.type) {
+      case 'tool': return Zap;
       case 'lead': return Users;
       case 'signal': return Target;
       case 'playbook': return BookOpen;
@@ -519,6 +520,7 @@ export function AttachmentChip({ attachment, onRemove }: AttachmentChipProps) {
 
   const getColor = () => {
     switch (attachment.type) {
+      case 'tool': return 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300';
       case 'lead': return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400';
       case 'signal': return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400';
       case 'playbook': return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400';

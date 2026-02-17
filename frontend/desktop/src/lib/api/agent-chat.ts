@@ -4,6 +4,7 @@
  */
 
 import apiClient from './client';
+import { normalizeApiBaseUrl } from './base-url';
 import { supabase } from '../supabase';
 import type {
   AgentMode,
@@ -77,7 +78,7 @@ export const simpleChatApi = {
     onEvent?: (event: Record<string, any>) => void,
     signal?: AbortSignal,
   ): Promise<void> => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
     const domain = String(request?.context?.domain || request?.context?.metadata?.domain || '').toLowerCase().trim();
     const base = domain === 'engineering_ops' ? ENGINEERING_CHAT_BASE : FINANCE_CHAT_BASE;
     const url = `${baseUrl}${base}/chat/stream`;
@@ -91,6 +92,7 @@ export const simpleChatApi = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Accept': 'text/event-stream',
           ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(request),
@@ -127,8 +129,9 @@ export const simpleChatApi = {
         buffer = lines.pop() || ''; // Keep incomplete line in buffer
 
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.slice(6); // Remove "data: " prefix
+          const trimmedLine = line.trimStart();
+          if (trimmedLine.startsWith('data:')) {
+            const dataStr = trimmedLine.slice(5).trimStart(); // Remove "data:" prefix (space optional)
             
             if (dataStr.trim() === '[DONE]') {
               onDone();
@@ -136,7 +139,8 @@ export const simpleChatApi = {
             }
 
             try {
-              const data = JSON.parse(dataStr);
+              // Some SSE servers use CRLF line endings; trim to avoid JSON.parse failures.
+              const data = JSON.parse(dataStr.trim());
               
               if (data.type === 'content' && data.content) {
                 onChunk(data.content);
@@ -191,7 +195,7 @@ export const growthSimpleChatApi = {
     onEvent?: (event: Record<string, any>) => void,
     signal?: AbortSignal,
   ): Promise<void> => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
     const url = `${baseUrl}${GROWTH_CHAT_BASE}/chat/stream`;
 
     const { data: { session } } = await supabase.auth.getSession();
@@ -202,6 +206,7 @@ export const growthSimpleChatApi = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Accept': 'text/event-stream',
           ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(request),
@@ -237,8 +242,9 @@ export const growthSimpleChatApi = {
         buffer = lines.pop() || '';
 
         for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const dataStr = line.slice(6);
+          const trimmedLine = line.trimStart();
+          if (!trimmedLine.startsWith('data:')) continue;
+          const dataStr = trimmedLine.slice(5).trimStart();
 
           if (dataStr.trim() === '[DONE]') {
             onDone();
@@ -246,7 +252,7 @@ export const growthSimpleChatApi = {
           }
 
           try {
-            const data = JSON.parse(dataStr);
+            const data = JSON.parse(dataStr.trim());
             if (data.type === 'content' && data.content) {
               onChunk(data.content);
             } else if (data.type === 'done') {
@@ -476,7 +482,7 @@ export function createChatStream(options: ChatStreamOptions): {
   let intentionalClose = false;
 
   const getWebSocketUrl = (): string => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
     const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
     return `${wsUrl}${AGENT_CHAT_BASE}/sessions/${sessionId}/stream`;
   };

@@ -201,6 +201,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
               scopeKey,
               topicId: topicId,
               taskCount: threadType === 'task' ? 1 : 0,
+              businessProfileId: activeProfile?.id,
             },
             autoResume: mode !== 'new',
             sessionId: mode === 'session' ? sessionId : undefined,

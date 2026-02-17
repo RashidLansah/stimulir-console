@@ -48,6 +48,11 @@ const ACTION_CONFIG: Record<ActionType, { icon: React.ElementType; color: string
   dismiss_signal: { icon: X, color: 'text-red-500', label: 'Dismiss Signal' },
   generate_artifact: { icon: FileText, color: 'text-purple-500', label: 'Generate Content' },
   update_playbook: { icon: Sparkles, color: 'text-amber-500', label: 'Update Playbook' },
+
+  notion_create_page: { icon: FileText, color: 'text-neutral-700', label: 'Notion: Create Page' },
+  notion_append_blocks: { icon: MessageSquare, color: 'text-neutral-700', label: 'Notion: Append Blocks' },
+  notion_update_page: { icon: ArrowRight, color: 'text-neutral-700', label: 'Notion: Update Page' },
+  notion_add_database_item: { icon: FileText, color: 'text-neutral-700', label: 'Notion: Add DB Item' },
 };
 
 export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: ActionProposalCardProps) {
@@ -119,6 +124,31 @@ export function ActionProposalCard({ action, onConfirm, onCancel, disabled }: Ac
             )}
             {payload.to_stage && (
               <div><span className="text-muted-foreground">To:</span> {payload.to_stage}</div>
+            )}
+          </div>
+        );
+
+      case 'notion_create_page':
+      case 'notion_append_blocks':
+      case 'notion_update_page':
+      case 'notion_add_database_item':
+        return (
+          <div className="space-y-2 text-sm">
+            {payload?.target?.object && (
+              <div>
+                <span className="text-muted-foreground">Target:</span>{' '}
+                {payload.target.object} {payload.target.id ? `(${String(payload.target.id).slice(0, 8)}...)` : ''}
+              </div>
+            )}
+            {(payload?.page_title || payload?.item_title) && (
+              <div>
+                <span className="text-muted-foreground">Title:</span> {payload.page_title || payload.item_title}
+              </div>
+            )}
+            {payload?.content_markdown && (
+              <div className="mt-2 p-2 bg-secondary/50 rounded text-xs whitespace-pre-wrap max-h-32 overflow-y-auto">
+                {String(payload.content_markdown).slice(0, 1200)}
+              </div>
             )}
           </div>
         );

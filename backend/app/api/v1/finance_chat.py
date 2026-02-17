@@ -16,6 +16,7 @@ from app.api import deps
 from app.core.database import get_db
 from app.services.growth_llm import get_growth_llm
 from app.services.trace_logger import ChatTraceLogger
+from app.services.context_studio_prompts import load_context_studio_system_prompt
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -328,12 +329,81 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
 
 
 def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = "") -> bool:
-    operation_type = _operation_type_from_context(context)
-    if operation_type in MANDATORY_OPERATION_TYPES:
+    ctx = context or {}
+
+    # Explicit override from the caller (UI or other service).
+    for key in ("artifact_required", "artifactRequired", "require_artifact", "requireArtifact"):
+        if key in ctx:
+            return bool(ctx.get(key))
+
+    prompt = str(user_prompt or "").strip()
+    text = f"{prompt}\n{model_content or ''}"
+
+    # User intent overrides.
+    if re.search(r"\b(no|without)\s+(an?\s+)?artifact\b", text, flags=re.IGNORECASE):
+        return False
+    if re.search(r"\bartifact\b", text, flags=re.IGNORECASE):
         return True
 
-    text = f"{user_prompt}\n{model_content}"
-    return any(pattern.search(text) for pattern in ARTIFACT_TRIGGER_PATTERNS)
+    # Visualizations require an artifact container (HTML).
+    if ctx.get("visualization_required") is True:
+        return True
+    if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
+        return True
+
+    task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+    task_count = len(task_ids or [])
+
+    # Avoid forcing artifacts for "small talk" or capability questions.
+    if task_count == 0 and _looks_like_trivial_chat(prompt):
+        return False
+
+    # If many tasks are attached, a standalone artifact is usually the right UX.
+    if task_count >= 3:
+        return True
+
+    # If tasks are attached and the user asks for a structured output, require an artifact.
+    if task_count > 0 and re.search(
+        r"\b(analy[sz]e|summar(y|ize)|prioriti[sz]e|rank|stack|list|table|matrix|chart|dashboard|plan|checklist|report)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+
+    # Require an artifact when the user explicitly asks for a deliverable.
+    if re.search(r"\b(draft|generate|create|produce|build|prepare|write)\b", text, flags=re.IGNORECASE) and re.search(
+        r"\b(report|summary|plan|checklist|update|board|forecast|deck|presentation|dashboard)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+
+    # Default: artifact is optional (model may still choose to include one).
+    return False
+
+
+def _looks_like_trivial_chat(prompt: str) -> bool:
+    """Heuristic: treat greetings, acknowledgements, and capability questions as chat-only."""
+    text = (prompt or "").strip().lower()
+    if not text:
+        return True
+
+    if len(text) > 140:
+        return False
+
+    # Greetings / acknowledgements.
+    if re.match(r"^(hi|hello|hey|yo|hiya|howdy)\b", text):
+        return True
+    if re.match(r"^good\s+(morning|afternoon|evening)\b", text):
+        return True
+    if re.match(r"^(thanks|thank you|thx)\b", text):
+        return True
+
+    # Capability / tooling questions ("what tools do you have", etc).
+    if re.search(r"\b(what\s+tools|tools\s+do\s+you\s+have|capabilit|what\s+can\s+you\s+do)\b", text):
+        return True
+
+    return False
 
 
 def _preferred_artifact_type(
@@ -766,15 +836,55 @@ def _build_trace_kwargs(context: Optional[Dict[str, Any]], current_user: Optiona
     }
 
 
+def _context_studio_system_prompt_vars(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    ctx = context or {}
+    tool_tags: List[str] = []
+    for key in ("tools_intended", "toolsIntended", "tools"):
+        raw = ctx.get(key)
+        if isinstance(raw, list):
+            tool_tags = [str(v).strip() for v in raw if str(v).strip()]
+            break
+    tool_tags = tool_tags[:12]
+    return {
+        "domain": str(ctx.get("domain") or "finance_ops"),
+        "operation_type": str(ctx.get("operation_type") or ""),
+        "month_key": str(ctx.get("month_key") or ""),
+        "thread_type": str(ctx.get("thread_type") or ""),
+        "tools_intended": ", ".join(tool_tags) if tool_tags else "none",
+    }
+
+
 def _build_finance_system_prompt(
     context: Optional[Dict[str, Any]],
     require_artifact: bool,
     preferred_artifact_type: str,
     visualization_required: bool,
+    context_studio_system_prompt: Optional[str] = None,
 ) -> str:
+    ctx = context or {}
+    managed = ""
+    if _clean_plain_text(context_studio_system_prompt or ""):
+        managed = (context_studio_system_prompt or "").strip() + "\n\n"
+
+    tool_tags: List[str] = []
+    for key in ("tools_intended", "toolsIntended", "tools"):
+        raw = ctx.get(key)
+        if isinstance(raw, list):
+            tool_tags = [str(v).strip() for v in raw if str(v).strip()]
+            break
+    tool_tags = tool_tags[:12]
+    tool_tags_line = ", ".join(tool_tags) if tool_tags else "none"
+
     base = (
         "You are the Stimulir Finance Agent. Help with month-end close, reporting, "
         "forecasting, and board/investor updates."
+    )
+    tooling_rules = (
+        "TOOLING / CAPABILITIES:\n"
+        "- You do NOT have web browsing, shell/code execution, filesystem access, or direct API access.\n"
+        "- You can only use what the user provides in chat plus any pinned context attachments.\n"
+        f"- Session tool tags (hints only, not direct access): {tool_tags_line}\n"
+        "- Never claim you fetched/updated external systems unless the result is explicitly present in the conversation.\n"
     )
     html_skeleton = (
         "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
@@ -808,40 +918,56 @@ def _build_finance_system_prompt(
         "</div>"
         "</section>"
     )
-    format_contract = (
-        "FORMAT CONTRACT (must follow exactly):\n"
-        "1) CHAT SUMMARY FIRST: 3-4 bullets max, <=120 words. No headings. No tables.\n"
-        "   - Never start your response with '<'. Always output the chat summary first.\n"
-        "2) ARTIFACT XML: output exactly ONE block and nothing else:\n"
+    artifact_wrapper_contract = (
+        "ARTIFACT WRAPPER (only if you include an artifact):\n"
         "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">\n"
         "...content...\n"
         "</antArtifact>\n"
-        "Artifact wrapper rules:\n"
+        "Wrapper rules:\n"
         "- Required attributes: identifier, type, title (double quotes)\n"
         "- The closing tag </antArtifact> MUST be present (on its own line)\n"
         "- No antArtifactContent tags\n"
         "- No ``` code fences anywhere\n"
         f"- For this request, type MUST be {preferred_artifact_type}\n"
-        "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
         "Type-specific rules:\n"
         "- If type=\"text/html\": content MUST be raw HTML (inline CSS allowed). "
         "FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers.\n"
         "- If type=\"text/markdown\": content MUST be markdown only. "
         "FORBIDDEN: HTML tags like <div>, <section>, <table>, <style>.\n"
-        "\n"
-        "Example (closing tag required):\n"
-        "- (bullet summary...)\n"
-        "<antArtifact identifier=\"example\" type=\"text/html\" title=\"Example\">\n"
-        "<section>...</section>\n"
-        "</antArtifact>\n"
-        "\n"
-        "HTML artifact skeleton (fill values, keep structure):\n"
-        f"{html_skeleton}\n"
     )
-    artifact_rules = (
-        "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
-        "If you include an artifact, it must follow the FORMAT CONTRACT.\n"
-    )
+
+    if require_artifact:
+        format_contract = (
+            "FORMAT CONTRACT (must follow exactly):\n"
+            "1) CHAT SUMMARY FIRST: 3-4 bullets max, <=120 words. No headings. No tables.\n"
+            "   - Never start your response with '<'. Always output the chat summary first.\n"
+            "2) ARTIFACT XML: output exactly ONE block and nothing else:\n"
+            f"{artifact_wrapper_contract}"
+            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
+        )
+        if preferred_artifact_type == "text/html":
+            format_contract = (
+                f"{format_contract}\n"
+                "HTML artifact skeleton (fill values, keep structure):\n"
+                f"{html_skeleton}\n"
+            )
+
+        artifact_rules = (
+            "Artifacts are the full deliverable. The chat summary must not repeat the artifact.\n"
+            "You MUST include one artifact block and it must follow the FORMAT CONTRACT.\n"
+        )
+    else:
+        format_contract = (
+            "RESPONSE MODE:\n"
+            "- Default to normal chat: answer directly (no meta commentary like 'Prepared ...').\n"
+            "- Only include an artifact when the user explicitly asks for a reusable deliverable "
+            "(report/plan/checklist/dashboard/presentation) or when the system requires it.\n"
+            f"- If you include an artifact, it MUST follow the wrapper contract below:\n"
+            f"{artifact_wrapper_contract}\n"
+        )
+        artifact_rules = (
+            "If you include an artifact, it must be standalone and reusable; otherwise reply in chat only.\n"
+        )
     response_quality_rules = (
         "For analysis/prioritization asks, the artifact should include: executive summary, ranked stack, "
         "assumptions, confidence signals, risks, and next actions."
@@ -857,24 +983,19 @@ def _build_finance_system_prompt(
     )
 
     if require_artifact:
-        base = (
-            f"{base} This request requires an artifact in your response. "
-            "You MUST include one artifact block."
-        )
+        base = f"{base} This request requires an artifact in your response."
     else:
-        base = (
-            f"{base} Use artifacts only when output is substantial, reusable, and standalone."
-        )
+        base = f"{base} Use artifacts only when output is substantial, reusable, and standalone."
 
     if context:
         context_str = "\n".join([f"- {k}: {v}" for k, v in context.items()])
         return (
-            f"{base}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
+            f"{managed}{base}\n\n{tooling_rules}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
             f"{visualization_rule}\n\n{context_questions_rule}\n\nContext:\n{context_str}"
         )
 
     return (
-        f"{base}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
+        f"{managed}{base}\n\n{tooling_rules}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
         f"{visualization_rule}\n\n{context_questions_rule}"
     )
 
@@ -897,12 +1018,30 @@ def _build_artifact_only_chat_summary(
     artifact: Dict[str, Any],
     context: Optional[Dict[str, Any]],
 ) -> str:
+    # When the model emits only an artifact block (no chat text), the UI would otherwise show a
+    # generic "prepared artifact" stub. Prefer a short excerpt of the artifact for small outputs,
+    # but preserve a meaningful pointer for substantial artifacts (title + scope).
     ctx = context or {}
     title = _clean_plain_text(str(artifact.get("title") or "Generated artifact")) or "Generated artifact"
     artifact_type = str(artifact.get("type") or "artifact")
     month_key = _clean_plain_text(str(ctx.get("month_key") or ""))
     task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
     task_count = len(task_ids or [])
+
+    raw_body = str(artifact.get("content") or "").strip()
+    if raw_body:
+        if artifact_type == "text/html":
+            excerpt = _clean_plain_text(re.sub(r"<[^>]+>", " ", raw_body))
+        else:
+            excerpt = _clean_plain_text(raw_body)
+
+        if excerpt:
+            max_chars = 240
+            if len(excerpt) > max_chars:
+                excerpt = excerpt[:max_chars].rstrip(" .") + "..."
+            # If the excerpt is short, treat it as the chat answer.
+            if len(excerpt) <= 180:
+                return excerpt
 
     scope_bits: List[str] = []
     if month_key:
@@ -914,7 +1053,7 @@ def _build_artifact_only_chat_summary(
     if scope_bits:
         lines.append(f"- Scope: {' · '.join(scope_bits)}.")
     if _clean_plain_text(user_prompt):
-        lines.append("- Open the artifact card for the full analysis, rankings, and actions.")
+        lines.append("- Open the artifact card for the full details.")
     return "\n".join(lines[:3])
 
 
@@ -1035,11 +1174,24 @@ async def finance_chat_completion(
         return ChatResponse(success=True, content=fallback_with_artifact, model="fallback")
 
     llm = get_growth_llm()
+    loaded_prompt = await load_context_studio_system_prompt(
+        db,
+        variables=_context_studio_system_prompt_vars(request.context),
+    )
+    try:
+        if trace.chat:
+            trace.chat.prompt_key = loaded_prompt.key
+            trace.chat.prompt_version = loaded_prompt.version
+            await db.flush()
+        await trace.log_prompt_loaded(loaded_prompt.key, version=loaded_prompt.version, source=loaded_prompt.source)
+    except Exception:
+        pass
     system_prompt = _build_finance_system_prompt(
         request.context,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
+        context_studio_system_prompt=loaded_prompt.content_template,
     )
 
     try:
@@ -1153,11 +1305,24 @@ async def finance_chat_stream(
         return StreamingResponse(fallback_stream(), media_type="text/event-stream")
 
     llm = get_growth_llm()
+    loaded_prompt = await load_context_studio_system_prompt(
+        db,
+        variables=_context_studio_system_prompt_vars(request.context),
+    )
+    try:
+        if trace.chat:
+            trace.chat.prompt_key = loaded_prompt.key
+            trace.chat.prompt_version = loaded_prompt.version
+            await db.flush()
+        await trace.log_prompt_loaded(loaded_prompt.key, version=loaded_prompt.version, source=loaded_prompt.source)
+    except Exception:
+        pass
     system_prompt = _build_finance_system_prompt(
         request.context,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
+        context_studio_system_prompt=loaded_prompt.content_template,
     )
 
     async def generate_stream():
@@ -1244,13 +1409,25 @@ async def finance_chat_stream(
                     continue
 
                 if chunk_type == "error":
-                    yield f"data: {json.dumps({'type': 'error', 'error': chunk.get('error') or 'Streaming error'})}\n\n"
+                    reason = chunk.get("error") or "Streaming error"
+                    async for line in _drain_and_cancel(reason):
+                        yield line
                     return
             try:
                 if not producer_task.done():
                     await producer_task
             except Exception:
                 pass
+
+            if not accumulated.strip():
+                reason = "No streamable content received from provider. Please retry."
+                try:
+                    await trace.complete(success=False, error=reason)
+                except Exception:
+                    pass
+                yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
 
             raw_artifacts = _extract_artifacts_from_text(accumulated)
             candidate = raw_artifacts[0] if raw_artifacts else None
@@ -1312,7 +1489,6 @@ async def finance_chat_stream(
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
     )

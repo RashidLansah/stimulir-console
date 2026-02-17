@@ -25,7 +25,8 @@ export type AttachmentType =
   | 'task'
   | 'artifact'
   | 'screenshot'
-  | 'developer_worker';
+  | 'developer_worker'
+  | 'tool';
 
 // =============================================================================
 // MESSAGE TYPES
@@ -62,7 +63,12 @@ export type ActionType =
   | 'qualify_signal'
   | 'dismiss_signal'
   | 'generate_artifact'
-  | 'update_playbook';
+  | 'update_playbook'
+  // Notion (chat-driven, confirm-before-write)
+  | 'notion_create_page'
+  | 'notion_append_blocks'
+  | 'notion_update_page'
+  | 'notion_add_database_item';
 
 export interface ActionProposal {
   action_type: ActionType;

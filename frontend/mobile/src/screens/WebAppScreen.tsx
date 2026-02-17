@@ -214,7 +214,9 @@ export function WebAppScreen() {
         // Ensure consistent viewport sizing + prevent iOS text autoscaling.
         // This avoids "zoomed" layouts in WKWebView on some devices.
         var meta = document.querySelector('meta[name=viewport]');
-        var content = 'width=device-width, initial-scale=1, viewport-fit=cover';
+        // Disable pinch/double-tap zoom for the hybrid app shell.
+        // (We still keep inputs at >=16px to avoid iOS focus-zoom.)
+        var content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
         if (!meta) {
           meta = document.createElement('meta');
           meta.setAttribute('name', 'viewport');

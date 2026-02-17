@@ -38,7 +38,7 @@ services:
   # HybrIE is the only inference surface Stimulir Console talks to. Any cloud backend
   # credentials are handled inside HybrIE.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.7-ci}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.8-ci}
     platform: linux/amd64
     environment:
       - RUST_LOG=info

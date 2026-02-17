@@ -161,6 +161,14 @@ class Settings(BaseSettings):
     OASIS_SIMULATION_SERVICE_URL: str = ""
 
     # ============================================
+    # Prompt Management Defaults
+    # ============================================
+    # Label used when loading the globally-managed Context Studio system prompt.
+    CONTEXT_STUDIO_SYSTEM_PROMPT_LABEL: str = "production"
+    # Cache TTL (seconds) for the Context Studio system prompt template lookup.
+    CONTEXT_STUDIO_SYSTEM_PROMPT_CACHE_TTL_SECONDS: int = 60
+
+    # ============================================
     # Choreo Orchestration
 
     @field_validator("CONSOLE_PUBLIC_ORIGIN", mode="before")

@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Stimulir Console",
+    "name": "Stimulir",
     "slug": "stimulir-console",
     "scheme": "stimulir",
     "version": "0.1.2",
@@ -11,9 +11,9 @@
       "bundleIdentifier": "com.stimulir.console",
       "buildNumber": "5",
       "infoPlist": {
-        "CFBundleDisplayName": "Stimulir Console",
-        "CFBundleName": "Stimulir Console",
-        "NSFaceIDUsageDescription": "Unlock Stimulir Console using Face ID.",
+        "CFBundleDisplayName": "Stimulir",
+        "CFBundleName": "Stimulir",
+        "NSFaceIDUsageDescription": "Unlock Stimulir using Face ID.",
         "UIBackgroundModes": [
           "remote-notification"
         ]
@@ -25,7 +25,7 @@
         "backgroundColor": "#fff7ed"
       },
       "package": "com.stimulir.console",
-      "label": "Stimulir Console",
+      "label": "Stimulir",
       "versionCode": 5,
       "permissions": []
     },

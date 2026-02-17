@@ -5,6 +5,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
+import { notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
@@ -42,6 +43,8 @@ interface StoredSession {
     taskCount?: number;
     summary?: string;
     topicId?: string;
+    businessProfileId?: string;
+    toolsIntended?: string[];
     contextPack?: ContextPack;
   };
 }
@@ -305,6 +308,15 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
   const [useStreaming, setUseStreaming] = useState(true); // Enable streaming by default
   const [pendingActions, setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
+
+  type NotionPickerState = {
+    businessProfileId: string;
+    domain: OpsDomainTag;
+    instruction: string;
+    query: string;
+    results: NotionTarget[];
+  };
+  const [notionPicker, setNotionPicker] = useState<NotionPickerState | null>(null);
   
   // Auto mode state
   const [autoModeSessionId, setAutoModeSessionId] = useState<string | null>(null);
@@ -335,6 +347,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     opts?: { attachmentsMode?: 'per_message' | 'pinned'; systemPreamble?: string };
   } | null>(null);
   const conversationRef = useRef<SimpleChatMessage[]>([]);
+  const pendingActionsRef = useRef<ActionProposal[]>([]);
+  const notionPickerRef = useRef<NotionPickerState | null>(null);
+  const toolContextInjectedRef = useRef<Set<string>>(new Set());
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestTimedOutRef = useRef(false);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
@@ -493,6 +508,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           monthKey: context?.metadata?.monthKey,
           taskCount: context?.metadata?.taskCount,
           topicId: context?.topicId,
+          businessProfileId: context?.metadata?.businessProfileId,
+          toolsIntended: Array.isArray(context?.metadata?.toolsIntended) ? context?.metadata?.toolsIntended : undefined,
           contextPack: context?.metadata?.contextPack as ContextPack | undefined,
         },
       });
@@ -686,6 +703,272 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
     // Use simple chat API with streaming
     if (useSimpleMode) {
+      const notionSessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+      const notionSessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
+      const businessProfileId = String(notionSessionMetadata.businessProfileId || '').trim();
+      const domain = (String(notionSessionMetadata.domain || 'finance_ops') as OpsDomainTag) || 'finance_ops';
+
+      const trimmed = (content || '').trim();
+      const lower = trimmed.toLowerCase();
+
+      const currentPendingActions = pendingActionsRef.current || [];
+      const hasNotionPending = currentPendingActions.some((a) => String(a.action_type || '').startsWith('notion_'));
+      const notionPending = currentPendingActions.find((a) => String(a.action_type || '').startsWith('notion_')) || null;
+      const isConfirm = /^(confirm|yes|yep|ok|okay)\b/i.test(trimmed);
+      const isCancel = /^(cancel|dismiss|no|nope|stop)\b/i.test(trimmed);
+
+      const appendAssistant = (assistantContent: string) => {
+        const msg: ChatMessage = {
+          id: `assistant-${Date.now()}`,
+          sessionId: currentSession?.id || 'local',
+          role: 'assistant',
+          content: assistantContent,
+          status: 'complete',
+          createdAt: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, msg]);
+        onMessage?.(msg);
+        conversationRef.current.push({ role: 'assistant', content: assistantContent });
+      };
+
+      const renderDestinationList = (results: NotionTarget[], query: string) => {
+        if (!results.length) {
+          return `I couldn't find any Notion pages/databases for "${query}".\n\nType a new search query (e.g. "Finance SOP" or "Month-End Close"), and I'll search again.`;
+        }
+        const lines = results.map((r, idx) => {
+          const title = (r.title || 'Untitled').trim();
+          const kind = r.object;
+          const url = r.url ? ` - ${r.url}` : '';
+          return `${idx + 1}) ${title} (${kind})${url}`;
+        });
+        return [
+          `Pick a Notion destination for this workspace (${domain.replace('_ops', '')}).`,
+          `Search: "${query}"`,
+          '',
+          ...lines,
+          '',
+          'Reply with the number to select, or type a new search query to refine.',
+        ].join('\n');
+      };
+
+      // 1) If user is selecting a destination (chat-based picker)
+      const pickerState = notionPickerRef.current;
+      if (pickerState) {
+        if (!businessProfileId) {
+          appendAssistant('No business profile is selected for this chat, so I cannot access Notion. Select a business profile and try again.');
+          setNotionPicker(null);
+          setIsLoading(false);
+          return;
+        }
+
+        const selectedNumber = trimmed.match(/^\s*(\d{1,2})\s*$/);
+        if (selectedNumber) {
+          const idx = Number(selectedNumber[1]) - 1;
+          const choice = pickerState.results[idx];
+          if (!choice) {
+            appendAssistant(`That number doesn't match any option. Reply with a number between 1 and ${pickerState.results.length}.`);
+            setIsLoading(false);
+            return;
+          }
+
+          // Persist as the per-domain default (recommended behavior).
+          try {
+            await notionToolsApi.setDefaultDestination({
+              business_profile_id: businessProfileId,
+              domain: pickerState.domain,
+              target: choice,
+            });
+          } catch {
+            // Best-effort only; we can still proceed.
+          }
+
+          const propose2 = await notionToolsApi.proposeAction({
+            business_profile_id: businessProfileId,
+            domain: pickerState.domain,
+            instruction: pickerState.instruction,
+            target: choice,
+            context: {
+              task_id: notionSessionTopicId,
+              chat_session_id: currentSession?.id || session?.id,
+            },
+          });
+
+          if (!propose2.success || !propose2.proposal) {
+            appendAssistant(propose2.error || 'Failed to propose a Notion action.');
+            setNotionPicker(null);
+            setIsLoading(false);
+            return;
+          }
+
+          setPendingActions([propose2.proposal as any]);
+          setNotionPicker(null);
+          appendAssistant(
+            [
+              `Proposed Notion change: ${propose2.proposal.title}`,
+              propose2.proposal.description ? propose2.proposal.description : '',
+              '',
+              'Reply `confirm` to execute, or `cancel` to dismiss.',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          );
+          setIsLoading(false);
+          return;
+        }
+
+        // Treat any non-numeric response as a new search query.
+        // Accept common intents like "recent"/"all"/"list" to browse.
+        const normalizedQuery = trimmed.toLowerCase();
+        const query = (normalizedQuery === 'recent' || normalizedQuery === 'all' || normalizedQuery === 'list')
+          ? ''
+          : trimmed.slice(0, 200);
+        if (!query) {
+          // Empty query -> browse recently edited items.
+        }
+        try {
+          const search = await notionToolsApi.searchDestinations({
+            business_profile_id: businessProfileId,
+            query,
+          });
+          const next = { ...pickerState, query, results: search.results || [] };
+          setNotionPicker(next);
+          appendAssistant(renderDestinationList(next.results, query || 'recent'));
+        } catch (e: any) {
+          appendAssistant(e?.response?.data?.detail || e?.message || 'Failed to search Notion destinations.');
+        }
+        setIsLoading(false);
+        return;
+      }
+
+      // 2) Text-based confirm/cancel for Notion actions (works in all chat surfaces)
+      if (hasNotionPending && notionPending) {
+        if (isCancel) {
+          setPendingActions((prev) => prev.filter((a) => a !== notionPending));
+          appendAssistant(`Cancelled: ${notionPending.title}`);
+          setIsLoading(false);
+          return;
+        }
+        if (isConfirm) {
+          const res = await executeAction(notionPending);
+          if (!res.success) {
+            appendAssistant(res.error || 'Failed to execute Notion action.');
+          }
+          setIsLoading(false);
+          return;
+        }
+      }
+
+      // 3) New @notion command
+      if (/\B@notion\b/i.test(content)) {
+        if (!toolContextInjectedRef.current.has('notion')) {
+          toolContextInjectedRef.current.add('notion');
+          conversationRef.current.push({
+            role: 'system',
+            content:
+              'Connected tool: Notion. You can propose changes, then wait for user confirmation (confirm/cancel) before executing writes. ' +
+              'The tool can only access pages/databases shared with the integration. Use search terms or "recent" to browse.'
+          });
+        }
+        if (!businessProfileId) {
+          appendAssistant('No business profile is selected for this chat, so I cannot access Notion. Select a business profile and try again.');
+          setIsLoading(false);
+          return;
+        }
+
+        const instruction = trimmed.replace(/\B@notion\b/gi, '').trim();
+        if (!instruction) {
+          appendAssistant('Usage: `@notion <what to do>` (e.g. `@notion create a page titled Month-End Close Checklist with the steps`).');
+          setIsLoading(false);
+          return;
+        }
+
+        // Help/capabilities shortcut: don't force a destination search.
+        if (/^(help|capabilities|what\s+can\s+we\s+do|what\s+can\s+you\s+do)\b/i.test(instruction)) {
+          appendAssistant(
+            [
+              'Notion tool capabilities (scoped to what the connected integration can access):',
+              '- Search pages/databases and pick a destination by name',
+              '- Create a child page under a chosen page',
+              '- Append content to an existing page',
+              '- Add an item to a chosen database',
+              '',
+              'Limits:',
+              '- It can only see pages/databases shared with the integration',
+              '- "List everything" is limited; use search or type `recent` to browse recently edited items',
+              '',
+              'Try:',
+              '- `@notion create a page called Month-End Close Checklist`',
+              '- `@notion append these notes to Finance SOP`',
+            ].join('\n')
+          );
+          setIsLoading(false);
+          return;
+        }
+
+        try {
+          const propose = await notionToolsApi.proposeAction({
+            business_profile_id: businessProfileId,
+            domain,
+            instruction,
+            context: {
+              task_id: notionSessionTopicId,
+              chat_session_id: currentSession?.id || session?.id,
+            },
+          });
+
+          if (!propose.success) {
+            appendAssistant(propose.error || 'Notion is not available for this workspace.');
+            setIsLoading(false);
+            return;
+          }
+
+          if (propose.requires_target) {
+            const suggestion = String(propose.suggested_query || '').trim();
+            // If the suggestion is too generic, fall back to "recent" (empty query on backend).
+            const query = (suggestion && suggestion.length >= 3 ? suggestion : '').slice(0, 200);
+            const search = await notionToolsApi.searchDestinations({
+              business_profile_id: businessProfileId,
+              query,
+            });
+            const state: NotionPickerState = {
+              businessProfileId,
+              domain,
+              instruction,
+              query,
+              results: search.results || [],
+            };
+            setNotionPicker(state);
+            appendAssistant(renderDestinationList(state.results, query || 'recent'));
+            setIsLoading(false);
+            return;
+          }
+
+          if (propose.proposal) {
+            setPendingActions([propose.proposal as any]);
+            appendAssistant(
+              [
+                `Proposed Notion change: ${propose.proposal.title}`,
+                propose.proposal.description ? propose.proposal.description : '',
+                '',
+                'Reply `confirm` to execute, or `cancel` to dismiss.',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            );
+            setIsLoading(false);
+            return;
+          }
+
+          appendAssistant('I could not generate a Notion action proposal for that request.');
+          setIsLoading(false);
+          return;
+        } catch (e: any) {
+          appendAssistant(e?.response?.data?.detail || e?.message || 'Notion request failed.');
+          setIsLoading(false);
+          return;
+        }
+      }
+
       // Create abort controller for cancellation
       abortControllerRef.current = new AbortController();
       requestTimedOutRef.current = false;
@@ -1117,6 +1400,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         task_id: sessionTopicId,
         business_profile_id: sessionMetadata.businessProfileId,
         chat_session_id: currentSession?.id || session?.id,
+        tools_intended: sessionMetadata.toolsIntended,
         artifact_type: artifactPreferences.artifactType,
         visualization_required: artifactPreferences.visualizationRequired,
         output_style: artifactPreferences.outputStyle,
@@ -1567,6 +1851,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     sessionRef.current = session;
   }, [session]);
 
+  useEffect(() => {
+    pendingActionsRef.current = pendingActions;
+  }, [pendingActions]);
+
+  useEffect(() => {
+    notionPickerRef.current = notionPicker;
+  }, [notionPicker]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1577,6 +1869,40 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Execute a confirmed action
   const executeAction = useCallback(async (action: ActionProposal): Promise<{ success: boolean; message?: string; error?: string }> => {
     try {
+      const actionType = String(action.action_type || '');
+
+      if (actionType.startsWith('notion_')) {
+        const meta = (sessionRef.current?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
+        const businessProfileId = String(meta.businessProfileId || '').trim();
+        if (!businessProfileId) {
+          throw new Error('No business profile selected for this chat');
+        }
+
+        const resp = await notionToolsApi.executeAction({
+          business_profile_id: businessProfileId,
+          confirmed: true,
+          proposal: action as any,
+        });
+
+        const urlSuffix = resp.urls && resp.urls.length > 0 ? `\n${resp.urls.join('\n')}` : '';
+        const content = resp.success
+          ? `${resp.message || `Notion action executed: ${action.title}`}${urlSuffix}`
+          : `Notion action failed: ${resp.error || 'Unknown error'}`;
+
+        const resultMessage: ChatMessage = {
+          id: `action-result-${Date.now()}`,
+          sessionId: session?.id || 'local',
+          role: 'assistant',
+          content,
+          status: 'complete',
+          createdAt: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, resultMessage]);
+
+        setPendingActions((prev) => prev.filter((a) => a !== action));
+        return { success: !!resp.success, message: resp.message, error: resp.error };
+      }
+
       const response = await actionChatApi.executeAction({
         action,
         confirmed: true,
@@ -1587,22 +1913,20 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         id: `action-result-${Date.now()}`,
         sessionId: session?.id || 'local',
         role: 'assistant',
-        content: response.success 
+        content: response.success
           ? `Action "${action.title}" executed successfully. ${response.message || ''}`
           : `Action failed: ${response.error || 'Unknown error'}`,
         status: 'complete',
         createdAt: new Date().toISOString(),
       };
-      setMessages(prev => [...prev, resultMessage]);
+      setMessages((prev) => [...prev, resultMessage]);
 
       // Remove from pending actions
-      setPendingActions(prev => prev.filter(a => 
-        !(a.action_type === action.action_type && a.target_id === action.target_id)
-      ));
+      setPendingActions((prev) => prev.filter((a) => a !== action));
 
       return response;
     } catch (err: any) {
-      const errorMsg = err.message || 'Failed to execute action';
+      const errorMsg = err?.message || 'Failed to execute action';
       setError(errorMsg);
       return { success: false, error: errorMsg };
     }
@@ -1610,9 +1934,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
   // Cancel/dismiss a proposed action
   const dismissAction = useCallback((action: ActionProposal) => {
-    setPendingActions(prev => prev.filter(a => 
-      !(a.action_type === action.action_type && a.target_id === action.target_id)
-    ));
+    setPendingActions((prev) => prev.filter((a) => a !== action));
     
     // Add cancellation message to chat
     const cancelMessage: ChatMessage = {

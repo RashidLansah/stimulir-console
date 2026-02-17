@@ -18,6 +18,7 @@ from app.core.database import get_db
 from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import BusinessProfile
 from app.models.user import ProfileMember
+from app.services.context_studio_prompts import load_context_studio_system_prompt
 from app.services.sandbox_agent_service import sandbox_agent_service
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
 
@@ -314,7 +315,21 @@ async def _engineering_chat_stream_impl(
         await _bootstrap_mcp_files(db, business_profile_id=business_profile_id, sandbox_session_id=sandbox_session_id)
 
     preamble = _engineering_system_preamble(business_profile_id=str(business_profile_id))
-    prompt = preamble + "\\n\\n" + _build_prompt_from_messages(request.messages)
+    global_prompt = await load_context_studio_system_prompt(
+        db,
+        variables={
+            "domain": "engineering_ops",
+            "operation_type": str((request.context or {}).get("operation_type") or ""),
+            "month_key": str((request.context or {}).get("month_key") or ""),
+            "thread_type": str((request.context or {}).get("thread_type") or ""),
+            "tools_intended": "none",
+        },
+    )
+    global_block = (global_prompt.content_template or "").strip()
+    if global_block:
+        prompt = global_block + "\\n\\n" + preamble + "\\n\\n" + _build_prompt_from_messages(request.messages)
+    else:
+        prompt = preamble + "\\n\\n" + _build_prompt_from_messages(request.messages)
 
     async for event in sandbox_agent_service.iter_prompt_events(
         sandbox_session_id=sandbox_session_id,

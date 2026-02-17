@@ -6205,6 +6205,40 @@ Be concise and helpful.""",
     return system_prompt
 
 
+async def get_context_studio_system_prompt(
+    db: AsyncSession,
+    mode: str,
+    context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Context Studio uses one global system prompt + a growth mode addendum."""
+    from app.services.context_studio_prompts import load_context_studio_system_prompt
+
+    ctx = context or {}
+    tool_tags = ctx.get("tools_intended") or ctx.get("toolsIntended") or ctx.get("tools") or []
+    if not isinstance(tool_tags, list):
+        tool_tags = []
+    tool_tags_line = ", ".join([str(v).strip() for v in tool_tags if str(v).strip()][:12]) or "none"
+
+    loaded = await load_context_studio_system_prompt(
+        db,
+        variables={
+            "domain": "growth",
+            "operation_type": str(ctx.get("operation_type") or ctx.get("operationType") or ""),
+            "month_key": str(ctx.get("month_key") or ctx.get("monthKey") or ""),
+            "thread_type": str(ctx.get("thread_type") or ctx.get("threadType") or ""),
+            "tools_intended": tool_tags_line,
+        },
+    )
+
+    base = (loaded.content_template or "").strip()
+    addendum = get_chat_system_prompt(mode, context).strip()
+    if not base:
+        return addendum
+    if not addendum:
+        return base
+    return f"{base}\n\n{addendum}"
+
+
 def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     """Flatten recent chat history into a single prompt for the LLM."""
     if not messages:
@@ -6264,7 +6298,7 @@ async def chat_completion(
         )
     
     llm = get_growth_llm()
-    system_prompt = get_chat_system_prompt(request.mode, request.context)
+    system_prompt = await get_context_studio_system_prompt(db, request.mode, request.context)
     
     try:
         logger.info(f"Calling HybrIE LLM...")
@@ -6339,7 +6373,7 @@ async def chat_completion_stream(
         return StreamingResponse(fallback_stream(), media_type="text/event-stream")
     
     llm = get_growth_llm()
-    system_prompt = get_chat_system_prompt(request.mode, request.context)
+    system_prompt = await get_context_studio_system_prompt(db, request.mode, request.context)
     
     async def generate_stream():
         """Generator that yields SSE events with keepalive and timeouts."""
@@ -6424,7 +6458,6 @@ async def chat_completion_stream(
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",  # Disable buffering in nginx
         },
     )

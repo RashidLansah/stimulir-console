@@ -217,7 +217,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
           </button>
         </div>
 
-        <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
+        <div className="mt-2 flex flex-nowrap items-center gap-2 min-w-0 max-[390px]:flex-wrap">
           <MobileSegmentedControl<MobileViewMode>
             value={viewMode}
             onChange={(next) => {
@@ -250,7 +250,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} />
           </button>
 
-          <div className="basis-full flex items-center justify-end gap-2 overflow-x-auto whitespace-nowrap pr-1 [-webkit-overflow-scrolling:touch]">
+          <div className="ml-auto flex min-w-0 items-center justify-end gap-2 overflow-x-auto whitespace-nowrap pr-1 [-webkit-overflow-scrolling:touch] max-[390px]:basis-full">
             {stats.map((s) => (
               <button
                 key={s.id}

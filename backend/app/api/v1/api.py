@@ -13,6 +13,7 @@ from app.api.v1 import (
     finance_chat,
     growth,
     integrations,
+    notion_tools,
     notification_endpoints,
     notification_preferences,
     notifications,
@@ -45,3 +46,4 @@ api_router.include_router(developer_worker.router, prefix="/developer-worker", t
 api_router.include_router(engineering_integrations.router, prefix="/engineering-integrations", tags=["engineering-integrations"])
 api_router.include_router(engineering_chat.router, prefix="/engineering-chat", tags=["engineering-chat"])
 api_router.include_router(engineering_oauth.router, prefix="/engineering-oauth", tags=["engineering-oauth"])
+api_router.include_router(notion_tools.router)

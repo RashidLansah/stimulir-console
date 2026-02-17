@@ -1,8 +1,9 @@
 import axios from 'axios'
 import { supabase } from '../supabase'
+import { normalizeApiBaseUrl } from './base-url'
 
 const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000',
+  baseURL: normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000'),
   headers: {
     'Content-Type': 'application/json',
   },
@@ -42,4 +43,3 @@ apiClient.interceptors.response.use(
 )
 
 export default apiClient
-

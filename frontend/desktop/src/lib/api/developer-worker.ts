@@ -4,6 +4,7 @@
  */
 
 import apiClient from './client';
+import { normalizeApiBaseUrl } from './base-url';
 import type {
   DevSession,
   DevSessionSummary,
@@ -341,7 +342,7 @@ export function createDevStream(options: DevStreamOptions): {
   let sawSocketError = false;
 
   const getWebSocketUrl = (): string => {
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const baseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_URL || 'http://localhost:8000');
     const wsUrl = baseUrl.replace('http://', 'ws://').replace('https://', 'wss://');
     const url = new URL(`${wsUrl}${DEV_WORKER_BASE}/sessions/${sessionId}/stream`);
     if (authToken) {

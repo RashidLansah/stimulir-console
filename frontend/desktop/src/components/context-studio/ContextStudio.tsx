@@ -6,11 +6,13 @@ import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArtifactContent, ArtifactPane, ArtifactFullscreen } from '@/components/context-studio/ArtifactPane';
+import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
 import type { ChatAttachment, StreamEvent } from '@/lib/types/agent-chat';
+import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
 import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 
@@ -93,7 +95,13 @@ const TOOL_DESCRIPTORS: Array<{
 ];
 
 const DEV_WORKER_PIN_ID = 'tool:developer-worker';
+const TOOL_PIN_PREFIX = 'tool:';
 const DEV_WORKER_MENTION_ALIASES = ['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'];
+const SOFT_TOOL_COMMANDS: Array<{ tag: SoftToolTag; command: string }> = [
+  { tag: 'github', command: '@github' },
+  { tag: 'linear', command: '@linear' },
+  { tag: 'notion', command: '@notion' },
+];
 
 const SOFT_TOOL_DESCRIPTORS: Array<{
   tag: SoftToolTag;
@@ -140,6 +148,16 @@ function PinnedItemMini({
   );
 }
 
+function isContextTaskAttachment(value: any): value is ContextTaskAttachment {
+  if (!value || typeof value !== 'object') return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.summary === 'string' &&
+    typeof value.status === 'string' &&
+    typeof value.type === 'string'
+  );
+}
+
 /* Shared: pinned context + input compositor (used in both split and chat-only modes) */
 function ChatInputArea({
   pinnedItems,
@@ -154,6 +172,7 @@ function ChatInputArea({
   developerWorkerEnabled,
   developerWorkerAttached,
   onEnsureDeveloperWorker,
+  onEnsureTool,
   availableTools,
   toolTags,
   onInvokeTool,
@@ -172,6 +191,7 @@ function ChatInputArea({
   developerWorkerEnabled?: boolean;
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
+  onEnsureTool?: (tool: 'notion' | 'github' | 'linear') => void;
   availableTools?: ContextStudioTool[];
   toolTags?: string[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
@@ -179,6 +199,9 @@ function ChatInputArea({
   isMobilePlatform: boolean;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
+  const canOpenTools = Boolean(
+    developerWorkerEnabled || (availableTools && availableTools.length > 0) || (toolTags && toolTags.length > 0)
+  );
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
@@ -187,6 +210,10 @@ function ChatInputArea({
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
   const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
   const toolsSearchRef = useRef<HTMLInputElement | null>(null);
+  const connectedSoftTools = useMemo(() => {
+    const allowed = new Set((toolTags || []).map((t) => String(t || '').trim().toLowerCase()).filter(Boolean));
+    return SOFT_TOOL_DESCRIPTORS.filter((soft) => allowed.has(soft.tag)).map((soft) => soft.command);
+  }, [toolTags]);
 
   const appendCommand = useCallback(
     (command: string) => {
@@ -279,14 +306,14 @@ function ChatInputArea({
       }
     }
 
-    // "Soft" tools: show as suggestions (insert mention) but they do not trigger a special invoke.
-    // They still help users coordinate with the agent without needing to remember tool names.
-    if (toolTags && toolTags.length > 0) {
-      const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
-      for (const soft of SOFT_TOOL_DESCRIPTORS) {
-        if (!allowed.has(soft.tag)) continue;
-        if (!soft.command.toLowerCase().startsWith(needle) && !soft.label.toLowerCase().startsWith(needle.slice(1))) continue;
-        suggestions.push({
+      // "Soft" tools: show as suggestions (insert mention) but they do not trigger a special invoke.
+      // They still help users coordinate with the agent without needing to remember tool names.
+      if (toolTags && toolTags.length > 0) {
+        const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+        for (const soft of SOFT_TOOL_DESCRIPTORS) {
+          if (!allowed.has(soft.tag)) continue;
+          if (!soft.command.toLowerCase().startsWith(needle) && !soft.label.toLowerCase().startsWith(needle.slice(1))) continue;
+          suggestions.push({
           key: soft.command,
           command: soft.command,
           label: soft.label,
@@ -296,13 +323,22 @@ function ChatInputArea({
               <Link2 className="h-4 w-4" />
             </span>
           ),
-          onSelect: () => {
-            setMentionDismissed(false);
-            insertSuggestion(soft.command);
-          },
-        });
+            onSelect: () => {
+              if (soft.tag === 'notion') {
+                onEnsureTool?.('notion');
+              }
+              if (soft.tag === 'github') {
+                onEnsureTool?.('github');
+              }
+              if (soft.tag === 'linear') {
+                onEnsureTool?.('linear');
+              }
+              setMentionDismissed(false);
+              insertSuggestion(soft.command);
+            },
+          });
+        }
       }
-    }
 
     return suggestions;
   }, [
@@ -424,11 +460,10 @@ function ChatInputArea({
   ]);
 
   useEffect(() => {
-    if (!isMobilePlatform) return;
     if (!toolsDrawerOpen) return;
     const t = setTimeout(() => toolsSearchRef.current?.focus(), 60);
     return () => clearTimeout(t);
-  }, [isMobilePlatform, toolsDrawerOpen]);
+  }, [toolsDrawerOpen]);
 
   useEffect(() => {
     setMentionSelectedIndex(0);
@@ -438,9 +473,10 @@ function ChatInputArea({
   }, [currentMention]);
 
   const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
+  const overlayOpen = !isMobilePlatform && (suggestionsOpen || toolsDrawerOpen);
 
   useEffect(() => {
-    if (!suggestionsOpen) return;
+    if (!overlayOpen) return;
     const update = () => {
       if (!composerRef.current) return;
       setComposerRect(composerRef.current.getBoundingClientRect());
@@ -457,7 +493,7 @@ function ChatInputArea({
       vv?.removeEventListener('resize', update);
       vv?.removeEventListener('scroll', update);
     };
-  }, [suggestionsOpen]);
+  }, [overlayOpen]);
 
   return (
     <div className="border-t border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-4">
@@ -514,9 +550,13 @@ function ChatInputArea({
             aria-label={pinnedTrayCollapsed ? 'Expand attached context' : undefined}
           >
             <div className={cn('flex gap-2 pb-1 scrollbar-hide', pinnedTrayCollapsed ? 'overflow-hidden' : 'overflow-x-auto')}>
-              {pinnedItems.map((item) => (
-                <PinnedItemMini key={item.id} item={item} onRemove={onRemovePinnedItem} />
-              ))}
+              {pinnedItems.map((item) =>
+                !pinnedTrayCollapsed && isContextTaskAttachment(item.json) ? (
+                  <TaskCardMini key={item.id} task={item.json} onRemove={onRemovePinnedItem} />
+                ) : (
+                  <PinnedItemMini key={item.id} item={item} onRemove={onRemovePinnedItem} />
+                )
+              )}
             </div>
             {pinnedTrayCollapsed && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-b from-transparent to-[hsl(var(--chat-surface,0_0%_100%))]" />
@@ -525,12 +565,97 @@ function ChatInputArea({
         </div>
       )}
 
-      <div className="mx-auto max-w-3xl">
-        <div className="relative">
-          {!isMobilePlatform && suggestionsOpen && composerRect
-            ? createPortal(
-                <div
-                  className="z-[1000] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+	      <div className="mx-auto max-w-3xl">
+	        <div className="relative">
+	          {!isMobilePlatform && toolsDrawerOpen && composerRect
+	            ? createPortal(
+	                <>
+	                  <div
+	                    className="fixed inset-0 z-[1090] bg-black/10"
+	                    onMouseDown={() => setToolsDrawerOpen(false)}
+	                  />
+	                  <div
+	                    className="z-[1100] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
+	                    style={{
+	                      position: 'fixed',
+	                      left: Math.max(12, composerRect.left),
+	                      width: Math.min(composerRect.width, window.innerWidth - 24),
+	                      top: Math.max(
+	                        12,
+	                        composerRect.top - Math.max(220, Math.min(420, composerRect.top - 24)) - 8
+	                      ),
+	                    }}
+	                    onMouseDown={(e) => e.stopPropagation()}
+	                  >
+	                    <div className="flex items-start justify-between gap-3 border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+	                      <div className="min-w-0">
+	                        <div className="text-[12px] font-bold text-foreground">Tools</div>
+	                        <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+	                          Type to filter, click to insert
+	                        </div>
+	                      </div>
+	                      <button
+	                        type="button"
+	                        onClick={() => setToolsDrawerOpen(false)}
+	                        className="inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+	                        aria-label="Close tools"
+	                      >
+	                        <X className="h-4 w-4" />
+	                      </button>
+	                    </div>
+	                    <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+	                      <input
+	                        ref={toolsSearchRef}
+	                        value={toolsDrawerQuery}
+	                        onChange={(e) => setToolsDrawerQuery(e.target.value)}
+	                        placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
+	                        className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
+	                      />
+	                    </div>
+	                    <div
+	                      className="overflow-auto"
+	                      style={{
+	                        maxHeight: Math.max(180, Math.min(360, composerRect.top - 24)),
+	                      }}
+	                    >
+	                      {toolsDrawerSuggestions.length === 0 ? (
+	                        <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
+	                      ) : (
+	                        toolsDrawerSuggestions.map((suggestion: { key: string; label: string; command: string; description?: string; icon?: ReactNode; onSelect: () => void }) => (
+	                          <button
+	                            key={suggestion.key}
+	                            type="button"
+	                            onMouseDown={(e) => e.preventDefault()} // keep textarea focus
+	                            onClick={() => {
+	                              suggestion.onSelect();
+	                              setToolsDrawerOpen(false);
+	                            }}
+	                            className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] transition-colors"
+	                          >
+	                            <div className="flex-shrink-0">{suggestion.icon}</div>
+	                            <div className="min-w-0 flex-1">
+	                              <div className="flex items-center justify-between gap-2">
+	                                <div className="truncate text-sm font-semibold text-foreground">{suggestion.label}</div>
+	                                <div className="font-mono text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]">{suggestion.command}</div>
+	                              </div>
+	                              {suggestion.description ? (
+	                                <div className="mt-0.5 truncate text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/75">{suggestion.description}</div>
+	                              ) : null}
+	                            </div>
+	                          </button>
+	                        ))
+	                      )}
+	                    </div>
+	                  </div>
+	                </>,
+	                document.body
+	              )
+	            : null}
+
+	          {!isMobilePlatform && suggestionsOpen && composerRect
+	            ? createPortal(
+	                <div
+	                  className="z-[1000] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]"
                   style={{
                     position: 'fixed',
                     left: Math.max(12, composerRect.left),
@@ -598,12 +723,12 @@ function ChatInputArea({
             : null}
 
           <div
-            ref={composerRef}
-            className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]"
-          >
-            {isMobilePlatform ? (
-              <button
-                type="button"
+	            ref={composerRef}
+	            className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]"
+	          >
+	            {isMobilePlatform ? (
+	              <button
+	                type="button"
                 onClick={() => {
                   setToolsDrawerQuery('');
                   setToolsDrawerOpen(true);
@@ -611,14 +736,32 @@ function ChatInputArea({
                 className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
                 aria-label="Open tools"
                 title="Tools"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            ) : null}
-            <textarea
-              value={input}
-              onChange={(e) => {
-                setInput(e.target.value);
+	              >
+	                <Plus className="h-4 w-4" />
+	              </button>
+	            ) : canOpenTools ? (
+	              <button
+	                type="button"
+	                onClick={() => {
+	                  if (toolsDrawerOpen) {
+	                    setToolsDrawerOpen(false);
+	                    return;
+	                  }
+	                  setToolsDrawerQuery('');
+	                  setToolsDrawerOpen(true);
+	                }}
+	                className="inline-flex h-10 flex-shrink-0 items-center gap-2 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+	                aria-label="Open tools"
+	                title="Tools"
+	              >
+	                <GripVertical className="h-4 w-4" />
+	                <span className="text-[12px] font-semibold">Tools</span>
+	              </button>
+	            ) : null}
+	            <textarea
+	              value={input}
+	              onChange={(e) => {
+	                setInput(e.target.value);
                 if (mentionDismissed) setMentionDismissed(false);
               }}
               onKeyDown={(e) => {
@@ -761,10 +904,17 @@ function ChatInputArea({
                   Growth tools: <code>@radar</code>, <code>@experiment</code>, <code>@lead</code>.
                 </>
               ) : null}
-              {toolTags && toolTags.length > 0 ? (
+              {connectedSoftTools.length > 0 ? (
                 <>
                   {' '}
-                  Connected tools: <code>@github</code>, <code>@linear</code>, <code>@notion</code>.
+                  Connected tools:{' '}
+                  {connectedSoftTools.map((cmd, idx) => (
+                    <span key={cmd}>
+                      {idx > 0 ? ', ' : ''}
+                      <code>{cmd}</code>
+                    </span>
+                  ))}
+                  .
                 </>
               ) : null}
             </p>
@@ -970,6 +1120,70 @@ export function ContextStudio({
     return { pinnedItem, attachment };
   }, [clientPlatform, localModeAllowed]);
 
+  const buildToolPin = useCallback(
+    (tool: 'notion' | 'github' | 'linear'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
+      const label = tool === 'notion' ? 'Notion' : tool === 'github' ? 'GitHub' : 'Linear';
+      const pinId = `${TOOL_PIN_PREFIX}${tool}`;
+      const payload = {
+        tool,
+        label,
+      };
+
+      const pinnedItem: ContextStudioPinnedItem = {
+        id: pinId,
+        title: label,
+        subtitle: 'Connected tool',
+        json: payload,
+      };
+
+      const attachment: ChatAttachment = {
+        id: pinId,
+        type: 'tool',
+        name: label,
+        content: JSON.stringify(payload),
+        metadata: payload,
+      };
+
+      return { pinnedItem, attachment };
+    },
+    []
+  );
+
+  const ensureToolPinned = useCallback(
+    (tool: 'notion' | 'github' | 'linear') => {
+      const pin = buildToolPin(tool);
+      setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
+      setRuntimePinnedAttachments((prev) => [
+        pin.attachment,
+        ...prev.filter((att) => `${att.type}:${att.id}` !== `${pin.attachment.type}:${pin.attachment.id}`),
+      ]);
+      return pin;
+    },
+    [buildToolPin]
+  );
+
+  // Keep tool behavior consistent with Developer Worker: if the user types a tool mention
+  // into the composer, pin that tool to the attached context tray immediately.
+  useEffect(() => {
+    const tagsRaw = (chat.sessionMetadata as any)?.toolsIntended;
+    const allowed = new Set(
+      (Array.isArray(tagsRaw) ? tagsRaw : [])
+        .map((t: any) => String(t || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (!allowed.size) return;
+
+    const tokens = input.match(/@\S+/g) || [];
+    const normalized = tokens.map((t) => t.toLowerCase());
+    for (const soft of SOFT_TOOL_COMMANDS) {
+      if (!allowed.has(soft.tag)) continue;
+      if (!normalized.includes(soft.command)) continue;
+      if (soft.tag === 'notion') ensureToolPinned('notion');
+      if (soft.tag === 'github') ensureToolPinned('github');
+      if (soft.tag === 'linear') ensureToolPinned('linear');
+    }
+  }, [chat.sessionMetadata, ensureToolPinned, input]);
+
   const ensureDeveloperWorkerPinned = useCallback(() => {
     const pin = buildDeveloperWorkerPin();
     setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
@@ -980,6 +1194,11 @@ export function ContextStudio({
   const handleRemovePinnedItem = useCallback(
     (id: string) => {
       if (id === DEV_WORKER_PIN_ID) {
+        setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
+        setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
+        return;
+      }
+      if (id.startsWith(TOOL_PIN_PREFIX)) {
         setRuntimePinnedItems((prev) => prev.filter((item) => item.id !== id));
         setRuntimePinnedAttachments((prev) => prev.filter((att) => att.id !== id));
         return;
@@ -1200,6 +1419,18 @@ export function ContextStudio({
         extraPinnedAttachments.push(pin.attachment);
       }
 
+      // Keep tool behavior consistent: mentioning a tool pins it as context.
+      // (Notion is implemented in chat; GitHub/Linear are pinned for context/intent parity.)
+      if (normalized.includes('@notion')) {
+        extraPinnedAttachments.push(ensureToolPinned('notion').attachment);
+      }
+      if (normalized.includes('@github')) {
+        extraPinnedAttachments.push(ensureToolPinned('github').attachment);
+      }
+      if (normalized.includes('@linear')) {
+        extraPinnedAttachments.push(ensureToolPinned('linear').attachment);
+      }
+
       const allowed = new Set(chat.availableTools || []);
       if (allowed.size > 0) {
         const requested: ContextStudioTool[] = [];
@@ -1226,7 +1457,9 @@ export function ContextStudio({
 
       const cleaned = text
         .replace(
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@notion|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
+          // Note: do NOT strip @notion here. The shared chat hook intercepts it
+          // to run the Notion propose/confirm/execute workflow.
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
@@ -1234,7 +1467,7 @@ export function ContextStudio({
 
       return { text: cleaned, extraPinnedAttachments };
     },
-    [chat.availableTools, ensureDeveloperWorkerPinned, handleInvokeTool]
+    [chat.availableTools, ensureDeveloperWorkerPinned, ensureToolPinned, handleInvokeTool]
   );
 
   const buildPinnedAttachmentsForSend = useCallback(
@@ -1552,6 +1785,7 @@ export function ContextStudio({
                     developerWorkerEnabled
                     developerWorkerAttached={developerWorkerAttached}
                     onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                    onEnsureTool={ensureToolPinned}
                     availableTools={chat.availableTools}
                     toolTags={toolTags}
                     onInvokeTool={handleInvokeTool}
@@ -1577,7 +1811,7 @@ export function ContextStudio({
           ) : (
             <div className="flex h-full min-h-0 flex-col">
               {chatMessages}
-              <ChatInputArea
+                  <ChatInputArea
                 pinnedItems={mergedPinnedItems}
                 onRemovePinnedItem={handleRemovePinnedItem}
                 onClearPinnedItems={handleClearPinnedItems}
@@ -1589,8 +1823,9 @@ export function ContextStudio({
                 isLoading={isLoading}
                 developerWorkerEnabled
                 developerWorkerAttached={developerWorkerAttached}
-                onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
-                availableTools={chat.availableTools}
+                  onEnsureDeveloperWorker={ensureDeveloperWorkerPinned}
+                  onEnsureTool={ensureToolPinned}
+                  availableTools={chat.availableTools}
                 toolTags={toolTags}
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}

@@ -223,12 +223,23 @@ class NotionMCPClient:
         """Fetch the current user. Useful for validating the token."""
         return await self._request("GET", "/v1/users/me")
     
-    async def search(self, query: str, filter_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Search for pages or databases in Notion."""
-        params: Dict[str, Any] = {"query": query}
+    async def search(self, query: Optional[str] = None, filter_type: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Search for pages or databases in Notion.
+
+        Notion's search API supports omitting the query to return a default set of results
+        (typically recently edited items) scoped to what the integration token can access.
+        """
+
+        params: Dict[str, Any] = {
+            "page_size": 20,
+            "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+        }
+        q = (query or "").strip()
+        if q:
+            params["query"] = q
         if filter_type:
             params["filter"] = {"property": "object", "value": filter_type}
-        
+
         result = await self._request("POST", "/v1/search", json=params)
         results = result.get("results")
         return results if isinstance(results, list) else []
@@ -289,14 +300,18 @@ class NotionMCPClient:
     async def add_database_item(
         self,
         database_id: str,
-        properties: Dict[str, Any]
+        properties: Dict[str, Any],
+        children: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Add an item to a Notion database."""
-        params = {
+        params: Dict[str, Any] = {
             "parent": {"database_id": database_id},
-            "properties": properties
+            "properties": properties,
         }
-        
+
+        if children:
+            params["children"] = children
+
         return await self._request("POST", "/v1/pages", json=params)
     
     async def update_page(

@@ -12,11 +12,100 @@ from __future__ import annotations
 import json
 import time
 from abc import ABC, abstractmethod
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional
 
 import httpx
 
 from app.core.config import settings
+
+_NO_STREAMABLE_CONTENT_ERROR = "No streamable content received from provider"
+
+
+def _extract_sse_data_line(line: str) -> Optional[str]:
+    """Extract the SSE `data:` payload from a single line.
+
+    Some providers emit `data:` (no space) or include leading whitespace. We accept:
+    - `data: {...}`
+    - `data:{...}`
+    - `  data: {...}`
+    """
+    if not line:
+        return None
+    stripped = line.lstrip()
+    if not stripped.startswith("data:"):
+        return None
+    return stripped[len("data:") :].lstrip()
+
+
+def _extract_openai_compat_delta(payload_json: Any) -> tuple[Optional[str], Optional[str]]:
+    """Best-effort extraction of streamed text from OpenAI-compatible payloads."""
+    if not isinstance(payload_json, dict):
+        return None, None
+    choices = payload_json.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None, None
+    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+
+    delta = choice0.get("delta")
+    if isinstance(delta, dict):
+        content = delta.get("content")
+        if content is None:
+            # Some providers use `delta.text` instead of `delta.content`.
+            content = delta.get("text")
+        if isinstance(content, str) and content:
+            return content, None
+
+        # Some providers stream "reasoning" before "content".
+        reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            return reasoning, "reasoning"
+
+    # Fallback for completion-style payloads (`choices[0].text`).
+    text = choice0.get("text")
+    if isinstance(text, str) and text:
+        return text, None
+
+    return None, None
+
+
+async def _iter_openai_compat_sse_chunks(
+    lines: AsyncIterator[str],
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Parse an OpenAI-compatible SSE stream into Stimulir chunk events."""
+    saw_any_content = False
+
+    async for raw_line in lines:
+        data = _extract_sse_data_line(raw_line)
+        if data is None:
+            continue
+        if not data:
+            continue
+
+        if data.strip() == "[DONE]":
+            if not saw_any_content:
+                yield {"type": "error", "error": _NO_STREAMABLE_CONTENT_ERROR}
+            yield {"type": "done"}
+            return
+
+        try:
+            payload_json = json.loads(data)
+        except Exception:  # noqa: BLE001
+            continue
+
+        content, kind = _extract_openai_compat_delta(payload_json)
+        if not content:
+            continue
+
+        saw_any_content = True
+        chunk: Dict[str, Any] = {"type": "content", "content": content}
+        if kind:
+            chunk["content_kind"] = kind
+        yield chunk
+
+    if not saw_any_content:
+        yield {"type": "error", "error": _NO_STREAMABLE_CONTENT_ERROR}
+    else:
+        yield {"type": "done"}
 
 
 class InferenceRequest:
@@ -260,37 +349,10 @@ class _OpenAICompatMixin:
                         yield {"type": "error", "error": str(error)}
                         return
 
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        if not line.startswith("data: "):
-                            continue
-
-                        data = line[6:].strip()
-                        if data == "[DONE]":
-                            yield {"type": "done"}
+                    async for chunk in _iter_openai_compat_sse_chunks(response.aiter_lines()):
+                        yield chunk
+                        if chunk.get("type") == "done":
                             return
-
-                        try:
-                            payload_json = json.loads(data)
-                        except Exception:  # noqa: BLE001
-                            continue
-
-                        choices = payload_json.get("choices", [])
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta", {})
-                        content = (delta or {}).get("content") if isinstance(delta, dict) else None
-                        if content:
-                            yield {"type": "content", "content": content}
-                            continue
-
-                        # Some providers stream "reasoning" before "content".
-                        # For streaming UX parity, forward it as content with a hint.
-                        if isinstance(delta, dict):
-                            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
-                            if reasoning:
-                                yield {"type": "content", "content": reasoning, "content_kind": "reasoning"}
         except Exception as exc:  # noqa: BLE001
             yield {"type": "error", "error": str(exc)}
 

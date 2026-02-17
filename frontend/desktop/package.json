@@ -15,7 +15,7 @@
   },
   "build": {
     "appId": "com.stimulir.console",
-    "productName": "Stimulir Console",
+    "productName": "Stimulir",
     "directories": {
       "output": "release",
       "buildResources": "build"
