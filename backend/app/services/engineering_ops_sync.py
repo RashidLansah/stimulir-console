@@ -63,7 +63,15 @@ async def enqueue_linear_sync_for_task_status_change(
     extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
     seq = extracted.get("ops_sync_seq")
     dedupe_key = f"linear:task_status:{task.id}:{prev}:{new_status}:{seq}"
-    comment = f"Console: task status changed from '{prev}' to '{new_status}'."
+
+    _COMMENT_TEMPLATES = {
+        ("pending", "leased"): "🤖 Stimulir: Developer worker (sandbox agent) has started working on this issue.",
+        ("leased", "needs_context"): "👀 Stimulir: Work complete — moved to Human Review. Please review the PR and approve or request changes.",
+        ("needs_context", "approved"): "✅ Stimulir: Approved in Stimulir Console. Marking as done.",
+        ("leased", "approved"): "✅ Stimulir: Approved in Stimulir Console.",
+        ("leased", "failed"): "❌ Stimulir: Developer worker failed after max attempts. Manual intervention required.",
+    }
+    comment = _COMMENT_TEMPLATES.get((prev, new_status)) or f"Stimulir Console: task status changed from '{prev}' to '{new_status}'."
 
     await enqueue_ops_outbox_event(
         db,

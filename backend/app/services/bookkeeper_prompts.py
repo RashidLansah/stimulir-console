@@ -343,6 +343,25 @@ def _render_template(template: str, variables: Dict[str, Any]) -> str:
     return result
 
 
+def get_verification_prompt(*, vendor: str, amount: str, currency: str = "GBP") -> str:
+    """
+    Return a focused read-only task description for Agent 2 (verification browser agent).
+
+    The agent must navigate to Xero's reconciled transactions list and confirm
+    the specific transaction appears. No modifications to Xero data are allowed.
+    """
+    return (
+        f"Navigate to Xero → Accounting → Bank Accounts → [the bank account] → Reconciled transactions.\n\n"
+        f"Find the transaction with:\n"
+        f"- Vendor / Contact: {vendor}\n"
+        f"- Amount: {currency} {amount}\n\n"
+        f"Confirm whether this transaction appears in the reconciled list.\n\n"
+        f'Return JSON only: {{"verified": true or false, '
+        f'"found_transaction": {{...details if found, null if not found}}}}\n\n'
+        f"Do NOT click any buttons that modify data. Read-only verification only."
+    )
+
+
 def clear_cache() -> None:
     """Clear the prompts cache — useful for testing or when prompts change."""
     global _PROMPTS_CACHE, _CACHE_LOADED

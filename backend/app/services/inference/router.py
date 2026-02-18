@@ -4,12 +4,13 @@ Inference abstraction layer for Stimulir.
 Provides a single, provider-agnostic request/response model and router that can
 route chat-completion requests. Stimulir Console runs HybrIE-only: HybrIE is the
 single inference endpoint and is responsible for routing to any cloud backends
-(e.g. Nebius) or future heterogeneous execution (Metal/CUDA/NPU/CPU).
+or future heterogeneous execution (Metal/CUDA/NPU/CPU).
 """
 
 from __future__ import annotations
 
 import json
+import contextlib
 import time
 from abc import ABC, abstractmethod
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional
@@ -257,6 +258,38 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class _OpenAICompatMixin:
+    def _sanitize_provider_error_text(self, text: str, *, provider_name: str) -> str:
+        """Remove upstream provider labels from error payloads.
+
+        HybrIE can include details about its internal routing provider in the error payload.
+        Stimulir treats HybrIE as the only provider surface, so we sanitize these fields to
+        avoid leaking internal backend identifiers into the UI.
+        """
+
+        if not text:
+            return text
+        # Sometimes callers pass `str(bytes)` which includes a leading b'...'.
+        if text.startswith("b'" ) or text.startswith('b"'):
+            # Best-effort strip of python-bytes repr wrapper.
+            if len(text) >= 3 and text.endswith("'"):
+                text = text[2:-1]
+            elif len(text) >= 3 and text.endswith('"'):
+                text = text[2:-1]
+
+        # Try to parse and normalize known error shape: {"error": {"message": ..., "provider": ...}}
+        with contextlib.suppress(Exception):
+            payload = json.loads(text)
+            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                err = dict(payload.get("error") or {})
+                # Drop or rewrite provider field if it doesn't match the public provider.
+                if isinstance(err.get("provider"), str) and err.get("provider") != provider_name:
+                    err["provider"] = provider_name
+                payload["error"] = err
+                return json.dumps(payload)
+
+        # Fallback: return raw text.
+        return text
+
     async def _post_chat_completion(
         self,
         base_url: str,
@@ -299,7 +332,9 @@ class _OpenAICompatMixin:
                     headers=headers,
                 )
                 if response.status_code != 200:
-                    return False, None, response.text
+                    err_text = response.text
+                    err_text = self._sanitize_provider_error_text(err_text, provider_name="hybrie")
+                    return False, None, err_text
                 return True, response.json(), None
         except Exception as exc:  # noqa: BLE001
             return False, None, str(exc)
@@ -340,8 +375,13 @@ class _OpenAICompatMixin:
                     headers=headers,
                 ) as response:
                     if response.status_code != 200:
-                        error = await response.aread()
-                        yield {"type": "error", "error": str(error)}
+                        error_bytes = await response.aread()
+                        try:
+                            raw = error_bytes.decode("utf-8", errors="replace")
+                        except Exception:
+                            raw = str(error_bytes)
+                        raw = self._sanitize_provider_error_text(raw, provider_name="hybrie")
+                        yield {"type": "error", "error": raw}
                         return
 
                     async for chunk in _iter_openai_compat_sse_chunks(response.aiter_lines()):

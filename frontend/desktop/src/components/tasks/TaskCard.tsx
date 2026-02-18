@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils"
 import { Clock, TrendingUp, TrendingDown, Minus, Trash2, Unplug, Play, Globe, Cpu, Tag, Terminal, ExternalLink } from 'lucide-react';
 import { LiveSessionModal } from './LiveSessionModal';
 import { ExecutorBadge } from './ExecutorBadge';
-import { formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, type TaskType } from './task-card-utils';
+import { deriveGrowthInsightSummary, deriveTaskPriority, formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, growthActionPillClasses, priorityPillClasses, type GrowthRecommendedAction, type TaskType } from './task-card-utils';
 
 // Tag badge color mapping
 const TAG_STYLES: Record<string, { bg: string; text: string; label: string }> = {
@@ -88,6 +88,13 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
   const isBrowserMode = task.executionMode === 'browser';
   const isExecuting = task.isExecuting || task.status === 'leased';
   const extracted = task.extractedData || {};
+  const priority = deriveTaskPriority({
+    type: task.type,
+    extractedData: extracted,
+    tags: task.tags,
+    amount: task.amount,
+    confidence: confidenceValue,
+  });
 
   const vendor = typeof extracted.vendor === 'string' && extracted.vendor.trim() ? extracted.vendor : null;
   const category = typeof extracted.category === 'string' && extracted.category.trim() ? extracted.category : null;
@@ -115,6 +122,7 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
   const displayCategoryLabel = isEngineeringTask ? 'State' : labelCategory;
   const displayDateLabel = isEngineeringTask ? 'Updated' : labelDate;
   const displayDescriptionLabel = labelDescription;
+  const growthInsight = isGrowthTask ? deriveGrowthInsightSummary(extracted) : null;
   const visibleTags = (task.tags || []).filter((tag) => {
     const lower = String(tag).toLowerCase();
     return lower !== 'growth_ops' && !lower.startsWith('growth_stage:');
@@ -273,13 +281,61 @@ export function TaskCard({ task, className, style, onDelete, showDeleteButton = 
 
       {/* Body */}
       <div className="flex-1 min-h-0 overflow-auto px-4 sm:px-5 py-3 sm:py-4 space-y-3 sm:space-y-4 [@media(max-height:700px)]:px-3 [@media(max-height:700px)]:py-2.5">
-        {/* Amount */}
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-muted-foreground">Amount</span>
-          <span className="text-right text-lg font-bold text-foreground sm:text-2xl">
-            {typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency) : 'N/A'}
-          </span>
-        </div>
+        {/* Primary metric row */}
+        {!isGrowthTask && !isEngineeringTask ? (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">Amount</span>
+            <span className="text-right text-lg font-bold text-foreground sm:text-2xl">
+              {typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency) : 'N/A'}
+            </span>
+          </div>
+        ) : isGrowthTask ? (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">Recommendation</span>
+            <div className="flex items-center justify-end gap-2 text-right">
+              {typeof growthInsight?.intentScore === 'number' ? (
+                <span className="text-xs font-semibold tabular-nums text-foreground">{growthInsight.intentScore}</span>
+              ) : null}
+              {(() => {
+                const action = growthInsight?.recommendedAction || 'monitor';
+                const cfg = growthActionPillClasses(action as GrowthRecommendedAction);
+                const label = action.charAt(0).toUpperCase() + action.slice(1);
+                return (
+                  <span className={cn('px-2 py-0.5 rounded text-xs font-semibold', cfg.bg, cfg.text)}>
+                    {label}
+                  </span>
+                );
+              })()}
+              {typeof growthInsight?.painPointsCount === 'number' && growthInsight.painPointsCount > 0 && (
+                <span className="text-xs text-muted-foreground">
+                  {growthInsight.painPointsCount} pain point{growthInsight.painPointsCount !== 1 ? 's' : ''}
+                </span>
+              )}
+              {growthInsight?.playbookUsed ? (
+                <span className="text-xs text-muted-foreground">Playbook-enhanced</span>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">Priority</span>
+            <div className="text-right">
+              <span
+                className={cn(
+                  'inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold',
+                  priorityPillClasses(priority.level)
+                )}
+              >
+                {priority.label}
+              </span>
+              {typeof priority.score === 'number' && priority.source && (
+                <div className="mt-1 text-[11px] text-muted-foreground">
+                  {priority.source}: {priority.score}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Extracted Data */}
         <div className="grid grid-cols-2 gap-3 [@media(max-height:700px)]:gap-2">

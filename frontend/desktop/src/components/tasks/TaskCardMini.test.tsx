@@ -22,5 +22,6 @@ describe('TaskCardMini', () => {
     expect(typeBadge?.textContent).toMatch(/bank transaction/i);
     expect(screen.getByText(/ID: abcd1234/i)).toBeTruthy();
     expect(screen.getByText(/Review bank transaction/i)).toBeTruthy();
+    expect(screen.getByText(/£\s*18\.56/)).toBeTruthy();
   });
 });

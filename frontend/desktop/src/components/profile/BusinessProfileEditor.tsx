@@ -80,6 +80,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [integration, setIntegration] = useState<Integration | null>(null);
   const [loadingIntegration, setLoadingIntegration] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncingLinear, setSyncingLinear] = useState(false);
   const [connecting, setConnecting] = useState(false);
 
   // MCP integrations (business-scoped, secure tokens stored server-side)
@@ -202,6 +203,20 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  const syncLinearIssues = async () => {
+    if (!profile) return;
+    setSyncingLinear(true);
+    try {
+      const res = await apiClient.post(`/api/v1/engineering-integrations/${profile.id}/linear_mcp/sync`);
+      const synced = res.data?.synced ?? 0;
+      addToast(`Synced ${synced} Linear issue${synced !== 1 ? 's' : ''}`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Linear sync failed', 'error');
+    } finally {
+      setSyncingLinear(false);
+    }
+  };
+
   const connectMcpOAuth = async (provider: McpProvider) => {
     if (!profile) return;
     try {
@@ -214,7 +229,31 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=800');
       if (!oauthWindow) {
         addToast('Popup blocked. Please allow popups and retry.', 'error');
+        return;
       }
+
+      // Listen for the postMessage sent by IntegrationsCallback when OAuth completes.
+      const handleMessage = (event: MessageEvent) => {
+        if (event.origin !== window.location.origin) return;
+        const { type, provider: msgProvider, error: msgError } = event.data || {};
+        if (msgProvider !== provider) return;
+        if (type === 'MCP_OAUTH_SUCCESS') {
+          addToast('Connected successfully', 'success');
+          fetchMcpIntegrations();
+        } else if (type === 'MCP_OAUTH_ERROR') {
+          addToast(msgError || 'Authorization failed', 'error');
+        }
+        window.removeEventListener('message', handleMessage);
+      };
+      window.addEventListener('message', handleMessage);
+
+      // Clean up listener if user closes popup without completing OAuth.
+      const pollClosed = setInterval(() => {
+        if (oauthWindow.closed) {
+          clearInterval(pollClosed);
+          window.removeEventListener('message', handleMessage);
+        }
+      }, 500);
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to start OAuth';
       addToast(String(detail), 'error');
@@ -1040,6 +1079,18 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                             <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
                               {connected ? (
                                 <>
+                                  {item.key === 'linear_mcp' && (
+                                    <button
+                                      type="button"
+                                      onClick={syncLinearIssues}
+                                      disabled={syncingLinear || loadingMcpIntegrations}
+                                      className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                      title="Pull latest issues from Linear into the backlog"
+                                    >
+                                      <RefreshCw className={`w-3.5 h-3.5 ${syncingLinear ? 'animate-spin' : ''}`} />
+                                      {syncingLinear ? 'Syncing…' : 'Sync Issues'}
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => validateMcp(item.key)}

@@ -1250,6 +1250,16 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             and not result.get("needs_input")
             and not result.get("needs_reauth")
         ):
+            # If the agent produced structured JSON output, allow downstream validation to run.
+            # Some browser-use versions stop without setting `is_done`, even when a final_result
+            # is present.
+            raw_output = (result or {}).get("output")
+            if isinstance(raw_output, str) and _validate_output(raw_output):
+                result["success"] = True
+                result.setdefault("reason", "agent_not_done")
+                result.setdefault("message", "Agent stopped early; output validated as structured JSON")
+                return result
+
             reason = (result or {}).get("reason") or (result or {}).get("message") or "agent stopped"
             raise RuntimeError(f"Browser research failed for task {task_id}: {reason}")
         return result

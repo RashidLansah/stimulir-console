@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
+
+import httpx
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -138,26 +140,67 @@ async def bootstrap_engineering_ops_mcp_files(
         "If your agent/runtime supports MCP, load that config and expose tools accordingly.\n"
     )
 
-    # Write using a single command to satisfy the sandbox-agent command runner constraints.
-    py = (
-        "import os\n"
-        "os.makedirs('/workspace/.stimulir', exist_ok=True)\n"
-        f"open('/workspace/.stimulir/mcp.json','w',encoding='utf-8').write({mcp_json!r})\n"
-        f"open('/workspace/.stimulir/mcp.README.txt','w',encoding='utf-8').write({readme!r})\n"
-        "print('ok')\n"
-    )
-    command = "python3 - <<'PY'\n" + py + "PY"
-    prompt = _build_run_command_prompt(command=command, cwd="/workspace", timeout_seconds=45)
+    # Prefer filesystem API over "run python3" prompts.
+    base_url = (getattr(settings, "SANDBOX_AGENT_BASE_URL", "") or "").strip().rstrip("/")
+    token = (getattr(settings, "SANDBOX_AGENT_API_KEY", "") or "").strip()
+    if not base_url:
+        return
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     try:
-        async for _ in sandbox_agent_service.iter_prompt_events(
-            sandbox_session_id=sandbox_session_id,
-            prompt=prompt,
-            timeout_seconds=60,
-        ):
-            pass
+        timeout = httpx.Timeout(10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            # Ensure directory exists
+            await client.post(
+                f"{base_url}/v1/fs/mkdir",
+                params={"path": "/workspace/.stimulir"},
+                headers=headers,
+            )
+            # Write files
+            await client.put(
+                f"{base_url}/v1/fs/file",
+                params={"path": "/workspace/.stimulir/mcp.json"},
+                content=mcp_json.encode("utf-8"),
+                headers={**headers, "Content-Type": "text/plain"},
+            )
+            await client.put(
+                f"{base_url}/v1/fs/file",
+                params={"path": "/workspace/.stimulir/mcp.README.txt"},
+                content=readme.encode("utf-8"),
+                headers={**headers, "Content-Type": "text/plain"},
+            )
     except Exception as exc:
         logger.warning("MCP bootstrap failed for session %s: %s", sandbox_session_id, exc)
+
+
+async def get_repo_for_linear_team(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    linear_team_id: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Return the matching repo entry from github_mcp config.repos for a Linear team.
+
+    The config.repos list looks like:
+        [{ "linear_team_id": "<uuid>", "owner": "org", "name": "repo", "clone_path": "/workspace/repo" }]
+    """
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.provider == "github_mcp",
+            EngineeringIntegrationConfig.enabled.is_(True),
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row or not isinstance(row.config, dict):
+        return None
+    for entry in (row.config.get("repos") or []):
+        if isinstance(entry, dict) and entry.get("linear_team_id") == str(linear_team_id).strip():
+            return entry
+    return None
 
 
 def try_extract_business_profile_id_from_engineering_dev_chat_session_id(chat_session_id: str) -> Optional[UUID]:

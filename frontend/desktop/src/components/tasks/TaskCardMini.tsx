@@ -2,7 +2,18 @@ import React from 'react';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
-import { formatCurrency, getConfidenceColor, getTypeColor, getTypeIcon, type TaskType } from './task-card-utils';
+import {
+  deriveGrowthInsightSummary,
+  deriveTaskPriority,
+  formatCurrency,
+  getConfidenceColor,
+  getTypeColor,
+  getTypeIcon,
+  growthActionPillClasses,
+  priorityPillClasses,
+  type GrowthRecommendedAction,
+  type TaskType,
+} from './task-card-utils';
 
 function statusPillClasses(status: string): string {
   switch (status) {
@@ -36,8 +47,28 @@ export function TaskCardMini({
   const confidence = typeof task.confidence === 'number' ? task.confidence : null;
   const confidenceColors = getConfidenceColor(confidence);
   const typeColor = getTypeColor(task.type as TaskType);
-  const amountText =
-    typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency || 'GBP') : null;
+  const isGrowthTask = task.type === 'growth_signal' || task.type === 'growth_lead' || task.type === 'growth_task';
+  const isEngineeringTask = task.type === 'engineering_linear_issue' || task.type === 'developer_task';
+  const growthInsight = isGrowthTask
+    ? deriveGrowthInsightSummary({
+        intent_score: task.growth_intent_score,
+        recommended_action: task.growth_recommended_action,
+        pain_points_count: task.growth_pain_points_count,
+        playbook_used: task.growth_playbook_used,
+      })
+    : null;
+  const priority = isEngineeringTask
+    ? deriveTaskPriority({
+        type: task.type as TaskType,
+        tags: task.tags,
+        amount: task.amount,
+        confidence,
+        extractedData: {
+          priority: task.priority_level,
+        },
+      })
+    : null;
+  const amountText = typeof task.amount === 'number' ? formatCurrency(task.amount, task.currency || 'GBP') : null;
 
   return (
     <div
@@ -70,7 +101,26 @@ export function TaskCardMini({
       <p className="mt-2 line-clamp-2 text-[13px] font-medium leading-snug text-foreground">{task.summary}</p>
 
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-foreground/80">{amountText || '—'}</span>
+        {!isGrowthTask && !isEngineeringTask ? (
+          <span className="text-[11px] font-semibold text-foreground/80">{amountText || '—'}</span>
+        ) : isGrowthTask ? (
+          <span
+            className={cn(
+              'inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold',
+              (growthActionPillClasses((growthInsight?.recommendedAction || 'monitor') as GrowthRecommendedAction).bg),
+              (growthActionPillClasses((growthInsight?.recommendedAction || 'monitor') as GrowthRecommendedAction).text)
+            )}
+          >
+            {(growthInsight?.recommendedAction || 'monitor').toUpperCase()}
+            {typeof growthInsight?.intentScore === 'number' ? ` ${growthInsight.intentScore}` : ''}
+          </span>
+        ) : priority ? (
+          <span className={cn('inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold', priorityPillClasses(priority.level))}>
+            {priority.label}
+          </span>
+        ) : (
+          <span className="text-[11px] font-semibold text-foreground/80">—</span>
+        )}
         <span className={cn('rounded-full border px-2 py-0.5 text-[10px] font-semibold', statusPillClasses(task.status))}>
           {task.status.replace('_', ' ')}
         </span>
@@ -102,4 +152,3 @@ export function TaskCardMini({
     </div>
   );
 }
-

@@ -7,7 +7,7 @@ import React, { useState, useRef, useEffect, KeyboardEvent } from 'react';
 import { cn } from '@/lib/utils';
 import {
   Send,
-  Paperclip,
+  Plus,
   X,
   Globe,
   Code,
@@ -15,6 +15,7 @@ import {
   MessageCircle,
   StopCircle,
   Image,
+  Monitor,
   Link,
   FileText,
   User,
@@ -243,9 +244,9 @@ export function ChatInput({
             <button
               onClick={() => setShowAttachMenu(!showAttachMenu)}
               className="p-2 hover:bg-secondary rounded-lg transition-colors text-muted-foreground hover:text-foreground"
-              title="Attach"
+              title="Add"
             >
-              <Paperclip className="w-5 h-5" />
+              <Plus className="w-5 h-5" />
             </button>
 
             {showAttachMenu && (
@@ -255,6 +256,22 @@ export function ChatInput({
                   onClick={() => setShowAttachMenu(false)}
                 />
                 <div className="absolute bottom-full left-0 mb-2 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-20">
+                  <button
+                    disabled
+                    className="w-full flex items-center gap-2 px-4 py-2 text-sm text-muted-foreground/70 cursor-not-allowed"
+                    title="Coming soon"
+                  >
+                    <Monitor className="w-4 h-4" />
+                    Screenshot (soon)
+                  </button>
+                  <button
+                    disabled
+                    className="w-full flex items-center gap-2 px-4 py-2 text-sm text-muted-foreground/70 cursor-not-allowed"
+                    title="Coming soon"
+                  >
+                    <Image className="w-4 h-4" />
+                    Photos (soon)
+                  </button>
                   <button
                     onClick={() => {
                       setShowUrlInput(true);

@@ -26,6 +26,34 @@ import type {
 const DEV_WORKER_BASE = '/api/v1/developer-worker';
 
 // =============================================================================
+// DISPATCH API
+// =============================================================================
+
+export interface DispatchTaskResponse {
+  success: boolean;
+  taskId: string;
+  status: string;
+  sessionId: string;
+  sandboxSessionId: string;
+  isNewSession: boolean;
+  githubRepo: { owner: string; name: string; clone_path: string } | null;
+}
+
+export const devDispatchApi = {
+  /**
+   * Dispatch a pending engineering_linear_issue task to the sandbox agent (opencode).
+   * Atomically moves the task from pending → leased and bootstraps the sandbox session.
+   */
+  dispatchTask: async (taskId: string, businessProfileId: string): Promise<DispatchTaskResponse> => {
+    const res = await apiClient.post(`${DEV_WORKER_BASE}/dispatch-task`, {
+      taskId,
+      businessProfileId,
+    });
+    return res.data;
+  },
+};
+
+// =============================================================================
 // SESSIONS API
 // =============================================================================
 

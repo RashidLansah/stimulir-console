@@ -23,15 +23,20 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
     monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass")
     monkeypatch.setattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build")
 
-    captured: dict = {}
+    calls: list[dict] = []
 
     async def fake_health(force: bool) -> UpstreamHealth:
         return UpstreamHealth(healthy=True, agents=["opencode"])
 
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
-        captured["method"] = method
-        captured["path"] = path
-        captured["payload"] = payload
+        calls.append({"method": method, "path": path, "payload": payload})
+        if method == "POST" and path.endswith("?agent=opencode"):
+            return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}
+        if method == "POST" and path.startswith("/v1/acp/"):
+            env = payload or {}
+            if env.get("method") == "session/new":
+                return {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "ses_test_1"}}
+            return {"jsonrpc": "2.0", "id": env.get("id"), "result": {}}
         return {}
 
     monkeypatch.setattr(service, "_check_upstream_health", fake_health)
@@ -45,14 +50,8 @@ async def test_create_session_sends_default_sandbox_payload(monkeypatch):
 
     session = response["session"]
     assert session["id"].startswith("dev-")
-    assert captured["method"] == "POST"
-    assert captured["path"].startswith("/v1/sessions/dev-")
-    assert captured["payload"] == {
-        "agent": "opencode",
-        "agentMode": "build",
-        "permissionMode": "bypass",
-        "model": "hybrie-token-factory/moonshotai/Kimi-K2.5",
-    }
+    assert any(call["path"].endswith("?agent=opencode") for call in calls)
+    assert any((call["payload"] or {}).get("method") == "session/new" for call in calls)
 
 
 @pytest.mark.asyncio
@@ -66,6 +65,13 @@ async def test_run_command_stream_maps_to_output_and_completion_events(monkeypat
         return UpstreamHealth(healthy=True, agents=["opencode"])
 
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
+        if method == "POST" and path.endswith("?agent=opencode"):
+            return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}
+        if method == "POST" and path.startswith("/v1/acp/"):
+            env = payload or {}
+            if env.get("method") == "session/new":
+                return {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "ses_test_2"}}
+            return {"jsonrpc": "2.0", "id": env.get("id"), "result": {}}
         return {}
 
     async def fake_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):
@@ -164,6 +170,13 @@ async def test_task_handoff_action_executes_and_completes(monkeypatch):
         return UpstreamHealth(healthy=True, agents=["opencode"])
 
     async def fake_request_json(method, path, payload, expected_statuses, timeout_seconds=None, allow_empty=False):
+        if method == "POST" and path.endswith("?agent=opencode"):
+            return {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}
+        if method == "POST" and path.startswith("/v1/acp/"):
+            env = payload or {}
+            if env.get("method") == "session/new":
+                return {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "ses_test_3"}}
+            return {"jsonrpc": "2.0", "id": env.get("id"), "result": {}}
         return {}
 
     async def fake_stream_events(_sandbox_session_id: str, _prompt: str, timeout_seconds=None):

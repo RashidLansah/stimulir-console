@@ -47,6 +47,13 @@ _XERO_CREDENTIALS_CACHED = False
 _XERO_LOGIN_EMAIL: str = ""
 _XERO_LOGIN_PASSWORD: str = ""
 
+# Trace queue — mirrors choreo_worker.py non-blocking pattern.
+# Queue items: (task_id, fork_id, event_type, payload)
+_bk_trace_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+_bk_trace_worker_started = False
+# Per-task bookkeeper fork IDs — avoids inheriting the research fork.
+_bk_fork_ids: Dict[str, UUID] = {}
+
 
 def _extract_last_url(history: List[Dict[str, Any]], output: Any) -> Optional[str]:
     """Best-effort URL anchor for resume determinism."""
@@ -311,13 +318,8 @@ def decide_xero_login_policy(
     if probe_error and not probe_blocked_reason:
         return "unknown", False, False, None
     if auth_mode == "session_only":
-        # In session-only mode we never automate login.
-        # For unknown/ambiguous probe states, let one automation attempt run and let
-        # runtime output drive explicit handoff, avoiding false positives that loop.
-        if probe_blocked_reason == "waf_block":
-            return "unauthenticated", False, True, "waf_block"
-        if probe_blocked_reason == "policy_login_blocked":
-            return "unauthenticated", False, True, "policy_login_blocked"
+        # In session-only mode we never automate login. If the probe can classify a
+        # deterministic block reason (login wall, WAF, policy), we require takeover.
         if probe_blocked_reason:
             return "unauthenticated", False, True, probe_blocked_reason
         return "unauthenticated", False, False, None
@@ -363,37 +365,66 @@ async def bookkeep_reconciliation(ctx, step):
 
         # Start lease heartbeat while task is executing
         heartbeat_task = _start_task_lease_heartbeat(task_id, "bookkeeper-worker")
-        
+
+        # Create a dedicated bookkeeper fork so events don't append to the research fork.
+        try:
+            async with get_async_session() as db:
+                bk_fork = await ds.create_fork(
+                    db,
+                    session_id=UUID(task_id),
+                    created_by="bookkeeper-worker",
+                    reason="bookkeeper_orchestration",
+                )
+                await db.commit()
+                _bk_fork_ids[task_id] = bk_fork.id
+        except Exception as _fork_err:
+            logger.warning(f"Failed to create bookkeeper fork for task {task_id}: {_fork_err}")
+
         # Emit trace: task leased
         await _emit_trace(task_id, ds.DurableSessionEventTypes.TASK_LEASED, {
             "worker_id": "bookkeeper-worker",
             "task_type": "bookkeeping",
         })
-        
-        # Step 2: Xero Login via browser-use AI agent
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {
-            "step_name": "bank-reconciliation",
+
+        # Step 2: Execute reconciliation — Agent 1
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
+            "step": "bank-reconciliation",
+            "agent": "bookkeeper-agent-1",
         })
         reconciliation_result = await step.run(
             "bank-reconciliation",
             lambda: _execute_browser_step(task_data, "bank_reconciliation")
         )
-        
+
         # Store execution history in extracted_data for frontend timeline
-        if reconciliation_result.get("history"):
-            await _store_execution_timeline(task_id, reconciliation_result["history"])
+        history = reconciliation_result.get("history") or []
+        if history:
+            await _store_execution_timeline(task_id, history)
             # Also store a resume cursor so follow-up runs can start from an anchored URL/milestone.
             await _store_bookkeeper_resume_cursor(
                 task_id,
                 task_data=task_data,
-                history=reconciliation_result.get("history") or [],
+                history=history,
                 output=reconciliation_result.get("output"),
             )
-        
-        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
-            "step_name": "bank-reconciliation",
-            "matched": reconciliation_result.get("reconciled", reconciliation_result.get("matched", False)),
+
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
+            "step": "bank-reconciliation",
+            "agent": "bookkeeper-agent-1",
+            "success": bool(reconciliation_result.get("success")),
+            "matched": bool(reconciliation_result.get("reconciled", reconciliation_result.get("matched", False))),
+            "history_count": len(history),
         })
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.RAW_OUTPUT_CAPTURED, {
+            "output_type": "reconciliation_result",
+            "has_evidence": bool(reconciliation_result.get("evidence")),
+        })
+        evidence = reconciliation_result.get("evidence") or {}
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.EXTRACTION_COMPUTED, {
+            "evidence": evidence if isinstance(evidence, dict) else {},
+            "milestone": _infer_resume_milestone(history),
+        })
+        await _emit_bookkeeper_step_traces(task_id, history, evidence)
 
         blocked_reason = str(reconciliation_result.get("blocked_reason") or "")
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
@@ -401,7 +432,7 @@ async def bookkeep_reconciliation(ctx, step):
             await _store_bookkeeper_resume_cursor(
                 task_id,
                 task_data=task_data,
-                history=reconciliation_result.get("history") or [],
+                history=history,
                 output=reconciliation_result.get("output"),
             )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.TAKEOVER_REQUIRED, {
@@ -430,12 +461,42 @@ async def bookkeep_reconciliation(ctx, step):
         # succeeded even if the LLM output contract was violated or the UI was flaky.
         # We run both completion gates first (JSON contract, then evidence) to avoid
         # "reconciled in Xero" but "pending in Console" retries.
-        
-        # Step 4: Verify reconciliation entry (primary JSON contract gate)
-        verification = await step.run(
-            "verify-reconciliation",
-            lambda: _verify_reconciliation(task_data, reconciliation_result),
+
+        # Step 3: Browser verification — Agent 2 (read-only, independent confirmation)
+        completion_gate = "none"
+        completion_gate_reason = None
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
+            "step": "verify-reconciliation-browser",
+            "agent": "bookkeeper-agent-2",
+        })
+        browser_verification = await step.run(
+            "verify-reconciliation-browser",
+            lambda: _execute_verification_step(task_data, reconciliation_result),
         )
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_COMPLETED, {
+            "step": "verify-reconciliation-browser",
+            "agent": "bookkeeper-agent-2",
+            "verified": bool(browser_verification.get("verified")),
+            "found_transaction": bool(browser_verification.get("found_transaction")),
+        })
+        if browser_verification.get("verified"):
+            completion_gate = "browser_verification"
+            completion_gate_reason = "browser_agent_confirmed_reconciled"
+            reconciliation_result.setdefault("reconciled", True)
+            reconciliation_result.setdefault("success", True)
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_PASSED, {
+                "gate": "browser_verification",
+                "found_transaction": browser_verification.get("found_transaction"),
+            })
+
+        # Step 4: Verify reconciliation entry (primary JSON contract gate — runs if Agent 2 did not confirm)
+        if completion_gate not in {"browser_verification"}:
+            verification = await step.run(
+                "verify-reconciliation",
+                lambda: _verify_reconciliation(task_data, reconciliation_result),
+            )
+        else:
+            verification = {"verified": True}  # browser_verification already passed
 
         # Explicit constraint violation: stop automation and require manual review.
         if not verification.get("verified") and verification.get("manual_review_required"):
@@ -465,10 +526,7 @@ async def bookkeep_reconciliation(ctx, step):
                 "steps_completed": step.get_completed_steps(),
             }
 
-        completion_gate = "none"
-        completion_gate_reason = None
-
-        if verification.get("verified"):
+        if completion_gate not in {"browser_verification"} and verification.get("verified"):
             completion_gate = "json"
             completion_gate_reason = "json_contract_verified"
             await _emit_trace(
@@ -481,7 +539,7 @@ async def bookkeep_reconciliation(ctx, step):
                     "final_url": (reconciliation_result.get("evidence") or {}).get("final_url") if isinstance(reconciliation_result.get("evidence"), dict) else None,
                 },
             )
-        else:
+        elif completion_gate not in {"browser_verification", "json"}:
             # Step 4b: Evidence-based approval fallback (deterministic, no LLM)
             evidence_verification = await step.run(
                 "verify-reconciliation-evidence",
@@ -1365,10 +1423,27 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 elif isinstance(result.get("result"), dict) and bool(result["result"].get("reauth_required")):
                     blocked_reason = "login_wall"
 
-            # If we pre-marked "xero_login_attempted" but the run failed due to model action
-            # schema issues, roll back the attempt marker so a subsequent retry can still
-            # perform the single allowed login attempt.
-            if xero_login_attempted_set_this_run and blocked_reason == "model_action_schema_error":
+            # Guardrail: do not misclassify generic HTTP failures as auth walls.
+            # We've observed runs that are authenticated (probe OK) but the browser-service
+            # returns an "Error code: 404" in the action history. That should be treated as
+            # an execution/infra failure (retry/manual review), not an auth takeover loop.
+            if blocked_reason == "login_wall":
+                lowered = error_message.lower()
+                history_text = " ".join(
+                    str(step.get("description", ""))
+                    for step in (result.get("history") or [])
+                    if isinstance(step, dict)
+                ).lower()
+                if ("error code: 404" in lowered or "error code: 404" in history_text) and auth_state == "authenticated":
+                    blocked_reason = "unknown"
+
+            # If we pre-marked "xero_login_attempted" but the run failed for a non-auth
+            # infrastructure reason (LLM unavailable, schema error, timeout), roll back the
+            # attempt marker so a subsequent retry can still perform the single allowed login.
+            # Without this rollback, a transient LLM 401 would permanently consume the login
+            # attempt and trap the task in needs_context on the very next choreo retry.
+            _non_auth_block_reasons = {"model_action_schema_error", "unknown", "timeout"}
+            if xero_login_attempted_set_this_run and blocked_reason in _non_auth_block_reasons:
                 try:
                     async with get_async_session() as db:
                         dbres = await db.execute(select(Task).where(Task.id == UUID(task_id)))
@@ -1378,8 +1453,9 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                             extracted.pop("xero_login_attempted", None)
                             task.extracted_data = extracted
                             await db.commit()
+                            logger.info("Task %s: rolled back xero_login_attempted (blocked_reason=%s, non-auth failure)", task_id, blocked_reason)
                 except Exception:
-                    logger.exception("Task %s: failed to roll back xero_login_attempted after schema error", task_id)
+                    logger.exception("Task %s: failed to roll back xero_login_attempted after non-auth error", task_id)
 
             logger.warning(
                 "Task %s: browser failed blocked_reason=%s auth_state=%s probe_final_url=%s retry_owner=choreo error=%s",
@@ -1604,10 +1680,12 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
 async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
     """Evidence-based approval fallback (deterministic, no LLM).
 
-    Accept if:
-    - evidence.verified_in_reconciled_list == true
-    - evidence.verified_amount matches expected amount (±0.01)
-    - evidence.final_url is go.xero.com OR evidence.reconciled_list_url is present
+    Accept if either:
+    - evidence.verified_in_reconciled_list == true AND amount matches expected (±0.01) AND we have a go.xero.com URL
+    - OR the reconcile counter decreases (best-effort) while staying within go.xero.com
+
+    Note: Xero's primary bank reconciliation flow often confirms success inline (the statement
+    line disappears / reconcile counter decreases) without navigating to a reconciled list.
     """
     evidence = result.get("evidence")
     if not isinstance(evidence, dict):
@@ -1639,6 +1717,39 @@ async def _verify_reconciliation_evidence(task_data: Dict[str, Any], result: Dic
     final_url = str(evidence.get("final_url") or "") or None
     reconciled_list_url = str(evidence.get("reconciled_list_url") or "") or None
     url_ok = bool((final_url and "go.xero.com" in final_url) or reconciled_list_url)
+
+    # Inline success signal: reconcile counter decreased during this run.
+    before = evidence.get("reconcile_count_before")
+    after = evidence.get("reconcile_count_after")
+    try:
+        before_i = int(before) if before is not None else None
+    except Exception:
+        before_i = None
+    try:
+        after_i = int(after) if after is not None else None
+    except Exception:
+        after_i = None
+
+    # Require a plausible, small decrement. We primarily expect -1.
+    if (
+        before_i is not None
+        and after_i is not None
+        and before_i > 0
+        and after_i >= 0
+        and after_i < before_i
+        and (before_i - after_i) <= 2
+        and final_url
+        and "go.xero.com" in final_url
+    ):
+        return {
+            "verified": True,
+            "reason": "reconcile_count_decreased",
+            "amount_ok": amount_ok,
+            "vendor_ok": vendor_ok,
+            "final_url": final_url,
+            "reconcile_count_before": before_i,
+            "reconcile_count_after": after_i,
+        }
 
     if in_reconciled and amount_ok and url_ok:
         return {
@@ -1952,6 +2063,125 @@ async def _mark_task_needs_context_takeover(task_id: str, *, blocked_reason: str
         )
 
 
+async def _emit_bookkeeper_step_traces(
+    task_id: str,
+    history: List[Dict[str, Any]],
+    evidence: Dict[str, Any],
+) -> None:
+    """Emit per-step bookkeeper traces derived from history + evidence.
+
+    Mirrors _emit_per_step_traces() in choreo_worker.py but for reconciliation sub-steps.
+    """
+    history_text = " ".join(
+        str(step.get("description", "") or "")
+        for step in (history or [])
+        if isinstance(step, dict)
+    ).lower()
+
+    steps = {
+        "navigate_bank_rec": (
+            evidence.get("reconcile_count_before") is not None
+            or "bank rec" in history_text
+            or "reconcile" in history_text
+        ),
+        "found_statement_line": (
+            "statement line" in history_text
+            or ("found" in history_text and "transaction" in history_text)
+        ),
+        "filled_account_code": (
+            "selected" in history_text and (
+                "account" in history_text or "463" in history_text or "software" in history_text
+            )
+        ),
+        "filled_description": "description" in history_text and "typed" in history_text,
+        "clicked_ok": "clicked" in history_text and "ok" in history_text,
+        "verify_reconciled_list": bool(evidence.get("verified_in_reconciled_list")),
+    }
+
+    for step_name, completed in steps.items():
+        if completed:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
+                "step_name": step_name,
+                "skipped": False,
+            })
+        else:
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_SKIPPED, {
+                "step_name": step_name,
+                "reason": "not_observed_in_history",
+            })
+
+
+async def _execute_verification_step(
+    task_data: Dict[str, Any],
+    execution_result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Agent 2: Read-only browser agent that independently confirms the reconciliation
+    is visible in Xero's reconciled transactions list.
+
+    Uses the same storage_state (auth cookies) as Agent 1 but gets a fresh browser
+    instance — no shared browser state.
+
+    Returns:
+        {"verified": bool, "found_transaction": dict | None, "error": str | None}
+
+    Raises RuntimeError on network/browser failure so Choreo does not cache the step
+    and will retry on the next attempt.
+    """
+    from app.services.bookkeeper_browser_agent import bookkeeper_browser_agent
+    from app.services.bookkeeper_prompts import get_verification_prompt
+
+    task_id = task_data.get("id")
+    extracted = task_data.get("extracted_data") or {}
+    if not isinstance(extracted, dict):
+        extracted = {}
+
+    vendor = (
+        extracted.get("contact_name")
+        or extracted.get("vendor_name")
+        or extracted.get("vendor")
+        or extracted.get("payee")
+        or ""
+    )
+    amount = str(extracted.get("amount") or "")
+    currency = str(extracted.get("currency") or "GBP")
+
+    if not vendor or not amount:
+        # Can't verify without vendor/amount — skip gracefully (fall through to JSON gate).
+        logger.info(f"Task {task_id}: skipping browser verification (missing vendor/amount)")
+        return {"verified": False, "found_transaction": None, "skipped": True}
+
+    # Re-use the browser context from execution_result (storage_state was set on Agent 1).
+    storage_state = execution_result.get("_storage_state") or {}
+    # Fall back to fetching it fresh if not embedded in the result.
+    if not storage_state:
+        try:
+            browser_ctx = await _get_browser_context(task_data)
+            storage_state = browser_ctx if isinstance(browser_ctx, dict) else {}
+        except Exception as _ctx_err:
+            logger.warning(f"Task {task_id}: could not load browser context for verification: {_ctx_err}")
+
+    prompt = get_verification_prompt(vendor=vendor, amount=amount, currency=currency)
+
+    try:
+        result = await bookkeeper_browser_agent.verify_reconciliation(
+            vendor=vendor,
+            amount=amount,
+            currency=currency,
+            task_id=str(task_id),
+            storage_state=storage_state,
+            prompt=prompt,
+        )
+    except Exception as exc:
+        # Network/service failure — raise so Choreo retries without caching.
+        raise RuntimeError(f"Verification agent failed for task {task_id}: {exc}") from exc
+
+    if result.get("error") and not result.get("verified"):
+        raise RuntimeError(f"Verification agent error for task {task_id}: {result['error']}")
+
+    return result
+
+
 async def _store_execution_timeline(task_id: str, history: List[Dict[str, Any]]) -> None:
     """Store execution timeline in task.extracted_data for frontend display."""
     logger.info(f"_store_execution_timeline called for task {task_id} with {len(history)} history items")
@@ -1988,38 +2218,67 @@ async def _store_execution_timeline(task_id: str, history: List[Dict[str, Any]])
         logger.error(f"Failed to store timeline for task {task_id}: {e}")
 
 
-async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
-    """Emit durable session trace event for observability.
-    
-    Mirrors choreo_worker.py _emit_trace pattern.
-    """
-    try:
-        async with get_async_session() as db:
-            session_id = UUID(task_id)
-            fork = await ds.get_latest_fork(db, session_id=session_id)
-            
-            if not fork:
-                fork = await ds.create_fork(
-                    db,
-                    session_id=session_id,
-                    created_by="bookkeeper-worker",
-                    reason="bookkeeper_orchestration",
-                )
+async def _bk_trace_flush_worker() -> None:
+    """Background worker that batches bookkeeper trace events and writes them in one DB session."""
+    while True:
+        batch = []
+        try:
+            item = await asyncio.wait_for(_bk_trace_queue.get(), timeout=5.0)
+            batch.append(item)
+        except asyncio.TimeoutError:
+            continue
+        while len(batch) < 20:
+            try:
+                batch.append(_bk_trace_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+
+        try:
+            async with get_async_session() as db:
+                for task_id, fork_id, event_type, payload in batch:
+                    session_id = UUID(task_id)
+                    # Use the bookkeeper-specific fork if we have it; otherwise fall back to
+                    # creating a new one so orphaned events don't get lost.
+                    if fork_id is None:
+                        fork = await ds.get_latest_fork(db, session_id=session_id)
+                        if not fork or fork.created_by != "bookkeeper-worker":
+                            fork = await ds.create_fork(
+                                db,
+                                session_id=session_id,
+                                created_by="bookkeeper-worker",
+                                reason="bookkeeper_orchestration",
+                            )
+                        fork_id = fork.id
+                    await ds.append_event(
+                        db,
+                        session_id=session_id,
+                        fork_id=fork_id,
+                        event_type=event_type,
+                        actor_type="worker",
+                        actor_id="bookkeeper-worker",
+                        idempotency_key=f"bookkeeper:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
+                        payload=payload or {},
+                    )
                 await db.commit()
-            
-            await ds.append_event(
-                db,
-                session_id=session_id,
-                fork_id=fork.id,
-                event_type=event_type,
-                actor_type="worker",
-                actor_id="bookkeeper-worker",
-                idempotency_key=f"bookkeeper:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
-                payload=payload or {},
-            )
-            await db.commit()
-    except Exception as e:
-        logger.warning(f"Failed to emit trace {event_type} for task {task_id}: {e}")
+        except Exception as e:
+            logger.warning(f"Failed to flush {len(batch)} bookkeeper trace events: {e}")
+
+
+async def _emit_trace(task_id: str, event_type: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    """Queue a bookkeeper trace event for batched writing (non-blocking).
+
+    Uses the dedicated bookkeeper fork stored in _bk_fork_ids[task_id] to prevent
+    events from being appended to the research fork that precedes bookkeeping.
+    """
+    global _bk_trace_worker_started
+    if not _bk_trace_worker_started:
+        _bk_trace_worker_started = True
+        asyncio.create_task(_bk_trace_flush_worker())
+    fork_id = _bk_fork_ids.get(task_id)
+    try:
+        _bk_trace_queue.put_nowait((task_id, fork_id, event_type, payload))
+    except asyncio.QueueFull:
+        logger.warning(f"Bookkeeper trace queue full, dropping {event_type} for task {task_id}")
 
 
 async def _reset_stale_leases() -> int:

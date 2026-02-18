@@ -23,7 +23,9 @@ import {
   RotateCcw,
   Trash2,
   Unplug,
-  Video
+  Video,
+  AlertCircle,
+  Layers,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '@/lib/auth/auth-context';
@@ -137,6 +139,7 @@ interface ExecutionDetailResponse {
   bookkeeper_evidence?: Record<string, unknown> | null;
   completion_gate?: 'json' | 'evidence' | 'none';
   completion_gate_reason?: string | null;
+  fork_created_by?: string | null;
 }
 
 export function TaskDetailPanel({
@@ -171,6 +174,10 @@ export function TaskDetailPanel({
   const isGrowthTask =
     String(extracted.domain || '').toLowerCase() === 'growth_ops' ||
     String(task?.type || '').startsWith('growth_');
+  const isEngineeringTask =
+    String(extracted.ops_domain || extracted.domain || '').toLowerCase().trim() === 'engineering_ops' ||
+    String(task?.type || '').toLowerCase().startsWith('engineering_') ||
+    String(task?.type || '').toLowerCase() === 'developer_task';
   const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
   const growthPostContent = extracted.post_content || extracted.raw?.content || null;
   const growthComments: Array<{ author?: string; text?: string; score?: number; posted_ago?: string }> = Array.isArray(extracted.post_comments)
@@ -244,7 +251,9 @@ export function TaskDetailPanel({
     isWaitingForFirstStep ||
     executionDetail?.timeline_source === 'durable_events';
   const executionFlowWorkerLabel =
-    task?.type === 'bookkeeping' || (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper')
+    task?.type === 'bookkeeping' ||
+    (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper') ||
+    (executionDetail?.fork_created_by || '').toLowerCase().includes('bookkeeper')
       ? 'Bookkeeper Worker'
       : 'Research Worker';
   const timelineSourceLabel =
@@ -496,7 +505,7 @@ export function TaskDetailPanel({
                 <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   Auth State
                 </p>
-                <div className="flex items-center gap-2 text-sm">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
                   <span className={cn(
                     "px-2 py-0.5 rounded-full text-xs font-medium capitalize",
                     authState === 'authenticated'
@@ -529,7 +538,7 @@ export function TaskDetailPanel({
                     <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5">
                       Session refresh required. Automation is paused until takeover is completed.
                     </p>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={takeoverLoading}
@@ -558,9 +567,24 @@ export function TaskDetailPanel({
                       </p>
                     )}
                     {(reauthRequestedAt || authProbeFinalUrl) && (
-                      <p className="text-[11px] text-muted-foreground">
-                        {reauthRequestedAt ? `Requested: ${formatDate(reauthRequestedAt)}` : 'Requested: -'}
-                        {authProbeFinalUrl ? ` • Probe URL: ${authProbeFinalUrl}` : ''}
+                      <p className="text-[11px] text-muted-foreground flex min-w-0 flex-col gap-y-0.5 sm:flex-row sm:items-center sm:gap-1">
+                        <span className="shrink-0">
+                          {reauthRequestedAt ? `Requested: ${formatDate(reauthRequestedAt)}` : 'Requested: -'}
+                        </span>
+                        {authProbeFinalUrl && (
+                          <span className="flex min-w-0 items-center gap-1">
+                            <span className="shrink-0">• Probe URL:</span>
+                            <a
+                              href={authProbeFinalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={authProbeFinalUrl}
+                              className="min-w-0 flex-1 truncate underline underline-offset-2 hover:text-foreground"
+                            >
+                              {authProbeFinalUrl}
+                            </a>
+                          </span>
+                        )}
                       </p>
                     )}
                   </div>
@@ -625,15 +649,127 @@ export function TaskDetailPanel({
               </div>
             )}
 
-            {/* Extracted Data */}
-            {task.extractedData && Object.keys(task.extractedData).length > 0 && (
+            {/* Engineering Ops — structured Linear issue details */}
+            {isEngineeringTask && (() => {
+              const linear = (typeof extracted.linear === 'object' && extracted.linear
+                ? extracted.linear
+                : {}) as Record<string, any>;
+              const identifier = linear.identifier || extracted.vendor || null;
+              const state = linear.state || extracted.category || null;
+              const priority: number | null = typeof linear.priority === 'number' ? linear.priority : null;
+              const priorityLabel =
+                priority === 1 ? 'Urgent' :
+                priority === 2 ? 'High' :
+                priority === 3 ? 'Normal' :
+                priority === 4 ? 'Low' :
+                priority === 0 ? 'None' : null;
+              const priorityColor =
+                priority === 1 ? 'text-red-600' :
+                priority === 2 ? 'text-orange-500' :
+                priority === 3 ? 'text-blue-500' : 'text-muted-foreground';
+              const team = (linear.team as any)?.name || null;
+              const project = (linear.project as any)?.name || null;
+              const assignee = (linear.assignee as any)?.name || null;
+              const pm = (linear.pm as any)?.name || null;
+              const labels: Array<{ id?: string; name: string }> =
+                Array.isArray(linear.labels) ? linear.labels : [];
+              const updatedAt = linear.updated_at || extracted.date || null;
+              const createdAt = linear.created_at || null;
+              const description = extracted.description || null;
+              const externalUrl = extracted.external_url || linear.url || null;
+
+              const fmtDate = (iso: string | null) => {
+                if (!iso) return null;
+                try {
+                  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+                } catch { return iso; }
+              };
+
+              type Row = { icon: React.ReactNode; label: string; value: React.ReactNode };
+              const rows: Row[] = [];
+              if (identifier) rows.push({ icon: <Tag className="w-4 h-4" />, label: 'Identifier', value: identifier });
+              if (state) rows.push({ icon: <Tag className="w-4 h-4" />, label: 'State', value: state });
+              if (priorityLabel) rows.push({
+                icon: <AlertCircle className={cn('w-4 h-4', priorityColor)} />,
+                label: 'Priority',
+                value: <span className={cn('font-medium', priorityColor)}>{priorityLabel}</span>,
+              });
+              if (team) rows.push({ icon: <Building2 className="w-4 h-4" />, label: 'Team', value: team });
+              if (project) rows.push({ icon: <Layers className="w-4 h-4" />, label: 'Project', value: project });
+              if (assignee) rows.push({ icon: <User className="w-4 h-4" />, label: 'Assignee', value: assignee });
+              if (pm && pm !== assignee) rows.push({ icon: <User className="w-4 h-4" />, label: 'PM / Lead', value: pm });
+              if (updatedAt) rows.push({ icon: <Calendar className="w-4 h-4" />, label: 'Updated', value: fmtDate(updatedAt) });
+              if (createdAt) rows.push({ icon: <Calendar className="w-4 h-4" />, label: 'Created', value: fmtDate(createdAt) });
+
+              return (
+                <div className="space-y-4">
+                  <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                    Linear Issue
+                  </h4>
+                  <div className="bg-secondary/30 rounded-xl overflow-hidden">
+                    {rows.map((row, i) => (
+                      <div
+                        key={row.label}
+                        className={cn('flex items-center justify-between px-4 py-3', i > 0 && 'border-t border-border/50')}
+                      >
+                        <div className="flex items-center gap-3 text-muted-foreground">
+                          {row.icon}
+                          <span className="text-sm">{row.label}</span>
+                        </div>
+                        <span className="text-sm font-medium text-foreground text-right max-w-[55%] truncate">
+                          {row.value}
+                        </span>
+                      </div>
+                    ))}
+                    {labels.length > 0 && (
+                      <div className={cn('flex items-start justify-between px-4 py-3', rows.length > 0 && 'border-t border-border/50')}>
+                        <div className="flex items-center gap-3 text-muted-foreground">
+                          <Tag className="w-4 h-4" />
+                          <span className="text-sm">Labels</span>
+                        </div>
+                        <div className="flex flex-wrap justify-end gap-1 max-w-[55%]">
+                          {labels.map((l) => (
+                            <span
+                              key={l.id || l.name}
+                              className="px-2 py-0.5 rounded-full bg-secondary text-xs font-medium"
+                            >
+                              {l.name}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {description && (
+                    <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-2">Description</p>
+                      <p className="text-sm text-foreground whitespace-pre-wrap line-clamp-8">{description}</p>
+                    </div>
+                  )}
+                  {externalUrl && (
+                    <a
+                      href={String(externalUrl)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-2 text-sm font-medium text-primary hover:underline"
+                    >
+                      <Link2 className="w-4 h-4" />
+                      Open in Linear
+                    </a>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Extracted Data — generic flat list for non-engineering tasks */}
+            {!isEngineeringTask && task.extractedData && Object.keys(task.extractedData).length > 0 && (
               <div>
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
                   Extracted Data
                 </h4>
                 <div className="bg-secondary/30 rounded-xl overflow-hidden">
                   {Object.entries(task.extractedData).map(([key, value], index) => (
-                    <div 
+                    <div
                       key={key}
                       className={cn(
                         "flex items-center justify-between px-4 py-3",

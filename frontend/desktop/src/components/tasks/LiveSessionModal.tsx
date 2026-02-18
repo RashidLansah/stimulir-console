@@ -770,7 +770,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         <p className="text-[11px] text-amber-700 mt-0.5">
                           Profile: {authProfileState} • Policy: {authPolicy}
                         </p>
-                        <div className="mt-2 flex items-center gap-2">
+                        <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
                           <button
                             type="button"
                             disabled={!canTakeover || takeoverLoading}
@@ -810,7 +810,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                             </span>
                           )}
                           {executionDetail?.auth_probe_final_url && (
-                            <span className="text-[11px] text-amber-700 truncate max-w-[260px]" title={executionDetail.auth_probe_final_url}>
+                            <span className="text-[11px] text-amber-700 min-w-0 max-w-[260px] truncate" title={executionDetail.auth_probe_final_url}>
                               Probe: {executionDetail.auth_probe_final_url}
                             </span>
                           )}

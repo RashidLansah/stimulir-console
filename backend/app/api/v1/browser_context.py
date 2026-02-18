@@ -751,6 +751,27 @@ async def complete_takeover(
     # This makes takeover mobile/desktop friendly without relying on the extension.
     metadata = context_request.context_metadata or {}
     agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
+
+    def _normalize_cookie_urls(raw_cookies: list) -> list:
+        """Ensure cookies have a Playwright-compatible `url` field.
+
+        Some cookie sources only provide domain/path. browser-use/Playwright can accept either,
+        but we normalize here so the auth probe matches the worker's injection behavior.
+        """
+        normalized: list = []
+        for cookie in raw_cookies or []:
+            if not isinstance(cookie, dict):
+                continue
+            c = dict(cookie)
+            if "url" not in c and c.get("domain"):
+                domain = str(c.get("domain") or "")
+                if domain.startswith("."):
+                    domain = domain[1:]
+                if domain:
+                    c["url"] = f"https://{domain}/"
+            normalized.append(c)
+        return normalized
+
     # If takeover is already marked complete, allow "Resume automation" to be pressed again
     # without re-calling the managed auth service; the goal is to requeue Choreo deterministically.
     if agent_auth_session_id and not already_completed:
@@ -767,12 +788,57 @@ async def complete_takeover(
                 authenticated = bool(auth_payload.get("authenticated"))
                 blocked_reason = auth_payload.get("blocked_reason")
                 cookies = auth_payload.get("cookies") or []
+                probe_payload: Optional[dict] = None
 
                 if not authenticated:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Auth session still unauthenticated ({blocked_reason or 'unknown'}). Complete login then retry.",
                     )
+
+                # Hard gate: validate the session with the same deterministic probe the
+                # bookkeeper worker uses. This prevents false-positive takeovers that would
+                # immediately bounce back to login and loop NEEDS_CONTEXT.
+                bookkeeper_service_url = (settings.BOOKKEEPER_BROWSER_SERVICE_URL or "").strip()
+                if bookkeeper_service_url:
+                    probe_timeout_s = float(
+                        getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0
+                    )
+                    normalized_cookies = _normalize_cookie_urls(cookies if isinstance(cookies, list) else [])
+                    storage_state = {"cookies": normalized_cookies, "origins": []}
+                    try:
+                        async with httpx.AsyncClient(timeout=probe_timeout_s) as client:
+                            probe_resp = await client.post(
+                                f"{bookkeeper_service_url.rstrip('/')}/probe-auth",
+                                json={
+                                    "provider": "xero",
+                                    "task_id": str(context_request.task_id),
+                                    "storage_state": storage_state,
+                                },
+                            )
+                            probe_resp.raise_for_status()
+                            probe_payload = probe_resp.json() if probe_resp.content else {}
+                    except HTTPException:
+                        raise
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Unable to validate refreshed Xero session (probe failed): {exc}",
+                        )
+
+                    probe_authenticated = bool((probe_payload or {}).get("authenticated"))
+                    probe_final_url = (probe_payload or {}).get("final_url")
+                    probe_blocked_reason = (probe_payload or {}).get("blocked_reason")
+                    if not probe_authenticated:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                "Xero session is not usable yet (still unauthenticated). "
+                                f"blocked_reason={probe_blocked_reason or 'unknown'} "
+                                f"final_url={probe_final_url or 'unknown'}. "
+                                "Finish login in the takeover session and retry."
+                            ),
+                        )
 
                 # Upsert stored cookies for this profile.
                 now = datetime.utcnow()
@@ -803,7 +869,10 @@ async def complete_takeover(
                 # Mark metadata so resume path is allowed even if extension did nothing.
                 payload.context_metadata = dict(payload.context_metadata or {})
                 payload.context_metadata["context_refreshed"] = True
-                payload.context_metadata["auth_probe_final_url"] = auth_payload.get("final_url")
+                # Prefer the deterministic bookkeeper probe URL if available.
+                payload.context_metadata["auth_probe_final_url"] = (
+                    (probe_payload or {}).get("final_url") if probe_payload else auth_payload.get("final_url")
+                )
                 payload.context_metadata["auth_probe_at"] = now.isoformat()
         except HTTPException:
             raise

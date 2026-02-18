@@ -226,7 +226,7 @@ async def oauth_callback(
                 "grant_type": "authorization_code",
             }
             async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(token_url, json=data)
+                resp = await client.post(token_url, data=data)  # Linear requires form-encoded, not JSON
             resp.raise_for_status()
             token_payload = resp.json()
             access_token = str(token_payload.get("access_token") or "").strip()
@@ -250,7 +250,20 @@ async def oauth_callback(
         else:
             raise ValueError("Unsupported provider")
     except Exception as exc:
-        logger.warning("OAuth token exchange failed provider=%s: %s", provider, exc)
+        # Log the full response body so we can diagnose the exact rejection reason
+        # (redirect_uri_mismatch, invalid_client, invalid_grant, etc.)
+        resp_body = ""
+        try:
+            resp_body = resp.text  # type: ignore[possibly-undefined]
+        except Exception:
+            pass
+        logger.warning(
+            "OAuth token exchange failed provider=%s redirect_uri=%s error=%s body=%s",
+            provider,
+            redirect_uri,
+            exc,
+            resp_body,
+        )
         return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="token_exchange_failed"))
 
     if not access_token:

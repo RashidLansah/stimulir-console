@@ -202,9 +202,14 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _fill_backend_public_origin(self) -> "Settings":
         # Default to CONSOLE_PUBLIC_ORIGIN in prod (single origin), else localhost:8000 for dev.
+        # Never inherit the frontend dev-server origin (localhost:5174, 127.0.0.1:5174, or :5173)
+        # as the backend public origin — that would break OAuth callbacks.
+        _frontend_origins = {"localhost:5174", "localhost:5173", "127.0.0.1:5174", "127.0.0.1:5173"}
         if not self.BACKEND_PUBLIC_ORIGIN:
-            if self.CONSOLE_PUBLIC_ORIGIN and self.CONSOLE_PUBLIC_ORIGIN != "http://localhost:5174":
-                self.BACKEND_PUBLIC_ORIGIN = self.CONSOLE_PUBLIC_ORIGIN
+            console = self.CONSOLE_PUBLIC_ORIGIN or ""
+            is_frontend_dev = any(h in console for h in _frontend_origins)
+            if console and not is_frontend_dev:
+                self.BACKEND_PUBLIC_ORIGIN = console
             else:
                 self.BACKEND_PUBLIC_ORIGIN = "http://localhost:8000"
         return self

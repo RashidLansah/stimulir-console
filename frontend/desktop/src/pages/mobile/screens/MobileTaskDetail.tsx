@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Plus } from 'lucide-react';
+import { Camera, FileText, Image, Plus } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Beaker, Link2, Radar, Terminal, UserPlus, X } from 'lucide-react';
 import apiClient from '@/lib/api/client';
@@ -379,6 +379,44 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
                   placeholder="Search tools"
                   className="w-full rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[16px] outline-none"
                 />
+              </div>
+
+              <div className="px-4 pb-2 border-b border-border">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                    title="Coming soon"
+                  >
+                    <span className="inline-flex items-center justify-center gap-1.5">
+                      <Camera className="h-3.5 w-3.5" />
+                      Camera
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                    title="Coming soon"
+                  >
+                    <span className="inline-flex items-center justify-center gap-1.5">
+                      <Image className="h-3.5 w-3.5" />
+                      Photos
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                    title="Coming soon"
+                  >
+                    <span className="inline-flex items-center justify-center gap-1.5">
+                      <FileText className="h-3.5 w-3.5" />
+                      Files
+                    </span>
+                  </button>
+                </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto">

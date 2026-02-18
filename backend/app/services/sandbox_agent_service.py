@@ -14,6 +14,12 @@ from uuid import uuid4
 import httpx
 
 from app.core.config import settings
+from app.core.database import AsyncSessionLocal
+from app.models.context import ContextRequest, ContextRequestStatus, ContextType
+from app.models.notification import NotificationPriority, NotificationType
+from app.api.v1.notifications import notify_profile_members
+from sqlalchemy import select
+from uuid import UUID
 from app.services.worker_runtime import (
     ActionState as DevActionState,
     InteractiveSessionRuntime,
@@ -136,11 +142,21 @@ class _SandboxSessionAdapter:
 
     async def terminate(self, session: DevSessionState) -> None:
         with contextlib.suppress(Exception):
+            key = self._service._decode_session_key(session.sandbox_session_id)
+            if key.get("kind") == "acp":
+                await self._service._request_json(
+                    method="DELETE",
+                    path=f"/v1/acp/{quote(str(key.get('server_id') or ''))}",
+                    payload=None,
+                    expected_statuses={204, 404},
+                    allow_empty=True,
+                )
+                return
             await self._service._request_json(
-                method="POST",
-                path=f"/v1/sessions/{quote(session.sandbox_session_id)}/terminate",
-                payload={},
-                expected_statuses={200, 202, 204, 404},
+                method="DELETE",
+                path=f"/opencode/session/{quote(session.sandbox_session_id)}",
+                payload=None,
+                expected_statuses={200, 204, 404},
                 allow_empty=True,
             )
 
@@ -158,37 +174,297 @@ class SandboxAgentService:
         self._health_cache: Optional[UpstreamHealth] = None
         self._health_checked_at: Optional[datetime] = None
 
-    async def ensure_remote_session(self, sandbox_session_id: str) -> None:
-        """
-        Ensure a sandbox-agent session exists.
+    def _encode_acp_key(self, *, server_id: str, session_id: str) -> str:
+        sid = (server_id or "").strip()
+        sess = (session_id or "").strip()
+        if not sid or not sess:
+            raise ValueError("server_id and session_id are required")
+        return f"acp:{sid}:{sess}"
 
-        This is used by EngineeringOps chat endpoints that want a stable session id
-        without going through the developer-worker action model.
+    def _decode_session_key(self, value: str) -> Dict[str, Any]:
+        raw = (value or "").strip()
+        if raw.startswith("acp:"):
+            parts = raw.split(":", 2)
+            if len(parts) != 3 or not parts[1] or not parts[2]:
+                raise ValueError("Invalid ACP session key")
+            return {"kind": "acp", "server_id": parts[1], "session_id": parts[2]}
+        return {"kind": "opencode", "session_id": raw}
+
+    async def ensure_remote_session(self, sandbox_session_id: str) -> None:
+        """Best-effort: verify a remote session exists.
+
+        Supports:
+        - ACP keys: `acp:<server_id>:<opencode_session_id>`
+        - OpenCode compat sessions: `ses_...`
         """
         await self._ensure_upstream_available()
         sid = (sandbox_session_id or "").strip()
         if not sid:
             raise ValueError("sandbox_session_id is required")
 
-        payload = {
-            "agent": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode"),
-            "agentMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build"),
-            "permissionMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_PERMISSION_MODE", "bypass"),
-            "model": getattr(
-                settings,
-                "SANDBOX_AGENT_DEFAULT_MODEL",
-                "hybrie-token-factory/moonshotai/Kimi-K2.5",
-            ),
-        }
+        key = self._decode_session_key(sid)
+        if key.get("kind") == "acp":
+            server_id = str(key.get("server_id") or "").strip()
+            session_id = str(key.get("session_id") or "").strip()
+            if not server_id or not session_id:
+                raise ValueError("Invalid ACP session key")
 
-        # Accept 409/400 variants as "already exists" depending on upstream.
+            # ACP servers are ephemeral; if missing, recreate and resume.
+            servers = await self._request_json(
+                method="GET",
+                path="/v1/acp",
+                payload=None,
+                expected_statuses={200},
+                allow_empty=False,
+                timeout_seconds=min(10.0, self._timeout_seconds),
+            )
+            existing = set()
+            if isinstance(servers, dict) and isinstance(servers.get("servers"), list):
+                for item in servers.get("servers"):
+                    if isinstance(item, dict) and item.get("serverId"):
+                        existing.add(str(item.get("serverId")))
+
+            if server_id not in existing:
+                await self._acp_initialize(server_id, agent="opencode")
+                await self._acp_call(
+                    server_id,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/resume",
+                        "params": {"cwd": "/workspace", "sessionId": session_id},
+                    },
+                )
+            return
+
+        # OpenCode compat session
+        await self._request_json(
+            method="GET",
+            path=f"/opencode/session/{quote(str(key.get('session_id') or ''))}",
+            payload=None,
+            expected_statuses={200},
+            allow_empty=False,
+        )
+
+    def _split_model_id(self, model_id: str) -> tuple[Optional[str], Optional[str]]:
+        raw = (model_id or "").strip()
+        if not raw or "/" not in raw:
+            return None, raw or None
+        provider, rest = raw.split("/", 1)
+        provider = provider.strip() or None
+        rest = rest.strip() or None
+        return provider, rest
+
+    async def create_opencode_session(
+        self,
+        *,
+        directory: str = "/workspace",
+        provider_id: Optional[str] = None,
+        model: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a new /opencode session and return the upstream session object."""
+        await self._ensure_upstream_available()
+        payload: Dict[str, Any] = {"directory": directory}
+        if provider_id:
+            payload["providerID"] = provider_id
+        if model:
+            payload["model"] = model
+        if title:
+            payload["title"] = title
+        return await self._request_json(
+            method="POST",
+            path="/opencode/session",
+            payload=payload,
+            expected_statuses={200},
+            allow_empty=False,
+        )
+
+    async def _acp_initialize(self, server_id: str, *, agent: str) -> None:
         await self._request_json(
             method="POST",
-            path=f"/v1/sessions/{quote(sid)}",
+            path=f"/v1/acp/{quote(server_id)}?agent={quote(agent)}",
+            payload={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}},
+            expected_statuses={200},
+            allow_empty=False,
+        )
+
+    async def _acp_call(self, server_id: str, envelope: Dict[str, Any]) -> Dict[str, Any]:
+        payload = envelope or {}
+        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+            raise ValueError("ACP envelope must be a JSON-RPC 2.0 object")
+        res = await self._request_json(
+            method="POST",
+            path=f"/v1/acp/{quote(server_id)}",
             payload=payload,
-            expected_statuses={200, 201, 202, 204, 409, 400},
+            expected_statuses={200, 202},
             allow_empty=True,
         )
+        return res if isinstance(res, dict) else {}
+
+    async def create_acp_opencode_session(
+        self,
+        *,
+        server_id: str,
+        cwd: str,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        await self._ensure_upstream_available()
+        sid = (server_id or "").strip()
+        if not sid:
+            raise ValueError("server_id is required")
+        await self._acp_initialize(sid, agent="opencode")
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": mcp_servers or []},
+        }
+        res = await self._acp_call(sid, payload)
+        result = res.get("result") if isinstance(res.get("result"), dict) else {}
+        session_id = str((result or {}).get("sessionId") or "").strip()
+        if not session_id:
+            raise RuntimeError("ACP session/new did not return sessionId")
+        return {"serverId": sid, "sessionId": session_id, "result": result}
+
+    async def reply_opencode_question(self, *, question_id: str, response: str) -> None:
+        """Best-effort reply to an /opencode question request."""
+        qid = (question_id or "").strip()
+        if not qid:
+            raise ValueError("question_id is required")
+        value = (response or "").strip()
+        if not value:
+            raise ValueError("response is required")
+
+        payloads = [
+            {"response": value},
+            {"answer": value},
+            {"choice": value},
+            {"text": value},
+        ]
+        last_err: Optional[Exception] = None
+        for payload in payloads:
+            try:
+                await self._request_json(
+                    method="POST",
+                    path=f"/opencode/question/{quote(qid)}/reply",
+                    payload=payload,
+                    expected_statuses={200, 202, 204},
+                    allow_empty=True,
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise last_err
+
+    async def reply_opencode_permission(self, *, permission_id: str, decision: str) -> None:
+        """Best-effort reply to an /opencode permission request."""
+        pid = (permission_id or "").strip()
+        if not pid:
+            raise ValueError("permission_id is required")
+        value = (decision or "").strip()
+        if value not in {"accept", "accept_for_session", "reject"}:
+            raise ValueError("decision must be accept|accept_for_session|reject")
+
+        payloads = [
+            {"decision": value},
+            {"status": value},
+            {"response": value},
+        ]
+        last_err: Optional[Exception] = None
+        for payload in payloads:
+            try:
+                await self._request_json(
+                    method="POST",
+                    path=f"/opencode/permission/{quote(pid)}/reply",
+                    payload=payload,
+                    expected_statuses={200, 202, 204},
+                    allow_empty=True,
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise last_err
+
+    async def reply_acp_question(
+        self,
+        *,
+        server_id: str,
+        question_id: str,
+        response: str,
+    ) -> None:
+        sid = (server_id or "").strip()
+        qid = (question_id or "").strip()
+        value = (response or "").strip()
+        if not sid or not qid or not value:
+            raise ValueError("server_id, question_id, and response are required")
+
+        candidates = [
+            ("question/reply", {"id": qid, "response": value}),
+            ("question/reply", {"questionId": qid, "response": value}),
+            ("question/respond", {"questionId": qid, "response": value}),
+        ]
+        last_err: Optional[Exception] = None
+        for method, params in candidates:
+            try:
+                await self._acp_call(
+                    sid,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": int((_now().timestamp() * 1000) % 1_000_000_000),
+                        "method": method,
+                        "params": params,
+                    },
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise last_err
+
+    async def reply_acp_permission(
+        self,
+        *,
+        server_id: str,
+        permission_id: str,
+        decision: str,
+    ) -> None:
+        sid = (server_id or "").strip()
+        pid = (permission_id or "").strip()
+        value = (decision or "").strip()
+        if value not in {"accept", "accept_for_session", "reject"}:
+            raise ValueError("decision must be accept|accept_for_session|reject")
+        if not sid or not pid:
+            raise ValueError("server_id and permission_id are required")
+
+        candidates = [
+            ("permission/reply", {"permissionId": pid, "decision": value}),
+            ("permission/reply", {"id": pid, "decision": value}),
+            ("permission/respond", {"permissionId": pid, "decision": value}),
+        ]
+        last_err: Optional[Exception] = None
+        for method, params in candidates:
+            try:
+                await self._acp_call(
+                    sid,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": int((_now().timestamp() * 1000) % 1_000_000_000),
+                        "method": method,
+                        "params": params,
+                    },
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise last_err
 
     async def iter_prompt_events(
         self,
@@ -247,9 +523,21 @@ class SandboxAgentService:
         text = (raw_text or "").strip()
         if not text:
             return ""
+        # Some upstreams serialize bytes as a python repr (b'...').
+        if text.startswith("b'") or text.startswith('b"'):
+            if len(text) >= 3 and text.endswith("'"):
+                text = text[2:-1]
+            elif len(text) >= 3 and text.endswith('"'):
+                text = text[2:-1]
         with contextlib.suppress(ValueError):
             payload = json.loads(text)
             if isinstance(payload, dict):
+                # Hide any internal routing provider labels.
+                if isinstance(payload.get("error"), dict):
+                    err = dict(payload.get("error") or {})
+                    if isinstance(err.get("provider"), str) and err.get("provider") != "hybrie":
+                        err["provider"] = "hybrie"
+                    payload["error"] = err
                 parts: List[str] = []
                 if payload.get("title"):
                     parts.append(str(payload.get("title")))
@@ -400,46 +688,17 @@ class SandboxAgentService:
     ) -> DevSessionState:
         await self._ensure_upstream_available()
         session_id = f"dev-{uuid4().hex[:12]}"
-        sandbox_session_id = session_id
         workspace = self._normalize_workspace_path(working_directory or "/workspace")
+        default_model = getattr(
+            settings,
+            "SANDBOX_AGENT_DEFAULT_MODEL",
+            "hybrie-token-factory/moonshotai/Kimi-K2.5",
+        )
 
-        payload = {
-            "agent": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode"),
-            "agentMode": getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT_MODE", "build"),
-            "permissionMode": permission_mode,
-            "model": getattr(
-                settings,
-                "SANDBOX_AGENT_DEFAULT_MODEL",
-                "hybrie-token-factory/moonshotai/Kimi-K2.5",
-            ),
-        }
-        try:
-            await self._request_json(
-                method="POST",
-                path=f"/v1/sessions/{quote(sandbox_session_id)}",
-                payload=payload,
-                expected_statuses={200, 201},
-                allow_empty=True,
-            )
-        except ValueError as exc:
-            # Some opencode builds reject explicit bypass permission mode.
-            # Retry once using server default permissions.
-            if "mode not supported" not in str(exc).lower():
-                raise
-            logger.warning(
-                "Sandbox Agent rejected permission mode '%s' for agent '%s'; retrying without permissionMode.",
-                payload.get("permissionMode"),
-                payload.get("agent"),
-            )
-            payload.pop("permissionMode", None)
-            await self._request_json(
-                method="POST",
-                path=f"/v1/sessions/{quote(sandbox_session_id)}",
-                payload=payload,
-                expected_statuses={200, 201},
-                allow_empty=True,
-            )
-
+        # ACP: use internal session id as stable server_id.
+        acp = await self.create_acp_opencode_session(server_id=session_id, cwd=workspace)
+        sandbox_session_id = self._encode_acp_key(server_id=acp["serverId"], session_id=acp["sessionId"])
+        upstream = {"agent": "opencode", "model": default_model, "providerID": "hybrie-token-factory"}
         return DevSessionState(
             id=session_id,
             user_id=user_id,
@@ -457,11 +716,149 @@ class SandboxAgentService:
                 "executionTarget": execution_target,
                 "permissionProfile": permission_profile,
                 "clientPlatform": client_platform,
-                "agent": payload["agent"],
-                "model": payload["model"],
-                "permissionMode": payload.get("permissionMode", "bypass"),
+                "agent": str((upstream or {}).get("agent") or getattr(settings, "SANDBOX_AGENT_DEFAULT_AGENT", "opencode")),
+                "model": str((upstream or {}).get("model") or default_model),
+                "providerID": str((upstream or {}).get("providerID") or ""),
+                "permissionMode": permission_mode,
             },
         )
+
+    def _try_extract_engineering_dev_ids(
+        self, chat_session_id: str
+    ) -> tuple[Optional[UUID], Optional[UUID]]:
+        """Parse Context Studio chatSessionId: engineering-dev:{userId}:{businessProfileId}:{taskId}."""
+        raw = (chat_session_id or "").strip()
+        if not raw.startswith("engineering-dev:"):
+            return None, None
+        parts = raw.split(":")
+        if len(parts) < 4:
+            return None, None
+        business_profile_id = None
+        task_id = None
+        with contextlib.suppress(Exception):
+            business_profile_id = UUID(parts[2])
+        with contextlib.suppress(Exception):
+            task_id = UUID(parts[3])
+        return business_profile_id, task_id
+
+    async def _sync_hitl_requests_for_session(self, sandbox_session_id: str) -> None:
+        """Best-effort: convert upstream HITL requests into in-app ContextRequests."""
+        # Find internal session for chat_session_id parsing.
+        session: Optional[DevSessionState] = None
+        async with self._lock:
+            for s in self._sessions.values():
+                if s.sandbox_session_id == sandbox_session_id:
+                    session = s
+                    break
+        if not session:
+            return
+
+        business_profile_id, task_id = self._try_extract_engineering_dev_ids(session.chat_session_id)
+        if not business_profile_id or not task_id:
+            return
+
+        # Currently populated from ACP stream parsing in _iter_stream_events.
+        return
+
+        async with AsyncSessionLocal() as db:
+            for req in pending:
+                kind = req.get("kind")
+                payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+                upstream_id = str(payload.get("id") or payload.get("requestID") or payload.get("requestId") or "").strip()
+                prompt = str(payload.get("prompt") or payload.get("message") or payload.get("question") or "").strip()
+                options = payload.get("options") if isinstance(payload.get("options"), list) else None
+
+                # Deduplicate if we've already created a ContextRequest for this upstream id.
+                if upstream_id:
+                    stmt = select(ContextRequest.id).where(
+                        ContextRequest.task_id == task_id,
+                        ContextRequest.request_type == ContextType.AGENT_INPUT.value,
+                        ContextRequest.agent_context["upstream_request_id"].astext == upstream_id,  # type: ignore[attr-defined]
+                    )
+                    res = await db.execute(stmt)
+                    if res.scalar_one_or_none():
+                        continue
+
+                title = "EngineeringOps agent needs input" if kind == "question" else "EngineeringOps agent needs permission"
+                message = prompt or ("Agent is waiting for your response." if kind == "question" else "Agent is waiting for permission.")
+
+                input_schema: Dict[str, Any]
+                if kind == "question" and options:
+                    input_schema = {
+                        "type": "object",
+                        "title": title,
+                        "description": message,
+                        "properties": {
+                            "response": {
+                                "type": "string",
+                                "title": "Choose an option",
+                                "enum": [str(o) for o in options if isinstance(o, (str, int, float, bool))],
+                            }
+                        },
+                        "required": ["response"],
+                    }
+                elif kind == "permission":
+                    input_schema = {
+                        "type": "object",
+                        "title": title,
+                        "description": message,
+                        "properties": {
+                            "decision": {
+                                "type": "string",
+                                "title": "Decision",
+                                "enum": ["accept", "accept_for_session", "reject"],
+                            }
+                        },
+                        "required": ["decision"],
+                    }
+                else:
+                    input_schema = {
+                        "type": "object",
+                        "title": title,
+                        "description": message,
+                        "properties": {
+                            "response": {"type": "string", "title": "Response"}
+                        },
+                        "required": ["response"],
+                    }
+
+                context_request = ContextRequest(
+                    task_id=task_id,
+                    requested_by=None,
+                    request_type=ContextType.AGENT_INPUT.value,
+                    message=message,
+                    requested_fields=[],
+                    status=ContextRequestStatus.PENDING.value,
+                    input_schema=input_schema,
+                    requested_by_agent=True,
+                    agent_context={
+                        "source": "developer_worker",
+                        "kind": kind,
+                        "sandbox_session_id": sandbox_session_id,
+                        "upstream_request_id": upstream_id or None,
+                        "raw": payload,
+                    },
+                )
+                db.add(context_request)
+                await db.commit()
+                await db.refresh(context_request)
+
+                await notify_profile_members(
+                    db=db,
+                    business_profile_id=business_profile_id,
+                    notification_type=NotificationType.AGENT_NEEDS_INPUT.value,
+                    title=title,
+                    message=message,
+                    priority=NotificationPriority.HIGH.value,
+                    task_id=task_id,
+                    context_request_id=context_request.id,
+                    data={
+                        "source": "developer_worker",
+                        "sandbox_session_id": sandbox_session_id,
+                        "upstream_request_id": upstream_id or None,
+                        "kind": kind,
+                    },
+                )
 
     async def get_session(self, user_id: str, session_id: str) -> Dict[str, Any]:
         return await self._session_runtime.get_session(user_id, session_id)
@@ -649,6 +1046,34 @@ class SandboxAgentService:
         lane = str((params or {}).get("lane") or "executing").strip()
         business_profile_id = str((params or {}).get("business_profile_id") or "").strip()
         task_type = str((params or {}).get("task_type") or "engineering_task").strip()
+        full_description = str((params or {}).get("full_description") or "").strip()
+        acceptance_criteria = str((params or {}).get("acceptance_criteria") or "").strip()
+        github_repo: Optional[Dict[str, Any]] = (params or {}).get("github_repo") or {}
+
+        repo_block = ""
+        repo_instruction = ""
+        if github_repo and isinstance(github_repo, dict):
+            owner = str(github_repo.get("owner") or "").strip()
+            name = str(github_repo.get("name") or "").strip()
+            clone_path = str(github_repo.get("clone_path") or f"/workspace/{name}").strip()
+            if owner and name:
+                repo_block = (
+                    f"  <github_repo owner=\"{owner}\" name=\"{name}\" clone_path=\"{clone_path}\" />\n"
+                )
+                repo_instruction = (
+                    f"    <instruction>The repository is at {clone_path}. "
+                    "It has been cloned/updated as a pre-step. Work within that directory.</instruction>\n"
+                    "    <instruction>After completing work, push a feature branch and open a PR. "
+                    "Include the PR URL in RESULT.</instruction>\n"
+                )
+
+        description_block = ""
+        if full_description:
+            description_block = f"  <full_description><![CDATA[{full_description[:4000]}]]></full_description>\n"
+
+        criteria_block = ""
+        if acceptance_criteria:
+            criteria_block = f"  <acceptance_criteria><![CDATA[{acceptance_criteria[:2000]}]]></acceptance_criteria>\n"
 
         return (
             "<developer_task_handoff>\n"
@@ -660,9 +1085,13 @@ class SandboxAgentService:
             f"    <business_profile_id>{business_profile_id}</business_profile_id>\n"
             f"    <summary><![CDATA[{summary}]]></summary>\n"
             "  </task>\n"
-            "  <instructions>\n"
+            + repo_block
+            + description_block
+            + criteria_block
+            + "  <instructions>\n"
             "    <instruction>You are the EngineeringOps Developer Worker.</instruction>\n"
-            "    <instruction>Start executing this task in the sandbox and propose the first concrete steps.</instruction>\n"
+            + repo_instruction
+            + "    <instruction>Start executing this task in the sandbox and propose the first concrete steps.</instruction>\n"
             "    <instruction>If details are missing, ask concise clarifying questions tied to the task id.</instruction>\n"
             "    <instruction>Keep the response concise and terminal-friendly.</instruction>\n"
             "  </instructions>\n"
@@ -674,9 +1103,43 @@ class SandboxAgentService:
             "- <step 3>\n"
             "BLOCKERS:\n"
             "- <or 'none'>\n"
+            "RESULT:\n"
+            "- <pr_url or 'in_progress'>\n"
             "  </response_format>\n"
             "</developer_task_handoff>"
         )
+
+    async def clone_repo_for_session(
+        self,
+        sandbox_session_id: str,
+        *,
+        owner: str,
+        name: str,
+        clone_path: str,
+        timeout_seconds: int = 60,
+    ) -> None:
+        """
+        Best-effort: clone or fast-forward pull the GitHub repo into the sandbox workspace.
+        Failures are logged but do not raise — the handoff continues regardless.
+        """
+        clone_url = f"https://github.com/{owner}/{name}.git"
+        command = (
+            f"git clone {clone_url} {clone_path} 2>/dev/null "
+            f"|| git -C {clone_path} pull --ff-only 2>/dev/null "
+            f"|| echo 'repo-already-up-to-date'"
+        )
+        prompt = self._build_command_prompt(command=command, cwd="/workspace", timeout_seconds=timeout_seconds)
+        try:
+            async for _ in self._iter_stream_events(sandbox_session_id, prompt, timeout_seconds=timeout_seconds + 15):
+                pass
+        except Exception as exc:
+            logger.warning(
+                "clone_repo_for_session failed for session %s repo %s/%s: %s",
+                sandbox_session_id,
+                owner,
+                name,
+                exc,
+            )
 
     def _hydrate_action_result(self, action: DevActionState) -> None:
         raw = action.output or ""
@@ -919,69 +1382,369 @@ class SandboxAgentService:
                 raw_detail="Missing SANDBOX_AGENT_BASE_URL",
             )
 
-        url = f"{self._base_url}/v1/sessions/{quote(sandbox_session_id)}/messages/stream"
+        key = self._decode_session_key(sandbox_session_id)
+        if key.get("kind") != "acp":
+            # Legacy OpenCode compat fallback
+            response = await self._request_json(
+                method="POST",
+                path=f"/opencode/session/{quote(str(key.get('session_id') or ''))}/message",
+                payload={"parts": [{"type": "text", "text": prompt}]},
+                expected_statuses={200},
+                timeout_seconds=float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds),
+                allow_empty=False,
+            )
+            text_parts: List[str] = []
+            if isinstance(response, dict) and isinstance(response.get("parts"), list):
+                for part in response.get("parts"):
+                    if isinstance(part, dict) and str(part.get("type") or "") == "text":
+                        t = part.get("text")
+                        if isinstance(t, str) and t:
+                            text_parts.append(t)
+            full_text = "".join(text_parts)
+            if full_text:
+                yield {"type": "item.delta", "data": {"item_id": "item-1", "delta": full_text}}
+                yield {"type": "turn.ended", "data": {}}
+            return
+
+        server_id = str(key.get("server_id") or "").strip()
+        session_id = str(key.get("session_id") or "").strip()
+        if not server_id or not session_id:
+            raise ValueError("Invalid ACP session key")
+
+        # Open SSE stream for ACP envelopes.
+        url = f"{self._base_url}/v1/acp/{quote(server_id)}"
         effective_timeout = float(timeout_seconds if timeout_seconds is not None else self._timeout_seconds)
         timeout = httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout))
+
+        prompt_rpc_id = int((_now().timestamp() * 1000) % 1_000_000_000)
+        prompt_env = {
+            "jsonrpc": "2.0",
+            "id": prompt_rpc_id,
+            "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+        }
+
+        full_text_parts: List[str] = []
+
+        async def _post_prompt() -> None:
+            await self._acp_call(server_id, prompt_env)
+
+        async def _create_context_request_from_envelope(envelope: Dict[str, Any]) -> None:
+            method = str(envelope.get("method") or "").lower()
+            if "question" not in method and "permission" not in method:
+                return
+            # We rely on envelope notifications to include a stable id.
+            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
+            req_id = (
+                str(params.get("questionId") or params.get("permissionId") or params.get("id") or "").strip()
+            )
+            if not req_id:
+                return
+
+            # Find internal session to parse task/business ids.
+            session: Optional[DevSessionState] = None
+            async with self._lock:
+                for s in self._sessions.values():
+                    if s.sandbox_session_id == sandbox_session_id:
+                        session = s
+                        break
+            if not session:
+                return
+
+            business_profile_id, task_id = self._try_extract_engineering_dev_ids(session.chat_session_id)
+            if not business_profile_id or not task_id:
+                return
+
+            title = "EngineeringOps agent needs input" if "question" in method else "EngineeringOps agent needs permission"
+            message = str(params.get("prompt") or params.get("message") or "Agent is waiting for your response.").strip()
+
+            input_schema: Dict[str, Any]
+            if "permission" in method:
+                input_schema = {
+                    "type": "object",
+                    "title": title,
+                    "description": message,
+                    "properties": {
+                        "decision": {
+                            "type": "string",
+                            "title": "Decision",
+                            "enum": ["accept", "accept_for_session", "reject"],
+                        }
+                    },
+                    "required": ["decision"],
+                }
+            else:
+                options = params.get("options") if isinstance(params.get("options"), list) else None
+                if options:
+                    input_schema = {
+                        "type": "object",
+                        "title": title,
+                        "description": message,
+                        "properties": {
+                            "response": {
+                                "type": "string",
+                                "title": "Choose an option",
+                                "enum": [str(o) for o in options],
+                            }
+                        },
+                        "required": ["response"],
+                    }
+                else:
+                    input_schema = {
+                        "type": "object",
+                        "title": title,
+                        "description": message,
+                        "properties": {"response": {"type": "string", "title": "Response"}},
+                        "required": ["response"],
+                    }
+
+            async with AsyncSessionLocal() as db:
+                stmt = select(ContextRequest.id).where(
+                    ContextRequest.task_id == task_id,
+                    ContextRequest.request_type == ContextType.AGENT_INPUT.value,
+                    ContextRequest.agent_context["upstream_request_id"].astext == req_id,  # type: ignore[attr-defined]
+                )
+                res = await db.execute(stmt)
+                if res.scalar_one_or_none():
+                    return
+
+                context_request = ContextRequest(
+                    task_id=task_id,
+                    requested_by=None,
+                    request_type=ContextType.AGENT_INPUT.value,
+                    message=message,
+                    requested_fields=[],
+                    status=ContextRequestStatus.PENDING.value,
+                    input_schema=input_schema,
+                    requested_by_agent=True,
+                    agent_context={
+                        "source": "developer_worker",
+                        "kind": "permission" if "permission" in method else "question",
+                        "upstream_request_id": req_id,
+                        "acp_server_id": server_id,
+                        "acp_session_id": session_id,
+                        "raw": {"method": envelope.get("method"), "params": params},
+                    },
+                )
+                db.add(context_request)
+                await db.commit()
+                await db.refresh(context_request)
+
+                await notify_profile_members(
+                    db=db,
+                    business_profile_id=business_profile_id,
+                    notification_type=NotificationType.AGENT_NEEDS_INPUT.value,
+                    title=title,
+                    message=message,
+                    priority=NotificationPriority.HIGH.value,
+                    task_id=task_id,
+                    context_request_id=context_request.id,
+                    data={
+                        "source": "developer_worker",
+                        "kind": "permission" if "permission" in method else "question",
+                        "upstream_request_id": req_id,
+                        "acp_server_id": server_id,
+                        "acp_session_id": session_id,
+                    },
+                )
+
+        def _iter_acp_envelopes(root: Any) -> List[Dict[str, Any]]:
+            """Extract candidate JSON-RPC envelopes from ACP SSE payloads.
+
+            sandbox-agent's ACP SSE stream may wrap JSON-RPC messages in one or more
+            transport envelopes (e.g. {"type": "message", "data": {...}}).
+            We normalize by walking the payload and returning any dicts that look like
+            JSON-RPC objects (contain jsonrpc/method or jsonrpc/result/error).
+            """
+
+            out: List[Dict[str, Any]] = []
+
+            def looks_like_rpc(obj: Dict[str, Any]) -> bool:
+                if "jsonrpc" in obj:
+                    if "method" in obj:
+                        return True
+                    if "result" in obj or "error" in obj:
+                        return True
+                return False
+
+            def walk(node: Any, depth: int = 0) -> None:
+                if depth > 6:
+                    return
+                if isinstance(node, dict):
+                    if looks_like_rpc(node):
+                        out.append(node)
+                    # Common wrappers
+                    if "data" in node:
+                        walk(node.get("data"), depth + 1)
+                    if "message" in node:
+                        walk(node.get("message"), depth + 1)
+                    for v in node.values():
+                        if isinstance(v, (dict, list)):
+                            walk(v, depth + 1)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item, depth + 1)
+
+            walk(root)
+
+            # De-dupe best-effort by stable signature.
+            seen: set[tuple] = set()
+            uniq: List[Dict[str, Any]] = []
+            for env in out:
+                sig = (
+                    env.get("jsonrpc"),
+                    env.get("id"),
+                    env.get("method"),
+                    json.dumps(env.get("params"), sort_keys=True, default=str) if "params" in env else None,
+                    json.dumps(env.get("result"), sort_keys=True, default=str) if "result" in env else None,
+                )
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                uniq.append(env)
+            return uniq
+
+
+        def _extract_text_deltas(envelope: Dict[str, Any]) -> List[str]:
+            method = str(envelope.get("method") or "")
+            method_l = method.lower()
+            # Keep this permissive: sandbox-agent frequently emits text via session/update.
+            if method and not any(k in method_l for k in ("message", "update", "output", "assistant")):
+                return []
+            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
+            out: List[str] = []
+
+            def walk(node: Any) -> None:
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        lk = str(k).lower()
+                        if lk in {"delta", "textdelta"} and isinstance(v, str) and v:
+                            out.append(v)
+                        if lk == "text" and isinstance(v, str) and v:
+                            # Only treat as a delta when the surrounding object looks like a text part.
+                            t = str(node.get("type") or "").lower()
+                            if t == "text":
+                                out.append(v)
+                        walk(v)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item)
+
+            walk(params)
+            return out
+
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream(
-                    method="POST",
+                    method="GET",
                     url=url,
-                    json={"message": prompt},
-                    headers=self._headers(),
+                    headers={**self._headers(), "Accept": "text/event-stream"},
                 ) as response:
                     if response.status_code >= 400:
-                        body = (await response.aread()).decode("utf-8", errors="replace")
-                        detail = body.strip()[:400] or f"HTTP {response.status_code}"
-                        if response.status_code >= 500:
-                            raise self._unavailable_error(
-                                message=f"Sandbox Agent stream failed ({response.status_code})",
-                                raw_detail=detail,
-                                status_code=response.status_code,
-                            )
-                        raise ValueError(f"Sandbox Agent stream failed ({response.status_code}): {detail}")
+                        detail = (await response.aread()).decode("utf-8", errors="replace")[:400]
+                        raise ValueError(f"ACP stream failed ({response.status_code}): {detail}")
 
-                    event_name: Optional[str] = None
-                    data_lines: List[str] = []
-                    async for line in response.aiter_lines():
-                        if line is None:
-                            continue
-                        stripped = line.strip("\r")
-                        if not stripped:
-                            if data_lines:
-                                decoded = self._decode_stream_event("\n".join(data_lines), event_name)
-                                if decoded is not None:
-                                    yield decoded
-                            event_name = None
-                            data_lines = []
-                            continue
-                        if stripped.startswith(":"):
-                            continue
-                        if stripped.startswith("event:"):
-                            event_name = stripped[6:].strip()
-                            continue
-                        if stripped.startswith("data:"):
-                            data_lines.append(stripped[5:].lstrip())
-                            continue
-                        if stripped.startswith("{"):
-                            decoded = self._decode_stream_event(stripped, event_name)
-                            if decoded is not None:
-                                yield decoded
+                    post_task = asyncio.create_task(_post_prompt())
+                    try:
+                        event_name: Optional[str] = None
+                        data_lines: List[str] = []
+                        async for line in response.aiter_lines():
+                            if line is None:
+                                continue
+                            stripped = line.strip("\r")
+                            if not stripped:
+                                if data_lines:
+                                    payload = "\n".join(data_lines).strip()
+                                    data_lines = []
+                                    env = None
+                                    with contextlib.suppress(Exception):
+                                        env = json.loads(payload)
+                                    if isinstance(env, dict) or isinstance(env, list):
+                                        envelopes = _iter_acp_envelopes(env)
+                                        # If we failed to detect a wrapper, treat the dict itself as a candidate.
+                                        if not envelopes and isinstance(env, dict):
+                                            envelopes = [env]
 
-                    if data_lines:
-                        decoded = self._decode_stream_event("\n".join(data_lines), event_name)
-                        if decoded is not None:
-                            yield decoded
+                                        for env2 in envelopes:
+                                            for delta in _extract_text_deltas(env2):
+                                                full_text_parts.append(delta)
+                                                yield {
+                                                    "type": "item.delta",
+                                                    "data": {"item_id": "item-1", "delta": delta},
+                                                }
+
+                                            with contextlib.suppress(Exception):
+                                                await _create_context_request_from_envelope(env2)
+
+                                            if env2.get("id") == prompt_rpc_id and ("result" in env2 or "error" in env2):
+                                                # If the prompt RPC returns an error, convert it into the runtime's
+                                                # canonical error event so the action fails loudly (instead of
+                                                # silently returning an empty turn).
+                                                if isinstance(env2.get("error"), dict):
+                                                    err = env2.get("error") or {}
+                                                    msg = str(err.get("message") or "Sandbox Agent prompt failed")
+                                                    yield {"type": "error", "data": {"message": msg, "raw": err}}
+                                                    raise StopAsyncIteration
+
+                                                # Heuristic: OpenCode ACP sometimes returns an empty end_turn result
+                                                # when the underlying provider call fails (no deltas, zero token usage).
+                                                # Treat this as an error so callers get actionable feedback.
+                                                result = env2.get("result") if isinstance(env2.get("result"), dict) else {}
+                                                usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+                                                total_tokens = usage.get("totalTokens")
+                                                if not full_text_parts and str(total_tokens) == "0":
+                                                    yield {
+                                                        "type": "error",
+                                                        "data": {
+                                                            "message": (
+                                                                "No model output received (usage.totalTokens=0). "
+                                                                "This usually means HybrIE/model credentials are missing or invalid."
+                                                            ),
+                                                            "raw": {"result": result},
+                                                        },
+                                                    }
+                                                    raise StopAsyncIteration
+
+                                                raise StopAsyncIteration
+                                event_name = None
+                                continue
+                            if stripped.startswith(":"):
+                                continue
+                            if stripped.startswith("event:"):
+                                event_name = stripped[6:].strip()
+                                continue
+                            if stripped.startswith("data:"):
+                                data_lines.append(stripped[5:].lstrip())
+                                continue
+                            if stripped.startswith("{"):
+                                # Some SSE implementations omit data: prefix.
+                                data_lines.append(stripped)
+
+                    except StopAsyncIteration:
+                        pass
+
+                    finally:
+                        with contextlib.suppress(Exception):
+                            post_task.cancel()
+
         except httpx.ReadTimeout as exc:
             raise self._unavailable_error(
-                message="Sandbox Agent stream timed out waiting for events",
+                message="Sandbox Agent ACP stream timed out waiting for events",
                 raw_detail=str(exc),
             ) from exc
         except httpx.RequestError as exc:
             raise self._unavailable_error(
-                message="Sandbox Agent stream request failed",
+                message="Sandbox Agent ACP stream request failed",
                 raw_detail=str(exc),
             ) from exc
+
+        final_text = "".join(full_text_parts).strip()
+        if final_text:
+            yield {
+                "type": "item.completed",
+                "data": {"item": {"item_id": "item-1", "content": [{"type": "text", "text": final_text}]}},
+            }
+        yield {"type": "turn.ended", "data": {}}
 
     def _decode_stream_event(self, raw_data: str, event_name: Optional[str]) -> Optional[Dict[str, Any]]:
         payload = (raw_data or "").strip()

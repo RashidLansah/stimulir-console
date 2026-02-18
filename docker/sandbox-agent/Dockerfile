@@ -1,7 +1,14 @@
 FROM node:22-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        openssh-client \
+        python3 \
+        python3-venv \
+        bash \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

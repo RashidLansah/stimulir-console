@@ -2848,6 +2848,7 @@ async def admin_list_traces(
     context_type: Optional[str] = Query(None, description="Filter by exact context type (e.g., growth_radar, growth_agent)"),
     context_type_prefix: Optional[str] = Query(None, description="Filter by context type prefix (e.g., growth_ for all growth traces)"),
     exclude_context_types: Optional[str] = Query(None, description="Comma-separated context types to exclude"),
+    model_provider_filter: Optional[str] = Query(None, alias="model_provider", description="Filter by model_provider (e.g., research_worker, bookkeeper_worker)"),
     limit: int = Query(50, le=200),
     offset: int = Query(0),
     db: AsyncSession = Depends(get_db),
@@ -2893,6 +2894,8 @@ async def admin_list_traces(
         agent_query = agent_query.where(
             or_(AgentChat.context_type.is_(None), ~AgentChat.context_type.in_(excluded))
         )
+    if model_provider_filter:
+        agent_query = agent_query.where(AgentChat.model_provider == model_provider_filter)
     agent_query = agent_query.limit(limit)
 
     result = await db.execute(agent_query)
@@ -3015,6 +3018,20 @@ async def admin_list_traces(
 
             stats_by_session = {str(s.session_id): s for s in session_stats}
 
+            # Map session_id -> latest durable fork created_by (bookkeeper vs research)
+            fork_created_by_by_session: dict[str, Optional[str]] = {}
+            try:
+                fork_rows = await db.execute(
+                    select(DurableSessionFork.session_id, DurableSessionFork.created_by)
+                    .where(DurableSessionFork.session_id.in_(session_ids))
+                    .distinct(DurableSessionFork.session_id)
+                    .order_by(DurableSessionFork.session_id, desc(DurableSessionFork.created_at))
+                )
+                for sid_val, created_by in fork_rows.all():
+                    fork_created_by_by_session[str(sid_val)] = created_by
+            except Exception:
+                fork_created_by_by_session = {}
+
             for sid in session_ids:
                 sid_str = str(sid)
                 task = durable_task_map.get(sid_str)
@@ -3030,6 +3047,12 @@ async def admin_list_traces(
                 error_msg = None
                 graduated = False
                 steps_completed = 0
+
+                fork_created_by = (fork_created_by_by_session.get(sid_str) or "")
+                durable_model_provider = "bookkeeper_worker" if "bookkeeper" in fork_created_by.lower() else "research_worker"
+                if model_provider_filter and model_provider_filter != durable_model_provider:
+                    continue
+                worker_label = "Bookkeeper" if durable_model_provider == "bookkeeper_worker" else "Research"
 
                 for e in events:
                     payload = e.payload or {}
@@ -3048,13 +3071,13 @@ async def admin_list_traces(
 
                 # Build title
                 if graduated:
-                    title = f"Research → Graduated ({confidence:.0%})" if confidence else "Research → Graduated"
+                    title = f"{worker_label} → Graduated ({confidence:.0%})" if confidence else f"{worker_label} → Graduated"
                 elif status == "failed":
-                    title = f"Research Failed: {error_msg or 'Unknown'}"
+                    title = f"{worker_label} Failed: {error_msg or 'Unknown'}"
                 elif steps_completed > 0:
-                    title = f"Research: {steps_completed} steps" + (f" ({confidence:.0%})" if confidence else "")
+                    title = f"{worker_label}: {steps_completed} steps" + (f" ({confidence:.0%})" if confidence else "")
                 else:
-                    title = "Research in progress..."
+                    title = f"{worker_label} in progress..."
                     status = "running"
 
                 # Apply status filter
@@ -3072,7 +3095,7 @@ async def admin_list_traces(
                     durable_session_id=sid_str,
                     business_profile_id=str(task.business_profile_id) if task and task.business_profile_id else None,
                     model_name=None,
-                    model_provider="research_worker",
+                    model_provider=durable_model_provider,
                     title=title,
                     context_type=f"{stats.event_count} events",
                     prompt_key=task.summary if task else None,
@@ -3156,14 +3179,29 @@ async def admin_get_trace_detail(
                 status = "failed"
                 error_msg = "Re-authentication required"
 
+        # Determine worker label from latest fork (best-effort)
+        worker_label = "Research"
+        try:
+            fork_res = await db.execute(
+                select(DurableSessionFork.created_by)
+                .where(DurableSessionFork.session_id == session_id)
+                .order_by(desc(DurableSessionFork.created_at))
+                .limit(1)
+            )
+            created_by = fork_res.scalar_one_or_none() or ""
+            if "bookkeeper" in str(created_by).lower():
+                worker_label = "Bookkeeper"
+        except Exception:
+            worker_label = "Research"
+
         # Build title
         graduated = any(e.event_type == "GRADUATION_COMPLETED" for e in events)
         if graduated:
-            title = f"Research → Graduated ({confidence:.0%})" if confidence else "Research → Graduated"
+            title = f"{worker_label} → Graduated ({confidence:.0%})" if confidence else f"{worker_label} → Graduated"
         elif status == "failed":
-            title = f"Research Failed: {error_msg or 'Unknown'}"
+            title = f"{worker_label} Failed: {error_msg or 'Unknown'}"
         else:
-            title = f"Research Execution ({len(events)} events)"
+            title = f"{worker_label} Execution ({len(events)} events)"
 
         # Convert events to messages format for UI compatibility
         messages = []

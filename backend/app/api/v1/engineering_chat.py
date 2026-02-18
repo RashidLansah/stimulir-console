@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps, rbac
+from app.core.config import settings
 from app.core.database import get_db
 from app.models.engineering_ops import EngineeringSandboxSession
 from app.models.task import BusinessProfile
@@ -517,11 +518,20 @@ async def _engineering_chat_stream_impl(
     mapping = result.scalar_one_or_none()
     created = False
     if not mapping:
+        server_id = f"engchat-{uuid4().hex[:12]}"
+        upstream = await sandbox_agent_service.create_acp_opencode_session(
+            server_id=server_id,
+            cwd="/workspace",
+        )
+        upstream_id = sandbox_agent_service._encode_acp_key(
+            server_id=str(upstream.get("serverId") or server_id),
+            session_id=str(upstream.get("sessionId") or ""),
+        )
         mapping = EngineeringSandboxSession(
             user_id=user_id,
             business_profile_id=business_profile_id,
             chat_session_id=chat_session_id,
-            sandbox_session_id=f"engchat-{uuid4().hex[:12]}",
+            sandbox_session_id=upstream_id,
             last_used_at=datetime.utcnow(),
         )
         db.add(mapping)
@@ -533,7 +543,22 @@ async def _engineering_chat_stream_impl(
         await db.commit()
 
     sandbox_session_id = mapping.sandbox_session_id
-    await sandbox_agent_service.ensure_remote_session(sandbox_session_id)
+    try:
+        await sandbox_agent_service.ensure_remote_session(sandbox_session_id)
+    except Exception:
+        # Session may have expired upstream; recreate and persist.
+        server_id = f"engchat-{uuid4().hex[:12]}"
+        upstream = await sandbox_agent_service.create_acp_opencode_session(
+            server_id=server_id,
+            cwd="/workspace",
+        )
+        upstream_id = sandbox_agent_service._encode_acp_key(
+            server_id=str(upstream.get("serverId") or server_id),
+            session_id=str(upstream.get("sessionId") or ""),
+        )
+        mapping.sandbox_session_id = upstream_id
+        await db.commit()
+        sandbox_session_id = upstream_id
 
     if created:
         await _bootstrap_mcp_files(db, business_profile_id=business_profile_id, sandbox_session_id=sandbox_session_id)
@@ -555,6 +580,34 @@ async def _engineering_chat_stream_impl(
     else:
         prompt = preamble + "\\n\\n" + _build_prompt_from_messages(request.messages)
 
+    # Trace this EngineeringOps chat in AgentChat so Overlord can filter it.
+    assistant_chunks: List[str] = []
+    trace_cm = None
+    trace = None
+    try:
+        from app.services.trace_logger import trace_chat
+
+        trace_cm = trace_chat(
+            db,
+            task_id=None,
+            business_profile_id=business_profile_id,
+            context_type="engineering_ops_chat",
+            created_by=UUID(user_id),
+        )
+        trace = await trace_cm.__aenter__()
+        trace.set_model(
+            getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
+            "sandbox-agent/opencode",
+        )
+        trace.set_title("EngineeringOps Chat")
+        if request.messages:
+            last_user = next((m for m in reversed(request.messages) if (m.role or "").lower() == "user"), None)
+            if last_user and (last_user.content or "").strip():
+                await trace.log_user_message((last_user.content or "").strip()[:12_000])
+    except Exception:
+        trace = None
+        trace_cm = None
+
     async for event in sandbox_agent_service.iter_prompt_events(
         sandbox_session_id=sandbox_session_id,
         prompt=prompt,
@@ -566,4 +619,16 @@ async def _engineering_chat_stream_impl(
             data = event.get("data") if isinstance(event.get("data"), dict) else {}
             delta = str(data.get("delta") or event.get("delta") or "")
             if delta:
+                assistant_chunks.append(delta)
                 yield delta
+
+    if trace is not None:
+        try:
+            await trace.log_assistant_message("".join(assistant_chunks).strip() or "(no response)")
+        except Exception:
+            pass
+    if trace_cm is not None:
+        try:
+            await trace_cm.__aexit__(None, None, None)
+        except Exception:
+            pass

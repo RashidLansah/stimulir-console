@@ -78,11 +78,11 @@ class ScreenRecorder:
             end_time = time.time()
             self.duration = end_time - self.start_time
             
-            # Export trace as video (simplified - just return trace dir)
-            # Playwright trace recording happens during browser context
-            # We return the path that would contain the video
-            
-            output_path = str(self.task_recordings_dir / f"{self.task_id}.webm")
+            # NOTE: This recorder currently does not generate a real video file.
+            # Only return a recording_path if the expected file exists so callers
+            # don't repeatedly 404 on the recordings endpoint.
+            expected = self.recordings_dir / f"{self.task_id}.webm"
+            output_path = str(expected) if expected.exists() else None
             
             self.recording = False
             self.logger.info(
@@ -90,8 +90,6 @@ class ScreenRecorder:
                 f"duration: {self.duration:.2f}s"
             )
             
-            # In a full implementation, you'd use ffmpeg to capture
-            # the browser window to video. For now, we just track duration.
             return output_path, self.duration
             
         except Exception as e:

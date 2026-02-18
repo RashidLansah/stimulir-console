@@ -43,6 +43,7 @@ import {
   BookOpen,
   Building2,
   ShieldCheck,
+  Terminal,
 } from 'lucide-react';
 
 interface Trace {
@@ -157,6 +158,8 @@ export function TracesViewer() {
   });
   const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set());
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [showFinanceDropdown, setShowFinanceDropdown] = useState(false);
+  const [showEngineeringDropdown, setShowEngineeringDropdown] = useState(false);
   const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
   const { addToast } = useToast();
 
@@ -164,6 +167,19 @@ export function TracesViewer() {
   const MAIN_CATEGORIES = [
     { id: 'all', label: 'All Traces', icon: MessageSquare, description: 'All activity traces', badge: null },
     { id: 'worker', label: 'Worker Tasks', icon: Cpu, description: 'Business customer task execution', badge: { icon: Building2, color: 'text-blue-500', label: 'Business' } },
+  ] as const;
+
+  // Finance worker traces (DurableSessionEvent)
+  const FINANCE_CATEGORIES = [
+    { id: 'finance_all', label: 'All Finance', icon: Building2, description: 'All finance worker traces' },
+    { id: 'finance_research', label: 'Finance: Research', icon: Search, description: 'Research worker durable traces' },
+    { id: 'finance_bookkeeper', label: 'Finance: Bookkeeper', icon: BookOpen, description: 'Bookkeeper worker durable traces' },
+  ] as const;
+
+  const ENGINEERING_CATEGORIES = [
+    { id: 'engineering_all', label: 'All Engineering', icon: Cpu, description: 'All EngineeringOps traces' },
+    { id: 'engineering_chat', label: 'Engineering: Chat', icon: MessageSquare, description: 'EngineeringOps Context Studio chats' },
+    { id: 'engineering_devworker', label: 'Engineering: Dev Worker', icon: Terminal, description: 'Developer Worker task handoffs' },
   ] as const;
 
   // Growth Engine trace categories (grouped under dropdown)
@@ -183,7 +199,11 @@ export function TracesViewer() {
 
   // Check if current filter is a growth filter
   const isGrowthFilter = categoryFilter.startsWith('growth_');
+  const isFinanceFilter = categoryFilter.startsWith('finance_');
+  const isEngineeringFilter = categoryFilter.startsWith('engineering_');
   const currentGrowthCategory = GROWTH_CATEGORIES.find(c => c.id === categoryFilter) || GROWTH_CATEGORIES[0];
+  const currentFinanceCategory = FINANCE_CATEGORIES.find(c => c.id === categoryFilter) || FINANCE_CATEGORIES[0];
+  const currentEngineeringCategory = ENGINEERING_CATEGORIES.find(c => c.id === categoryFilter) || ENGINEERING_CATEGORIES[0];
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -193,6 +213,22 @@ export function TracesViewer() {
       return () => document.removeEventListener('click', handleClickOutside);
     }
   }, [showGrowthDropdown]);
+
+  useEffect(() => {
+    const handleClickOutside = () => setShowFinanceDropdown(false);
+    if (showFinanceDropdown) {
+      document.addEventListener('click', handleClickOutside);
+      return () => document.removeEventListener('click', handleClickOutside);
+    }
+  }, [showFinanceDropdown]);
+
+  useEffect(() => {
+    const handleClickOutside = () => setShowEngineeringDropdown(false);
+    if (showEngineeringDropdown) {
+      document.addEventListener('click', handleClickOutside);
+      return () => document.removeEventListener('click', handleClickOutside);
+    }
+  }, [showEngineeringDropdown]);
 
   const toggleMessageExpansion = (messageId: string) => {
     setExpandedMessages(prev => {
@@ -222,12 +258,29 @@ export function TracesViewer() {
         if (categoryFilter === 'worker') {
           // Worker tasks - exclude growth context types (business task traces)
           params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+        } else if (categoryFilter === 'finance_all') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
         } else if (categoryFilter === 'growth_all') {
           // All Growth traces - include all growth context types
           params.context_type_prefix = 'growth_';
         } else if (categoryFilter.startsWith('growth_')) {
           // Specific growth category
           params.context_type = categoryFilter;
+        } else if (categoryFilter === 'finance_research') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+          params.model_provider = 'research_worker';
+        } else if (categoryFilter === 'finance_bookkeeper') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+          params.model_provider = 'bookkeeper_worker';
+        } else if (categoryFilter === 'engineering_all') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+          params.context_type_prefix = 'engineering_ops_';
+        } else if (categoryFilter === 'engineering_chat') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+          params.context_type = 'engineering_ops_chat';
+        } else if (categoryFilter === 'engineering_devworker') {
+          params.exclude_context_types = 'growth_radar,growth_signal,growth_lead,growth_agent,growth_playbook,growth_experiment,growth_llm';
+          params.context_type = 'engineering_ops_devworker';
         }
       }
       const res = await apiClient.get('/api/v1/admin/traces', { params });
@@ -596,6 +649,135 @@ export function TracesViewer() {
         </div>
 
         {/* Growth Engine Dropdown */}
+        {/* Finance Dropdown */}
+        <div className="relative">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowFinanceDropdown(!showFinanceDropdown);
+            }}
+            className={cn(
+              "relative flex items-center gap-2 px-3 py-1.5 text-sm rounded-lg transition-colors",
+              isFinanceFilter
+                ? "bg-gradient-to-r from-sky-500 to-blue-600 text-white"
+                : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
+            )}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            <span>{isFinanceFilter ? currentFinanceCategory.label : 'Finance'}</span>
+            <ChevronDown
+              className={cn(
+                "w-3.5 h-3.5 transition-transform",
+                showFinanceDropdown && "rotate-180"
+              )}
+            />
+          </button>
+
+          <AnimatePresence>
+            {showFinanceDropdown && (
+              <motion.div
+                initial={{ opacity: 0, y: -10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="absolute top-full left-0 mt-2 w-56 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+              >
+                <div className="p-1">
+                  {FINANCE_CATEGORIES.map((cat) => {
+                    const Icon = cat.icon;
+                    const isActive = categoryFilter === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        onClick={() => {
+                          setCategoryFilter(cat.id);
+                          setShowFinanceDropdown(false);
+                          setShowGrowthDropdown(false);
+                        }}
+                        className={cn(
+                          "w-full flex items-center gap-3 px-3 py-2 text-left rounded-lg transition-colors",
+                          isActive ? "bg-primary/10 text-primary" : "hover:bg-secondary"
+                        )}
+                      >
+                        <Icon className="w-4 h-4" />
+                        <div className="flex-1">
+                          <div className="text-sm font-medium">{cat.label}</div>
+                          <div className="text-xs text-muted-foreground">{cat.description}</div>
+                        </div>
+                        {isActive && <CheckCircle2 className="w-4 h-4" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        {/* Engineering Dropdown */}
+        <div className="relative">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowEngineeringDropdown(!showEngineeringDropdown);
+            }}
+            className={cn(
+              "relative flex items-center gap-2 px-3 py-1.5 text-sm rounded-lg transition-colors",
+              isEngineeringFilter
+                ? "bg-gradient-to-r from-slate-700 to-slate-900 text-white"
+                : "bg-secondary hover:bg-secondary/80 text-muted-foreground"
+            )}
+          >
+            <Cpu className="w-3.5 h-3.5" />
+            <span>{isEngineeringFilter ? currentEngineeringCategory.label : 'Engineering'}</span>
+            <ChevronDown
+              className={cn(
+                "w-3.5 h-3.5 transition-transform",
+                showEngineeringDropdown && "rotate-180"
+              )}
+            />
+          </button>
+
+          <AnimatePresence>
+            {showEngineeringDropdown && (
+              <motion.div
+                initial={{ opacity: 0, y: -10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -10 }}
+                className="absolute top-full left-0 mt-2 w-64 bg-card border border-border rounded-xl shadow-lg z-50 overflow-hidden"
+              >
+                <div className="p-1">
+                  {ENGINEERING_CATEGORIES.map((cat) => {
+                    const Icon = cat.icon;
+                    const isActive = categoryFilter === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        onClick={() => {
+                          setCategoryFilter(cat.id);
+                          setShowEngineeringDropdown(false);
+                          setShowFinanceDropdown(false);
+                          setShowGrowthDropdown(false);
+                        }}
+                        className={cn(
+                          "w-full flex items-center gap-3 px-3 py-2 text-left rounded-lg transition-colors",
+                          isActive ? "bg-primary/10 text-primary" : "hover:bg-secondary"
+                        )}
+                      >
+                        <Icon className="w-4 h-4" />
+                        <div className="flex-1">
+                          <div className="text-sm font-medium">{cat.label}</div>
+                          <div className="text-xs text-muted-foreground">{cat.description}</div>
+                        </div>
+                        {isActive && <CheckCircle2 className="w-4 h-4" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
         <div className="relative">
           <button
             onClick={(e) => {

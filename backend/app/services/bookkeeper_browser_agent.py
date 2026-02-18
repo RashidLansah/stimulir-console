@@ -195,6 +195,58 @@ class BookkeeperBrowserAgent:
             "error": "Max retries exceeded",
         }
 
+    async def verify_reconciliation(
+        self,
+        *,
+        vendor: str,
+        amount: str,
+        currency: str,
+        task_id: str,
+        storage_state: Dict[str, Any] = None,
+        prompt: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Agent 2: Read-only browser verification that the reconciled transaction appears
+        in Xero's reconciled transactions list.
+
+        Returns:
+            {"verified": bool, "found_transaction": dict | None, "error": str | None}
+        """
+        service_url = self._get_service_url()
+        verify_url = f"{service_url}/verify-reconciliation"
+
+        payload = {
+            "vendor": vendor,
+            "amount": amount,
+            "currency": currency,
+            "task_id": task_id,
+            "storage_state": storage_state or {},
+            "task_description": prompt,
+        }
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(120.0)  # Lighter task — 2 min is sufficient
+            ) as client:
+                response = await client.post(verify_url, json=payload)
+                if response.status_code == 200:
+                    data = response.json() or {}
+                    return {
+                        "verified": bool(data.get("verified")),
+                        "found_transaction": data.get("found_transaction"),
+                        "error": data.get("error"),
+                    }
+                else:
+                    return {
+                        "verified": False,
+                        "found_transaction": None,
+                        "error": f"Browser service returned {response.status_code}: {response.text[:300]}",
+                    }
+        except httpx.TimeoutException as exc:
+            return {"verified": False, "found_transaction": None, "error": f"Timeout: {exc}"}
+        except httpx.RequestError as exc:
+            return {"verified": False, "found_transaction": None, "error": f"Request error: {exc}"}
+
     async def probe_auth(self, *, task_id: str, storage_state: Dict[str, Any]) -> Dict[str, Any]:
         """Probe provider auth status (LLM-free)."""
         service_url = self._get_service_url()

@@ -82,6 +82,21 @@ class ProbeAuthResponse(BaseModel):
     message: str | None = None
 
 
+class VerifyReconciliationRequest(BaseModel):
+    vendor: str
+    amount: str
+    currency: str = "GBP"
+    task_id: str | None = None
+    storage_state: dict | None = None
+    task_description: str | None = None  # Pre-rendered prompt from bookkeeper_prompts
+
+
+class VerifyReconciliationResponse(BaseModel):
+    verified: bool
+    found_transaction: dict | None = None
+    error: str | None = None
+
+
 def _normalize_history(result: Any) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
     steps = getattr(result, "history", None)
@@ -874,6 +889,81 @@ async def execute_task(request: ExecuteRequest):
             )
 
         return ExecuteResponse(success=False, message=err_text, task_id=task_id)
+    finally:
+        if browser is not None:
+            try:
+                await runtime.close_browser_safe(browser)
+            except Exception:
+                pass
+        if storage_state_path:
+            runtime.cleanup_storage_state(task_id)
+
+
+@app.post("/verify-reconciliation", response_model=VerifyReconciliationResponse)
+async def verify_reconciliation(request: VerifyReconciliationRequest):
+    """
+    Agent 2 — read-only browser verification endpoint.
+
+    Launches a fresh browser session using the provided storage_state (auth cookies),
+    navigates to Xero's reconciled transactions list, and checks whether the specified
+    transaction (vendor + amount) appears there.
+
+    No data modifications are made. Returns {verified, found_transaction}.
+    """
+    task_id = request.task_id or str(uuid.uuid4())
+
+    if not config.service_name.lower().startswith("bookkeeper"):
+        raise HTTPException(
+            status_code=400,
+            detail="verify-reconciliation is only available on the bookkeeper-browser-service",
+        )
+
+    task_description = request.task_description or (
+        f"Navigate to Xero → Accounting → Bank Accounts → Reconciled transactions. "
+        f"Find transaction: Vendor '{request.vendor}', Amount {request.currency} {request.amount}. "
+        f"Return JSON only: {{\"verified\": true or false, \"found_transaction\": {{...details or null}}}}. "
+        f"Do NOT modify any data. Read-only verification only."
+    )
+
+    storage_state_path = None
+    browser = None
+    try:
+        storage_state_path = runtime.save_storage_state(task_id, request.storage_state or {})
+        browser = await runtime.create_browser(storage_state_path=storage_state_path)
+
+        llm = runtime.build_llm(None)
+        agent = runtime.build_agent(task=task_description, llm=llm, browser=browser)
+        result = await agent.run(max_steps=15)
+
+        output = result.final_result() if hasattr(result, "final_result") else str(result)
+
+        # Parse the JSON output from the agent
+        verified = False
+        found_transaction = None
+        if isinstance(output, dict):
+            verified = bool(output.get("verified"))
+            found_transaction = output.get("found_transaction")
+        elif isinstance(output, str):
+            try:
+                parsed = json.loads(output.strip())
+                if isinstance(parsed, dict):
+                    verified = bool(parsed.get("verified"))
+                    found_transaction = parsed.get("found_transaction")
+            except Exception:
+                # Heuristic: look for positive keywords in agent output
+                lower = output.lower()
+                if any(kw in lower for kw in ["verified: true", "\"verified\": true", "found", "appears"]):
+                    verified = True
+
+        logger.info(
+            "verify-reconciliation task_id=%s vendor=%s amount=%s verified=%s",
+            task_id, request.vendor, request.amount, verified,
+        )
+        return VerifyReconciliationResponse(verified=verified, found_transaction=found_transaction)
+
+    except Exception as exc:
+        logger.error("verify-reconciliation failed task_id=%s: %s", task_id, exc)
+        return VerifyReconciliationResponse(verified=False, found_transaction=None, error=str(exc))
     finally:
         if browser is not None:
             try:

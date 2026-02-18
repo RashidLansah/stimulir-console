@@ -28,11 +28,24 @@ def _compute_backoff_seconds(attempt_count: int) -> int:
 
 
 def _desired_linear_state_key(task_status: str) -> Optional[str]:
+    """
+    Map Console task status to the key used in config.state_ids.
+
+    Operators populate config.state_ids with the actual Linear workflow state UUIDs:
+      {
+        "in_progress": "<linear_state_id>",
+        "in_review": "<linear_state_id>",   # Engineering Ops: Human Review lane
+        "done": "<linear_state_id>",
+        "todo": "<linear_state_id>",
+        "canceled": "<linear_state_id>"
+      }
+    """
     s = (task_status or "").strip().lower()
     if s == "leased":
         return "in_progress"
     if s == "needs_context":
-        return "blocked"
+        # Engineering Ops: in_review takes priority; fall back to blocked for Finance Ops tasks.
+        return "in_review"
     if s in {"approved", "completed"}:
         return "done"
     if s == "failed":
@@ -74,6 +87,9 @@ async def _process_linear_event(db, outbox: OpsOutboxEvent) -> None:
 
     desired_state_key = _desired_linear_state_key(str(new_status or ""))
     desired_state_id = state_ids.get(desired_state_key) if desired_state_key else None
+    # Fallback: in_review → blocked (Finance Ops tasks may use the older key name)
+    if not desired_state_id and desired_state_key == "in_review":
+        desired_state_id = state_ids.get("blocked")
 
     label_keys = payload.get("label_keys") or []
     label_ids: list[str] = []

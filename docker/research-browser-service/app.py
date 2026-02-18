@@ -553,14 +553,13 @@ async def execute_research_task(
         browser = await create_browser(storage_state_path=storage_state_path)
         page = await open_page_for_capture(browser)
 
-        # Start recording if enabled
+        # Start recording if enabled (best-effort; recording may be stubbed).
         if record_session and config.RECORDING_ENABLED:
             try:
                 from recorder import ScreenRecorder
+
                 recorder = ScreenRecorder(task_id, recordings_dir=str(config.RECORDINGS_DIR))
-                if recorder.start():
-                    recording_path, recording_duration = recorder.stop()
-                else:
+                if not recorder.start():
                     logger.warning("Failed to start recording, continuing without it")
                     recorder = None
             except ImportError as e:
@@ -647,12 +646,49 @@ async def execute_research_task(
 
                 history.append(step_data)
 
+        # Stop recording before returning so the response includes the final path.
+        if recorder:
+            try:
+                recording_path, recording_duration = recorder.stop()
+            except Exception:
+                logger.warning("Failed to stop recording cleanly")
+            finally:
+                recorder = None
+
+        output = None
+        try:
+            output = result.final_result() if hasattr(result, "final_result") else str(result)
+        except Exception:
+            output = None
+
+        is_done = None
+        try:
+            is_done = bool(result.is_done()) if hasattr(result, "is_done") else None
+        except Exception:
+            is_done = None
+
+        # Research often produces useful partial output even if the agent doesn't mark itself done.
+        # Treat non-empty output as success so the backend can validate/parse it.
+        output_text = str(output).strip() if output is not None else ""
+        success = bool(output_text) if is_done is None else (bool(output_text) or is_done)
+
+        reason = None
+        message = None
+        if not success and is_done is False:
+            reason = "agent_not_done"
+            message = "Agent stopped before returning a final result"
+        elif success and is_done is False:
+            reason = "agent_not_done"
+            message = "Agent stopped early; returning partial output"
+
         logger.info(f"Research task {task_id} completed: {len(history)} steps")
 
         return {
-            "success": result.is_done() if hasattr(result, "is_done") else True,
-            "output": result.final_result() if hasattr(result, "final_result") else str(result),
+            "success": success,
+            "output": output,
             "history": history,
+            "reason": reason,
+            "message": message,
             "recording_path": recording_path,
             "recording_duration": recording_duration,
         }
@@ -668,7 +704,10 @@ async def execute_research_task(
     finally:
         # Cleanup
         if recorder:
-            recording_path, recording_duration = recorder.stop()
+            try:
+                recorder.stop()
+            except Exception:
+                pass
 
         if browser:
             try:
@@ -736,10 +775,11 @@ async def execute_task(request: ExecuteRequest):
             success=result.get("success", False),
             output=result.get("output"),
             history=result.get("history", []),
+            reason=result.get("reason"),
+            message=result.get("message") or result.get("error"),
             recording_path=result.get("recording_path"),
             recording_duration=result.get("recording_duration"),
             task_id=task_id,
-            message=result.get("error"),
         )
 
     finally:

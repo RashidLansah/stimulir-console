@@ -1,6 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
-import { Beaker, ChevronLeft, ChevronRight, ChevronsDown, ChevronsUp, GripVertical, Link2, Plus, Radar, Send, Terminal, UserPlus, X } from 'lucide-react';
+import {
+  Beaker,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsDown,
+  ChevronsUp,
+  FileText,
+  GripVertical,
+  Image,
+  Link2,
+  Monitor,
+  Plus,
+  Radar,
+  Send,
+  Terminal,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
@@ -580,10 +598,8 @@ function ChatInputArea({
 	                      position: 'fixed',
 	                      left: Math.max(12, composerRect.left),
 	                      width: Math.min(composerRect.width, window.innerWidth - 24),
-	                      top: Math.max(
-	                        12,
-	                        composerRect.top - Math.max(220, Math.min(420, composerRect.top - 24)) - 8
-	                      ),
+	                      bottom: Math.max(12, window.innerHeight - composerRect.top + 8),
+	                      maxHeight: Math.max(220, Math.min(420, composerRect.top - 24)),
 	                    }}
 	                    onMouseDown={(e) => e.stopPropagation()}
 	                  >
@@ -591,7 +607,7 @@ function ChatInputArea({
 	                      <div className="min-w-0">
 	                        <div className="text-[12px] font-bold text-foreground">Tools</div>
 	                        <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-	                          Type to filter, click to insert
+	                          Type to filter, click to insert. Camera/photos/files coming soon.
 	                        </div>
 	                      </div>
 	                      <button
@@ -603,21 +619,53 @@ function ChatInputArea({
 	                        <X className="h-4 w-4" />
 	                      </button>
 	                    </div>
-	                    <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
-	                      <input
-	                        ref={toolsSearchRef}
-	                        value={toolsDrawerQuery}
-	                        onChange={(e) => setToolsDrawerQuery(e.target.value)}
-	                        placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
-	                        className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
-	                      />
-	                    </div>
-	                    <div
-	                      className="overflow-auto"
-	                      style={{
-	                        maxHeight: Math.max(180, Math.min(360, composerRect.top - 24)),
-	                      }}
-	                    >
+                <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2.5">
+                  <input
+                    ref={toolsSearchRef}
+                    value={toolsDrawerQuery}
+                    onChange={(e) => setToolsDrawerQuery(e.target.value)}
+                    placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
+                    className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
+                  />
+                </div>
+                <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      <span className="inline-flex items-center justify-center gap-1.5">
+                        <Camera className="h-3.5 w-3.5" />
+                        Camera
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      <span className="inline-flex items-center justify-center gap-1.5">
+                        <Image className="h-3.5 w-3.5" />
+                        Photos
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      <span className="inline-flex items-center justify-center gap-1.5">
+                        <FileText className="h-3.5 w-3.5" />
+                        Files
+                      </span>
+                    </button>
+                  </div>
+                </div>
+	                    <div className="overflow-auto">
 	                      {toolsDrawerSuggestions.length === 0 ? (
 	                        <div className="px-3 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>
 	                      ) : (
@@ -726,20 +774,7 @@ function ChatInputArea({
 	            ref={composerRef}
 	            className="flex items-end gap-3 rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 shadow-[var(--chat-shadow-lg)] transition-shadow focus-within:border-[hsl(var(--chat-accent,27_55%_63%))]/40 focus-within:shadow-[0_0_0_3px_hsl(27_55%_63%/0.08)]"
 	          >
-	            {isMobilePlatform ? (
-	              <button
-	                type="button"
-                onClick={() => {
-                  setToolsDrawerQuery('');
-                  setToolsDrawerOpen(true);
-                }}
-                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
-                aria-label="Open tools"
-                title="Tools"
-	              >
-	                <Plus className="h-4 w-4" />
-	              </button>
-	            ) : canOpenTools ? (
+	            {canOpenTools ? (
 	              <button
 	                type="button"
 	                onClick={() => {
@@ -750,12 +785,11 @@ function ChatInputArea({
 	                  setToolsDrawerQuery('');
 	                  setToolsDrawerOpen(true);
 	                }}
-	                className="inline-flex h-10 flex-shrink-0 items-center gap-2 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+	                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
 	                aria-label="Open tools"
 	                title="Tools"
 	              >
-	                <GripVertical className="h-4 w-4" />
-	                <span className="text-[12px] font-semibold">Tools</span>
+	                <Plus className="h-4 w-4" />
 	              </button>
 	            ) : null}
 	            <textarea
@@ -842,7 +876,7 @@ function ChatInputArea({
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-sm font-bold text-foreground">Tools</div>
-                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert</div>
+                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Camera/photos/files coming soon.</div>
                     </div>
                     <button
                       type="button"
@@ -861,6 +895,35 @@ function ChatInputArea({
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   </div>
+                <div className="px-4 pb-2 border-b border-[hsl(var(--chat-border,30_15%_90%))]">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      Camera (soon)
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      Photos (soon)
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
+                      title="Coming soon"
+                    >
+                      Files (soon)
+                    </button>
+                  </div>
+                </div>
+
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   {toolsDrawerSuggestions.length === 0 ? (
                     <div className="px-4 py-6 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">No matching tools.</div>

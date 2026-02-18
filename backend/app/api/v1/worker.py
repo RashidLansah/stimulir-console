@@ -1212,6 +1212,7 @@ class ExecutionDetailResponse(BaseModel):
     lease_age_seconds: Optional[int] = None
     last_durable_event_at: Optional[str] = None
     stalled: bool = False
+    fork_created_by: Optional[str] = None  # created_by on latest durable fork ("bookkeeper-worker", "choreo-worker", etc.)
 
 
 @router.get("/execution/{task_id}", response_model=ExecutionDetailResponse)
@@ -1250,6 +1251,7 @@ async def get_execution_detail(
     timeline_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = "none"
     timeline_missing_reason: Optional[str] = None
     source_task: Optional[Task] = None
+    fork_created_by: Optional[str] = None
 
     if task.source_task_id:
         source_result = await db.execute(select(Task).where(Task.id == task.source_task_id))
@@ -1363,6 +1365,8 @@ async def get_execution_detail(
             latest_fork = fork_result.scalar_one_or_none()
             if not latest_fork:
                 continue
+            if fork_created_by is None:
+                fork_created_by = latest_fork.created_by
             event_result = await db.execute(
                 select(DurableSessionEvent)
                 .where(
@@ -1431,10 +1435,11 @@ async def get_execution_detail(
     timeline_state = "completed"
     if is_executing and not attempts:
         timeline_state = "waiting_for_first_step"
+        _worker_label = "Bookkeeper" if (task.leased_by or "").lower().find("bookkeeper") >= 0 else "Research"
         timeline.append({
             "type": "start",
             "timestamp": task.leased_at.isoformat() if task.leased_at else None,
-            "description": f"Research attempt #{task.attempt_count or 1} started",
+            "description": f"{_worker_label} attempt #{task.attempt_count or 1} started",
             "worker_id": task.leased_by,
         })
     elif attempts:
@@ -1444,6 +1449,20 @@ async def get_execution_detail(
         timeline_source = "execution_timeline"
     elif timeline_source == "none" and timeline:
         timeline_source = "durable_events"
+
+    # Resolve fork_created_by if not yet populated (e.g. when execution_timeline was used and the
+    # durable-events block was skipped).  This single-row query is cheap and ensures the UI always
+    # knows which worker owns the trace so it can label it correctly (bookkeeper vs research).
+    if fork_created_by is None:
+        _fork_res = await db.execute(
+            select(DurableSessionFork)
+            .where(DurableSessionFork.session_id == task.id)
+            .order_by(DurableSessionFork.created_at.desc())
+            .limit(1)
+        )
+        _latest = _fork_res.scalar_one_or_none()
+        if _latest:
+            fork_created_by = _latest.created_by
 
     timeline_event_count = len(execution_timeline or []) if timeline_source == "execution_timeline" else len(timeline)
     flow_steps: list[dict] = []
@@ -2000,6 +2019,7 @@ async def get_execution_detail(
         lease_age_seconds=lease_age_seconds,
         last_durable_event_at=last_event_at.isoformat() if last_event_at else None,
         stalled=stalled,
+        fork_created_by=fork_created_by,
     )
 
 

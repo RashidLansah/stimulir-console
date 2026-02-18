@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Beaker, Link2, Radar, Send, Terminal, UserPlus } from 'lucide-react';
+import { Beaker, FileText, Image, Link2, Monitor, Plus, Radar, Send, Terminal, UserPlus } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
 import { cn } from '@/lib/utils';
@@ -68,6 +68,7 @@ export function TaskValidationChatBar({
   const [caretPos, setCaretPos] = useState<number>(0);
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => {
     try {
       const raw = localStorage.getItem('stimulir_task_chat_exec_target_v1');
@@ -147,11 +148,12 @@ export function TaskValidationChatBar({
     [caretPos, input]
   );
 
-  const mentionSuggestions: MentionSuggestion[] = useMemo(() => {
-    if (!currentMention.startsWith('@')) return [];
-    const needle = currentMention.toLowerCase();
+  const buildSuggestions = useCallback(
+    (needleRaw: string): MentionSuggestion[] => {
+      if (!needleRaw.startsWith('@')) return [];
+      const needle = needleRaw.toLowerCase();
 
-    const suggestions: MentionSuggestion[] = [];
+      const suggestions: MentionSuggestion[] = [];
 
     // Always available: developer worker attach (handled inside Context Studio on send)
     if (['@developer', '@dev', '@developer-worker', '@dev-worker', '@developer_worker'].some((c) => c.startsWith(needle))) {
@@ -251,8 +253,13 @@ export function TaskValidationChatBar({
       }
     }
 
-    return suggestions;
-  }, [currentMention, opsDomain]);
+      return suggestions;
+    },
+    [opsDomain]
+  );
+
+  const mentionSuggestions: MentionSuggestion[] = useMemo(() => buildSuggestions(currentMention), [buildSuggestions, currentMention]);
+  const toolsSuggestions: MentionSuggestion[] = useMemo(() => buildSuggestions('@'), [buildSuggestions]);
 
   useEffect(() => {
     setMentionSelectedIndex(0);
@@ -260,7 +267,9 @@ export function TaskValidationChatBar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMention]);
 
-  const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
+  // Disable @-triggered tool suggestions in this chat bar.
+  const suggestionsOpen = false;
+  const toolsOpen = toolsMenuOpen && toolsSuggestions.length > 0;
 
   const submit = async () => {
     const text = input.trim();
@@ -377,22 +386,73 @@ export function TaskValidationChatBar({
           ) : null}
           <span className="text-muted-foreground/70">{executionHint}</span>
         </div>
-        <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="relative w-full flex-1">
-              {suggestionsOpen ? (
-                <div className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-2xl border border-border bg-card shadow-lg">
-                  <div className="px-3 py-2 text-[10px] font-semibold text-muted-foreground/70">Tools</div>
-                  <div className="max-h-[240px] overflow-auto">
-                    {mentionSuggestions.map((suggestion, idx) => (
-                      <button
-                        key={suggestion.key}
-                        type="button"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          setMentionSelectedIndex(idx);
-                          insertMention(suggestion.command);
-                        }}
+          <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsMenuOpen((v) => !v);
+                  setMentionDismissed(false);
+                  requestAnimationFrame(() => textareaRef.current?.focus());
+                }}
+                className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground hover:bg-secondary/60 hover:text-foreground transition-colors"
+                aria-label="Open tools"
+                title="Tools"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+              <div className="relative w-full flex-1">
+               {toolsOpen || suggestionsOpen ? (
+                 <div className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-2xl border border-border bg-card shadow-lg">
+                   <div className="px-3 py-2 text-[10px] font-semibold text-muted-foreground/70">Tools</div>
+                   <div className="px-3 pb-2">
+                     <div className="flex items-center gap-2">
+                       <button
+                         type="button"
+                         disabled
+                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                         title="Coming soon"
+                       >
+                         <span className="inline-flex items-center justify-center gap-1.5">
+                           <Monitor className="h-3.5 w-3.5" />
+                           Screenshot
+                         </span>
+                       </button>
+                       <button
+                         type="button"
+                         disabled
+                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                         title="Coming soon"
+                       >
+                         <span className="inline-flex items-center justify-center gap-1.5">
+                           <Image className="h-3.5 w-3.5" />
+                           Photos
+                         </span>
+                       </button>
+                       <button
+                         type="button"
+                         disabled
+                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
+                         title="Coming soon"
+                       >
+                         <span className="inline-flex items-center justify-center gap-1.5">
+                           <FileText className="h-3.5 w-3.5" />
+                           Files
+                         </span>
+                       </button>
+                     </div>
+                   </div>
+                   <div className="max-h-[240px] overflow-auto">
+                     {(toolsOpen ? toolsSuggestions : mentionSuggestions).map((suggestion, idx) => (
+                       <button
+                         key={suggestion.key}
+                         type="button"
+                         onMouseDown={(e) => e.preventDefault()}
+                         onClick={() => {
+                           setMentionSelectedIndex(idx);
+                           insertMention(suggestion.command);
+                           setToolsMenuOpen(false);
+                         }}
                         className={cn(
                           'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
                           idx === mentionSelectedIndex ? 'bg-secondary/60' : 'hover:bg-secondary/60'
@@ -432,6 +492,12 @@ export function TaskValidationChatBar({
                   setCaretPos(el.selectionStart ?? el.value.length);
                 }}
                 onKeyDown={(e) => {
+                  if (toolsOpen && e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setToolsMenuOpen(false);
+                    return;
+                  }
                   if (suggestionsOpen) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
@@ -447,12 +513,14 @@ export function TaskValidationChatBar({
                       e.preventDefault();
                       const picked = mentionSuggestions[mentionSelectedIndex];
                       if (picked) insertMention(picked.command);
+                      setToolsMenuOpen(false);
                       return;
                     }
                   if (e.key === 'Escape') {
                     e.preventDefault();
                     e.stopPropagation(); // prevent global Esc from closing the chat; Esc should close the tool menu first
                     setMentionDismissed(true);
+                    setToolsMenuOpen(false);
                     return;
                   }
                 }

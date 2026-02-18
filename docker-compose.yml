@@ -85,12 +85,25 @@ services:
     environment:
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - HYBRIE_API_URL=http://hybrie:8080
+      - HYBRIE_ENDPOINT=http://hybrie:8080
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
+      - OPENCODE_CONFIG=/workspace/docker/sandbox-agent/opencode.json
+      - OPENCODE_COMPAT_PROXY_URL=http://127.0.0.1:3199
+      - SANDBOX_AGENT_LOG_STDOUT=1
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     command:
       - sh
       - -lc
-      - sandbox-agent server --token "${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}" --host 0.0.0.0 --port 2468
+      - |
+        sandbox-agent install-agent opencode >/dev/null 2>&1 || true
+        ln -sf /root/.local/share/sandbox-agent/bin/opencode /usr/local/bin/opencode || true
+        ln -sf /root/.local/share/sandbox-agent/bin/agent_processes/opencode-acp /usr/local/bin/opencode-acp || true
+        # Run a native OpenCode server configured for HybrIE, then let sandbox-agent
+        # proxy /opencode requests to it.
+        opencode serve --hostname 127.0.0.1 --port 3199 --log-level INFO >/tmp/opencode-serve.log 2>&1 &
+        sandbox-agent server --token "${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}" --host 0.0.0.0 --port 2468
     volumes:
       - ./:/workspace
       - sandbox-agent-data:/root/.local/share/sandbox-agent
@@ -320,6 +333,8 @@ services:
     ports:
       - "8892:8888"  # Dedicated port for research
     volumes:
+      # Local dev: mount source to avoid rebuilds when Docker pull creds are broken.
+      - ./docker/research-browser-service:/app
       - /tmp/research-browser-sessions:/tmp/browser-sessions
       - /tmp/research-recordings:/tmp/recordings
     networks:
@@ -341,7 +356,7 @@ services:
       dockerfile: Dockerfile
     environment:
       - HYBRIE_API_KEY=${HYBRIE_API_KEY}
-      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080
       - DISPLAY=:99
       - SERVICE_NAME=bookkeeper
       # Single worker, headless - sequential bookkeeping tasks

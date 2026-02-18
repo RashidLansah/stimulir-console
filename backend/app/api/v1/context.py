@@ -14,6 +14,7 @@ from app.models.browser_context import BrowserContextRequest, BrowserContextRequ
 from app.services.browser_context_rules import get_required_domains, get_required_storage_types
 from app.services.crypto import ContextCrypto
 from app.services.graduation import graduate_to_reconciliation
+from app.services.sandbox_agent_service import sandbox_agent_service
 from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime, timedelta
@@ -226,6 +227,44 @@ async def create_context_response(
     
     await db.commit()
     await db.refresh(context_response)
+
+    # Developer Worker HITL: if this ContextRequest was created from sandbox-agent
+    # /opencode question/permission, relay the response upstream (best-effort).
+    try:
+        if context_request.request_type == ContextType.AGENT_INPUT.value and context_request.requested_by_agent:
+            ctx = context_request.agent_context if isinstance(context_request.agent_context, dict) else {}
+            if ctx.get("source") == "developer_worker":
+                kind = str(ctx.get("kind") or "").strip()
+                upstream_id = str(ctx.get("upstream_request_id") or "").strip()
+                acp_server_id = str(ctx.get("acp_server_id") or "").strip()
+                if kind == "question" and upstream_id:
+                    answer = None
+                    if isinstance(context_request.input_response, dict):
+                        answer = context_request.input_response.get("response") or context_request.input_response.get("answer")
+                    if isinstance(answer, str) and answer.strip():
+                        if acp_server_id:
+                            await sandbox_agent_service.reply_acp_question(
+                                server_id=acp_server_id,
+                                question_id=upstream_id,
+                                response=answer,
+                            )
+                        else:
+                            await sandbox_agent_service.reply_opencode_question(question_id=upstream_id, response=answer)
+                elif kind == "permission" and upstream_id:
+                    decision = None
+                    if isinstance(context_request.input_response, dict):
+                        decision = context_request.input_response.get("decision") or context_request.input_response.get("status")
+                    if isinstance(decision, str) and decision.strip():
+                        if acp_server_id:
+                            await sandbox_agent_service.reply_acp_permission(
+                                server_id=acp_server_id,
+                                permission_id=upstream_id,
+                                decision=decision,
+                            )
+                        else:
+                            await sandbox_agent_service.reply_opencode_permission(permission_id=upstream_id, decision=decision)
+    except Exception:
+        pass
 
     if settings.CHOREO_ENABLED and resume_task_id and resume_business_profile_id:
         try:

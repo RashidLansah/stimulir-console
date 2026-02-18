@@ -17,6 +17,7 @@ from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.models.task import BusinessProfile
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.linear_api import validate_linear_token
+from app.services.linear_ingestion_worker import sync_linear_for_business
 from app.services.notion_mcp import NotionMCPClient
 from app.services.github_app import get_installation_token
 from app.core.config import settings
@@ -307,3 +308,45 @@ async def validate_engineering_integration(
         details=details if ok else None,
         error=error if not ok else None,
     )
+
+
+class LinearSyncOut(BaseModel):
+    synced: int
+    business_profile_id: str
+
+
+@router.post("/{business_profile_id}/linear_mcp/sync", response_model=LinearSyncOut)
+async def sync_linear_issues(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(deps.get_current_user),
+    __: Any = Depends(rbac.superadmin_only),
+):
+    """Manually trigger a Linear issue sync for this business profile."""
+    if not has_configured_key():
+        raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
+
+    result = await db.execute(
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.provider == "linear_mcp",
+            EngineeringIntegrationConfig.enabled.is_(True),
+            EngineeringIntegrationConfig.token_encrypted.is_not(None),
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=400, detail="Linear integration not configured or not enabled")
+
+    token = decrypt_secret(row.token_encrypted)
+    team_ids: Optional[List[str]] = None
+    raw_team_ids = (row.config or {}).get("team_ids")
+    if isinstance(raw_team_ids, list):
+        team_ids = [str(x) for x in raw_team_ids if str(x).strip()]
+
+    try:
+        synced = await sync_linear_for_business(db, business_profile_id=business_profile_id, token=token, team_ids=team_ids)
+    except Exception as exc:
+        logger.error("Linear manual sync failed for business %s: %s", business_profile_id, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Linear sync failed: {exc}")
+    return LinearSyncOut(synced=synced, business_profile_id=str(business_profile_id))

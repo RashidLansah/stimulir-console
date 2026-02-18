@@ -1,4 +1,5 @@
 import type { Task } from '@/components/tasks/TaskCard';
+import { deriveTaskPriority } from '@/components/tasks/task-card-utils';
 
 const CONTEXT_PACK_PREFIX = 'stimulir_context_pack_';
 
@@ -13,6 +14,14 @@ export interface ContextTaskAttachment {
   currency?: string;
   confidence?: number | null;
   tags?: string[];
+  priority_level?: 'urgent' | 'high' | 'medium' | 'low' | 'none';
+  priority_label?: string;
+  priority_score?: number | null;
+  priority_source?: string;
+  growth_intent_score?: number | null;
+  growth_recommended_action?: 'respond' | 'qualify' | 'monitor' | 'ignore' | null;
+  growth_pain_points_count?: number | null;
+  growth_playbook_used?: boolean;
 }
 
 export interface ContextPack {
@@ -36,6 +45,30 @@ export function buildContextPack(params: {
   domain?: 'finance_ops' | 'engineering_ops' | 'growth_ops';
 }): ContextPack {
   const tasks = params.tasks.map((task) => ({
+    ...(function () {
+      const p = deriveTaskPriority({
+        type: task.type,
+        extractedData: task.extractedData,
+        tags: task.tags,
+        amount: task.amount,
+        confidence: typeof task.confidence === 'number' ? task.confidence : null,
+      });
+      const extracted = task.extractedData || {};
+      const insight = (typeof extracted.insight === 'object' && extracted.insight) ? extracted.insight : null;
+      const src = (insight && typeof insight === 'object') ? (insight as any) : extracted;
+      const painPoints = src.pain_points;
+      const painPointsCount = Array.isArray(painPoints) ? painPoints.length : (typeof src.pain_points_count === 'number' ? src.pain_points_count : null);
+      return {
+        priority_level: p.level,
+        priority_label: p.label,
+        priority_score: p.score ?? null,
+        priority_source: p.source,
+        growth_intent_score: typeof src.intent_score === 'number' ? src.intent_score : null,
+        growth_recommended_action: typeof src.recommended_action === 'string' ? src.recommended_action : null,
+        growth_pain_points_count: painPointsCount,
+        growth_playbook_used: typeof src.playbook_used === 'boolean' ? src.playbook_used : undefined,
+      };
+    })(),
     id: task.id,
     summary: task.summary,
     status: task.status,

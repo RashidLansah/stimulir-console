@@ -3,24 +3,31 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from app.api import deps, rbac
 from app.core.config import settings
 from app.core.auth import AuthService
-from app.core.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal, get_db
+from app.models.engineering_ops import EngineeringSandboxSession
+from app.models.task import Task, TaskStatus
+from app.services.engineering_ops_sync import enqueue_linear_sync_for_task_status_change
 from app.services.mcp_bootstrap import (
     bootstrap_engineering_ops_mcp_files,
+    get_repo_for_linear_team,
     try_extract_business_profile_id_from_engineering_dev_chat_session_id,
 )
 from app.services.sandbox_agent_service import (
     SandboxAgentUnavailableError,
     sandbox_agent_service,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -323,6 +330,254 @@ async def search_files(
         return await sandbox_agent_service.search_files(user_id, session_id, pattern, path, include)
     except Exception as exc:
         raise _service_error(exc)
+
+
+class DispatchTaskRequest(BaseModel):
+    task_id: UUID = Field(alias="taskId")
+    business_profile_id: UUID = Field(alias="businessProfileId")
+
+    class Config:
+        populate_by_name = True
+
+
+def _extract_acceptance_criteria(description: str) -> str:
+    """Best-effort extraction of an acceptance criteria section from markdown."""
+    if not description:
+        return ""
+    import re
+    match = re.search(
+        r"##\s*acceptance criteria\s*\n(.*?)(?=\n##|\Z)",
+        description,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if match:
+        return match.group(1).strip()[:2000]
+    return ""
+
+
+@router.post("/dispatch-task")
+async def dispatch_task(
+    request: DispatchTaskRequest,
+    current_user: dict = Depends(deps.get_current_user),
+    _: Any = Depends(rbac.superadmin_only),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Dispatch a pending engineering_linear_issue task to the sandbox agent (opencode).
+
+    Steps:
+    1. Atomically lease the task (pending → leased)
+    2. Look up the GitHub repo for the task's Linear team
+    3. Find or create a sandbox session for this task
+    4. Bootstrap MCP files (GitHub + Linear tools)
+    5. Clone / update the repo in the workspace
+    6. Fire the enriched task handoff prompt
+    7. Enqueue Linear sync-back (console comment + state transition)
+    """
+    if not getattr(settings, "ENGINEERING_OPS_ENABLED", False):
+        raise HTTPException(status_code=404, detail="EngineeringOps is disabled")
+
+    user_id = str(current_user["id"])
+
+    # 1. Load and validate task
+    task_result = await db.execute(select(Task).where(Task.id == request.task_id))
+    task = task_result.scalar_one_or_none()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.business_profile_id != request.business_profile_id:
+        raise HTTPException(status_code=403, detail="Task does not belong to this business profile")
+    if str(task.task_type or "") != "engineering_linear_issue":
+        raise HTTPException(status_code=400, detail="Task is not an engineering_linear_issue")
+    if str(task.status or "") != TaskStatus.PENDING.value:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task is not in pending state (current: {task.status}). Cannot dispatch.",
+        )
+
+    # 2. Atomic lease: pending → leased
+    previous_status = str(task.status)
+    now = datetime.utcnow()
+    task.status = TaskStatus.LEASED.value
+    task.leased_by = "sandbox-agent"
+    task.leased_at = now
+    task.lease_expires_at = now + timedelta(seconds=600)
+    task.attempt_count = (task.attempt_count or 0) + 1
+    task.last_attempt_at = now
+    await db.commit()
+    await db.refresh(task)
+
+    # 3. Extract Linear context from extracted_data
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    linear_data = extracted.get("linear") or {}
+    linear_team_id = str((linear_data.get("team") or {}).get("id") or "").strip()
+    full_description = str(linear_data.get("description") or extracted.get("description") or "").strip()
+    acceptance_criteria = _extract_acceptance_criteria(full_description)
+
+    # 4. Look up GitHub repo for this Linear team
+    github_repo = None
+    if linear_team_id:
+        try:
+            github_repo = await get_repo_for_linear_team(
+                db,
+                business_profile_id=request.business_profile_id,
+                linear_team_id=linear_team_id,
+            )
+        except Exception as exc:
+            logger.warning("dispatch_task: repo lookup failed for team %s: %s", linear_team_id, exc)
+
+    # 5. Find or create EngineeringSandboxSession
+    session_key = f"engineering-dev:{user_id}:{request.business_profile_id}:{request.task_id}"
+    sess_result = await db.execute(
+        select(EngineeringSandboxSession).where(
+            EngineeringSandboxSession.user_id == UUID(user_id),
+            EngineeringSandboxSession.business_profile_id == request.business_profile_id,
+            EngineeringSandboxSession.chat_session_id == session_key,
+        )
+    )
+    mapping = sess_result.scalar_one_or_none()
+    is_new_session = False
+    if not mapping:
+        server_id = f"engdev-{uuid4().hex[:12]}"
+        upstream = await sandbox_agent_service.create_acp_opencode_session(
+            server_id=server_id,
+            cwd="/workspace",
+        )
+        upstream_id = sandbox_agent_service._encode_acp_key(
+            server_id=str(upstream.get("serverId") or server_id),
+            session_id=str(upstream.get("sessionId") or ""),
+        )
+        mapping = EngineeringSandboxSession(
+            user_id=UUID(user_id),
+            business_profile_id=request.business_profile_id,
+            chat_session_id=session_key,
+            sandbox_session_id=upstream_id,
+            last_used_at=now,
+        )
+        db.add(mapping)
+        await db.commit()
+        await db.refresh(mapping)
+        is_new_session = True
+    else:
+        mapping.last_used_at = now
+        await db.commit()
+
+    sandbox_session_id = mapping.sandbox_session_id
+
+    # 6. Ensure sandbox-agent session exists (may have expired upstream)
+    try:
+        await sandbox_agent_service.ensure_remote_session(sandbox_session_id)
+    except SandboxAgentUnavailableError as exc:
+        # Roll back lease so task returns to pending
+        task.status = TaskStatus.PENDING.value
+        task.leased_by = None
+        task.leased_at = None
+        task.lease_expires_at = None
+        await db.commit()
+        raise HTTPException(status_code=503, detail=exc.to_payload())
+    except Exception:
+        server_id = f"engdev-{uuid4().hex[:12]}"
+        upstream = await sandbox_agent_service.create_acp_opencode_session(
+            server_id=server_id,
+            cwd="/workspace",
+        )
+        upstream_id = sandbox_agent_service._encode_acp_key(
+            server_id=str(upstream.get("serverId") or server_id),
+            session_id=str(upstream.get("sessionId") or ""),
+        )
+        mapping.sandbox_session_id = upstream_id
+        await db.commit()
+        sandbox_session_id = upstream_id
+
+    # 7. Bootstrap MCP files for new sessions
+    if is_new_session:
+        try:
+            await bootstrap_engineering_ops_mcp_files(
+                db,
+                business_profile_id=request.business_profile_id,
+                sandbox_session_id=sandbox_session_id,
+            )
+        except Exception as exc:
+            logger.warning("dispatch_task: MCP bootstrap failed for session %s: %s", sandbox_session_id, exc)
+
+    # 8. Clone / update the GitHub repo (best-effort, non-blocking on failure)
+    if github_repo and isinstance(github_repo, dict):
+        owner = str(github_repo.get("owner") or "").strip()
+        name = str(github_repo.get("name") or "").strip()
+        clone_path = str(github_repo.get("clone_path") or f"/workspace/{name}").strip()
+        if owner and name:
+            await sandbox_agent_service.clone_repo_for_session(
+                sandbox_session_id,
+                owner=owner,
+                name=name,
+                clone_path=clone_path,
+            )
+
+    # 9. Fire enriched task handoff prompt
+    handoff_params = {
+        "task_id": str(request.task_id),
+        "summary": str(task.summary or ""),
+        "status": TaskStatus.LEASED.value,
+        "lane": "executing",
+        "business_profile_id": str(request.business_profile_id),
+        "task_type": str(task.task_type or "engineering_linear_issue"),
+        "full_description": full_description,
+        "acceptance_criteria": acceptance_criteria,
+        "github_repo": github_repo,
+    }
+
+    try:
+        from app.services.trace_logger import trace_chat
+
+        prompt = sandbox_agent_service._build_task_handoff_prompt(handoff_params)
+        chunks: List[str] = []
+        async for event in sandbox_agent_service.iter_prompt_events(
+            sandbox_session_id=sandbox_session_id,
+            prompt=prompt,
+            timeout_seconds=90,
+        ):
+            if isinstance(event, dict) and str(event.get("type") or "") == "item.delta":
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                delta = str(data.get("delta") or event.get("delta") or "")
+                if delta:
+                    chunks.append(delta)
+        assistant_text = "".join(chunks).strip()
+
+        async with trace_chat(
+            db,
+            task_id=request.task_id,
+            business_profile_id=request.business_profile_id,
+            context_type="engineering_ops_devworker",
+            created_by=UUID(user_id),
+        ) as trace:
+            trace.set_model(
+                getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", "hybrie-token-factory/moonshotai/Kimi-K2.5"),
+                "sandbox-agent/opencode",
+            )
+            trace.set_title(f"EngineeringOps: {str(task.summary or '')[:72]}")
+            await trace.log_user_message(f"Dispatched task {task.id}: {task.summary}")
+            await trace.log_assistant_message(assistant_text or "(no response)")
+    except Exception as exc:
+        logger.warning("dispatch_task: task handoff prompt failed for session %s: %s", sandbox_session_id, exc)
+
+    # 10. Enqueue Linear sync-back
+    try:
+        await enqueue_linear_sync_for_task_status_change(
+            db,
+            task=task,
+            previous_status=previous_status,
+        )
+    except Exception as exc:
+        logger.warning("dispatch_task: linear sync-back enqueue failed for task %s: %s", request.task_id, exc)
+
+    return {
+        "success": True,
+        "taskId": str(request.task_id),
+        "status": task.status,
+        "sessionId": sandbox_session_id,
+        "sandboxSessionId": sandbox_session_id,
+        "isNewSession": is_new_session,
+        "githubRepo": github_repo,
+    }
 
 
 @router.websocket("/sessions/{session_id}/stream")

@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 ISSUES_QUERY = """
-query Issues($updatedAfter: DateTime, $after: String) {
+query Issues($updatedAfter: DateTimeOrDuration, $after: String) {
   issues(first: 50, after: $after, filter: { updatedAt: { gt: $updatedAfter } }, orderBy: updatedAt) {
     nodes {
       id
@@ -39,7 +39,7 @@ query Issues($updatedAfter: DateTime, $after: String) {
       updatedAt
       state { id name type }
       team { id name }
-      project { id name lead { id name } owner { id name } leadUser { id name } }
+      project { id name lead { id name } }
       assignee { id name }
       creator { id name }
       labels { nodes { id name } }
@@ -60,10 +60,12 @@ def _task_status_for_linear_state(state_type: str) -> str:
         return TaskStatus.APPROVED.value
     if st in {"canceled", "cancelled"}:
         return TaskStatus.FAILED.value
-    if st in {"blocked"}:
+    if st in {"started", "in_progress"}:
+        # Executing lane: developer worker (sandbox agent) is actively working on it.
+        return TaskStatus.LEASED.value
+    if st in {"in_review", "review", "blocked"}:
+        # Human Review lane: needs sign-off before merging.
         return TaskStatus.NEEDS_CONTEXT.value
-    # We intentionally keep "started" as pending to avoid overloading "leased"
-    # which the UI already uses as "assigned to developer worker".
     return TaskStatus.PENDING.value
 
 
@@ -202,9 +204,9 @@ async def _ensure_task_for_issue(
     business_profile_id: UUID,
     issue: LinearIssue,
 ) -> None:
-    # Default filter: ignore completed/canceled states (mirrors plan).
+    # Default filter: ignore terminal/skip states.
     st = _norm_state_type(issue.state_type)
-    if st in {"completed", "done", "canceled", "cancelled"}:
+    if st in {"completed", "done", "canceled", "cancelled", "duplicate"}:
         return
 
     # Find existing link
@@ -260,6 +262,8 @@ async def _ensure_task_for_issue(
     tags = ["engineering_ops"]
     if status == TaskStatus.NEEDS_CONTEXT.value:
         tags.append("needs_context")
+    if status == TaskStatus.LEASED.value:
+        tags.append("executing")
 
     if not link:
         task = Task(
