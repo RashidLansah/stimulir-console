@@ -33,6 +33,8 @@ from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueR
 
 logger = logging.getLogger(__name__)
 
+CHOREO_WORKER_ID = f"choreo-{(getattr(settings, 'APP_ROLE', 'all') or 'all').strip().lower()}"
+
 # Choreo configuration
 CHOREO_SERVER_URL = settings.CHOREO_SERVER_URL if hasattr(settings, "CHOREO_SERVER_URL") else "http://localhost:8080"
 LEASE_DURATION_SECONDS = 600  # 10 minutes for long-running browser research
@@ -169,7 +171,7 @@ async def _trace_flush_worker():
                         fork = await ds.create_fork(
                             db,
                             session_id=session_id,
-                            created_by="choreo-worker",
+                            created_by=CHOREO_WORKER_ID,
                             reason="choreo_orchestration",
                         )
                     await ds.append_event(
@@ -178,7 +180,7 @@ async def _trace_flush_worker():
                         fork_id=fork.id,
                         event_type=event_type,
                         actor_type="worker",
-                        actor_id="choreo-worker",
+                        actor_id=CHOREO_WORKER_ID,
                         idempotency_key=f"choreo:{task_id}:{event_type}:{datetime.utcnow().isoformat()}",
                         payload=sanitize_for_json(payload or {}),
                     )
@@ -376,11 +378,11 @@ async def research_bank_transaction(ctx, step):
         business_profile_id = task_data.get("business_profile_id") or business_profile_id
 
         # Start lease heartbeat while executing
-        heartbeat_task = _start_task_lease_heartbeat(task_id, "choreo-worker")
+        heartbeat_task = _start_task_lease_heartbeat(task_id, CHOREO_WORKER_ID)
 
         # Trace: task leased
         await _emit_trace(task_id, ds.DurableSessionEventTypes.TASK_LEASED, {
-            "worker_id": "choreo-worker",
+            "worker_id": CHOREO_WORKER_ID,
             "attempt": task_data.get("attempt_count", 1),
         })
 
@@ -825,7 +827,7 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
             task.status = TaskStatus.LEASED.value
             task.execution_mode = "browser"
             task.lease_id = new_lease_id
-            task.leased_by = "choreo-worker"
+            task.leased_by = CHOREO_WORKER_ID
             task.leased_at = now
             task.lease_expires_at = lease_expires
             task.attempt_count += 1
@@ -1759,7 +1761,7 @@ async def _store_browser_execution_artifacts_immediate(
 
         attempt_payload = {
             "attempt_number": task.attempt_count,
-            "worker_id": "choreo-worker",
+            "worker_id": CHOREO_WORKER_ID,
             "started_at": task.leased_at.isoformat() if task.leased_at else None,
             "research_completed_at": now.isoformat(),
             "result": "research_complete",
@@ -1818,7 +1820,7 @@ async def _store_browser_execution_artifacts(
 
         attempt_payload = {
             "attempt_number": task.attempt_count,
-            "worker_id": "choreo-worker",
+            "worker_id": CHOREO_WORKER_ID,
             "started_at": task.leased_at.isoformat() if task.leased_at else None,
             "research_completed_at": now.isoformat(),
             "result": "research_complete",
