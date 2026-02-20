@@ -1,6 +1,6 @@
 /**
  * Agent Actions Review Component
- * 
+ *
  * Human-in-the-loop interface for reviewing and approving/rejecting
  * AI agent-proposed actions before execution.
  */
@@ -164,10 +164,10 @@ function ActionCard({ action, onApprove, onReject, isProcessing, isSelected, onT
           <div className="flex items-center gap-2">
             {action.confidence > 0 && (
               <div className={cn(
-                "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
-                action.confidence >= 0.8 ? "bg-green-100 text-green-700 dark:bg-green-900/30" :
-                action.confidence >= 0.5 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30" :
-                "bg-gray-100 text-gray-700 dark:bg-gray-900/30"
+                "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold border bg-white dark:bg-card",
+                action.confidence >= 0.8 ? "text-green-700 border-green-300 dark:text-green-300 dark:border-green-700" :
+                action.confidence >= 0.5 ? "text-amber-700 border-amber-300 dark:text-amber-300 dark:border-amber-700" :
+                "text-slate-700 border-slate-300 dark:text-slate-300 dark:border-slate-700"
               )}>
                 <Zap className="w-3 h-3" />
                 {Math.round(action.confidence * 100)}%
@@ -341,10 +341,10 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
       });
       // Handle both array response and object response formats
       const actionsList = Array.isArray(response) ? response : (response?.actions || []);
-      const pending = Array.isArray(response) 
-        ? actionsList.filter(a => a.status === 'pending').length 
+      const pending = Array.isArray(response)
+        ? actionsList.filter(a => a.status === 'pending').length
         : (response?.pending_count || 0);
-      
+
       setActions(actionsList);
       setPendingCount(pending);
       // Count approved actions
@@ -373,7 +373,7 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
     try {
       await agentActionsApi.approve(id, notes);
       // Update local state
-      setActions(prev => prev.map(a => 
+      setActions(prev => prev.map(a =>
         a.id === id ? { ...a, status: 'approved' as ActionStatus, review_notes: notes } : a
       ));
       setPendingCount(prev => Math.max(0, prev - 1));
@@ -394,7 +394,7 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
     try {
       await agentActionsApi.reject(id, reason);
       // Update local state
-      setActions(prev => prev.map(a => 
+      setActions(prev => prev.map(a =>
         a.id === id ? { ...a, status: 'rejected' as ActionStatus, review_notes: reason } : a
       ));
       setPendingCount(prev => Math.max(0, prev - 1));
@@ -411,12 +411,12 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
 
   const handleBatchApprove = async () => {
     if (selectedIds.size === 0) return;
-    
+
     const ids = Array.from(selectedIds);
     setProcessingIds(new Set(ids));
     try {
       await agentActionsApi.batchApprove(ids);
-      setActions(prev => prev.map(a => 
+      setActions(prev => prev.map(a =>
         selectedIds.has(a.id) ? { ...a, status: 'approved' as ActionStatus } : a
       ));
       setPendingCount(prev => Math.max(0, prev - selectedIds.size));
@@ -431,12 +431,12 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
 
   const handleBatchReject = async () => {
     if (selectedIds.size === 0) return;
-    
+
     const ids = Array.from(selectedIds);
     setProcessingIds(new Set(ids));
     try {
       await agentActionsApi.batchReject(ids);
-      setActions(prev => prev.map(a => 
+      setActions(prev => prev.map(a =>
         selectedIds.has(a.id) ? { ...a, status: 'rejected' as ActionStatus } : a
       ));
       setPendingCount(prev => Math.max(0, prev - selectedIds.size));
@@ -506,12 +506,12 @@ export function AgentActionsReview({ className }: AgentActionsReviewProps) {
         <div className="flex items-center gap-2">
           {/* Stats badges */}
           {pendingCount > 0 && (
-            <span className="px-2 py-1 bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400 rounded-full text-xs font-medium">
+            <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-white text-amber-700 border-amber-300 dark:bg-card dark:text-amber-300 dark:border-amber-700">
               {pendingCount} pending
             </span>
           )}
           {approvedCount > 0 && (
-            <span className="px-2 py-1 bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 rounded-full text-xs font-medium">
+            <span className="px-2 py-1 rounded-full text-xs font-semibold border bg-white text-green-700 border-green-300 dark:bg-card dark:text-green-300 dark:border-green-700">
               {approvedCount} ready
             </span>
           )}

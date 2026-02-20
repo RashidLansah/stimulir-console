@@ -7,34 +7,34 @@
 // ENUMS
 // =============================================================================
 
-export type SignalSource = 
-  | 'reddit' 
-  | 'hackernews' 
-  | 'twitter_x' 
-  | 'linkedin' 
-  | 'instagram' 
-  | 'producthunt' 
+export type SignalSource =
+  | 'reddit'
+  | 'hackernews'
+  | 'twitter_x'
+  | 'linkedin'
+  | 'instagram'
+  | 'producthunt'
   | 'substack'
   | 'g2'
   | 'manual';
 
-export type PipelineStage = 
+export type PipelineStage =
   | 'signal'
-  | 'qualified' 
+  | 'qualified'
   | 'contacted'
-  | 'engaged' 
-  | 'demo' 
+  | 'engaged'
+  | 'demo'
   | 'converted'
   | 'lost';
 
-export type ArtifactType = 
-  | 'cold_email' 
-  | 'linkedin_message' 
-  | 'blog_post' 
-  | 'case_study' 
-  | 'one_pager' 
-  | 'battlecard' 
-  | 'roi_calculator' 
+export type ArtifactType =
+  | 'cold_email'
+  | 'linkedin_message'
+  | 'blog_post'
+  | 'case_study'
+  | 'one_pager'
+  | 'battlecard'
+  | 'roi_calculator'
   | 'demo_script'
   | 'email_sequence'
   | 'landing_page'
@@ -44,12 +44,12 @@ export type ArtifactStatus = 'draft' | 'review' | 'published' | 'archived';
 
 export type ExperimentStatus = 'draft' | 'running' | 'completed' | 'failed' | 'cancelled';
 
-export type PersonaType = 
-  | 'cfo' 
-  | 'vp_finance' 
-  | 'controller' 
-  | 'founder' 
-  | 'head_of_accounting' 
+export type PersonaType =
+  | 'cfo'
+  | 'vp_finance'
+  | 'controller'
+  | 'founder'
+  | 'head_of_accounting'
   | 'finance_manager'
   | 'bookkeeper'
   | 'head_of_revops';
@@ -58,7 +58,7 @@ export type NetworkRegion = 'us_west' | 'us_east' | 'eu_west' | 'eu_central' | '
 
 export type SocialPlatform = 'linkedin' | 'twitter_x' | 'reddit' | 'instagram' | 'hackernews' | 'producthunt';
 
-export type BottleneckSeverity = 'critical' | 'warning' | 'info';
+export type BottleneckSeverity = 'critical' | 'high' | 'medium' | 'low' | 'warning' | 'info';
 
 // =============================================================================
 // PROJECT TYPES
@@ -110,6 +110,7 @@ export interface GrowthTopic {
   linkedin_keywords: string[];
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
+  lookback_window?: '24h' | '3d' | '7d' | '30d';
   is_active: boolean;
   signal_count?: number;
   last_run_at?: string;  // Backend uses 'last_run_at'
@@ -129,6 +130,7 @@ export interface TopicCreate {
   linkedin_keywords?: string[];
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
+  lookback_window?: '24h' | '3d' | '7d' | '30d';
   is_active?: boolean;
 }
 
@@ -142,6 +144,7 @@ export interface TopicUpdate {
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
   substack_publications?: string[];
+  lookback_window?: '24h' | '3d' | '7d' | '30d';
   is_active?: boolean;
 }
 
@@ -220,14 +223,10 @@ export interface GrowthICP {
   titles: string[];
   regions: string[];
   tech_stack: string[];
-  pain_points: string[];
-  budget_range?: { min: number; max: number };
+  trigger_signals: string[];
   scoring_weights?: Record<string, number>;
   is_active: boolean;
-  lead_count?: number;
-  conversion_rate?: number;
   created_at: string;
-  updated_at: string;
 }
 
 export interface ICPCreate {
@@ -238,9 +237,9 @@ export interface ICPCreate {
   titles?: string[];
   regions?: string[];
   tech_stack?: string[];
-  pain_points?: string[];
-  budget_range?: { min: number; max: number };
+  trigger_signals?: string[];
   scoring_weights?: Record<string, number>;
+  is_active?: boolean;
 }
 
 export interface ICPUpdate extends Partial<ICPCreate> {
@@ -443,10 +442,8 @@ export interface PipelineView {
 
 export interface PipelineStats {
   total_leads: number;
-  total_value: number;
-  by_stage: Record<string, { count: number; value: number }>;
-  by_icp: Record<string, { count: number; value: number }>;
-  conversion_rates: Record<string, number>;
+  by_stage: Record<string, number>;
+  by_icp: Record<string, number>;
   avg_time_in_stage: Record<string, number>;
 }
 
@@ -464,58 +461,55 @@ export interface GrowthMetric {
   id: string;
   date: string;
   signals_captured: number;
-  signals_qualified: number;
-  leads_created: number;
-  leads_by_stage: Record<PipelineStage, number>;
+  signals_dismissed: number;
+  leads_qualified: number;
+  leads_contacted: number;
+  leads_engaged: number;
+  demos_booked: number;
   conversions: number;
-  pipeline_value: number;
-  artifacts_generated: number;
-  artifacts_published: number;
-  by_source: Record<SignalSource, number>;
-  by_icp: Record<string, { leads: number; conversions: number }>;
-  created_at: string;
+  leads_lost: number;
+  signal_to_qualified_rate?: number;
+  qualified_to_contacted_rate?: number;
+  contacted_to_engaged_rate?: number;
+  engaged_to_demo_rate?: number;
+  demo_to_conversion_rate?: number;
+  by_channel: Record<string, number>;
+  by_icp: Record<string, number>;
 }
 
 export interface MetricTrends {
   '7d': {
-    signals_change: number;
-    leads_change: number;
-    conversions_change: number;
-    pipeline_change: number;
+    signals: number;
+    leads: number;
+    conversions: number;
   };
   '30d': {
-    signals_change: number;
-    leads_change: number;
-    conversions_change: number;
-    pipeline_change: number;
+    signals: number;
+    leads: number;
+    conversions: number;
   };
 }
 
 export interface GrowthBottleneck {
   id: string;
   title: string;
-  description: string;
-  funnel_stage?: PipelineStage;
+  description?: string;
+  funnel_stage?: string;
   severity: BottleneckSeverity;
-  metric_name?: string;
-  metric_value?: number;
-  metric_change?: number;
-  evidence?: string[];
+  impact_score?: number;
+  evidence: Record<string, any>;
+  recommendation?: string;
   recommended_actions: string[];
-  is_resolved: boolean;
+  status: string;
   detected_at: string;
-  resolved_at?: string;
 }
 
 export interface GrowthRecommendation {
-  id: string;
-  type: 'action' | 'insight' | 'warning';
-  category: string;
-  title: string;
-  description: string;
   priority: 'high' | 'medium' | 'low';
-  action_url?: string;
-  data?: Record<string, any>;
+  action?: string;
+  impact?: string;
+  source?: string;
+  bottleneck_id?: string;
 }
 
 // =============================================================================
@@ -525,27 +519,32 @@ export interface GrowthRecommendation {
 export interface GrowthPersona {
   id: string;
   name: string;
-  persona_type: PersonaType;
-  title: string;
-  company_context: string;
+  persona_type: string;
+  company_size?: string;
+  industry?: string;
+  years_experience?: number;
+  region: string;
   pain_points: string[];
   goals: string[];
   objections: string[];
-  decision_factors: string[];
   communication_style: string;
+  decision_factors: string[];
   engagement_probability: number;
   skepticism_level: number;
-  platform_activity_levels: Record<SocialPlatform, number>;
+  research_depth: string;
+  preferred_platforms: string[];
+  platform_activity_levels: Record<string, number>;
   is_default: boolean;
   created_at: string;
-  updated_at: string;
 }
 
 export interface PersonaCreate {
   name: string;
-  persona_type: PersonaType;
-  title: string;
-  company_context: string;
+  persona_type?: string;
+  company_size?: string;
+  industry?: string;
+  years_experience?: number;
+  region?: string;
   pain_points?: string[];
   goals?: string[];
   objections?: string[];
@@ -553,7 +552,9 @@ export interface PersonaCreate {
   communication_style?: string;
   engagement_probability?: number;
   skepticism_level?: number;
-  platform_activity_levels?: Record<SocialPlatform, number>;
+  research_depth?: string;
+  preferred_platforms?: string[];
+  platform_activity_levels?: Record<string, number>;
 }
 
 export interface PersonaUpdate extends Partial<PersonaCreate> {}

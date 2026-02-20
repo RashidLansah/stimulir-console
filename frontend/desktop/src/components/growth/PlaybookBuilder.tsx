@@ -2,9 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { playbooksApi, icpsApi, promptTemplatesApi, PlaybookGenerateRequest, PromptTemplate } from '@/lib/api/growth';
 import type { GrowthPlaybook, GrowthICP, PlaybookCreate } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
-import { 
-  BookOpen, 
-  Plus, 
+import {
+  BookOpen,
+  Plus,
   Edit,
   Copy,
   Trash2,
@@ -155,13 +155,13 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
       const request: PlaybookGenerateRequest = {
         icp_id: generateForm.icp_id,
         name: generateForm.name || undefined,
-        competitors: generateForm.competitors 
+        competitors: generateForm.competitors
           ? generateForm.competitors.split(',').map(c => c.trim()).filter(Boolean)
           : undefined,
         context: context || undefined,
         prompt_template_key: generateForm.selectedTemplateKey || undefined,
       };
-      
+
       const playbook = await playbooksApi.generate(request);
       addToast('Playbook generated successfully!', 'success');
       setShowGenerateModal(false);
@@ -294,9 +294,9 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
   };
 
   const statusColors = {
-    draft: 'bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400',
-    active: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
-    archived: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
+    draft: 'bg-white border border-slate-300 text-slate-600 dark:bg-card dark:border-slate-700 dark:text-slate-300',
+    active: 'bg-white border border-green-300 text-green-700 dark:bg-card dark:border-green-700 dark:text-green-300',
+    archived: 'bg-white border border-amber-300 text-amber-700 dark:bg-card dark:border-amber-700 dark:text-amber-300',
   };
 
   if (loading) {
@@ -740,7 +740,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                 className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
                 rows={2}
               />
-              
+
               <div>
                 <label className="text-sm font-medium mb-2 block">Stages</label>
                 <div className="space-y-2">
@@ -793,7 +793,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
 
       {/* Playbooks Grid */}
       {(() => {
-        const filteredPlaybooks = playbooks.filter(p => 
+        const filteredPlaybooks = playbooks.filter(p =>
           viewMode === 'archived' ? p.status === 'archived' : p.status !== 'archived'
         );
         return filteredPlaybooks.length > 0 ? (
@@ -930,7 +930,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
             {viewMode === 'archived' ? 'No archived playbooks' : 'No playbooks yet'}
           </h3>
           <p className="text-muted-foreground mb-6 max-w-md">
-            {viewMode === 'archived' 
+            {viewMode === 'archived'
               ? 'Archived playbooks will appear here'
               : 'Create your first playbook to define messaging sequences for your ICPs'
             }

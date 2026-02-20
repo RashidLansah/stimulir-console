@@ -3,12 +3,12 @@ import { cn } from '@/lib/utils';
 import { formatCurrencyCompact } from '@/lib/utils/currency';
 import { useCurrency } from '@/lib/stores/currency-store';
 import { CurrencySelector } from '@/components/ui/CurrencySelector';
-import { 
-  TrendingUp, 
+import {
+  TrendingUp,
   TrendingDown,
-  Users, 
-  Target, 
-  Zap, 
+  Users,
+  Target,
+  Zap,
   Package,
   AlertTriangle,
   RefreshCw,
@@ -61,23 +61,21 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
         recommendationsApi.list().catch(() => []),
         experimentsApi.list('running').catch(() => []),
       ]);
-      
+
       // Combine data into dashboard metrics
       const dashboardMetrics: DashboardMetrics = {
         signals_captured: metricsData?.signals_captured || 0,
-        signals_qualified: metricsData?.signals_qualified || 0,
+        signals_qualified: metricsData?.leads_qualified || 0,
         leads_total: pipelineStats?.total_leads || 0,
-        leads_by_stage: pipelineStats?.by_stage 
-          ? Object.fromEntries(Object.entries(pipelineStats.by_stage).map(([k, v]) => [k, v.count]))
-          : {},
-        pipeline_value: pipelineStats?.total_value || 0,
-        conversion_rate: metricsData?.conversions && metricsData?.leads_created 
-          ? (metricsData.conversions / metricsData.leads_created) * 100 
+        leads_by_stage: pipelineStats?.by_stage || {},
+        pipeline_value: 0,
+        conversion_rate: metricsData?.conversions && metricsData?.leads_qualified
+          ? (metricsData.conversions / metricsData.leads_qualified) * 100
           : 0,
-        artifacts_generated: metricsData?.artifacts_generated || 0,
+        artifacts_generated: metricsData?.demos_booked || 0,
         experiments_running: experimentsData?.length || 0,
       };
-      
+
       setMetrics(dashboardMetrics);
       setBottlenecks(bottlenecksData || []);
       setRecommendations(recommendationsData || []);
@@ -194,15 +192,10 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
               <BottleneckAlert
                 key={bottleneck.id}
                 id={bottleneck.id}
-                title={bottleneck.title}
-                description={bottleneck.description}
-                severity={bottleneck.severity}
-                metric={bottleneck.metric_name && bottleneck.metric_value !== undefined ? {
-                  label: bottleneck.metric_name,
-                  value: bottleneck.metric_value,
-                  change: bottleneck.metric_change,
-                } : undefined}
-                recommendation={bottleneck.recommended_actions?.[0]}
+                title={bottleneck.title || 'Unknown issue'}
+                description={bottleneck.description || ''}
+                severity={bottleneck.severity as 'critical' | 'warning' | 'info'}
+                recommendation={bottleneck.recommendation || bottleneck.recommended_actions?.[0]}
                 affectedStage={bottleneck.funnel_stage}
                 detectedAt={bottleneck.detected_at}
                 onDismiss={handleDismissBottleneck}
@@ -231,8 +224,8 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
             className="min-w-0"
           />
           <MetricCard
-            label="In Discovery"
-            value={metrics?.leads_by_stage?.discovery || 0}
+            label="Contacted"
+            value={metrics?.leads_by_stage?.contacted || 0}
             size="sm"
             className="min-w-0"
           />
@@ -243,15 +236,15 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
             className="min-w-0"
           />
           <MetricCard
-            label="Artifacts Created"
+            label="Demos Booked"
             value={metrics?.artifacts_generated || 0}
             icon={<Package className="w-4 h-4 text-purple-500" />}
             size="sm"
             className="min-w-0"
           />
           <MetricCard
-            label="In Proposal"
-            value={metrics?.leads_by_stage?.proposal || 0}
+            label="Converted"
+            value={metrics?.leads_by_stage?.converted || 0}
             size="sm"
             className="min-w-0"
           />
@@ -264,11 +257,12 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
         <div className={cn(compact ? "overflow-x-auto" : "")}>
           <div className={cn("flex items-end justify-between gap-4", compact ? "h-40 min-w-[420px]" : "h-48")}>
           {[
-            { label: 'Discovery', count: metrics?.leads_by_stage?.discovery || 0, color: 'bg-blue-500' },
+            { label: 'Signal', count: metrics?.leads_by_stage?.signal || 0, color: 'bg-blue-500' },
             { label: 'Qualified', count: metrics?.leads_by_stage?.qualified || 0, color: 'bg-cyan-500' },
+            { label: 'Contacted', count: metrics?.leads_by_stage?.contacted || 0, color: 'bg-teal-500' },
             { label: 'Engaged', count: metrics?.leads_by_stage?.engaged || 0, color: 'bg-green-500' },
             { label: 'Demo', count: metrics?.leads_by_stage?.demo || 0, color: 'bg-yellow-500' },
-            { label: 'Proposal', count: metrics?.leads_by_stage?.proposal || 0, color: 'bg-orange-500' },
+            { label: 'Converted', count: metrics?.leads_by_stage?.converted || 0, color: 'bg-orange-500' },
           ].map((stage, index) => {
             const stageValues = Object.values(metrics?.leads_by_stage || {}).filter((v): v is number => typeof v === 'number');
             const maxCount = stageValues.length > 0 ? Math.max(...stageValues) : 1;
@@ -276,7 +270,7 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
             return (
               <div key={stage.label} className="flex-1 flex flex-col items-center gap-2">
                 <div className="text-sm font-semibold">{stage.count}</div>
-                <div 
+                <div
                   className={cn("w-full rounded-t-lg transition-all", stage.color)}
                   style={{ height: `${Math.max(height, 10)}%` }}
                 />
@@ -298,24 +292,24 @@ export function GrowthOverview({ compact = false }: GrowthOverviewProps) {
             <h3 className="text-lg font-semibold">AI Recommendations</h3>
           </div>
           <div className="space-y-3">
-            {recommendations.slice(0, 3).map((rec) => (
-              <div 
-                key={rec.id}
+            {recommendations.slice(0, 3).map((rec, idx) => (
+              <div
+                key={rec.bottleneck_id || idx}
                 className="flex items-center justify-between p-3 bg-background/50 rounded-lg border border-border"
               >
                 <div>
                   <div className="flex items-center gap-2">
                     <span className={cn(
-                      "px-1.5 py-0.5 rounded text-[10px] font-bold uppercase",
-                      rec.priority === 'high' && "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400",
-                      rec.priority === 'medium' && "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400",
-                      rec.priority === 'low' && "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+                      "px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border bg-white dark:bg-card",
+                      rec.priority === 'high' && "text-red-700 border-red-300 dark:text-red-300 dark:border-red-700",
+                      rec.priority === 'medium' && "text-amber-700 border-amber-300 dark:text-amber-300 dark:border-amber-700",
+                      rec.priority === 'low' && "text-slate-700 border-slate-300 dark:text-slate-300 dark:border-slate-700"
                     )}>
                       {rec.priority}
                     </span>
-                    <h4 className="font-medium">{rec.title}</h4>
+                    <h4 className="font-medium">{rec.action || 'Review growth metrics'}</h4>
                   </div>
-                  <p className="text-sm text-muted-foreground mt-1">{rec.description}</p>
+                  <p className="text-sm text-muted-foreground mt-1">{rec.impact}</p>
                 </div>
                 <button className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors">
                   Take Action

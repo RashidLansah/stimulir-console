@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import apiClient from '@/lib/api/client';
 import { useAuth } from '@/lib/auth/auth-context';
-import { 
-  ShieldAlert, 
-  Users, 
-  Building2, 
-  Activity, 
-  ArrowUpRight, 
+import {
+  ShieldAlert,
+  Users,
+  Building2,
+  Activity,
+  ArrowUpRight,
   ArrowDownRight,
   ChevronDown,
   Search,
@@ -48,13 +48,13 @@ import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
-import { 
-  GrowthOverview, 
-  DemandRadar, 
-  LeadDiscovery, 
-  PlaybookBuilder, 
-  ArtifactFactory, 
-  PipelineKanban, 
+import {
+  GrowthOverview,
+  DemandRadar,
+  LeadDiscovery,
+  PlaybookBuilder,
+  ArtifactFactory,
+  PipelineKanban,
   ExperimentLab,
 } from '@/components/growth';
 import { AgentChat, FloatingChatButton } from '@/components/agent-chat';
@@ -209,7 +209,7 @@ export function AdminDashboard() {
   const [syncing, setSyncing] = useState(false);
   const { tab } = useParams();
   const activeTab = ADMIN_TABS.includes(tab as AdminTab) ? (tab as AdminTab) : 'businesses';
-  
+
   // Integration monitoring state
   const [integrationHealth, setIntegrationHealth] = useState<IntegrationHealth | null>(null);
   const [telemetry, setTelemetry] = useState<SyncTelemetry | null>(null);
@@ -237,7 +237,7 @@ export function AdminDashboard() {
   const growthView = !enableAdminGrowthChat && rawGrowthView === 'chat' ? 'overview' : rawGrowthView;
   const [showGrowthDropdown, setShowGrowthDropdown] = useState(false);
   const [growthRefreshKey, setGrowthRefreshKey] = useState(0);
-  
+
   const GROWTH_VIEWS = [
     { id: 'overview', label: 'Overview', icon: BarChart3, description: 'Growth Scorecard' },
     { id: 'radar', label: 'Demand Radar', icon: Radar, description: 'Signal Capture' },
@@ -248,14 +248,14 @@ export function AdminDashboard() {
     { id: 'lab', label: 'Experiment Lab', icon: FlaskConical, description: 'Market Simulation' },
     { id: 'chat', label: 'Agent Chat', icon: Bot, description: 'Collaborate' },
   ] as const;
-  
+
   const growthViews = useMemo(
     () => (enableAdminGrowthChat ? GROWTH_VIEWS : GROWTH_VIEWS.filter((view) => view.id !== 'chat')),
     [enableAdminGrowthChat]
   );
 
   const currentGrowthView = growthViews.find(v => v.id === growthView) || growthViews[0];
-  
+
   const setGrowthView = (viewId: string) => {
     if (!enableAdminGrowthChat && viewId === 'chat') return;
     setSearchParams({ view: viewId });
@@ -275,7 +275,7 @@ export function AdminDashboard() {
   const { confirm } = useAppDialog();
   const navigate = useNavigate();
   const hasFetchedData = useRef(false);
-  
+
   // Cache superadmin verification in localStorage to prevent loading flash
   const SUPERADMIN_CACHE_KEY = 'stimulir_superadmin_verified';
   const getCachedSuperadmin = (): boolean | null => {
@@ -421,7 +421,7 @@ export function AdminDashboard() {
       addToast('Cannot impersonate: No owner found for this business', 'warning');
       return;
     }
-    
+
     addToast(`Entering 'View As' mode for ${biz.name}...`, 'info');
     // For now, we'll just navigate to the business view
     // In a real system, we would swap the active profile and user session
@@ -438,7 +438,7 @@ export function AdminDashboard() {
         params: { business_id: biz.id }
       });
       const connection = integrationsRes.data.find((i: any) => i.status !== 'disconnected');
-      
+
       if (connection) {
         await apiClient.post(`/api/v1/admin/integrations/${connection.id}/resync`, {
           reason: 'Admin-triggered resync from Overlord dashboard'
@@ -862,7 +862,7 @@ export function AdminDashboard() {
   }, null);
   const workerErrors = workerServices.filter((service) => service.last_error);
 
-  const filteredBusinesses = businesses.filter(b => 
+  const filteredBusinesses = businesses.filter(b =>
     b.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     b.owner_email?.toLowerCase().includes(searchQuery.toLowerCase())
   );
@@ -871,13 +871,13 @@ export function AdminDashboard() {
   // If we have cached superadmin status OR stats, skip the loading screen entirely
   const isSuperadmin = user ? (user as any).is_superadmin : undefined;
   const hasCachedVerification = cachedSuperadmin.current === true || stats !== null;
-  
+
   // Only show loading if:
   // 1. No cached verification AND auth is still loading
   // 2. No cached verification AND sync not complete AND no stats
   const shouldShowLoading = !hasCachedVerification && (
-    authLoading || 
-    (!isSynced && !stats) || 
+    authLoading ||
+    (!isSynced && !stats) ||
     (!stats && user && isSuperadmin === undefined)
   );
 
@@ -934,7 +934,7 @@ export function AdminDashboard() {
                 </span>
               </h1>
             </div>
-            
+
             <div className="flex items-center gap-4">
               <Link
                 to="/admin/signup-requests"
@@ -949,7 +949,7 @@ export function AdminDashboard() {
                 Console Users
               </Link>
               <div className="h-8 w-px bg-border" />
-              <Link 
+              <Link
                 to="/"
                 className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
               >
@@ -1038,30 +1038,30 @@ export function AdminDashboard() {
           <>
             {/* Stats Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
-              <AdminStatCard 
-                label="Total Users" 
-                value={stats?.total_users || 0} 
+              <AdminStatCard
+                label="Total Users"
+                value={stats?.total_users || 0}
                 icon={<Users className="w-5 h-5" />}
                 trend="+4.2%"
                 trendUp={true}
               />
-              <AdminStatCard 
-                label="Active Businesses" 
-                value={stats?.total_businesses || 0} 
+              <AdminStatCard
+                label="Active Businesses"
+                value={stats?.total_businesses || 0}
                 icon={<Building2 className="w-5 h-5" />}
                 trend="+2"
                 trendUp={true}
               />
-              <AdminStatCard 
-                label="Verification Volume" 
-                value={stats?.total_tasks || 0} 
+              <AdminStatCard
+                label="Verification Volume"
+                value={stats?.total_tasks || 0}
                 icon={<Activity className="w-5 h-5" />}
                 trend="+18%"
                 trendUp={true}
               />
-              <AdminStatCard 
-                label="Active Today" 
-                value={stats?.active_users_24h || 0} 
+              <AdminStatCard
+                label="Active Today"
+                value={stats?.active_users_24h || 0}
                 icon={<RefreshCw className="w-5 h-5" />}
                 trend="-2%"
                 trendUp={false}
@@ -1111,9 +1111,9 @@ export function AdminDashboard() {
                           {biz.integration ? (
                             <div className="flex items-center gap-2">
                               {PROVIDER_ICONS[biz.integration.provider] ? (
-                                <img 
-                                  src={PROVIDER_ICONS[biz.integration.provider]} 
-                                  alt={biz.integration.provider} 
+                                <img
+                                  src={PROVIDER_ICONS[biz.integration.provider]}
+                                  alt={biz.integration.provider}
                                   className="w-5 h-5"
                                 />
                               ) : (
@@ -1154,19 +1154,19 @@ export function AdminDashboard() {
                         </td>
                         <td className="px-6 py-4 text-right">
                           <div className="flex justify-end gap-2">
-                            <button 
+                            <button
                               onClick={() => handleImpersonate(biz)}
                               className="flex items-center gap-1.5 px-3 py-1.5 bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground rounded-lg text-xs font-bold transition-all"
                             >
                               <Eye className="w-3.5 h-3.5" />
                               Impersonate
                             </button>
-                            <button 
+                            <button
                               onClick={() => setSelectedBusiness(biz)}
                               className={cn(
                                 "p-1.5 rounded-lg transition-colors",
-                                selectedBusiness?.id === biz.id 
-                                  ? "bg-primary text-primary-foreground" 
+                                selectedBusiness?.id === biz.id
+                                  ? "bg-primary text-primary-foreground"
                                   : "text-muted-foreground hover:text-foreground hover:bg-secondary"
                               )}
                             >
@@ -1179,7 +1179,7 @@ export function AdminDashboard() {
                   </tbody>
                 </table>
               </div>
-              
+
               {filteredBusinesses.length === 0 && (
                 <div className="py-20 text-center text-muted-foreground">
                   <Building2 className="w-12 h-12 mx-auto mb-4 opacity-20" />
@@ -1210,7 +1210,7 @@ export function AdminDashboard() {
                     </div>
                     <p className="text-3xl font-bold">{integrationHealth?.total || 0}</p>
                   </div>
-                  
+
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-green-100 dark:bg-green-900/30 rounded-lg">
@@ -1220,7 +1220,7 @@ export function AdminDashboard() {
                     </div>
                     <p className="text-3xl font-bold text-green-600">{integrationHealth?.by_status?.active || 0}</p>
                   </div>
-                  
+
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-yellow-100 dark:bg-yellow-900/30 rounded-lg">
@@ -1230,7 +1230,7 @@ export function AdminDashboard() {
                     </div>
                     <p className="text-3xl font-bold text-yellow-600">{integrationHealth?.by_status?.expired || 0}</p>
                   </div>
-                  
+
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-red-100 dark:bg-red-900/30 rounded-lg">
@@ -1240,7 +1240,7 @@ export function AdminDashboard() {
                     </div>
                     <p className="text-3xl font-bold text-red-600">{integrationHealth?.by_status?.error || 0}</p>
                   </div>
-                  
+
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-purple-100 dark:bg-purple-900/30 rounded-lg">
@@ -1313,8 +1313,8 @@ export function AdminDashboard() {
                     </h3>
                     <div className="space-y-3 max-h-64 overflow-y-auto">
                       {alerts.slice(0, 5).map((alert) => (
-                        <div 
-                          key={alert.id} 
+                        <div
+                          key={alert.id}
                           className={cn(
                             "p-3 rounded-lg border-l-4",
                             alert.severity === 'critical' && "bg-red-50 dark:bg-red-950/30 border-red-500",
@@ -1700,7 +1700,7 @@ export function AdminDashboard() {
                       showGrowthDropdown && "rotate-180"
                     )} />
                   </button>
-                  
+
                   <AnimatePresence>
                     {showGrowthDropdown && (
                       <motion.div
@@ -1971,21 +1971,21 @@ export function AdminDashboard() {
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
                     Integration Status
                   </h3>
-                  
+
                   {selectedBusiness.integration ? (
                     <div className={cn(
                       "p-4 rounded-xl border-2",
-                      selectedBusiness.integration.status === 'active' 
-                        ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800" 
+                      selectedBusiness.integration.status === 'active'
+                        ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800"
                         : selectedBusiness.integration.status === 'expired'
                           ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
                           : "bg-red-50 border-red-200 dark:bg-red-950/30 dark:border-red-800"
                     )}>
                       <div className="flex items-center gap-3 mb-3">
                         {PROVIDER_ICONS[selectedBusiness.integration.provider] ? (
-                          <img 
-                            src={PROVIDER_ICONS[selectedBusiness.integration.provider]} 
-                            alt={selectedBusiness.integration.provider} 
+                          <img
+                            src={PROVIDER_ICONS[selectedBusiness.integration.provider]}
+                            alt={selectedBusiness.integration.provider}
                             className="w-12 h-12 rounded-xl"
                           />
                         ) : (
@@ -2010,14 +2010,14 @@ export function AdminDashboard() {
                           </p>
                         </div>
                       </div>
-                      
+
                       {selectedBusiness.integration.last_sync_at && (
                         <p className="text-xs text-muted-foreground flex items-center gap-1 mb-4">
                           <Clock className="w-3 h-3" />
                           Last sync: {new Date(selectedBusiness.integration.last_sync_at).toLocaleString()}
                         </p>
                       )}
-                      
+
                       {/* Admin Actions */}
                       <div className="space-y-2">
                         <button
@@ -2142,6 +2142,9 @@ export function AdminDashboard() {
                                   <option value="rejected">Rejected</option>
                                   <option value="leased">Leased</option>
                                   <option value="needs_context">Needs Context</option>
+                                  <option value="bookkeeping">Bookkeeping</option>
+                                  <option value="completed">Completed</option>
+                                  <option value="booked">Booked</option>
                                   <option value="failed">Failed</option>
                                 </select>
 
@@ -2332,9 +2335,9 @@ export function AdminDashboard() {
   );
 }
 
-function AdminStatCard({ label, value, icon, trend, trendUp }: { 
-  label: string; 
-  value: string | number; 
+function AdminStatCard({ label, value, icon, trend, trendUp }: {
+  label: string;
+  value: string | number;
   icon: React.ReactNode;
   trend: string;
   trendUp: boolean;

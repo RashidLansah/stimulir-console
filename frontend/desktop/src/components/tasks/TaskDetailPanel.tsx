@@ -137,7 +137,7 @@ interface ExecutionDetailResponse {
   reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
   bookkeeper_evidence?: Record<string, unknown> | null;
-  completion_gate?: 'json' | 'evidence' | 'none';
+  completion_gate?: 'browser_verification' | 'json' | 'evidence' | 'none';
   completion_gate_reason?: string | null;
   fork_created_by?: string | null;
 }
@@ -417,7 +417,9 @@ export function TaskDetailPanel({
                   <span className="px-2 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-700">
                     {String(bookkeeperGate).toLowerCase() === 'evidence'
                       ? 'Finalized (Evidence)'
-                      : 'Finalized (JSON)'}
+                      : String(bookkeeperGate).toLowerCase() === 'browser_verification'
+                        ? 'Finalized (Browser)'
+                        : 'Finalized (JSON)'}
                   </span>
                 )}
                 <span className="flex items-center gap-1">
@@ -458,7 +460,7 @@ export function TaskDetailPanel({
               </div>
               {confidenceValue !== null && (
                 <div className="h-3 bg-white/50 rounded-full overflow-hidden">
-                  <div 
+                  <div
                     className={cn(
                       "h-full rounded-full transition-all",
                       confidenceValue >= 90 ? "bg-green-500" :

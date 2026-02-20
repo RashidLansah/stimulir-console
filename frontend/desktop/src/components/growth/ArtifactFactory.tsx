@@ -2,9 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { artifactsApi, notionApi, leadsApi, playbooksApi } from '@/lib/api/growth';
 import type { GrowthArtifact, ArtifactCreate, ArtifactGenerateRequest, ArtifactType, ArtifactStatus, GrowthLead, GrowthPlaybook } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
-import { 
-  Package, 
-  Plus, 
+import {
+  Package,
+  Plus,
   Sparkles,
   RefreshCw,
   Search,
@@ -79,7 +79,7 @@ export function ArtifactFactory() {
       if (typeFilter !== 'all') params.artifact_type = typeFilter as ArtifactType;
       if (statusFilter !== 'all') params.status = statusFilter as ArtifactStatus;
       if (leadFilter !== 'all') params.lead_id = leadFilter;
-      
+
       const data = await artifactsApi.list(params);
       setArtifacts(data || []);
     } catch (err: any) {
@@ -119,7 +119,7 @@ export function ArtifactFactory() {
       const request: ArtifactGenerateRequest = {
         ...generateForm,
       };
-      
+
       if (selectedLead) {
         request.lead_id = selectedLead.id;
         request.lead_context = {
@@ -131,11 +131,11 @@ export function ArtifactFactory() {
           notes: selectedLead.notes,
         };
       }
-      
+
       if (selectedPlaybook) {
         request.playbook_id = selectedPlaybook.id;
       }
-      
+
       const artifact = await artifactsApi.generate(request);
       addToast('Artifact generated successfully', 'success');
       setShowGenerateModal(false);
@@ -223,42 +223,42 @@ export function ArtifactFactory() {
   };
 
   const statusColors: Record<ArtifactStatus, string> = {
-    draft: 'bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400',
-    review: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
-    published: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
-    archived: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
+    draft: 'bg-white border border-slate-300 text-slate-600 dark:bg-card dark:border-slate-700 dark:text-slate-300',
+    review: 'bg-white border border-amber-300 text-amber-700 dark:bg-card dark:border-amber-700 dark:text-amber-300',
+    published: 'bg-white border border-green-300 text-green-700 dark:bg-card dark:border-green-700 dark:text-green-300',
+    archived: 'bg-white border border-red-300 text-red-700 dark:bg-card dark:border-red-700 dark:text-red-300',
   };
 
   // Get a human-readable preview of artifact content
   const getContentPreview = (content: any, artifactType: string): string => {
     if (!content) return 'No content';
-    
+
     // Handle nested content structure
     const innerContent = content?.content || content;
-    
+
     // For email sequences, show first email subject
     if ((artifactType === 'cold_email' || artifactType === 'email_sequence') && innerContent?.emails?.length) {
       const firstEmail = innerContent.emails[0];
       return `${innerContent.emails.length} email${innerContent.emails.length > 1 ? 's' : ''} - "${firstEmail.subject}"`;
     }
-    
+
     // For LinkedIn sequences
     if ((artifactType === 'linkedin_message' || artifactType === 'linkedin_sequence') && innerContent?.messages?.length) {
       const firstMsg = innerContent.messages[0];
       const preview = firstMsg.message?.substring(0, 80) || '';
       return `${innerContent.messages.length} message${innerContent.messages.length > 1 ? 's' : ''} - ${preview}...`;
     }
-    
+
     // For string content
     if (typeof content === 'string') {
       return content.substring(0, 150);
     }
-    
+
     // Fallback - try to get any meaningful text
     if (innerContent?.sequence_name) {
       return innerContent.sequence_name;
     }
-    
+
     return 'Click to view content';
   };
 
@@ -573,8 +573,8 @@ export function ArtifactFactory() {
                 <div className="flex flex-wrap gap-2 mb-3 min-h-[24px]">
                   <span className={cn(
                     "px-2 py-0.5 rounded text-xs flex items-center gap-1",
-                    artifact.lead_name 
-                      ? "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400" 
+                    artifact.lead_name
+                      ? "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400"
                       : "bg-secondary/30 text-muted-foreground/50"
                   )}>
                     <User className="w-3 h-3" />

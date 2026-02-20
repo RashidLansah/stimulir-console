@@ -1,6 +1,6 @@
 /**
  * AnalysisConfigPanel - Configure AI analysis settings for a project
- * 
+ *
  * Simplified settings:
  * - Enable/disable automatic analysis
  * - Minimum engagement score threshold
@@ -50,11 +50,11 @@ export function AnalysisConfigPanel({ projectId, className }: AnalysisConfigPane
     try {
       const response = await apiClient.get(`/api/v1/growth/projects/${projectId}/analysis-config`);
       const data = response.data;
-      
+
       // Check if this is a real config or a default placeholder
       // Backend returns a config with created_at even for defaults, so check if it's stored
       setConfigExists(data.id && data.created_at);
-      
+
       // Update form state from response
       setEnabled(data.enabled ?? true);
       setMinEngagement(data.min_engagement_score ?? 0);
@@ -92,7 +92,7 @@ export function AnalysisConfigPanel({ projectId, className }: AnalysisConfigPane
 
       // Always use POST - backend handles create or update
       await apiClient.post(`/api/v1/growth/projects/${projectId}/analysis-config`, payload);
-      
+
       setConfigExists(true);
       setError(null);
     } catch (err: any) {
@@ -121,10 +121,10 @@ export function AnalysisConfigPanel({ projectId, className }: AnalysisConfigPane
           <Settings className="w-4 h-4 text-muted-foreground" />
           <span className="font-medium text-sm">Analysis Settings</span>
           <span className={cn(
-            "px-2 py-0.5 rounded text-xs",
-            enabled 
-              ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-              : "bg-gray-100 text-gray-600 dark:bg-gray-900/30 dark:text-gray-400"
+            "px-2 py-0.5 rounded border bg-white dark:bg-card text-xs font-semibold",
+            enabled
+              ? "text-green-700 border-green-300 dark:text-green-300 dark:border-green-700"
+              : "text-slate-700 border-slate-400 dark:text-slate-300 dark:border-slate-700"
           )}>
             {enabled ? 'Active' : 'Disabled'}
           </span>

@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils';
 import { formatCurrencyCompact } from '@/lib/utils/currency';
 import { useCurrency } from '@/lib/stores/currency-store';
 import { CurrencySelector } from '@/components/ui/CurrencySelector';
-import { 
+import {
   RefreshCw,
   Search,
   MoreHorizontal,
@@ -57,7 +57,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
         // Fetch unqualified signals (stage='signal', not dismissed, no lead_id)
         signalsApi.list({ stage: 'signal' as any }),
       ]);
-      
+
       // Flatten kanban data into leads array
       const allLeads: GrowthLead[] = [];
       for (const stage of Object.keys(kanbanData)) {
@@ -133,7 +133,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
     const previousStage = draggedLead.stage;
 
     // Optimistic update
-    setLeads(prev => prev.map(lead => 
+    setLeads(prev => prev.map(lead =>
       lead.id === leadId ? { ...lead, stage: targetStage as PipelineStage } : lead
     ));
 
@@ -142,7 +142,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
       addToast(`Moved to ${targetStage.replace('_', ' ')}`, 'success');
     } catch (err: any) {
       // Revert on error
-      setLeads(prev => prev.map(lead => 
+      setLeads(prev => prev.map(lead =>
         lead.id === leadId ? { ...lead, stage: previousStage } : lead
       ));
       addToast(err.response?.data?.detail || 'Failed to move lead', 'error');
@@ -209,7 +209,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
   const getFilteredSignals = useCallback(() => {
     if (!searchQuery) return signals;
     const query = searchQuery.toLowerCase();
-    return signals.filter(signal => 
+    return signals.filter(signal =>
       signal.title?.toLowerCase().includes(query) ||
       signal.content?.toLowerCase().includes(query) ||
       signal.author?.toLowerCase().includes(query)
@@ -243,8 +243,8 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
                 <span className="text-muted-foreground">leads</span>
               </div>
               <div className="flex items-center gap-1">
-                <span className="font-medium">{formatCurrencyCompact(stats.total_value, currency)}</span>
-                <span className="text-muted-foreground">pipeline</span>
+                <span className="font-medium">{stats.total_leads}</span>
+                <span className="text-muted-foreground">total</span>
               </div>
               <CurrencySelector compact />
             </div>
@@ -274,7 +274,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
             const stageStats = stats?.by_stage?.[stage.id];
             const isDropTarget = dragOverStage === stage.id;
             const itemCount = isSignalColumn ? stageSignals.length : stageLeads.length;
-            
+
             return (
               <div
                 key={stage.id}
@@ -305,9 +305,9 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
                       <MoreHorizontal className="w-4 h-4 text-muted-foreground" />
                     </button>
                   </div>
-                  {!isSignalColumn && stageStats && stageStats.value > 0 && (
+                  {!isSignalColumn && stageStats && stageStats > 0 && (
                     <div className="text-xs text-muted-foreground">
-                      {formatCurrencyCompact(stageStats.value, currency)}
+                      {stageStats} leads
                     </div>
                   )}
                   {isSignalColumn && (
@@ -387,7 +387,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
                       )}
                     </div>
                   ))}
-                  
+
                   {/* Empty state */}
                   {itemCount === 0 && (
                     <div className="flex flex-col items-center justify-center py-8 text-center">
@@ -402,7 +402,7 @@ export function PipelineKanban({ onSelectLead }: PipelineKanbanProps) {
                         )}
                       </div>
                       <p className="text-xs text-muted-foreground">
-                        {isSignalColumn 
+                        {isSignalColumn
                           ? 'No signals - run radar to capture'
                           : `No leads in ${stage.label.toLowerCase()}`
                         }

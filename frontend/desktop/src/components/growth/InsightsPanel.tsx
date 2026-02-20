@@ -1,6 +1,6 @@
 /**
  * InsightsPanel - Display AI analysis insights for demand signals
- * 
+ *
  * Shows:
  * - Intent score with visual indicator
  * - Recommended action (respond, qualify, monitor, ignore)
@@ -186,7 +186,7 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
       >
         <div className="flex items-center gap-3">
           <Brain className="w-4 h-4 text-amber-500" />
-          
+
           {/* Intent Score */}
           <div className="flex items-center gap-1.5">
             <Zap className={cn(
@@ -312,10 +312,10 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
                     <div className="flex items-center gap-2 mb-1">
                       <span className="font-medium">{cm.competitor}</span>
                       <span className={cn(
-                        "px-1.5 py-0.5 rounded text-xs",
+                        "px-1.5 py-0.5 rounded text-xs border bg-white dark:bg-card",
                         cm.sentiment === 'positive' ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
                         cm.sentiment === 'negative' ? "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400" :
-                        "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+                        "text-slate-700 border-slate-300 dark:text-slate-300 dark:border-slate-700"
                       )}>
                         {cm.sentiment}
                       </span>
@@ -346,10 +346,10 @@ export function InsightsPanel({ signalId, className, onTriggerAnalysis }: Insigh
                     </span>
                     <span>{co.topic}</span>
                     <span className={cn(
-                      "px-1.5 py-0.5 rounded text-xs",
-                      co.urgency === 'high' ? "bg-red-100 text-red-700 dark:bg-red-900/30" :
-                      co.urgency === 'medium' ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30" :
-                      "bg-gray-100 text-gray-700 dark:bg-gray-900/30"
+                      "px-1.5 py-0.5 rounded text-xs border bg-white dark:bg-card",
+                      co.urgency === 'high' ? "text-red-700 border-red-300 dark:text-red-300 dark:border-red-700" :
+                      co.urgency === 'medium' ? "text-amber-700 border-amber-300 dark:text-amber-300 dark:border-amber-700" :
+                      "text-slate-700 border-slate-300 dark:text-slate-300 dark:border-slate-700"
                     )}>
                       {co.urgency}
                     </span>

@@ -12,6 +12,7 @@ consistent across worker contexts.
 import asyncio
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,15 @@ from fastapi.responses import FileResponse
 from fastapi import Query
 from pydantic import BaseModel
 
-from runtime import WorkerRuntime, WorkerRuntimeConfig
+from runtime import (
+    BOOKKEEPER_AGENT_1,
+    BOOKKEEPER_AGENT_2,
+    WorkerRuntime,
+    WorkerRuntimeConfig,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-import re
 
 
 app = FastAPI(title="Browser Service", version="2.1.0")
@@ -293,7 +298,7 @@ def _extract_reconcile_counts_from_history(history: list[dict[str, Any]]) -> tup
     lowered = text.lower()
 
     # Pattern 1: "reconcile count decreased from 14 to 13"
-    m = re.search(r"reconcile\\s+count\\s+decreas\\w*\\s+from\\s+(\\d+)\\s+to\\s+(\\d+)", lowered)
+    m = re.search(r"reconcile\s+count\s+decreas\w*\s+from\s+(\d+)\s+to\s+(\d+)", lowered)
     if m:
         try:
             return int(m.group(1)), int(m.group(2))
@@ -302,16 +307,13 @@ def _extract_reconcile_counts_from_history(history: list[dict[str, Any]]) -> tup
 
     # Pattern 2: "Reconcile (14)" and later "Reconcile (13)"
     counts: list[int] = []
-    for m2 in re.finditer(r"reconcile\\s*\\((\\d+)\\)", lowered):
+    for m2 in re.finditer(r"reconcile\s*\((\d+)\)", lowered):
         try:
             counts.append(int(m2.group(1)))
         except Exception:
             continue
-    if len(counts) >= 2:
-        first = counts[0]
-        last = counts[-1]
-        if first != last:
-            return first, last
+    if len(counts) >= 1:
+        return counts[0], counts[-1]
 
     return None, None
 
@@ -327,6 +329,16 @@ def _format_amount_token(value: Any) -> str | None:
         return s or None
 
 
+def _extract_reconcile_count_from_page_content(lowered_content: str) -> int | None:
+    match = re.search(r"reconcile\s*\((\d+)\)", lowered_content or "")
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except Exception:
+        return None
+
+
 async def _build_bookkeeper_evidence(
     *,
     history: list[dict[str, Any]],
@@ -336,6 +348,8 @@ async def _build_bookkeeper_evidence(
     policy_login_blocked: dict[str, Any],
 ) -> dict:
     evidence: dict[str, Any] = {}
+    page_content = ""
+    page_content_lower = ""
 
     final_url = None
     try:
@@ -345,9 +359,22 @@ async def _build_bookkeeper_evidence(
         final_url = None
     evidence["final_url"] = final_url
 
+    if page is not None:
+        try:
+            page_content = (await page.content()) or ""
+            page_content_lower = page_content.lower()
+        except Exception:
+            page_content = ""
+            page_content_lower = ""
+
     before, after = _extract_reconcile_counts_from_history(history or [])
+    if after is None and page_content_lower:
+        after = _extract_reconcile_count_from_page_content(page_content_lower)
     evidence["reconcile_count_before"] = before
     evidence["reconcile_count_after"] = after
+    evidence["statement_line_disappeared"] = bool(
+        before is not None and after is not None and after < before
+    )
 
     reconciled_list_url = None
     if isinstance(final_url, str) and "reconciled-transactions" in final_url:
@@ -369,19 +396,25 @@ async def _build_bookkeeper_evidence(
     amount_token = _format_amount_token(expected_amount)
 
     verified_in_reconciled_list = False
-    if page is not None and reconciled_list_url and (vendor_token or amount_token):
+    if page_content_lower and reconciled_list_url and (vendor_token or amount_token):
         try:
-            content = (await page.content()) or ""
-            lower = content.lower()
             vendor_ok = True
             amount_ok = True
             if vendor_token:
-                vendor_ok = vendor_token.lower() in lower
+                vendor_ok = vendor_token.lower() in page_content_lower
             if amount_token:
-                amount_ok = amount_token.lower() in lower
+                amount_ok = amount_token.lower() in page_content_lower
             verified_in_reconciled_list = bool(vendor_ok and amount_ok)
         except Exception:
             verified_in_reconciled_list = False
+
+    history_text = " ".join(str(step.get("description", "") or "") for step in (history or [])).lower()
+    evidence["clicked_ok_confirmed"] = bool(
+        'clicked a "ok"' in history_text
+        or 'clicked a role=button "ok"' in history_text
+        or 'clicked a "reconcile"' in history_text
+        or 'clicked a role=button "reconcile"' in history_text
+    )
 
     evidence["verified_in_reconciled_list"] = verified_in_reconciled_list
     evidence["verified_amount"] = amount_token
@@ -678,7 +711,10 @@ async def execute_task(request: ExecuteRequest):
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
         page = await runtime.open_page_for_capture(browser)
 
-        llm = runtime.build_llm(request.model)
+        agent_name = (
+            BOOKKEEPER_AGENT_1 if config.service_name.lower().startswith("bookkeeper") else "browser-agent"
+        )
+        llm = runtime.build_llm(request.model, agent_name=agent_name)
         task_description = request.task_description
         policy_block_login_xero = bool((request.extension_context or {}).get("policy_block_login_xero"))
 
@@ -738,8 +774,17 @@ async def execute_task(request: ExecuteRequest):
             task=task_description,
             llm=llm,
             browser=browser,
+            agent_name=agent_name,
         )
-        result = await agent.run(max_steps=20)
+        max_steps = config.get_agent_max_steps(agent_name)
+        logger.info(
+            "agent_run_profile service=%s agent=%s max_steps=%s max_actions_per_step=%s",
+            config.service_name,
+            agent_name,
+            max_steps,
+            config.get_agent_max_actions_per_step(agent_name),
+        )
+        result = await agent.run(max_steps=max_steps)
         history = _normalize_history(result)
 
         # Enforce policy even if history doesn't contain URLs (route guard is preferred).
@@ -931,9 +976,23 @@ async def verify_reconciliation(request: VerifyReconciliationRequest):
         storage_state_path = runtime.save_storage_state(task_id, request.storage_state or {})
         browser = await runtime.create_browser(storage_state_path=storage_state_path)
 
-        llm = runtime.build_llm(None)
-        agent = runtime.build_agent(task=task_description, llm=llm, browser=browser)
-        result = await agent.run(max_steps=15)
+        agent_name = BOOKKEEPER_AGENT_2
+        llm = runtime.build_llm(None, agent_name=agent_name)
+        agent = runtime.build_agent(
+            task=task_description,
+            llm=llm,
+            browser=browser,
+            agent_name=agent_name,
+        )
+        max_steps = config.get_agent_max_steps(agent_name)
+        logger.info(
+            "agent_run_profile service=%s agent=%s max_steps=%s max_actions_per_step=%s",
+            config.service_name,
+            agent_name,
+            max_steps,
+            config.get_agent_max_actions_per_step(agent_name),
+        )
+        result = await agent.run(max_steps=max_steps)
 
         output = result.final_result() if hasattr(result, "final_result") else str(result)
 

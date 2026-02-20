@@ -1,4 +1,3 @@
-from typing import Optional
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -14,7 +13,7 @@ class Settings(BaseSettings):
     # Runtime role controls which process responsibilities are enabled.
     # Values: api, worker-research, worker-bookkeeper, worker-growth, scheduler, all
     APP_ROLE: str = "all"
-    
+
     # Database
     DATABASE_URL: str
     # Conservative pool settings for Supabase pooler compatibility.
@@ -29,20 +28,20 @@ class Settings(BaseSettings):
     DB_POOL_RECYCLE_SECONDS: int = 300  # Recycle every 5 minutes
     DB_POOL_PRE_PING: bool = True  # Verify connections before use
     DB_MAX_POOL_CONN_LIFETIME: int = 60  # Max lifetime in seconds (aggressive for Supabase)
-    
+
     # Redis
     REDIS_URL: str = "redis://localhost:6379"
-    
+
     # HybrIE
     # Local dev default points to docker-compose port mapping (hybrie:8080 -> localhost:8001).
     HYBRIE_ENDPOINT: str = "http://localhost:8001"
     HYBRIE_MEMORY_URL: str = "http://localhost:3000"
-    
+
     # Supabase Auth
     SUPABASE_URL: str
     SUPABASE_ANON_KEY: str
     SUPABASE_SERVICE_ROLE_KEY: str
-    
+
     # Nango Integration
     # Get Secret Key from: https://app.nango.dev -> Settings -> Secrets
     NANGO_SECRET_KEY: str = ""
@@ -60,11 +59,11 @@ class Settings(BaseSettings):
 
     DOCCLI_URL: str = "http://doccli:8000"
     DOCCLI_INTERNAL_API_KEY: str = ""
-    
+
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
     ALERT_CONSECUTIVE_FAILURES_THRESHOLD: int = 3
-    
+
     # ============================================
     # Global LLM API Keys (used when business settings have "use_global")
     # ============================================
@@ -94,7 +93,7 @@ class Settings(BaseSettings):
     # - AGENT_BROWSER_SERVICE_URL: agent chat
     # - BOOKKEEPER_BROWSER_SERVICE_URL: Xero automation
     # - RESEARCH_BROWSER_SERVICE_URL: bank transaction research
-    
+
     # ============================================
     # Growth Engine Configuration
     # ============================================
@@ -102,7 +101,14 @@ class Settings(BaseSettings):
     GROWTH_WORKER_ENABLED: bool = False
     EXPERIMENT_SCHEDULER_ENABLED: bool = False
     GROWTH_WORKER_POLL_INTERVAL_SECONDS: int = 15
-    GROWTH_WORKER_MAX_PARALLEL_TASKS: int = 1
+    # Growth radar requires 10-task leasing/execution parallelism for healthy throughput.
+    GROWTH_WORKER_MAX_PARALLEL_TASKS: int = 10
+    # Staged migration flags for running Growth on Choreo semantics with a dedicated worker service.
+    GROWTH_CHOREO_ENABLED: bool = False
+    GROWTH_CHOREO_MAX_LEASES: int = 10
+    GROWTH_CHOREO_POLL_INTERVAL_SECONDS: int = 5
+    GROWTH_CHOREO_LEASE_TTL_SECONDS: int = 600
+    GROWTH_CHOREO_MAX_RETRIES: int = 3
     # Separate browser service for Growth Engine (demand radar, enrichment, experiments)
     GROWTH_BROWSER_SERVICE_URL: str = ""
     # Dedicated browser service for Auto mode agent workers
@@ -162,7 +168,7 @@ class Settings(BaseSettings):
     GROWTH_EXPERIMENT_DEFAULT_ROUNDS: int = 5
     # Custom prompts directory (optional - defaults to backend/app/prompts/growth)
     GROWTH_PROMPTS_DIR: str = ""
-    
+
     # ============================================
     # OASIS Multi-Agent Simulation Configuration
     # ============================================
@@ -286,6 +292,7 @@ class Settings(BaseSettings):
     # Keep the Choreo run timeout >= browser execute timeout to avoid "reconciled in Xero"
     # but "timed out in Console" inconsistencies.
     BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS: int = 1800  # 30 minutes
+    BOOKKEEPER_VERIFY_TIMEOUT_SECONDS: int = 120  # 2 minutes for read-only verification
     BOOKKEEPER_CHOREO_TIMEOUT_SECONDS: int = 2100  # 35 minutes (buffer for verification + recording)
     BOOKKEEPER_CHOREO_FUNCTION: str = "bookkeep-reconciliation"
     # Xero credentials are optional in session-first mode and only used by legacy login flows.
@@ -310,10 +317,16 @@ class Settings(BaseSettings):
     BOOKKEEPER_CONTEXT_MAX_AGE_SECONDS: int = 1800
     # Auth-wall handling: avoid retry loops, hand off to human quickly
     BOOKKEEPER_AUTH_WALL_MAX_RETRIES: int = 0
+    BOOKKEEPER_TASK_MAX_ATTEMPTS: int = 6
     BOOKKEEPER_SESSION_WARMUP_ENABLED: bool = True
     # Watchdog: if no durable progress has been recorded for this long while leased, reset lease.
     BOOKKEEPER_STALL_SECONDS: int = 900
-    
+    # Post-takeover grace: after a managed auth takeover completes, the new browser session may
+    # take a few seconds to propagate through Xero's SSO. Allow one silent retry before escalating
+    # back to needs_context, to break the immediate re-loop.
+    BOOKKEEPER_POST_TAKEOVER_GRACE_SECONDS: int = 90   # window (seconds) after takeover_completed_at
+    BOOKKEEPER_POST_TAKEOVER_RETRY_COUNT: int = 1      # max grace retries per run
+
     # ============================================
     # OpenCode Execution Configuration
     # ============================================
@@ -367,7 +380,7 @@ class Settings(BaseSettings):
     DEFAULT_AGENT_MODEL: str = "kimi-k2.5"
     # All models accessed via HybrIE relay
     AGENT_MODEL_BASE_URL: str = "http://localhost:9090"
-    
+
     # ============================================
     # Lightpanda Browser Service (for bookkeeper worker)
     # Fast headless browser for Xero automation (9x faster than Chrome)
@@ -376,7 +389,7 @@ class Settings(BaseSettings):
     LIGHTPANDA_URL: str = "ws://lightpanda:9222"
     # Fallback to Chrome headless if Lightpanda fails
     CHROME_URL: str = "ws://browser-service:9222"
-    
+
     # Environment
     ENVIRONMENT: str = "development"
     SECRET_KEY: str

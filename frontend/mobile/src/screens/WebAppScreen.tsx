@@ -111,6 +111,21 @@ function isSafeWebViewUrl(url: string, baseUrl: string): boolean {
   }
 }
 
+function shouldOpenOutsideWebView(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+
+  // Keep normal web navigation (http/https) inside the in-app WebView so
+  // OAuth/manage-auth flows do not bounce users to Safari/Chrome.
+  if (lower.startsWith('http://') || lower.startsWith('https://')) return false;
+
+  // Native deep links should still go through OS link handling.
+  if (lower.startsWith('stimulir://')) return true;
+
+  // Non-web schemes should open externally.
+  return true;
+}
+
 export function WebAppScreen() {
   const { session, signOut } = useAuth();
   const webRef = useRef<WebView>(null);
@@ -306,7 +321,13 @@ export function WebAppScreen() {
     if (!msg || typeof (msg as any).type !== 'string') return;
 
     if (msg.type === 'open-url' && typeof msg.url === 'string') {
-      Linking.openURL(msg.url).catch(() => undefined);
+      const next = String(msg.url || '');
+      if (!next) return;
+      if (shouldOpenOutsideWebView(next)) {
+        Linking.openURL(next).catch(() => undefined);
+      } else {
+        setCurrentUrl(next);
+      }
       return;
     }
     if (msg.type === 'log' && typeof msg.message === 'string') {
@@ -325,20 +346,26 @@ export function WebAppScreen() {
           contentInsetAdjustmentBehavior="never"
           onNavigationStateChange={(nav) => {
             const next = String((nav as any)?.url || '');
-            // Only track the console host; everything else is kicked out to Safari.
-            if (next && isConsoleHost(next)) {
+            // Track current page for the native menu/share sheet.
+            if (next && (next.startsWith('http://') || next.startsWith('https://') || isConsoleHost(next))) {
               setCurrentUrl(next);
             }
           }}
           onShouldStartLoadWithRequest={(req) => {
             const nextUrl = String(req?.url || '');
 
-            // Keep navigation on the console host only.
+            // Keep first-party console URLs in-app.
             if (isSafeWebViewUrl(nextUrl, baseUrl)) return true;
 
             if (nextUrl.startsWith('stimulir://')) {
               Linking.openURL(nextUrl).catch(() => undefined);
               return false;
+            }
+
+            // Keep external web OAuth/auth pages in-app (same WebView) so users
+            // don't get kicked to Safari/Chrome and lose app context.
+            if (!shouldOpenOutsideWebView(nextUrl)) {
+              return true;
             }
 
             if (nextUrl) {

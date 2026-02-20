@@ -55,13 +55,18 @@ export function DeveloperWorker({
   handoffTask = null,
   handoffNonce = 0,
 }: DeveloperWorkerProps) {
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
   const DESKTOP_PREFS_KEY = 'stimulir_dev_worker_prefs_v1';
   const { session: authSession } = useAuth();
   const [activeTab, setActiveTab] = useState<'terminal' | 'files'>('terminal');
   const [commandInput, setCommandInput] = useState('');
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [currentPath, setCurrentPath] = useState('/workspace');
-  const [showSidebar, setShowSidebar] = useState(true);
+  const [showSidebar, setShowSidebar] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [isMaximized, setIsMaximized] = useState(false);
   const [executionTarget, setExecutionTarget] = useState<DevExecutionTarget>('cloud');
   const [permissionProfile, setPermissionProfile] = useState<DevPermissionProfile>('default');
@@ -83,6 +88,23 @@ export function DeveloperWorker({
     return 'web';
   }, []);
   const localModeAllowed = clientPlatform === 'desktop';
+  const useOverlaySidebar = embedded && isMobileViewport;
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsMobileViewport(window.innerWidth < 768);
+    };
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!embedded) return;
+    if (isMobileViewport) {
+      setShowSidebar(false);
+    }
+  }, [embedded, isMobileViewport]);
 
   useEffect(() => {
     if (!localModeAllowed) return;
@@ -467,12 +489,27 @@ export function DeveloperWorker({
 
   const content = (
     <div className={cn(
-      "flex h-full bg-background",
+      "relative flex h-full bg-background",
       embedded ? "rounded-xl border border-border overflow-hidden" : ""
     )}>
+      {useOverlaySidebar && showSidebar ? (
+        <button
+          type="button"
+          className="absolute inset-0 z-10 bg-black/20"
+          onClick={() => setShowSidebar(false)}
+          aria-label="Close worker sidebar"
+        />
+      ) : null}
       {/* Sidebar */}
       {showSidebar && (
-        <div className="w-64 border-r border-border flex flex-col bg-card">
+        <div
+          className={cn(
+            "border-r border-border flex flex-col bg-card",
+            useOverlaySidebar
+              ? "absolute inset-y-0 left-0 z-20 w-[88%] max-w-[320px] shadow-2xl"
+              : "w-64"
+          )}
+        >
           {/* Environment Info */}
           <div className="p-3 border-b border-border">
             <div className="flex items-center gap-2 mb-3">
@@ -500,6 +537,16 @@ export function DeveloperWorker({
                   <span className={runStateTone}>{runState}</span>
                 </div>
               </div>
+              {useOverlaySidebar ? (
+                <button
+                  type="button"
+                  onClick={() => setShowSidebar(false)}
+                  className="ml-auto p-1.5 rounded-md hover:bg-secondary"
+                  aria-label="Close sidebar"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              ) : null}
             </div>
 
             {session?.environment && (
@@ -514,7 +561,7 @@ export function DeveloperWorker({
                     )}
                   </div>
                 )}
-                
+
                 {/* Working directory */}
                 <div className="flex items-center gap-2 text-muted-foreground">
                   <FolderTree className="w-3.5 h-3.5" />
@@ -602,27 +649,27 @@ export function DeveloperWorker({
               <button
                 onClick={() => setActiveTab('terminal')}
                 className={cn(
-                  "flex items-center gap-2 px-3 py-1.5 rounded text-sm transition-colors",
+                  "flex items-center gap-2 px-2.5 py-1.5 rounded text-sm transition-colors",
                   activeTab === 'terminal'
                     ? "bg-background shadow-sm"
                     : "hover:bg-secondary-foreground/10"
                 )}
               >
                 <TerminalIcon className="w-4 h-4" />
-                Terminal
+                <span className={cn(useOverlaySidebar && 'text-xs')}>Terminal</span>
               </button>
               {filesEnabled ? (
                 <button
                   onClick={() => setActiveTab('files')}
                   className={cn(
-                    "flex items-center gap-2 px-3 py-1.5 rounded text-sm transition-colors",
+                    "flex items-center gap-2 px-2.5 py-1.5 rounded text-sm transition-colors",
                     activeTab === 'files'
                       ? "bg-background shadow-sm"
                       : "hover:bg-secondary-foreground/10"
                   )}
                 >
                   <FolderTree className="w-4 h-4" />
-                  Files
+                  <span className={cn(useOverlaySidebar && 'text-xs')}>Files</span>
                 </button>
               ) : null}
             </div>
@@ -780,7 +827,7 @@ export function DeveloperWorker({
                 className="flex-1"
                 maxHeight="none"
               />
-              
+
               {/* Command input */}
               <div className="mt-4 flex gap-2">
                 <div className="flex-1 relative">

@@ -17,19 +17,19 @@ interface SignalFiltersProps {
 }
 
 const STATUS_OPTIONS = [
-  { value: 'new', label: 'New', color: 'bg-blue-100 text-blue-800 border-blue-200' },
-  { value: 'qualified', label: 'Qualified', color: 'bg-green-100 text-green-800 border-green-200' },
-  { value: 'dismissed', label: 'Dismissed', color: 'bg-gray-100 text-gray-800 border-gray-200' },
+  { value: 'new', label: 'New', color: 'bg-white text-blue-800 border-blue-300' },
+  { value: 'qualified', label: 'Qualified', color: 'bg-white text-green-800 border-green-300' },
+  { value: 'dismissed', label: 'Dismissed', color: 'bg-white text-slate-700 border-slate-300' },
 ];
 
 const PLATFORM_OPTIONS = [
-  { value: 'reddit', label: 'Reddit', icon: '🟠', color: 'bg-orange-100 text-orange-700' },
-  { value: 'linkedin', label: 'LinkedIn', icon: '🔵', color: 'bg-blue-100 text-blue-700' },
-  { value: 'twitter_x', label: 'Twitter/X', icon: '⚫', color: 'bg-gray-100 text-gray-700' },
-  { value: 'hackernews', label: 'Hacker News', icon: '🟡', color: 'bg-yellow-100 text-yellow-700' },
-  { value: 'instagram', label: 'Instagram', icon: '🟣', color: 'bg-pink-100 text-pink-700' },
-  { value: 'producthunt', label: 'Product Hunt', icon: '🔶', color: 'bg-orange-100 text-orange-700' },
-  { value: 'substack', label: 'Substack', icon: '📰', color: 'bg-amber-100 text-amber-700' },
+  { value: 'reddit', label: 'Reddit', icon: '🟠', color: 'bg-white text-orange-700 border-orange-300' },
+  { value: 'linkedin', label: 'LinkedIn', icon: '🔵', color: 'bg-white text-blue-700 border-blue-300' },
+  { value: 'twitter_x', label: 'Twitter/X', icon: '⚫', color: 'bg-white text-slate-700 border-slate-300' },
+  { value: 'hackernews', label: 'Hacker News', icon: '🟡', color: 'bg-white text-amber-700 border-amber-300' },
+  { value: 'instagram', label: 'Instagram', icon: '🟣', color: 'bg-white text-pink-700 border-pink-300' },
+  { value: 'producthunt', label: 'Product Hunt', icon: '🔶', color: 'bg-white text-orange-700 border-orange-300' },
+  { value: 'substack', label: 'Substack', icon: '📰', color: 'bg-white text-amber-700 border-amber-300' },
 ];
 
 export function SignalFilters({ filters, onChange, isOpen, onToggle }: SignalFiltersProps) {
@@ -137,7 +137,7 @@ export function SignalFilters({ filters, onChange, isOpen, onToggle }: SignalFil
                     className={cn(
                       "px-3 py-1.5 text-sm rounded-full border transition-all",
                       filters.status.length === 0
-                        ? "bg-gray-100 text-gray-800 border-gray-300 font-medium"
+                        ? "bg-white text-slate-800 border-slate-400 font-medium"
                         : "bg-secondary text-muted-foreground border-transparent hover:border-border"
                     )}
                   >
@@ -171,7 +171,7 @@ export function SignalFilters({ filters, onChange, isOpen, onToggle }: SignalFil
                     className={cn(
                       "px-3 py-1.5 text-sm rounded-full border transition-all",
                       filters.platforms.length === 0
-                        ? "bg-gray-100 text-gray-800 border-gray-300 font-medium"
+                        ? "bg-white text-slate-800 border-slate-400 font-medium"
                         : "bg-secondary text-muted-foreground border-transparent hover:border-border"
                     )}
                   >

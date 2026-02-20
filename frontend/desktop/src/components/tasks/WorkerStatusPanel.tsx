@@ -9,7 +9,7 @@ import { ExperimentLab } from '@/components/growth/ExperimentLab';
 import { GrowthOverview } from '@/components/growth/GrowthOverview';
 import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
-import { growthOpsApi, workerApi, type GrowthOpsStatusResponse } from '@/lib/api/growth';
+import { growthOpsApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
 import { useAppDialog } from '@/components/ui/app-dialog';
 
 // View modes for the popover
@@ -162,8 +162,9 @@ export function WorkerStatusPopover({
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
   const [handoffNonce, setHandoffNonce] = useState(0);
   const [growthStatus, setGrowthStatus] = useState<GrowthOpsStatusResponse | null>(null);
-  const [growthQueueStatus, setGrowthQueueStatus] = useState<Awaited<ReturnType<typeof workerApi.getStatus>> | null>(null);
+  const [growthActivity, setGrowthActivity] = useState<GrowthWorkerActivityResponse | null>(null);
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const { alert } = useAppDialog();
 
 
@@ -282,12 +283,12 @@ export function WorkerStatusPopover({
   const fetchGrowthStatus = async (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
     try {
-      const [opsStatus, queueStatus] = await Promise.all([
+      const [opsStatus, activityStatus] = await Promise.all([
         growthOpsApi.getOpsStatus(),
-        workerApi.getStatus(),
+        workerApi.getActivity(),
       ]);
       setGrowthStatus(opsStatus);
-      setGrowthQueueStatus(queueStatus);
+      setGrowthActivity(activityStatus);
     } catch (_err) {
       // Keep panel resilient; embedded modules have their own data/error surfaces.
     } finally {
@@ -458,9 +459,28 @@ export function WorkerStatusPopover({
     return `${mins}m ${secs}s`;
   };
 
-  if (!isOpen) return null;
-
   const isScreen = variant === 'screen';
+
+  useEffect(() => {
+    if (!isOpen || isScreen || variant !== 'popover') return;
+
+    const handlePointerDown = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (panelRef.current && !panelRef.current.contains(target)) {
+        onClose();
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown, { passive: true });
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+    };
+  }, [isOpen, isScreen, variant, onClose]);
+
+  if (!isOpen) return null;
 
   const unifiedPanelClassName = isScreen
     ? 'relative z-10 h-full w-full overflow-hidden bg-card'
@@ -469,7 +489,7 @@ export function WorkerStatusPopover({
     ? 'relative z-10 h-full w-full overflow-hidden bg-card'
     : 'fixed inset-2 z-50 overflow-hidden rounded-xl border border-border bg-card shadow-2xl md:inset-auto md:top-16 md:right-4 md:left-auto md:w-[min(96vw,1100px)] md:h-[min(86vh,820px)]';
   const growthPanelClassName = isScreen
-    ? 'relative z-10 h-full w-full overflow-hidden bg-card'
+    ? 'relative z-10 h-full w-full overflow-hidden bg-white dark:bg-card'
     : 'fixed top-16 left-4 right-4 md:left-auto md:right-4 md:w-[420px] z-50 h-[min(82vh,720px)] overflow-hidden rounded-xl border border-border bg-card shadow-2xl';
 
   if (isEngineeringOps) {
@@ -489,9 +509,8 @@ export function WorkerStatusPopover({
       : null;
     return (
       <>
-        {!isScreen ? <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} /> : null}
-        <div className={developerPanelClassName}>
-          <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
+        <div ref={panelRef} className={developerPanelClassName}>
+          <div className="flex items-center justify-between border-b border-border bg-white px-4 py-3 dark:bg-card">
             <div className="flex items-center gap-2">
               <div className="h-2 w-2 rounded-full bg-indigo-500" />
               <span className="text-sm font-semibold text-foreground">Developer Worker</span>
@@ -511,7 +530,12 @@ export function WorkerStatusPopover({
               <div className="w-8" />
             )}
           </div>
-          <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
+          <div
+            className={cn(
+              'flex min-h-0 flex-1 flex-col p-3',
+              !isScreen && 'h-[calc(100%-49px)]'
+            )}
+          >
             <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               <div className="rounded-lg border border-yellow-200 bg-yellow-100/40 p-2 text-center">
                 <div className="text-lg font-semibold text-yellow-700">{engineeringSnapshot?.backlog ?? 0}</div>
@@ -535,7 +559,7 @@ export function WorkerStatusPopover({
               </div>
             </div>
 
-            <div className="mb-3 flex items-center justify-between rounded-lg border border-border bg-secondary/20 px-3 py-2">
+            <div className="mb-3 flex flex-col gap-2 rounded-lg border border-border bg-secondary/20 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-foreground">
                   {handoffTask
@@ -553,7 +577,7 @@ export function WorkerStatusPopover({
                 onClick={() => setHandoffNonce((value) => value + 1)}
                 disabled={!handoffTask}
                 className={cn(
-                  "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors",
+                  "rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:w-auto w-full",
                   handoffTask
                     ? "border-border bg-card text-foreground hover:bg-secondary/60"
                     : "border-border/60 bg-secondary/40 text-muted-foreground cursor-not-allowed",
@@ -579,26 +603,32 @@ export function WorkerStatusPopover({
   }
 
   if (isGrowthOps) {
-    const runStateLabel = growthStatus?.workers?.radar?.running || growthStatus?.workers?.experiment?.running ? 'Running' : 'Idle';
-    const queueByStatus = growthQueueStatus?.queue?.by_status || {};
+    const runStateLabel = growthActivity?.has_activity ? 'Running' : 'Idle';
+    const queueByStatus = growthActivity?.queue?.by_status || {};
 
     return (
       <>
-        {!isScreen ? <div className="fixed inset-0 bg-black/10 z-40" onClick={onClose} /> : null}
-        <div className={growthPanelClassName}>
+        <div ref={panelRef} className={growthPanelClassName}>
           <div className="flex items-center justify-between border-b border-border bg-card px-4 py-3">
             <div className="flex items-center gap-2">
-              <div className="h-2 w-2 rounded-full bg-indigo-500" />
+              <div className={cn('h-2 w-2 rounded-full', growthActivity?.has_activity ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500')} />
               <span className="text-sm font-semibold text-foreground">Growth Worker</span>
             </div>
-            <div className="rounded-full border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            <div
+              className={cn(
+                'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                growthActivity?.has_activity
+                  ? 'border-emerald-300 bg-white text-emerald-700 dark:border-emerald-700 dark:bg-card dark:text-emerald-300'
+                  : 'border-border bg-white text-muted-foreground dark:bg-card'
+              )}
+            >
               Worker {runStateLabel}
             </div>
             <div className="flex items-center gap-2">
               <button
                 onClick={() => fetchGrowthStatus(true)}
                 disabled={refreshing}
-                className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors disabled:opacity-50"
+                className="p-1.5 rounded-xl border border-border bg-white hover:bg-secondary/30 transition-colors disabled:opacity-50 dark:bg-card"
                 title="Refresh growth worker"
               >
                 <RefreshCw className={cn('w-4 h-4 text-muted-foreground', refreshing && 'animate-spin')} />
@@ -606,7 +636,7 @@ export function WorkerStatusPopover({
               {!isScreen ? (
                 <button
                   onClick={onClose}
-                  className="p-1.5 rounded-xl border border-border bg-card hover:bg-secondary/60 transition-colors"
+                  className="p-1.5 rounded-xl border border-border bg-white hover:bg-secondary/30 transition-colors dark:bg-card"
                   title="Close"
                 >
                   <X className="w-4 h-4 text-muted-foreground" />
@@ -616,8 +646,8 @@ export function WorkerStatusPopover({
           </div>
           <div className="flex h-[calc(100%-49px)] min-h-0 flex-col p-3">
             <div className="mb-3 flex justify-center">
-              <div className="max-w-full overflow-x-auto">
-                <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-secondary/30 p-1">
+              <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
+                <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-white p-1 dark:bg-card">
                 {([
                   ['overview', 'Overview'],
                   ['radar', 'Signal'],
@@ -631,7 +661,9 @@ export function WorkerStatusPopover({
                     onClick={() => setGrowthWorkerTab(tabId)}
                     className={cn(
                       'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
-                      growthWorkerTab === tabId ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      growthWorkerTab === tabId
+                        ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20'
                     )}
                   >
                     {label}
@@ -641,13 +673,13 @@ export function WorkerStatusPopover({
               </div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-card">
+            <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-white dark:bg-card">
               {growthWorkerTab === 'overview' ? (
                 <div className="flex h-full min-h-0 flex-col">
-                  <div className="min-h-0 flex-1 overflow-auto p-3">
+                  <div className="min-h-0 flex-1 overflow-auto p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch]">
                     <GrowthOverview compact />
                   </div>
-                  <details className="border-t border-border bg-card">
+                  <details className="border-t border-border bg-white dark:bg-card">
                     <summary className="cursor-pointer list-none px-3 py-2 text-xs font-semibold text-foreground">
                       Diagnostics (raw queue states)
                     </summary>
@@ -664,25 +696,25 @@ export function WorkerStatusPopover({
               ) : null}
 
               {growthWorkerTab === 'radar' ? (
-                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <DemandRadar compact />
                 </div>
               ) : null}
 
               {growthWorkerTab === 'simulation' ? (
-                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <ExperimentLab compact />
                 </div>
               ) : null}
 
               {growthWorkerTab === 'leads' ? (
-                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <LeadDiscovery compact />
                 </div>
               ) : null}
 
               {growthWorkerTab === 'playbook' ? (
-                <div className="h-full overflow-auto bg-[hsl(var(--chat-bg,30_25%_98%))] p-3">
+                <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <PlaybookBuilder compact />
                 </div>
               ) : null}
@@ -722,7 +754,7 @@ export function WorkerStatusPopover({
     status?.currently_executing &&
     status?.currently_executing?.execution_mode === 'browser'
   );
-  
+
   // Check if current task supports timeline view (timeline-first task types)
   const currentTaskType = status?.currently_executing?.task_type;
   const supportsTimeline =
@@ -732,16 +764,8 @@ export function WorkerStatusPopover({
 
 	  return (
 	    <>
-	      {/* Backdrop */}
-	      {!isScreen ? (
-	        <div
-	          className="fixed inset-0 bg-black/10 z-40"
-	          onClick={onClose}
-	        />
-	      ) : null}
-
 	      {/* Popover */}
-	      <div className={unifiedPanelClassName}>
+	      <div ref={panelRef} className={unifiedPanelClassName}>
 	        {/* Header with Tabs */}
 	        <div className="px-4 py-3 border-b border-border bg-card">
 	          <div className="flex items-center justify-between mb-2">
@@ -906,8 +930,8 @@ export function WorkerStatusPopover({
                       )}
                       title={!isExecuting
                         ? 'No active lease'
-                        : hasLiveView 
-                        ? (showLiveView 
+                        : hasLiveView
+                        ? (showLiveView
                           ? (supportsTimeline ? 'Hide timeline' : 'Hide live view')
                           : (supportsTimeline ? 'Show timeline' : 'Show live view'))
                         : (supportsTimeline ? 'Timeline unavailable' : 'Live view unavailable')}
@@ -1478,9 +1502,10 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
           'Content-Type': 'application/json',
         };
 
-        const [researchRes, bookkeeperRes] = await Promise.allSettled([
+        const [researchRes, bookkeeperRes, growthRes] = await Promise.allSettled([
           fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
+          fetch(`${API_URL}/api/v1/growth/worker/activity`, { headers }),
         ]);
 
         let researchActive = false;
@@ -1508,7 +1533,13 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
           );
         }
 
-        setHasActivity(researchActive || bookkeeperActive);
+        let growthActive = false;
+        if (growthRes.status === 'fulfilled' && growthRes.value.ok) {
+          const data = await growthRes.value.json();
+          growthActive = Boolean(data?.has_activity);
+        }
+
+        setHasActivity(researchActive || bookkeeperActive || growthActive);
       } catch (e) {
         // Ignore errors
       }
@@ -1555,9 +1586,10 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     <button
       onClick={onClick}
       className={cn(
-        "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-card text-sm font-medium transition-colors hover:bg-secondary/60",
-        isActive && "bg-accent ring-1 ring-primary/25",
-        (isActive || hasActivity) ? "text-foreground" : "text-muted-foreground"
+        "flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-white text-sm font-medium transition-colors hover:bg-secondary/20 dark:bg-card",
+        isActive && "bg-white ring-1 ring-primary/25 dark:bg-card",
+        hasActivity && !isActive && "border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-50 dark:border-emerald-700 dark:bg-card dark:text-emerald-300 dark:hover:bg-emerald-900/10",
+        isActive ? "text-foreground" : hasActivity ? "text-emerald-800 dark:text-emerald-300" : "text-muted-foreground"
       )}
     >
       <div className={cn(
@@ -1743,7 +1775,7 @@ export function FullscreenLiveModal({ isOpen, onClose }: FullscreenLiveModalProp
               <Eye className="w-12 h-12 mb-4 opacity-40" />
               <p className="text-lg font-medium">No live session available</p>
               <p className="text-sm mt-1">
-                {status?.tasks_executing === 0 
+                {status?.tasks_executing === 0
                   ? 'No research is currently running'
                   : 'Live view is not enabled for this session'}
               </p>

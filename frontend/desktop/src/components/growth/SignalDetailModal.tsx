@@ -1,10 +1,10 @@
 import React from 'react';
 import { cn } from '@/lib/utils';
-import { 
-  X, 
-  ExternalLink, 
-  Clock, 
-  User, 
+import {
+  X,
+  ExternalLink,
+  Clock,
+  User,
   Zap,
   MessageSquare,
   ThumbsUp,
@@ -40,18 +40,18 @@ function PlatformIcon({ source, size = 'md' }: { source: string; size?: 'sm' | '
   const config = PLATFORM_CONFIG[source.toLowerCase()];
   const sizeClass = size === 'sm' ? 'w-5 h-5' : 'w-8 h-8';
   const textSize = size === 'sm' ? 'text-[10px]' : 'text-sm';
-  
+
   if (config && !imgError) {
     return (
-      <img 
-        src={config.icon} 
-        alt={source} 
+      <img
+        src={config.icon}
+        alt={source}
         className={sizeClass}
         onError={() => setImgError(true)}
       />
     );
   }
-  
+
   // Fallback: colored circle with letter
   const bgClass = config?.bg || 'bg-secondary';
   return (
@@ -110,7 +110,7 @@ export function SignalDetailModal({
 }: SignalDetailModalProps) {
   const [isAutoConverting, setIsAutoConverting] = React.useState(false);
   const [autoConvertError, setAutoConvertError] = React.useState<string | null>(null);
-  
+
   // Content loading state
   const [isLoadingContent, setIsLoadingContent] = React.useState(false);
   const [loadedContent, setLoadedContent] = React.useState<string | null>(null);
@@ -127,11 +127,11 @@ export function SignalDetailModal({
   }, [signal.id]);
 
   if (!isOpen) return null;
-  
+
   const handleLoadContent = async () => {
     setIsLoadingContent(true);
     setContentError(null);
-    
+
     try {
       const result = await signalsApi.fetchContent(signal.id);
       if (result.success) {
@@ -169,10 +169,10 @@ export function SignalDetailModal({
 
   const handleAutoConvert = async () => {
     if (!onAutoConvert) return;
-    
+
     setIsAutoConverting(true);
     setAutoConvertError(null);
-    
+
     try {
       const result = await onAutoConvert(signal.id);
       if (!result.success) {
@@ -189,12 +189,12 @@ export function SignalDetailModal({
   };
 
   const canAutoConvert = !!(signal.author || signal.author_profile_url) && !signal.lead_id;
-  
+
   // Build source URL from source_id if not provided
   const getSourceUrl = () => {
     if (signal.source_url) return signal.source_url;
     if (!signal.source_id) return null;
-    
+
     if (signal.source === 'reddit') {
       // Strip t3_ prefix if present (Reddit fullname format)
       const postId = signal.source_id.replace('t3_', '');
@@ -204,17 +204,17 @@ export function SignalDetailModal({
     }
     return null;
   };
-  
+
   const sourceUrl = getSourceUrl();
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       {/* Backdrop */}
-      <div 
+      <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
         onClick={onClose}
       />
-      
+
       {/* Modal */}
       <div className="relative bg-card border border-border rounded-2xl shadow-2xl w-full max-w-2xl max-h-[85vh] overflow-hidden mx-4">
         {/* Header */}
@@ -223,7 +223,7 @@ export function SignalDetailModal({
             <PlatformIcon source={signal.source} size="md" />
             <div>
               {sourceUrl ? (
-                <a 
+                <a
                   href={sourceUrl}
                   target="_blank"
                   rel="noopener noreferrer"
@@ -261,7 +261,7 @@ export function SignalDetailModal({
               <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
                 <User className="w-4 h-4" />
                 {signal.author_profile_url ? (
-                  <a 
+                  <a
                     href={signal.author_profile_url}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -289,10 +289,12 @@ export function SignalDetailModal({
             )}
             {signal.urgency_score !== undefined && signal.urgency_score > 0 && (
               <div className={cn(
-                "flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium",
-                signal.urgency_score >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
-                signal.urgency_score >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
-                "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+                "flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border bg-white dark:bg-card",
+                signal.urgency_score >= 70
+                  ? "text-green-700 border-green-300 dark:text-green-300 dark:border-green-700"
+                  : signal.urgency_score >= 40
+                    ? "text-amber-700 border-amber-300 dark:text-amber-300 dark:border-amber-700"
+                    : "text-slate-600 border-slate-300 dark:text-slate-300 dark:border-slate-700"
               )}>
                 <Zap className="w-3 h-3" />
                 Intent: {signal.urgency_score}
@@ -338,7 +340,7 @@ export function SignalDetailModal({
                 </button>
               )}
             </div>
-            
+
             {/* Show content error */}
             {contentError && (
               <div className="mb-3 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg">
@@ -348,7 +350,7 @@ export function SignalDetailModal({
                 </p>
               </div>
             )}
-            
+
             {/* Show loaded/existing content */}
             {(signal.content || loadedContent) ? (
               <div className="bg-secondary/50 rounded-lg p-4 text-sm text-foreground whitespace-pre-wrap">
@@ -373,7 +375,7 @@ export function SignalDetailModal({
                 )}
               </div>
             )}
-            
+
             {/* Show engagement metrics */}
             {(signal.score !== undefined || signal.num_comments !== undefined) && (
               <div className="mt-4 flex items-center gap-4 text-sm text-muted-foreground">
@@ -475,7 +477,7 @@ export function SignalDetailModal({
               </h3>
               <div className="flex flex-wrap gap-2">
                 {signal.pain_points.map((point, idx) => (
-                  <span 
+                  <span
                     key={idx}
                     className="px-3 py-1.5 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg text-sm"
                   >
@@ -495,7 +497,7 @@ export function SignalDetailModal({
               </h3>
               <div className="flex flex-wrap gap-2">
                 {signal.buying_triggers.map((trigger, idx) => (
-                  <span 
+                  <span
                     key={idx}
                     className="px-3 py-1.5 bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 rounded-lg text-sm"
                   >
@@ -553,7 +555,7 @@ export function SignalDetailModal({
               </a>
             )}
           </div>
-          
+
           <div className="flex items-center gap-2">
             {!signal.lead_id && (
               <>

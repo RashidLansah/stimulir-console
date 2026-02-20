@@ -143,6 +143,10 @@ services:
       # Manager into the shell environment before starting docker-compose. We intentionally
       # do not rely on env_file here because this repo keeps scrubbed .env values.
       - DATABASE_URL=${DATABASE_URL:-}
+      # DB pool sizing (override conservative code defaults for local all-in-one runtime).
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-3}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-6}
+      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
@@ -191,6 +195,9 @@ services:
       # Choreo worker throughput (defaults are conservative; bump for local debugging)
       - CHOREO_MAX_CONCURRENT=${CHOREO_MAX_CONCURRENT:-4}
       - CHOREO_BATCH_SIZE=${CHOREO_BATCH_SIZE:-4}
+      - GROWTH_WORKER_MAX_PARALLEL_TASKS=${GROWTH_WORKER_MAX_PARALLEL_TASKS:-10}
+      - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
+      - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-true}
       - APP_ROLE=${APP_ROLE:-all}
       - SANDBOX_AGENT_BASE_URL=http://sandbox-agent:2468
       - SANDBOX_AGENT_API_KEY=${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}
@@ -271,6 +278,43 @@ services:
     profiles:
       - workers
 
+  # Optional dedicated Growth worker process (run with: docker-compose --profile workers up backend-growth-worker)
+  # Recommended with APP_ROLE=api on the main backend service to avoid duplicate growth loops.
+  backend-growth-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - SECRET_KEY=${SECRET_KEY:-}
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
+      - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
+      - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
+      - USE_AWS_SECRETS_MANAGER=false
+      - AWS_SECRETS_MANAGER_SECRET_IDS=
+      - GROWTH_BROWSER_SERVICE_URL=http://growth-browser-service:8888
+      - APP_ROLE=worker-growth
+      - GROWTH_WORKER_ENABLED=${GROWTH_WORKER_ENABLED:-true}
+      - GROWTH_WORKER_MAX_PARALLEL_TASKS=${GROWTH_WORKER_MAX_PARALLEL_TASKS:-10}
+      - GROWTH_CHOREO_MAX_LEASES=${GROWTH_CHOREO_MAX_LEASES:-10}
+      - GROWTH_WORKER_POLL_INTERVAL_SECONDS=${GROWTH_WORKER_POLL_INTERVAL_SECONDS:-15}
+      - ALEMBIC_MAX_ATTEMPTS=${ALEMBIC_MAX_ATTEMPTS:-1}
+      - ALEMBIC_RETRY_SLEEP_SECONDS=${ALEMBIC_RETRY_SLEEP_SECONDS:-1}
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - growth-browser-service
+      - choreo
+      - hybrie
+    networks:
+      - stimulir-network
+    profiles:
+      - workers
+
   # Growth Engine Browser Service (separate from verification)
   # Handles demand radar, lead enrichment, and experiment simulations
   # Supports multi-worker mode with up to 10 parallel headless browsers
@@ -285,7 +329,7 @@ services:
       - VNC_PASSWORD=${VNC_PASSWORD:-none}
       - SERVICE_NAME=growth-engine
       # Multi-worker mode configuration
-      - HEADLESS=true                    # Enable headless mode for parallel workers
+      - HEADLESS=false
       - ENABLE_WORKER_POOL=true          # Enable dynamic worker pool
       - VNC_ENABLED=false
       - WORKER_POOL_MIN=1                # Minimum workers (always running)
@@ -356,15 +400,21 @@ services:
       dockerfile: Dockerfile
     environment:
       - HYBRIE_API_KEY=${HYBRIE_API_KEY}
-      - AGENT_MODEL_BASE_URL=http://hybrie:8080
+      - AGENT_MODEL_BASE_URL=http://hybrie:8080/v1
       - DISPLAY=:99
       - SERVICE_NAME=bookkeeper
-      # Single worker, headless - sequential bookkeeping tasks
-      - HEADLESS=true
+      # Single worker, headed - reduce Xero anti-bot session mismatch
+      - HEADLESS=false
       - ENABLE_WORKER_POOL=false
       - VNC_ENABLED=false
-      - DEFAULT_AGENT_MODEL=minimax-m2.1
+      - DEFAULT_AGENT_MODEL=moonshotai/Kimi-K2.5
+      - FALLBACK_LLM_MODEL=minimax-m2.1
       - LLM_TIMEOUT_SECONDS=180
+      # Two-profile bookkeeper agent tuning (execute + verify).
+      - BOOKKEEPER_AGENT_1_MAX_STEPS=30
+      - BOOKKEEPER_AGENT_1_MAX_ACTIONS_PER_STEP=6
+      - BOOKKEEPER_AGENT_2_MAX_STEPS=20
+      - BOOKKEEPER_AGENT_2_MAX_ACTIONS_PER_STEP=4
     ports:
       - "8891:8888"  # Dedicated port for bookkeeper
     volumes:
@@ -439,6 +489,7 @@ services:
       - "5903:5900"  # VNC server
     volumes:
       - /tmp/agent-auth-sessions:/tmp/auth-sessions
+      - ./docker/agent-auth-service/app.py:/app/app.py:ro
     networks:
       - stimulir-network
     deploy:

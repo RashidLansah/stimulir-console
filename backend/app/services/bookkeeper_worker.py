@@ -152,7 +152,7 @@ def _ensure_xero_credentials():
 
 def _sanitize_cookies(cookies: list) -> list:
     """Sanitize cookies to be compatible with Playwright's storageState format.
-    
+
     Playwright expects:
     - sameSite: "Strict" | "Lax" | "None" (capitalized, or omitted)
     - All required fields present
@@ -161,7 +161,7 @@ def _sanitize_cookies(cookies: list) -> list:
     for cookie in cookies:
         if not isinstance(cookie, dict):
             continue
-            
+
         # Fix sameSite value
         same_site = cookie.get("sameSite", "").lower()
         if same_site in ("strict", "lax", "none"):
@@ -169,11 +169,11 @@ def _sanitize_cookies(cookies: list) -> list:
         elif not same_site or same_site not in ("Strict", "Lax", "None"):
             # Remove invalid sameSite field
             cookie.pop("sameSite", None)
-        
+
         # Ensure required fields exist
         if "name" in cookie and "value" in cookie and "domain" in cookie:
             sanitized.append(cookie)
-    
+
     return sanitized
 
 
@@ -181,6 +181,13 @@ def _classify_blocked_reason(text: str) -> str:
     lowered = (text or "").lower()
     if "credentials not configured" in lowered or "missing_credentials" in lowered:
         return "missing_credentials"
+    if (
+        "failed to parse structured output from model response" in lowered
+        or "validation errors for actionmodelunion" in lowered
+        or "invalid model output format" in lowered
+        or "unbalanced parenthesis at position" in lowered
+    ):
+        return "model_action_schema_error"
     if (
         "access denied" in lowered
         or "edgesuite" in lowered
@@ -193,7 +200,7 @@ def _classify_blocked_reason(text: str) -> str:
     if "policy_login_blocked" in lowered:
         return "policy_login_blocked"
     if (
-        "login.xero.com" in lowered
+        ("login.xero.com" in lowered and "identity/user/login" in lowered)
         or "requires authentication" in lowered
         or "task blocked" in lowered
         or "stuck at login page" in lowered
@@ -202,6 +209,13 @@ def _classify_blocked_reason(text: str) -> str:
     if "invalid model output format" in lowered or "actionmodelunion" in lowered:
         return "model_action_schema_error"
     return "unknown"
+
+
+def _is_explicit_xero_login_url(url: Optional[str]) -> bool:
+    lowered = (url or "").strip().lower()
+    if not lowered:
+        return False
+    return "login.xero.com" in lowered and "identity/user/login" in lowered
 
 
 def _compute_context_quality(
@@ -339,9 +353,9 @@ def decide_xero_login_policy(
 async def bookkeep_reconciliation(ctx, step):
     """
     Durable function for Xero bookkeeping tasks.
-    
+
     Each step is checkpointed — if worker crashes, resumes from last successful step.
-    
+
     Steps:
     1. Load and lease task from database
     2. Navigate to Xero and verify login
@@ -351,10 +365,10 @@ async def bookkeep_reconciliation(ctx, step):
     6. Mark task as APPROVED (success) or FAILED (max attempts exceeded)
     """
     task_id = ctx.data.get("task_id")
-    business_profile_id = ctx.data.get("business_profile_id")
-    
+    ctx.data.get("business_profile_id")
+
     logger.info(f"Starting bookkeeper processing for task {task_id}")
-    
+
     heartbeat_task: Optional[asyncio.Task] = None
     try:
         # Step 1: Load and lease task (atomically with advisory lock)
@@ -426,7 +440,73 @@ async def bookkeep_reconciliation(ctx, step):
         })
         await _emit_bookkeeper_step_traces(task_id, history, evidence)
 
+        # Grace-retry path: _execute_browser_step detected login_wall within the post-takeover
+        # grace window and returned post_takeover_grace_active=True instead of escalating.
+        # Persist the incremented retry counter and re-run the reconciliation step once.
+        if reconciliation_result.get("post_takeover_grace_active"):
+            grace_retries_used = int(reconciliation_result.get("post_takeover_grace_retries_used") or 1)
+            # Persist counter into extracted_data so the next _execute_browser_step call sees it.
+            try:
+                async with get_async_session() as _db:
+                    _grace_task_res = await _db.execute(
+                        select(Task).where(Task.id == UUID(task_id))
+                    )
+                    _grace_task = _grace_task_res.scalar_one_or_none()
+                    if _grace_task:
+                        _grace_data = dict(_grace_task.extracted_data) if isinstance(_grace_task.extracted_data, dict) else {}
+                        _grace_data["post_takeover_grace_retries_used"] = grace_retries_used
+                        _grace_data["auth_probe_final_url"] = reconciliation_result.get("auth_probe_final_url")
+                        _grace_task.extracted_data = _grace_data
+                        await _db.commit()
+                        # Propagate into task_data so the lambda below sees fresh extracted_data.
+                        task_data = dict(task_data)
+                        task_data["extracted_data"] = _grace_data
+            except Exception as _grace_err:
+                logger.warning("Task %s: failed to persist grace retry counter: %s", task_id, _grace_err)
+
+            await asyncio.sleep(5)  # brief pause — give Xero SSO session time to propagate
+            reconciliation_result = await step.run(
+                f"bank-reconciliation-grace-retry-{grace_retries_used}",
+                lambda: _execute_browser_step(task_data, "bank_reconciliation"),
+            )
+            # Re-collect history from grace retry result for timeline/cursor persistence below.
+            history = reconciliation_result.get("history") or history
+            evidence = reconciliation_result.get("evidence") or evidence
+
         blocked_reason = str(reconciliation_result.get("blocked_reason") or "")
+        auth_state = str(reconciliation_result.get("auth_state") or "")
+        probe_final_url = str(reconciliation_result.get("auth_probe_final_url") or "")
+        evidence_final_url = ""
+        if isinstance(evidence, dict):
+            evidence_final_url = str(evidence.get("final_url") or "")
+        explicit_login_observed = (
+            _is_explicit_xero_login_url(probe_final_url)
+            or _is_explicit_xero_login_url(evidence_final_url)
+        )
+
+        # Guardrail: do not short-circuit to takeover when auth probe is healthy and
+        # there is no explicit login page URL. Continue to deterministic completion gates.
+        if (
+            blocked_reason in AUTH_WALL_BLOCK_REASONS
+            and auth_state == "authenticated"
+            and not explicit_login_observed
+        ):
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.RECONCILIATION_GATE_FAILED, {
+                "reason": "auth_wall_ignored_authenticated_probe",
+                "blocked_reason": blocked_reason,
+                "auth_state": auth_state,
+                "probe_final_url": probe_final_url or None,
+                "final_url": evidence_final_url or None,
+            })
+            logger.warning(
+                "Task %s: ignoring blocked_reason=%s due to authenticated probe and no explicit login URL",
+                task_id,
+                blocked_reason,
+            )
+            blocked_reason = ""
+            reconciliation_result["blocked_reason"] = ""
+            reconciliation_result["reauth_handoff_required"] = False
+
         if blocked_reason in AUTH_WALL_BLOCK_REASONS:
             # Persist resume cursor even on auth-wall exits (useful after takeover).
             await _store_bookkeeper_resume_cursor(
@@ -448,6 +528,10 @@ async def bookkeep_reconciliation(ctx, step):
                 task_id,
                 blocked_reason=blocked_reason,
                 error=str(reconciliation_result.get("error") or "Authentication wall detected"),
+                probe_final_url=reconciliation_result.get("auth_probe_final_url"),
+                probe_blocked_reason=reconciliation_result.get("blocked_reason"),
+                probe_authenticated=reconciliation_result.get("probe_authenticated"),
+                probe_message=str(reconciliation_result.get("error") or "") or None,
             )
             return {
                 "task_id": task_id,
@@ -501,6 +585,7 @@ async def bookkeep_reconciliation(ctx, step):
         # Explicit constraint violation: stop automation and require manual review.
         if not verification.get("verified") and verification.get("manual_review_required"):
             details = dict(reconciliation_result) if isinstance(reconciliation_result, dict) else {}
+            details.pop("_storage_state", None)
             details.update({k: verification.get(k) for k in ("expected_account_code", "reported_account_code")})
             await step.run(
                 "manual-review-required",
@@ -576,7 +661,7 @@ async def bookkeep_reconciliation(ctx, step):
 
         # If both gates failed and we have an error, propagate it now so Choreo retries
         # (or we escalate after max attempts).
-        if completion_gate not in {"json", "evidence"} and reconciliation_result.get("error"):
+        if completion_gate not in {"browser_verification", "json", "evidence"} and reconciliation_result.get("error"):
             raise RuntimeError(f"Bank reconciliation failed: {reconciliation_result['error']}")
 
         # Step 5: Capture recording
@@ -586,12 +671,14 @@ async def bookkeep_reconciliation(ctx, step):
         )
 
         # Step 6: Complete or fail task
-        if completion_gate in {"json", "evidence"}:
-            reconciliation_result["completion_gate"] = completion_gate
-            reconciliation_result["completion_gate_reason"] = completion_gate_reason
+        if completion_gate in {"browser_verification", "json", "evidence"}:
+            completion_payload = dict(reconciliation_result) if isinstance(reconciliation_result, dict) else {}
+            completion_payload.pop("_storage_state", None)
+            completion_payload["completion_gate"] = completion_gate
+            completion_payload["completion_gate_reason"] = completion_gate_reason
             await step.run(
                 "finish-bookkeeping",
-                lambda: _complete_task(task_id, reconciliation_result, recording_data)
+                lambda: _complete_task(task_id, completion_payload, recording_data)
             )
             await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
                 "outcome": "approved",
@@ -615,6 +702,7 @@ async def bookkeep_reconciliation(ctx, step):
             if attempt_count >= max_attempts:
                 reason = f"Verification failed after {attempt_count}/{max_attempts} attempts: {verification_error}"
                 details = dict(reconciliation_result) if isinstance(reconciliation_result, dict) else {}
+                details.pop("_storage_state", None)
                 # Add a small snapshot of what we expected.
                 extracted = task_data.get("extracted_data") if isinstance(task_data.get("extracted_data"), dict) else {}
                 if isinstance(extracted, dict):
@@ -652,12 +740,12 @@ async def bookkeep_reconciliation(ctx, step):
 
             # Otherwise, trigger Choreo retry.
             raise RuntimeError(f"Reconciliation verification failed: {verification_error}")
-    
+
     except Exception as e:
         logger.error(f"Bookkeeper processing failed for task {task_id}: {e}")
         error_text = str(e)
         blocked_reason = _classify_blocked_reason(error_text)
-        
+
         # Track repeated failures and escalate after 3 attempts
         attempt_count = task_data.get("attempt_count", 1)
         if attempt_count >= 3:
@@ -670,7 +758,7 @@ async def bookkeep_reconciliation(ctx, step):
                 "blocked_reason": blocked_reason,
             })
             logger.error(f"Task {task_id}: Failed {attempt_count} times - escalating to manual review")
-        
+
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_FAILED, {
             "error": error_text[:500],
             "blocked_reason": blocked_reason,
@@ -781,11 +869,11 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
             if not task:
                 logger.debug(f"Task {task_id} not found or not eligible for leasing")
                 return None
-            
+
             # Create new lease
             new_lease_id = uuid.uuid4()
             lease_expires = now + timedelta(seconds=LEASE_DURATION_SECONDS)
-            
+
             task.status = TaskStatus.LEASED.value
             task.lease_id = new_lease_id
             task.leased_by = "bookkeeper-worker"
@@ -794,7 +882,7 @@ async def _load_bookkeeper_task(task_id: str) -> Optional[Dict[str, Any]]:
             task.attempt_count += 1
             task.last_attempt_at = now
             await db.commit()
-            
+
             logger.info(f"Task {task_id} leased by bookkeeper-worker (attempt {task.attempt_count})")
 
             return {
@@ -1113,8 +1201,25 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         required_domains = _get_required_auth_domains()
         reauth_requested_at = _resolve_reauth_requested_at(base_extracted_data if isinstance(base_extracted_data, dict) else {})
 
-        # Get stored browser context (cookies) for Xero - this bypasses bot detection
-        browser_ctx = await _get_browser_context(task_data)
+        # Prefer one-shot takeover storage_state (cookies + origins) when freshly available.
+        # Fallback order:
+        # 1) managed-auth takeover storage_state
+        # 2) BrowserContextRequest-provided context
+        # 3) StoredBrowserContext cookies
+        browser_ctx: Dict[str, Any] = {}
+        auth_handoff_source = "cookies_only"
+        takeover_storage_state_used = False
+        takeover_storage_state = (
+            base_extracted_data.get("bookkeeper_takeover_storage_state")
+            if isinstance(base_extracted_data, dict)
+            else None
+        )
+        takeover_storage_state_at = (
+            base_extracted_data.get("bookkeeper_takeover_storage_state_at")
+            if isinstance(base_extracted_data, dict)
+            else None
+        )
+
         storage_state = {}
         has_stored_cookies = False
         auth_state = "unknown"
@@ -1130,7 +1235,41 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
         xero_login_attempted = _extract_existing_flag("xero_login_attempted")
         xero_login_attempted_set_this_run = False
-        cookies = browser_ctx.get("cookies", []) if isinstance(browser_ctx, dict) else []
+        cookies: list[dict[str, Any]] = []
+        origins: list[dict[str, Any]] = []
+        if isinstance(takeover_storage_state, dict):
+            takeover_fresh = True
+            if isinstance(takeover_storage_state_at, str) and takeover_storage_state_at:
+                try:
+                    takeover_age_s = (
+                        datetime.utcnow() - datetime.fromisoformat(takeover_storage_state_at)
+                    ).total_seconds()
+                    takeover_ttl_s = int(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TTL_SECONDS", 300) or 300)
+                    takeover_fresh = takeover_age_s <= max(30, takeover_ttl_s)
+                except (TypeError, ValueError):
+                    takeover_fresh = True
+            if takeover_fresh:
+                raw_cookies = takeover_storage_state.get("cookies")
+                raw_origins = takeover_storage_state.get("origins")
+                if isinstance(raw_cookies, list):
+                    cookies = [dict(c) for c in raw_cookies if isinstance(c, dict)]
+                if isinstance(raw_origins, list):
+                    origins = [dict(o) for o in raw_origins if isinstance(o, dict)]
+                if cookies:
+                    auth_handoff_source = "storage_state"
+                    takeover_storage_state_used = True
+                    logger.info(
+                        "Task %s: using one-shot takeover storage_state (%s cookies, %s origins)",
+                        task_id,
+                        len(cookies),
+                        len(origins),
+                    )
+
+        if not cookies:
+            browser_ctx = await _get_browser_context(task_data)
+            cookies = browser_ctx.get("cookies", []) if isinstance(browser_ctx, dict) else []
+            origins = []
+
         if isinstance(cookies, list) and cookies:
             # Fix cookie format: add url field for proper Playwright injection
             for cookie in cookies:
@@ -1158,112 +1297,237 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
         storage_state = {
             "cookies": cookies if isinstance(cookies, list) else [],
-            "origins": [],
+            "origins": origins if isinstance(origins, list) else [],
         }
 
-        # Deterministic auth probe (LLM-free), always run (session-first policy).
-        # Must be bounded: if the browser-service hangs, treat as a timeout so the task can
-        # be retried or handed off.
-        probe_timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0)
-        try:
-            probe = await asyncio.wait_for(
-                bookkeeper_browser_agent.probe_auth(task_id=task_id, storage_state=storage_state),
-                timeout=probe_timeout_s,
+        # Post-takeover probe-skip: if a takeover completed very recently, skip the upfront
+        # deterministic probe entirely.  The probe spins up a new Playwright context and injects
+        # the stored cookies; Xero's SSO backend invalidates server-side session tokens within
+        # seconds of the agent-auth-service closing its browser, so the probe will always land
+        # on login.xero.com even for a freshly-authenticated session.  Instead, assume
+        # authenticated and let the browser-use execution step self-report any auth failure.
+        _skip_probe = False
+        _pt_takeover_at_str = (
+            base_extracted_data.get("takeover_completed_at")
+            if isinstance(base_extracted_data, dict)
+            else None
+        )
+        if _pt_takeover_at_str and auth_handoff_source == "storage_state":
+            try:
+                _pt_grace_s = int(getattr(settings, "BOOKKEEPER_POST_TAKEOVER_GRACE_SECONDS", 90))
+                _pt_since = (datetime.utcnow() - datetime.fromisoformat(_pt_takeover_at_str)).total_seconds()
+                if _pt_since <= _pt_grace_s:
+                    _skip_probe = True
+                    logger.info(
+                        "bookkeeper_skip_probe_post_takeover task_id=%s seconds_since_takeover=%.1f",
+                        task_id,
+                        _pt_since,
+                    )
+            except (ValueError, TypeError):
+                pass  # Malformed timestamp — fall through to normal probe
+        elif _pt_takeover_at_str and auth_handoff_source != "storage_state":
+            logger.info(
+                "bookkeeper_post_takeover_no_skip task_id=%s handoff_source=%s",
+                task_id,
+                auth_handoff_source,
             )
-        except asyncio.TimeoutError:
-            return {
-                "success": False,
-                "blocked_reason": "timeout",
-                "error": f"timeout: auth probe exceeded {probe_timeout_s}s",
-            }
-        probe_authenticated = bool(probe.get("authenticated"))
-        probe_final_url = probe.get("final_url")
-        probe_blocked_reason = probe.get("blocked_reason")
-        probe_message = probe.get("message") or probe.get("error")
-        auth_profile_state = _compute_auth_profile_state(
-            probe_authenticated=probe_authenticated,
-            probe_blocked_reason=probe_blocked_reason,
-            probe_error=probe_message if not probe_authenticated else None,
-        )
 
-        auth_state, allow_login, requires_handoff, terminal_blocked_reason = decide_xero_login_policy(
-            auth_mode=auth_mode,
-            probe_authenticated=probe_authenticated,
-            probe_blocked_reason=probe_blocked_reason,
-            login_attempted=xero_login_attempted,
-            probe_error=probe_message if not probe_authenticated else None,
-        )
+        if not _skip_probe:
+            # Deterministic auth probe (LLM-free).
+            # Must be bounded: if the browser-service hangs, treat as a timeout so the task can
+            # be retried or handed off.
+            probe_timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0)
+            try:
+                probe = await asyncio.wait_for(
+                    bookkeeper_browser_agent.probe_auth(task_id=task_id, storage_state=storage_state),
+                    timeout=probe_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                return {
+                    "success": False,
+                    "blocked_reason": "timeout",
+                    "error": f"timeout: auth probe exceeded {probe_timeout_s}s",
+                }
+            probe_authenticated = bool(probe.get("authenticated"))
+            probe_final_url = probe.get("final_url")
+            probe_blocked_reason = probe.get("blocked_reason")
+            probe_message = probe.get("message") or probe.get("error")
+            auth_profile_state = _compute_auth_profile_state(
+                probe_authenticated=probe_authenticated,
+                probe_blocked_reason=probe_blocked_reason,
+                probe_error=probe_message if not probe_authenticated else None,
+            )
 
-        if probe_authenticated:
+            auth_state, allow_login, requires_handoff, terminal_blocked_reason = decide_xero_login_policy(
+                auth_mode=auth_mode,
+                probe_authenticated=probe_authenticated,
+                probe_blocked_reason=probe_blocked_reason,
+                login_attempted=xero_login_attempted,
+                probe_error=probe_message if not probe_authenticated else None,
+            )
+
+            if probe_authenticated:
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PREFLIGHT_OK,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "probe_final_url": probe_final_url,
+                        "context_quality_score": context_quality_score,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+            elif probe_blocked_reason:
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PROBE_UNAUTHENTICATED,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "blocked_reason": probe_blocked_reason,
+                        "probe_final_url": probe_final_url,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+            else:
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PREFLIGHT_FAILED,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "probe_message": probe_message,
+                        "probe_final_url": probe_final_url,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+
+            if requires_handoff:
+                _effective_blocked_reason = terminal_blocked_reason or probe_blocked_reason or "login_wall"
+
+                # Post-takeover grace: if a takeover completed very recently and we haven't yet
+                # exhausted grace retries, return a retryable signal instead of escalating to
+                # needs_context. The choreo function will sleep briefly and re-run this step.
+                _grace_seconds = int(getattr(settings, "BOOKKEEPER_POST_TAKEOVER_GRACE_SECONDS", 90))
+                _grace_max_retries = int(getattr(settings, "BOOKKEEPER_POST_TAKEOVER_RETRY_COUNT", 1))
+                _takeover_completed_at_str = (
+                    base_extracted_data.get("takeover_completed_at")
+                    if isinstance(base_extracted_data, dict)
+                    else None
+                )
+                _grace_retries_used = int(
+                    base_extracted_data.get("post_takeover_grace_retries_used", 0)
+                    if isinstance(base_extracted_data, dict)
+                    else 0
+                )
+                if (
+                    _effective_blocked_reason in AUTH_WALL_BLOCK_REASONS
+                    and _takeover_completed_at_str
+                    and _grace_retries_used < _grace_max_retries
+                ):
+                    try:
+                        _takeover_ts = datetime.fromisoformat(_takeover_completed_at_str)
+                        _seconds_since = (datetime.utcnow() - _takeover_ts).total_seconds()
+                        if _seconds_since <= _grace_seconds:
+                            logger.warning(
+                                "bookkeeper_post_takeover_grace task_id=%s seconds_since_takeover=%.1f "
+                                "probe_final_url=%s blocked_reason=%s grace_retry=%d/%d",
+                                task_id,
+                                _seconds_since,
+                                probe_final_url,
+                                _effective_blocked_reason,
+                                _grace_retries_used + 1,
+                                _grace_max_retries,
+                            )
+                            await _emit_trace(
+                                task_id,
+                                ds.DurableSessionEventTypes.AUTH_PROBE_UNAUTHENTICATED,
+                                {
+                                    "grace_active": True,
+                                    "seconds_since_takeover": round(_seconds_since, 1),
+                                    "grace_retry": _grace_retries_used + 1,
+                                    "probe_final_url": probe_final_url,
+                                    "blocked_reason": _effective_blocked_reason,
+                                    "auth_mode": auth_mode,
+                                },
+                            )
+                            return {
+                                "error": "Post-takeover grace retry: session may still be propagating.",
+                                "matched": False,
+                                "history": [],
+                                "blocked_reason": None,  # not an auth-wall escalation
+                                "auth_state": "unknown",
+                                "post_takeover_grace_active": True,
+                                "post_takeover_grace_retries_used": _grace_retries_used + 1,
+                                "auth_probe_final_url": probe_final_url,
+                                "auth_probe_at": reauth_requested_at,
+                                "auth_profile_state": auth_profile_state,
+                                "bookkeeper_auth_handoff_source": auth_handoff_source,
+                            }
+                    except (ValueError, TypeError):
+                        pass  # Malformed timestamp — fall through to normal handoff
+
+                logger.warning(
+                    "bookkeeper_auth_handoff task_id=%s auth_state=%s blocked_reason=%s "
+                    "probe_final_url=%s seconds_since_takeover=%.1f retry_owner=choreo",
+                    task_id,
+                    auth_state,
+                    _effective_blocked_reason,
+                    probe_final_url,
+                    (datetime.utcnow() - datetime.fromisoformat(_takeover_completed_at_str)).total_seconds()
+                    if _takeover_completed_at_str
+                    else -1.0,
+                )
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.TAKEOVER_REQUIRED,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "blocked_reason": _effective_blocked_reason,
+                        "probe_final_url": probe_final_url,
+                    },
+                )
+                return {
+                    "error": probe_message or "Xero authentication required. Manual takeover is required.",
+                    "matched": False,
+                    "history": [],
+                    "blocked_reason": _effective_blocked_reason,
+                    "auth_state": auth_state,
+                    "context_quality_score": context_quality_score,
+                    "context_freshness_seconds": int(context_age_seconds) if context_age_seconds is not None else None,
+                    "reauth_handoff_required": True,
+                    "auth_policy": auth_mode,
+                    "auth_probe_final_url": probe_final_url,
+                    "auth_probe_at": reauth_requested_at,
+                    "auth_profile_state": auth_profile_state,
+                    "reauth_requested_at": reauth_requested_at,
+                    "bookkeeper_auth_handoff_source": auth_handoff_source,
+                }
+
+        else:
+            # Post-takeover skip: assume authenticated and proceed directly to execution.
+            # The browser-use agent will encounter any auth failure naturally during navigation
+            # and report it in its history — no worse than the current outcome, but gives the
+            # live session a real chance to work before deciding it needs another takeover.
+            probe_authenticated = True
+            auth_state = "authenticated"
+            allow_login = False
+            requires_handoff = False
+            terminal_blocked_reason = None
+            auth_profile_state = "unknown"
             await _emit_trace(
                 task_id,
                 ds.DurableSessionEventTypes.AUTH_PREFLIGHT_OK,
                 {
-                    "auth_state": auth_state,
+                    "auth_state": "authenticated",
                     "auth_mode": auth_mode,
-                    "probe_final_url": probe_final_url,
-                    "context_quality_score": context_quality_score,
-                    "auth_profile_state": auth_profile_state,
+                    "probe_final_url": None,
+                    "post_takeover_skip": True,
+                    "seconds_since_takeover": round(_pt_since, 1),
                 },
             )
-        elif probe_blocked_reason:
-            await _emit_trace(
-                task_id,
-                ds.DurableSessionEventTypes.AUTH_PROBE_UNAUTHENTICATED,
-                {
-                    "auth_state": auth_state,
-                    "auth_mode": auth_mode,
-                    "blocked_reason": probe_blocked_reason,
-                    "probe_final_url": probe_final_url,
-                    "auth_profile_state": auth_profile_state,
-                },
-            )
-        else:
-            await _emit_trace(
-                task_id,
-                ds.DurableSessionEventTypes.AUTH_PREFLIGHT_FAILED,
-                {
-                    "auth_state": auth_state,
-                    "auth_mode": auth_mode,
-                    "probe_message": probe_message,
-                    "probe_final_url": probe_final_url,
-                    "auth_profile_state": auth_profile_state,
-                },
-            )
-
-        if requires_handoff:
-            logger.warning(
-                "bookkeeper_auth_handoff task_id=%s auth_state=%s blocked_reason=%s probe_final_url=%s retry_owner=choreo",
-                task_id,
-                auth_state,
-                terminal_blocked_reason or probe_blocked_reason or "login_wall",
-                probe_final_url,
-            )
-            await _emit_trace(
-                task_id,
-                ds.DurableSessionEventTypes.TAKEOVER_REQUIRED,
-                {
-                    "auth_state": auth_state,
-                    "auth_mode": auth_mode,
-                    "blocked_reason": terminal_blocked_reason or probe_blocked_reason or "login_wall",
-                    "probe_final_url": probe_final_url,
-                },
-            )
-            return {
-                "error": probe_message or "Xero authentication required. Manual takeover is required.",
-                "matched": False,
-                "history": [],
-                "blocked_reason": terminal_blocked_reason or probe_blocked_reason or "login_wall",
-                "auth_state": auth_state,
-                "context_quality_score": context_quality_score,
-                "context_freshness_seconds": int(context_age_seconds) if context_age_seconds is not None else None,
-                "reauth_handoff_required": True,
-                "auth_policy": auth_mode,
-                "auth_probe_final_url": probe_final_url,
-                "auth_probe_at": reauth_requested_at,
-                "auth_profile_state": auth_profile_state,
-                "reauth_requested_at": reauth_requested_at,
-            }
 
         if auth_mode != "session_only" and allow_login and (not _XERO_LOGIN_EMAIL or not _XERO_LOGIN_PASSWORD):
             return {
@@ -1280,6 +1544,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "auth_probe_at": reauth_requested_at,
                 "auth_profile_state": auth_profile_state,
                 "reauth_requested_at": reauth_requested_at,
+                "bookkeeper_auth_handoff_source": auth_handoff_source,
             }
 
         # Add has_stored_cookies to task_data for prompt template
@@ -1293,9 +1558,10 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
         task_data["extracted_data"]["auth_profile_state"] = auth_profile_state
         task_data["extracted_data"]["context_quality_score"] = context_quality_score
         task_data["extracted_data"]["context_quality_reason"] = context_quality_reason
+        task_data["extracted_data"]["bookkeeper_auth_handoff_source"] = auth_handoff_source
         if context_age_seconds is not None:
             task_data["extracted_data"]["context_freshness_seconds"] = int(context_age_seconds)
-        if browser_ctx and browser_ctx.get("context_request_id"):
+        if isinstance(browser_ctx, dict) and browser_ctx.get("context_request_id"):
             task_data["extracted_data"]["browser_context_request_id"] = str(browser_ctx.get("context_request_id"))
 
         if has_stored_cookies:
@@ -1350,19 +1616,42 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             "currency": extracted_for_expected.get("currency"),
         }
 
-        result = await bookkeeper_browser_agent.execute(
-            task=prompt,
-            credentials={
-                "email": _XERO_LOGIN_EMAIL,
-                "password": _XERO_LOGIN_PASSWORD,
-            },
-            task_id=task_id,
-            storage_state=storage_state,  # Pass stored cookies to bypass bot detection
-            auth_state=auth_state,
-            allow_login=allow_login,
-            expected=expected,
-            record_session=True,
+        execute_timeout_s = float(
+            getattr(settings, "BOOKKEEPER_BROWSER_EXECUTE_TIMEOUT_SECONDS", 1800) or 1800
         )
+        try:
+            result = await asyncio.wait_for(
+                bookkeeper_browser_agent.execute(
+                    task=prompt,
+                    credentials={
+                        "email": _XERO_LOGIN_EMAIL,
+                        "password": _XERO_LOGIN_PASSWORD,
+                    },
+                    task_id=task_id,
+                    storage_state=storage_state,  # Pass stored cookies/state to bypass bot detection
+                    auth_state=auth_state,
+                    allow_login=allow_login,
+                    expected=expected,
+                    record_session=True,
+                ),
+                timeout=execute_timeout_s,
+            )
+        except asyncio.TimeoutError:
+            return {
+                "error": f"timeout: browser execute exceeded {execute_timeout_s}s",
+                "matched": False,
+                "history": [],
+                "blocked_reason": "timeout",
+                "auth_state": auth_state,
+                "context_quality_score": context_quality_score,
+                "context_freshness_seconds": int(context_age_seconds) if context_age_seconds is not None else None,
+                "reauth_handoff_required": False,
+                "auth_policy": auth_mode,
+                "auth_probe_final_url": probe_final_url,
+                "auth_probe_at": task_data["extracted_data"].get("auth_probe_at"),
+                "auth_profile_state": auth_profile_state,
+                "bookkeeper_auth_handoff_source": auth_handoff_source,
+            }
 
         if result.get("success"):
             # Normalize shape: canonical output fields live at top-level.
@@ -1390,6 +1679,26 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             task_result["auth_probe_final_url"] = probe_final_url
             task_result["auth_probe_at"] = task_data["extracted_data"].get("auth_probe_at")
             task_result["auth_profile_state"] = auth_profile_state
+            task_result["bookkeeper_auth_handoff_source"] = auth_handoff_source
+            task_result["_storage_state"] = storage_state
+
+            # One-shot takeover storage_state should be consumed on first successful run
+            # so stale state is not reused on later retries/resumes.
+            if takeover_storage_state_used:
+                try:
+                    async with get_async_session() as db:
+                        state_res = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+                        task = state_res.scalar_one_or_none()
+                        if task and isinstance(task.extracted_data, dict):
+                            existing = dict(task.extracted_data)
+                            existing.pop("bookkeeper_takeover_storage_state", None)
+                            existing.pop("bookkeeper_takeover_storage_state_at", None)
+                            existing["bookkeeper_auth_handoff_source"] = "storage_state"
+                            task.extracted_data = existing
+                            await db.commit()
+                except Exception:
+                    logger.exception("Task %s: failed to clear one-shot takeover storage_state", task_id)
+
             logger.info(f"Task {task_id}: browser completed, history has {len(task_result.get('history', []))} steps")
             return task_result
         else:
@@ -1408,19 +1717,41 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 )
                 or ""
             ).strip()
+            raw_result_payload = result.get("result") if isinstance(result.get("result"), dict) else {}
+            result_evidence = result.get("evidence") if isinstance(result.get("evidence"), dict) else {}
+            result_final_url = str(
+                raw_result_payload.get("final_url")
+                or raw_result_payload.get("xero_transaction_url")
+                or ""
+            ).strip()
+            evidence_final_url = str(result_evidence.get("final_url") or "").strip()
+            explicit_login_observed = (
+                _is_explicit_xero_login_url(probe_final_url)
+                or _is_explicit_xero_login_url(result_final_url)
+                or _is_explicit_xero_login_url(evidence_final_url)
+            )
+            history_text = " ".join(
+                str(step.get("description", ""))
+                for step in (result.get("history") or [])
+                if isinstance(step, dict)
+            ).lower()
+
             blocked_reason = str(result.get("blocked_reason") or "").strip() or "unknown"
             if blocked_reason == "unknown":
                 lowered = error_message.lower()
-                history_text = " ".join(
-                    str(step.get("description", ""))
-                    for step in (result.get("history") or [])
-                    if isinstance(step, dict)
-                ).lower()
-                if "login.xero.com" in lowered or "login.xero.com" in history_text or "stuck at login page" in lowered:
+                login_signal = (
+                    "stuck at login page" in lowered
+                    or "requires authentication" in lowered
+                    or "task blocked" in lowered
+                    or _is_explicit_xero_login_url(result_final_url)
+                    or _is_explicit_xero_login_url(evidence_final_url)
+                    or ("login.xero.com" in history_text and "identity/user/login" in history_text)
+                )
+                if login_signal and (explicit_login_observed or auth_state != "authenticated"):
                     blocked_reason = "login_wall"
                 elif "waf" in lowered or "akamai" in lowered or "access denied" in lowered or "captcha" in lowered:
                     blocked_reason = "waf_block"
-                elif isinstance(result.get("result"), dict) and bool(result["result"].get("reauth_required")):
+                elif bool(raw_result_payload.get("reauth_required")) and (explicit_login_observed or auth_state != "authenticated"):
                     blocked_reason = "login_wall"
 
             # Guardrail: do not misclassify generic HTTP failures as auth walls.
@@ -1429,13 +1760,17 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             # an execution/infra failure (retry/manual review), not an auth takeover loop.
             if blocked_reason == "login_wall":
                 lowered = error_message.lower()
-                history_text = " ".join(
-                    str(step.get("description", ""))
-                    for step in (result.get("history") or [])
-                    if isinstance(step, dict)
-                ).lower()
                 if ("error code: 404" in lowered or "error code: 404" in history_text) and auth_state == "authenticated":
                     blocked_reason = "unknown"
+
+            # Strong guardrail: if probe says we're authenticated and no explicit login URL was
+            # observed, never escalate to takeover for auth-wall reasons.
+            if blocked_reason in {"login_wall", "policy_login_blocked"} and auth_state == "authenticated" and not explicit_login_observed:
+                logger.warning(
+                    "Task %s: downgrading auth wall classification to unknown (authenticated probe, no explicit login URL)",
+                    task_id,
+                )
+                blocked_reason = "unknown"
 
             # If we pre-marked "xero_login_attempted" but the run failed for a non-auth
             # infrastructure reason (LLM unavailable, schema error, timeout), roll back the
@@ -1469,7 +1804,6 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
             # Even when the browser-service run is marked unsuccessful (e.g. judge override),
             # it may still contain a structured JSON payload describing what happened.
             # Preserve that payload so verification/manual-review logic can prevent unsafe retries.
-            raw_result_payload = result.get("result") if isinstance(result.get("result"), dict) else {}
             structured_fields: Dict[str, Any] = {}
             for k in (
                 "reconciled",
@@ -1501,6 +1835,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 "auth_probe_at": task_data["extracted_data"].get("auth_probe_at"),
                 "auth_profile_state": auth_profile_state,
                 "reauth_requested_at": reauth_requested_at if blocked_reason in AUTH_WALL_BLOCK_REASONS else None,
+                "bookkeeper_auth_handoff_source": auth_handoff_source,
             }
 
     except Exception as e:
@@ -1668,6 +2003,8 @@ def _summarize_evidence(evidence: Dict[str, Any]) -> Dict[str, Any]:
         "final_url": evidence.get("final_url"),
         "reconcile_count_before": evidence.get("reconcile_count_before"),
         "reconcile_count_after": evidence.get("reconcile_count_after"),
+        "statement_line_disappeared": evidence.get("statement_line_disappeared"),
+        "clicked_ok_confirmed": evidence.get("clicked_ok_confirmed"),
         "reconciled_list_url": evidence.get("reconciled_list_url"),
         "verified_in_reconciled_list": evidence.get("verified_in_reconciled_list"),
         "verified_amount": evidence.get("verified_amount"),
@@ -1790,14 +2127,14 @@ def _capture_recording(result: Dict[str, Any]) -> Dict[str, Any]:
 async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[str, Any]) -> None:
     """Mark task as APPROVED and restore reconciliation task type on success."""
     from sqlalchemy import select
-    
+
     async with get_async_session() as db:
         task_result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
         task = task_result.scalar_one_or_none()
         if not task:
             logger.warning(f"Task {task_id} not found when completing")
             return
-        
+
         existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         original_task_type = existing_data.get("original_task_type")
         restored_task_type = (
@@ -1830,24 +2167,29 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
             "bookkeeper_manual_review_reason",
             "bookkeeper_manual_review_details",
             "needs_context_reason",
+            "bookkeeper_takeover_storage_state",
+            "bookkeeper_takeover_storage_state_at",
             "bookkeeper_error",
             "bookkeeper_error_meta",
         ):
             existing_data.pop(k, None)
         # Deterministic completion gate diagnostics (json vs evidence).
         completion_gate = str(result.get("completion_gate") or "").strip().lower() or "json"
-        if completion_gate not in {"json", "evidence"}:
+        if completion_gate not in {"browser_verification", "json", "evidence"}:
             completion_gate = "json"
         existing_data["bookkeeper_completion_gate"] = completion_gate
         if result.get("completion_gate_reason"):
             existing_data["bookkeeper_completion_gate_reason"] = str(result.get("completion_gate_reason"))[:200]
         if isinstance(result.get("evidence"), dict):
             existing_data["bookkeeper_evidence_summary"] = _summarize_evidence(result["evidence"])
+        handoff_source = str(result.get("bookkeeper_auth_handoff_source") or "").strip().lower()
+        if handoff_source in {"cookies_only", "storage_state"}:
+            existing_data["bookkeeper_auth_handoff_source"] = handoff_source
         existing_data["auth_policy"] = _get_auth_mode()
         existing_data["auth_profile_state"] = "healthy"
         existing_data["reauth_handoff_required"] = False
         task.extracted_data = existing_data
-        
+
         await db.commit()
         logger.info(
             "Task %s marked APPROVED after bookkeeper completion (task_type=%s)",
@@ -1858,11 +2200,11 @@ async def _complete_task(task_id: str, result: Dict[str, Any], recording: Dict[s
 
 async def _fail_task(task_id: str, error: str) -> None:
     """Handle task failure — clear lease, mark FAILED if max attempts exceeded.
-    
+
     Mirrors choreo_worker.py _fail_task pattern.
     """
     from sqlalchemy import select
-    
+
     async with get_async_session() as db:
         result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
         task = result.scalar_one_or_none()
@@ -1925,7 +2267,7 @@ async def _fail_task(task_id: str, error: str) -> None:
         task.leased_by = None
         task.leased_at = None
         task.lease_expires_at = None
-        
+
         # Store error info
         existing_data = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
         existing_data["bookkeeper_error"] = error[:500]  # Truncate
@@ -1948,7 +2290,7 @@ async def _fail_task(task_id: str, error: str) -> None:
         existing_data["reauth_handoff_required"] = blocked_reason in AUTH_WALL_BLOCK_REASONS
         existing_data["failed_at"] = datetime.utcnow().isoformat()
         task.extracted_data = existing_data
-        
+
         await db.commit()
         logger.warning(
             "bookkeeper_failure_summary task_id=%s blocked_reason=%s attempt_count=%s status_transition=%s",
@@ -1959,7 +2301,16 @@ async def _fail_task(task_id: str, error: str) -> None:
         )
 
 
-async def _mark_task_needs_context_takeover(task_id: str, *, blocked_reason: str, error: str) -> None:
+async def _mark_task_needs_context_takeover(
+    task_id: str,
+    *,
+    blocked_reason: str,
+    error: str,
+    probe_final_url: Optional[str] = None,
+    probe_blocked_reason: Optional[str] = None,
+    probe_authenticated: Optional[bool] = None,
+    probe_message: Optional[str] = None,
+) -> None:
     """Transition task to explicit human handoff when auth wall is detected."""
     from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
     from app.services.browser_context_rules import get_required_domains, get_required_storage_types
@@ -2042,6 +2393,12 @@ async def _mark_task_needs_context_takeover(task_id: str, *, blocked_reason: str
             "attempt_count": task.attempt_count,
             "retryable": False,
             "captured_at": datetime.utcnow().isoformat(),
+            "probe_details": {
+                "probe_final_url": probe_final_url,
+                "probe_blocked_reason": probe_blocked_reason,
+                "probe_authenticated": probe_authenticated,
+                "probe_message": (probe_message or "")[:500] if probe_message else None,
+            },
         }
         existing_data["needs_context_reason"] = (
             f"Session refresh required to access Xero (blocked: {blocked_reason}). "
@@ -2078,6 +2435,34 @@ async def _emit_bookkeeper_step_traces(
         if isinstance(step, dict)
     ).lower()
 
+    before = evidence.get("reconcile_count_before")
+    after = evidence.get("reconcile_count_after")
+    try:
+        before_i = int(before) if before is not None else None
+    except Exception:
+        before_i = None
+    try:
+        after_i = int(after) if after is not None else None
+    except Exception:
+        after_i = None
+
+    counter_decreased = bool(
+        before_i is not None
+        and after_i is not None
+        and before_i > after_i
+    )
+    clicked_ok_by_text = (
+        'clicked a "ok"' in history_text
+        or 'clicked a role=button "ok"' in history_text
+        or 'clicked a "reconcile"' in history_text
+        or 'clicked a role=button "reconcile"' in history_text
+    )
+    clicked_ok_by_evidence = bool(
+        counter_decreased
+        or evidence.get("statement_line_disappeared")
+        or evidence.get("verified_in_reconciled_list")
+    )
+
     steps = {
         "navigate_bank_rec": (
             evidence.get("reconcile_count_before") is not None
@@ -2094,8 +2479,12 @@ async def _emit_bookkeeper_step_traces(
             )
         ),
         "filled_description": "description" in history_text and "typed" in history_text,
-        "clicked_ok": "clicked" in history_text and "ok" in history_text,
+        "clicked_ok": bool(clicked_ok_by_evidence or clicked_ok_by_text),
         "verify_reconciled_list": bool(evidence.get("verified_in_reconciled_list")),
+    }
+
+    heuristic_steps = {
+        "clicked_ok": bool(clicked_ok_by_text and not clicked_ok_by_evidence),
     }
 
     for step_name, completed in steps.items():
@@ -2103,6 +2492,7 @@ async def _emit_bookkeeper_step_traces(
             await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
                 "step_name": step_name,
                 "skipped": False,
+                "heuristic": bool(heuristic_steps.get(step_name, False)),
             })
         else:
             await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_SKIPPED, {
@@ -2162,16 +2552,24 @@ async def _execute_verification_step(
             logger.warning(f"Task {task_id}: could not load browser context for verification: {_ctx_err}")
 
     prompt = get_verification_prompt(vendor=vendor, amount=amount, currency=currency)
+    verify_timeout_s = float(getattr(settings, "BOOKKEEPER_VERIFY_TIMEOUT_SECONDS", 120) or 120)
 
     try:
-        result = await bookkeeper_browser_agent.verify_reconciliation(
-            vendor=vendor,
-            amount=amount,
-            currency=currency,
-            task_id=str(task_id),
-            storage_state=storage_state,
-            prompt=prompt,
+        result = await asyncio.wait_for(
+            bookkeeper_browser_agent.verify_reconciliation(
+                vendor=vendor,
+                amount=amount,
+                currency=currency,
+                task_id=str(task_id),
+                storage_state=storage_state,
+                prompt=prompt,
+            ),
+            timeout=verify_timeout_s,
         )
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(
+            f"Verification agent timeout for task {task_id} after {verify_timeout_s}s"
+        ) from exc
     except Exception as exc:
         # Network/service failure — raise so Choreo retries without caching.
         raise RuntimeError(f"Verification agent failed for task {task_id}: {exc}") from exc
@@ -2192,26 +2590,26 @@ async def _store_execution_timeline(task_id: str, history: List[Dict[str, Any]])
             if not task:
                 logger.warning(f"Task {task_id} not found for timeline storage")
                 return
-            
+
             # Initialize extracted_data if needed
             if not task.extracted_data:
                 task.extracted_data = {}
-            
+
             # Store in browserExecution.attempts[].history format (for frontend compatibility)
             if "browserExecution" not in task.extracted_data:
                 task.extracted_data["browserExecution"] = {"attempts": []}
-            
+
             attempt_entry = {
                 "attempt": task.attempt_count,
                 "timestamp": datetime.utcnow().isoformat(),
                 "history": history,
             }
             task.extracted_data["browserExecution"]["attempts"].append(attempt_entry)
-            
+
             # Trigger JSONB update
             from sqlalchemy.orm.attributes import flag_modified
             flag_modified(task, "extracted_data")
-            
+
             await db.commit()
             logger.info(f"✓ Stored {len(history)} timeline events for task {task_id}")
     except Exception as e:
@@ -2370,12 +2768,117 @@ async def _get_last_durable_event_at(task_id: str) -> Optional[datetime]:
 
 
 async def _watchdog_promote_pending_bookkeeping() -> int:
-    """Promote pending bookkeeping tasks.
+    """Promote runnable BOOKKEEPING rows by emitting fresh Choreo events.
 
-    Placeholder hook for future improvements (e.g. backfill of BOOKKEEPING tasks that were
-    not enqueued). Tests monkeypatch this.
+    This prevents tasks from getting stranded in BOOKKEEPING/PENDING when no
+    active run exists (e.g. after retries exhausted at the Choreo run layer,
+    process restarts, or idempotency-key reuse).
     """
-    return 0
+    from sqlalchemy import and_, select
+
+    now = datetime.utcnow()
+    cooldown_seconds = int(getattr(settings, "BOOKKEEPER_REENQUEUE_COOLDOWN_SECONDS", 90) or 90)
+    promoted_count = 0
+    exhausted_count = 0
+    pending_events: list[tuple[str, str | None, int]] = []
+
+    async with get_async_session() as db:
+        res = await db.execute(
+            select(Task).where(
+                and_(
+                    Task.task_type == TaskType.BOOKKEEPING.value,
+                    Task.status == TaskStatus.BOOKKEEPING.value,
+                    Task.deleted_at.is_(None),
+                )
+            )
+        )
+        tasks = res.scalars().all()
+
+        for task in tasks:
+            attempts_exhausted = int(getattr(task, "attempt_count", 0) or 0) >= int(
+                getattr(task, "max_attempts", 0) or 0
+            )
+            if attempts_exhausted:
+                task.status = TaskStatus.FAILED.value
+                extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+                extracted.setdefault(
+                    "bookkeeper_error",
+                    "max_attempts_exhausted: bookkeeping watchdog terminalized task",
+                )
+                extracted["bookkeeper_error_meta"] = {
+                    "blocked_reason": extracted.get("bookkeeper_error_meta", {}).get("blocked_reason", "attempts_exhausted")
+                    if isinstance(extracted.get("bookkeeper_error_meta"), dict)
+                    else "attempts_exhausted",
+                    "attempt_count": task.attempt_count,
+                    "retryable": False,
+                    "captured_at": now.isoformat(),
+                }
+                task.extracted_data = extracted
+                exhausted_count += 1
+                continue
+
+            extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+            raw_last_enqueued_at = extracted.get("bookkeeper_last_enqueued_at")
+            last_enqueued_at: Optional[datetime] = None
+            if isinstance(raw_last_enqueued_at, str):
+                try:
+                    last_enqueued_at = datetime.fromisoformat(raw_last_enqueued_at)
+                except ValueError:
+                    last_enqueued_at = None
+
+            last_attempt_at = getattr(task, "last_attempt_at", None)
+            recently_attempted = bool(
+                last_attempt_at
+                and cooldown_seconds > 0
+                and (now - last_attempt_at).total_seconds() < cooldown_seconds
+            )
+            recently_enqueued = bool(
+                last_enqueued_at
+                and cooldown_seconds > 0
+                and (now - last_enqueued_at).total_seconds() < cooldown_seconds
+            )
+            if recently_attempted or recently_enqueued:
+                continue
+
+            raw_seq = extracted.get("bookkeeping_enqueue_seq")
+            seq = 0
+            if isinstance(raw_seq, int):
+                seq = raw_seq
+            elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                seq = int(raw_seq)
+            seq += 1
+            extracted["bookkeeping_enqueue_seq"] = seq
+            extracted["bookkeeper_last_enqueued_at"] = now.isoformat()
+            task.extracted_data = extracted
+
+            pending_events.append(
+                (
+                    str(task.id),
+                    str(task.business_profile_id) if task.business_profile_id else None,
+                    seq,
+                )
+            )
+            promoted_count += 1
+
+        await db.commit()
+
+    for task_id, business_profile_id, seq in pending_events:
+        try:
+            await emit_bookkeeping_event(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+                enqueue_seq=seq,
+            )
+        except Exception as exc:
+            logger.warning("Bookkeeper watchdog promote: failed to enqueue task %s: %s", task_id, exc)
+
+    if promoted_count or exhausted_count:
+        logger.info(
+            "Bookkeeper watchdog promote summary promoted=%s exhausted=%s",
+            promoted_count,
+            exhausted_count,
+        )
+    return promoted_count + exhausted_count
 
 
 async def _bookkeeper_watchdog_tick_once() -> int:
@@ -2417,7 +2920,7 @@ async def _bookkeeper_watchdog_tick_once() -> int:
                     stalled = (now - last_event_at).total_seconds() > stall_seconds
 
             attempts_exhausted = int(getattr(task, "attempt_count", 0) or 0) >= int(getattr(task, "max_attempts", 0) or 0)
-            if expired and attempts_exhausted:
+            if attempts_exhausted:
                 task.status = TaskStatus.FAILED.value
                 task.lease_id = None
                 task.leased_by = None
@@ -2443,7 +2946,8 @@ async def _bookkeeper_watchdog_tick_once() -> int:
                     stall_count = int(extracted.get("bookkeeper_stall_count") or 0) + 1
                     extracted["bookkeeper_stall_count"] = stall_count
                     await _emit_trace(str(task.id), "LEASE_STALLED_RESET", {"stall_count": stall_count})
-                    enqueue_seq = int(extracted.get("bookkeeping_enqueue_seq") or 0)
+                    enqueue_seq = int(extracted.get("bookkeeping_enqueue_seq") or 0) + 1
+                    extracted["bookkeeping_enqueue_seq"] = enqueue_seq
                     await emit_bookkeeping_event(
                         task_id=str(task.id),
                         business_profile_id=str(task.business_profile_id),
@@ -2594,11 +3098,11 @@ class _BookkeeperDurableAdapter:
 
 async def start_bookkeeper_worker():
     """Start the bookkeeper worker.
-    
+
     Called from main.py lifespan.
     """
     global BOOKKEEPER_WORKER_RUNNING, BOOKKEEPER_WORKER_HEARTBEAT, BOOKKEEPER_WORKER_LAST_ERROR
-    
+
     logger.info("Starting bookkeeper worker...")
     BOOKKEEPER_WORKER_RUNNING = True
     BOOKKEEPER_WORKER_HEARTBEAT = datetime.utcnow()
@@ -2668,12 +3172,13 @@ async def start_bookkeeper_worker():
 
 async def _backfill_pending_tasks() -> None:
     """Emit events for any pending bookkeeping tasks on startup.
-    
+
     Ensures tasks that were queued while worker was down get processed.
     """
-    from sqlalchemy import select, and_, or_
+    from sqlalchemy import and_, or_, select
 
     try:
+        pending_events: list[tuple[str, str | None, int]] = []
         async with get_async_session() as db:
             result = await db.execute(
                 select(Task).where(
@@ -2691,16 +3196,57 @@ async def _backfill_pending_tasks() -> None:
                 )
             )
             tasks = result.scalars().all()
-            
+
+            now_iso = datetime.utcnow().isoformat()
             for task in tasks:
-                await emit_bookkeeping_event(
-                    task_id=str(task.id),
-                    business_profile_id=str(task.business_profile_id) if task.business_profile_id else None,
-                    db=db,
+                # Skip exhausted tasks and terminalize them defensively.
+                if int(getattr(task, "attempt_count", 0) or 0) >= int(getattr(task, "max_attempts", 0) or 0):
+                    task.status = TaskStatus.FAILED.value
+                    extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+                    extracted.setdefault(
+                        "bookkeeper_error",
+                        "max_attempts_exhausted: startup backfill terminalized task",
+                    )
+                    task.extracted_data = extracted
+                    continue
+
+                extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+                raw_seq = extracted.get("bookkeeping_enqueue_seq")
+                seq = 0
+                if isinstance(raw_seq, int):
+                    seq = raw_seq
+                elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                    seq = int(raw_seq)
+                seq += 1
+                extracted["bookkeeping_enqueue_seq"] = seq
+                extracted["bookkeeper_last_enqueued_at"] = now_iso
+                task.extracted_data = extracted
+
+                # Backfill queued-lease rows into runnable bookkeeping semantics.
+                if task.status == TaskStatus.LEASED.value and not task.leased_by:
+                    task.status = TaskStatus.BOOKKEEPING.value
+                    task.lease_id = None
+                    task.leased_by = None
+                    task.leased_at = None
+                    task.lease_expires_at = None
+
+                pending_events.append(
+                    (
+                        str(task.id),
+                        str(task.business_profile_id) if task.business_profile_id else None,
+                        seq,
+                    )
                 )
-                logger.info(f"Backfilled bookkeeping event for task {task.id}")
-            # Commit outbox rows so the dispatcher can deliver them.
+
             await db.commit()
-                
+
+        for task_id, business_profile_id, seq in pending_events:
+            await emit_bookkeeping_event(
+                task_id=task_id,
+                business_profile_id=business_profile_id,
+                enqueue_seq=seq,
+            )
+            logger.info("Backfilled bookkeeping event for task %s (enqueue_seq=%s)", task_id, seq)
+
     except Exception as e:
         logger.warning(f"Error backfilling bookkeeping tasks: {e}")

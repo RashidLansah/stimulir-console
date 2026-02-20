@@ -87,20 +87,16 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
                   ['growth', 'Growth'],
                 ] as Array<[OpsDomain, string]>).map(([id, label]) => {
                   const active = opsDomain === id;
-                  const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-                  const disabled = id === 'growth' && !growthEnabled;
                   return (
                     <button
                       key={id}
                       type="button"
-                      disabled={disabled}
                       onClick={() => navigate(`${rootPrefix}/${id}/more?section=business`)}
                       className={cn(
                         'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',
                         active
                           ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
-                          : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground',
-                        disabled && 'opacity-40 cursor-not-allowed'
+                          : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
                       )}
                     >
                       {label}

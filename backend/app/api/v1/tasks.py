@@ -2,10 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.core.database import get_db
+from app.core.config import settings
 from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from app.models.task import Task, TaskStatus, TaskType, BusinessProfile
+from app.models.task import Task, TaskStatus, TaskType
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
@@ -125,8 +126,8 @@ class TaskContinuationOut(BaseModel):
 
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
-    skip: int = 0, 
-    limit: int = 100, 
+    skip: int = 0,
+    limit: int = 100,
     business_profile_id: Optional[UUID] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
@@ -136,7 +137,7 @@ async def read_tasks(
     Otherwise, returns tasks from profiles the user belongs to.
     """
     user_id = UUID(current_user["id"])
-    
+
     # Base query for memberships
     membership_query = select(ProfileMember.profile_id).where(ProfileMember.user_id == user_id)
     result = await db.execute(membership_query)
@@ -201,7 +202,7 @@ async def create_task(
 
 @router.get("/{task_id}", response_model=TaskOut)
 async def read_task(
-    task_id: UUID, 
+    task_id: UUID,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -346,29 +347,37 @@ async def update_task(
         db_task.confidence_score >= 50 and
         db_task.task_type in (TaskType.INVOICE.value, TaskType.EXPENSE.value, TaskType.RECONCILIATION.value)):
         try:
-            # Store original state for recovery on permanent failure
-            db_task.extracted_data = db_task.extracted_data or {}
-            if isinstance(db_task.extracted_data, dict):
-                # setdefault won't overwrite existing nulls; treat null/empty as unset
-                if not db_task.extracted_data.get("original_task_type"):
-                    db_task.extracted_data["original_task_type"] = db_task.task_type
-                if not db_task.extracted_data.get("original_status"):
-                    db_task.extracted_data["original_status"] = db_task.status
+            # Store original state for recovery on permanent failure.
+            # IMPORTANT: Use full object reassignment (not in-place mutation) so SQLAlchemy
+            # detects the change on Column(JSON) and persists it on commit.
+            _base_extracted = dict(db_task.extracted_data) if isinstance(db_task.extracted_data, dict) else {}
 
-                raw_seq = db_task.extracted_data.get("bookkeeping_enqueue_seq")
-                seq = 0
-                if isinstance(raw_seq, int):
-                    seq = raw_seq
-                elif isinstance(raw_seq, str) and raw_seq.isdigit():
-                    seq = int(raw_seq)
-                seq += 1
-                db_task.extracted_data["bookkeeping_enqueue_seq"] = seq
+            # Preserve original task type/status for recovery on permanent failure
+            if not _base_extracted.get("original_task_type"):
+                _base_extracted["original_task_type"] = db_task.task_type
+            if not _base_extracted.get("original_status"):
+                _base_extracted["original_status"] = db_task.status
+
+            # Increment enqueue sequence so each approval emits a unique Choreo idempotency key
+            raw_seq = _base_extracted.get("bookkeeping_enqueue_seq")
+            seq = 0
+            if isinstance(raw_seq, int):
+                seq = raw_seq
+            elif isinstance(raw_seq, str) and raw_seq.isdigit():
+                seq = int(raw_seq)
+            seq += 1
+            _base_extracted["bookkeeping_enqueue_seq"] = seq
+
+            # Full reassignment — SQLAlchemy detects this as a change and persists on commit
+            db_task.extracted_data = _base_extracted
             # Transition task to bookkeeping
+            target_max_attempts = int(getattr(settings, "BOOKKEEPER_TASK_MAX_ATTEMPTS", 6) or 6)
             db_task.task_type = TaskType.BOOKKEEPING.value
             db_task.status = TaskStatus.BOOKKEEPING.value
+            db_task.max_attempts = max(int(db_task.max_attempts or 0), target_max_attempts)
             await db.commit()
             await db.refresh(db_task)
-            
+
             # Emit Choreo event to trigger bookkeeper worker
             from app.services.bookkeeper_worker import emit_bookkeeping_event
             await emit_bookkeeping_event(
@@ -481,7 +490,7 @@ async def delete_task(
         raise HTTPException(status_code=404, detail="Task not found")
 
     # Store profile_id before potential deletion
-    profile_id = str(db_task.business_profile_id) if db_task.business_profile_id else None
+    str(db_task.business_profile_id) if db_task.business_profile_id else None
 
     # Check permissions (Owner, Accountant of the business)
     if db_task.business_profile_id:

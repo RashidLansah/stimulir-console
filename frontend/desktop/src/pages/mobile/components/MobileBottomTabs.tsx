@@ -7,10 +7,12 @@ type TabId = 'home' | 'inbox' | 'live' | 'more';
 export function MobileBottomTabs({
   active,
   onNavigate,
+  liveActive = false,
   variant = 'fixed',
 }: {
   active: TabId;
   onNavigate: (tab: TabId) => void;
+  liveActive?: boolean;
   variant?: 'fixed' | 'inline';
 }) {
   const navRef = useRef<HTMLElement | null>(null);
@@ -54,6 +56,8 @@ export function MobileBottomTabs({
       <div className="grid h-full grid-cols-4 px-2 py-2">
         {items.map((item) => {
           const isActive = item.id === active;
+          const isLiveHighlighted = item.id === 'live' && liveActive;
+          const showActiveStyle = isActive || isLiveHighlighted;
           return (
             <button
               key={item.id}
@@ -61,12 +65,24 @@ export function MobileBottomTabs({
               onClick={() => onNavigate(item.id)}
               className={cn(
                 'flex flex-col items-center justify-center gap-1 rounded-xl px-2 py-2 text-xs font-semibold transition-colors',
-                isActive
+                showActiveStyle
                   ? 'bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-primary/20'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                isLiveHighlighted && !isActive && 'bg-emerald-100 text-emerald-700 ring-1 ring-emerald-300 dark:bg-emerald-900/25 dark:text-emerald-300 dark:ring-emerald-700'
               )}
             >
-              <span className={cn(isActive ? 'text-primary' : '')}>{item.icon}</span>
+              <span
+                className={cn(
+                  showActiveStyle ? 'text-primary' : '',
+                  isLiveHighlighted && !isActive && 'text-emerald-600 dark:text-emerald-400',
+                  item.id === 'live' && liveActive && 'relative'
+                )}
+              >
+                {item.icon}
+                {item.id === 'live' && liveActive && !isActive ? (
+                  <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                ) : null}
+              </span>
               <span>{item.label}</span>
             </button>
           );

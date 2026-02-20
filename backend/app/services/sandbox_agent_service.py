@@ -758,107 +758,8 @@ class SandboxAgentService:
             return
 
         # Currently populated from ACP stream parsing in _iter_stream_events.
+        # No-op placeholder until a durable in-memory pending queue is reintroduced.
         return
-
-        async with AsyncSessionLocal() as db:
-            for req in pending:
-                kind = req.get("kind")
-                payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
-                upstream_id = str(payload.get("id") or payload.get("requestID") or payload.get("requestId") or "").strip()
-                prompt = str(payload.get("prompt") or payload.get("message") or payload.get("question") or "").strip()
-                options = payload.get("options") if isinstance(payload.get("options"), list) else None
-
-                # Deduplicate if we've already created a ContextRequest for this upstream id.
-                if upstream_id:
-                    stmt = select(ContextRequest.id).where(
-                        ContextRequest.task_id == task_id,
-                        ContextRequest.request_type == ContextType.AGENT_INPUT.value,
-                        ContextRequest.agent_context["upstream_request_id"].astext == upstream_id,  # type: ignore[attr-defined]
-                    )
-                    res = await db.execute(stmt)
-                    if res.scalar_one_or_none():
-                        continue
-
-                title = "EngineeringOps agent needs input" if kind == "question" else "EngineeringOps agent needs permission"
-                message = prompt or ("Agent is waiting for your response." if kind == "question" else "Agent is waiting for permission.")
-
-                input_schema: Dict[str, Any]
-                if kind == "question" and options:
-                    input_schema = {
-                        "type": "object",
-                        "title": title,
-                        "description": message,
-                        "properties": {
-                            "response": {
-                                "type": "string",
-                                "title": "Choose an option",
-                                "enum": [str(o) for o in options if isinstance(o, (str, int, float, bool))],
-                            }
-                        },
-                        "required": ["response"],
-                    }
-                elif kind == "permission":
-                    input_schema = {
-                        "type": "object",
-                        "title": title,
-                        "description": message,
-                        "properties": {
-                            "decision": {
-                                "type": "string",
-                                "title": "Decision",
-                                "enum": ["accept", "accept_for_session", "reject"],
-                            }
-                        },
-                        "required": ["decision"],
-                    }
-                else:
-                    input_schema = {
-                        "type": "object",
-                        "title": title,
-                        "description": message,
-                        "properties": {
-                            "response": {"type": "string", "title": "Response"}
-                        },
-                        "required": ["response"],
-                    }
-
-                context_request = ContextRequest(
-                    task_id=task_id,
-                    requested_by=None,
-                    request_type=ContextType.AGENT_INPUT.value,
-                    message=message,
-                    requested_fields=[],
-                    status=ContextRequestStatus.PENDING.value,
-                    input_schema=input_schema,
-                    requested_by_agent=True,
-                    agent_context={
-                        "source": "developer_worker",
-                        "kind": kind,
-                        "sandbox_session_id": sandbox_session_id,
-                        "upstream_request_id": upstream_id or None,
-                        "raw": payload,
-                    },
-                )
-                db.add(context_request)
-                await db.commit()
-                await db.refresh(context_request)
-
-                await notify_profile_members(
-                    db=db,
-                    business_profile_id=business_profile_id,
-                    notification_type=NotificationType.AGENT_NEEDS_INPUT.value,
-                    title=title,
-                    message=message,
-                    priority=NotificationPriority.HIGH.value,
-                    task_id=task_id,
-                    context_request_id=context_request.id,
-                    data={
-                        "source": "developer_worker",
-                        "sandbox_session_id": sandbox_session_id,
-                        "upstream_request_id": upstream_id or None,
-                        "kind": kind,
-                    },
-                )
 
     async def get_session(self, user_id: str, session_id: str) -> Dict[str, Any]:
         return await self._session_runtime.get_session(user_id, session_id)
@@ -1646,7 +1547,6 @@ class SandboxAgentService:
 
                     post_task = asyncio.create_task(_post_prompt())
                     try:
-                        event_name: Optional[str] = None
                         data_lines: List[str] = []
                         async for line in response.aiter_lines():
                             if line is None:
@@ -1706,12 +1606,10 @@ class SandboxAgentService:
                                                     raise StopAsyncIteration
 
                                                 raise StopAsyncIteration
-                                event_name = None
                                 continue
                             if stripped.startswith(":"):
                                 continue
                             if stripped.startswith("event:"):
-                                event_name = stripped[6:].strip()
                                 continue
                             if stripped.startswith("data:"):
                                 data_lines.append(stripped[5:].lstrip())

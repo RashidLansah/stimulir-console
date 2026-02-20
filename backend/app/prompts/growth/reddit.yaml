@@ -4,36 +4,48 @@
 # Variables available:
 #   {subreddit} - Target subreddit name (without r/)
 #   {keyword} - Search keyword
-#   {keywords} - Comma-separated list of keywords
+#   {lookback_reddit} - Reddit time param (day|week|month)
+#   {lookback_label} - Human-readable window label
 
 signal_search:
   name: "reddit_search_{subreddit}_{keyword}"
-  description: "Search r/{subreddit} for '{keyword}' buying signals with full content and all comments"
+  description: "Search r/{subreddit} for '{keyword}' buying signals ({lookback_label}) with full content and comments"
   platform: "reddit"
-  estimated_duration_seconds: 180
+  estimated_duration_seconds: 200
   prompt: |
-    Go to https://old.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t=week
-    
-    Click FIRST post to open it.
-    
-    SCROLL DOWN 4 TIMES to load all comments. Wait 1 second between scrolls.
-    
-    Extract from the post:
-    - source_id from URL (e.g. "1qf1br7")
-    - title (full title)
-    - author (OP username)
-    - posted_ago (e.g. "22h ago", "2d ago")
-    - content (full post body text)
-    - score (upvotes number)
-    - num_comments (total count shown)
-    
-    Extract ALL VISIBLE comments after scrolling:
+    Go to https://old.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=new&t={lookback_reddit}
+
+    Wait for the page to load.
+
+    IF the page shows "no results" or the results list is empty:
+      Go to https://old.reddit.com/r/{subreddit}/search?q={keyword}&restrict_sr=1&sort=top&t=year
+      Wait for results.
+
+    IF still no results: done([])
+
+    WITHOUT clicking any posts yet, read the FIRST 3 POSTS from the results list.
+    For each post extract from the listing:
+    - title (full post title)
+    - author (OP username, shown as "submitted by u/username")
+    - score (upvote number shown)
+    - num_comments (comments count shown)
+    - posted_ago (relative time shown e.g. "22 hours ago", "3 days ago")
+    - source_id: the post ID from the URL (e.g. from "/r/{subreddit}/comments/1qf1br7/..." extract "1qf1br7")
+    - source_url: full URL of the post
+
+    Then click the FIRST post to open it.
+    SCROLL DOWN 3 TIMES slowly. Wait 1 second between each scroll.
+    Extract ALL VISIBLE top-level comments (ignore deeply nested replies):
     - author (commenter username)
     - text (full comment text)
-    - score (comment upvotes if visible)
-    - posted_ago (e.g. "1d ago")
-    
-    done([{{"source":"reddit","source_id":"xxx","title":"...","author":"...","posted_ago":"22h ago","content":"...","score":45,"num_comments":12,"comments":[{{"author":"...","text":"full comment text...","score":5,"posted_ago":"1d ago"}}]}}])
+    - score (upvotes if shown)
+    - posted_ago
+
+    Also extract the full post body text (selftext) if it is a text post.
+
+    Return all 3 posts. Include comments only for the first post.
+
+    done([{{"source":"reddit","source_id":"1qf1br7","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br7/post_title/","title":"Full post title here","author":"username","posted_ago":"22 hours ago","content":"full post body text if text post otherwise empty string","score":145,"num_comments":38,"comments":[{{"author":"commenter","text":"full comment text here","score":12,"posted_ago":"20 hours ago"}}]}},{{"source":"reddit","source_id":"1qf1br8","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br8/second_title/","title":"Second post title","author":"user2","posted_ago":"2 days ago","content":"","score":89,"num_comments":14,"comments":[]}},{{"source":"reddit","source_id":"1qf1br9","source_url":"https://old.reddit.com/r/{subreddit}/comments/1qf1br9/third_title/","title":"Third post title","author":"user3","posted_ago":"3 days ago","content":"","score":42,"num_comments":7,"comments":[]}}])
 
 community_analysis:
   name: "reddit_community_{subreddit}"
