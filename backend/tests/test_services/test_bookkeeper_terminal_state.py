@@ -94,3 +94,33 @@ async def test_complete_task_never_leaves_successful_task_as_bookkeeping(monkeyp
 
     assert task.status == TaskStatus.APPROVED.value
     assert task.task_type != TaskType.BOOKKEEPING.value
+
+
+@pytest.mark.asyncio
+async def test_complete_task_accepts_browser_verification_completion_gate(monkeypatch):
+    task = _make_task(
+        {
+            "original_task_type": TaskType.RECONCILIATION.value,
+            "bookkeeper_takeover_storage_state": {"cookies": [{"name": "sid", "value": "1"}], "origins": []},
+            "bookkeeper_takeover_storage_state_at": datetime.utcnow().isoformat(),
+        }
+    )
+    session = _make_session(task)
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+
+    await bw._complete_task(
+        str(task.id),
+        result={
+            "reconciled": True,
+            "completion_gate": "browser_verification",
+            "completion_gate_reason": "browser_agent_confirmed_reconciled",
+            "bookkeeper_auth_handoff_source": "storage_state",
+        },
+        recording={"url": None, "duration": None},
+    )
+
+    assert task.status == TaskStatus.APPROVED.value
+    assert task.extracted_data["bookkeeper_completion_gate"] == "browser_verification"
+    assert task.extracted_data["bookkeeper_completion_gate_reason"] == "browser_agent_confirmed_reconciled"
+    assert task.extracted_data["bookkeeper_auth_handoff_source"] == "storage_state"
+    assert "bookkeeper_takeover_storage_state" not in task.extracted_data

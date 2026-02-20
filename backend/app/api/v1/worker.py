@@ -11,13 +11,11 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import and_, or_, func
-from sqlalchemy.dialects.postgresql import insert
 from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
-from app.models.task import Task, TaskStatus, TaskType, SourceStatus, BusinessProfile
+from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
-from app.models.user import ProfileMember, User
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
@@ -30,7 +28,7 @@ import json
 import logging
 
 from app.services import durable_sessions as ds
-from app.services.research_prompts import get_research_prompts, get_research_prompts_async, aggregate_research_results
+from app.services.research_prompts import get_research_prompts_async, aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 
 router = APIRouter()
@@ -192,7 +190,6 @@ async def lease_task(
 
     Returns null if no tasks are available.
     """
-    user_id = UUID(current_user["id"])
     now = datetime.utcnow()
 
     # Verify user is member of the business profile
@@ -865,14 +862,10 @@ async def get_worker_status(
     - Recent research: tasks that had research done recently
     """
     from sqlalchemy import func
-    from datetime import date
-
     # Verify user is member of the business profile
     role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
-
-    today = date.today()
 
     # Count queued tasks (low-confidence bank_transaction pending tasks)
     queued_result = await db.execute(
@@ -1207,8 +1200,9 @@ class ExecutionDetailResponse(BaseModel):
     browser_context_request_id: Optional[str] = None
     # Bookkeeper completion diagnostics (admin/debug surfaces)
     bookkeeper_evidence: Optional[dict] = None
-    completion_gate: Literal["json", "evidence", "none"] = "none"
+    completion_gate: Literal["browser_verification", "json", "evidence", "none"] = "none"
     completion_gate_reason: Optional[str] = None
+    bookkeeper_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
     lease_age_seconds: Optional[int] = None
     last_durable_event_at: Optional[str] = None
     stalled: bool = False
@@ -1933,15 +1927,19 @@ async def get_execution_detail(
     )
 
     bookkeeper_evidence = None
-    completion_gate: Literal["json", "evidence", "none"] = "none"
+    completion_gate: Literal["browser_verification", "json", "evidence", "none"] = "none"
     completion_gate_reason = None
+    bookkeeper_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
     if isinstance(extracted_data, dict):
         if isinstance(extracted_data.get("bookkeeper_evidence_summary"), dict):
             bookkeeper_evidence = extracted_data.get("bookkeeper_evidence_summary")
         gate_raw = str(extracted_data.get("bookkeeper_completion_gate") or "").lower().strip()
-        if gate_raw in {"json", "evidence"}:
+        if gate_raw in {"browser_verification", "json", "evidence"}:
             completion_gate = gate_raw  # type: ignore[assignment]
         completion_gate_reason = extracted_data.get("bookkeeper_completion_gate_reason")
+        handoff_raw = str(extracted_data.get("bookkeeper_auth_handoff_source") or "").strip().lower()
+        if handoff_raw in {"cookies_only", "storage_state"}:
+            bookkeeper_auth_handoff_source = handoff_raw  # type: ignore[assignment]
 
     # Lease/stall diagnostics (additive, safe for non-bookkeeper tasks).
     now = datetime.utcnow()
@@ -2016,6 +2014,7 @@ async def get_execution_detail(
         bookkeeper_evidence=bookkeeper_evidence,
         completion_gate=completion_gate,
         completion_gate_reason=str(completion_gate_reason) if completion_gate_reason else None,
+        bookkeeper_auth_handoff_source=bookkeeper_auth_handoff_source,
         lease_age_seconds=lease_age_seconds,
         last_durable_event_at=last_event_at.isoformat() if last_event_at else None,
         stalled=stalled,
@@ -2310,7 +2309,7 @@ async def stream_worker_status(
     auth_service = AuthService()
     if not auth_service.is_configured:
         raise HTTPException(status_code=503, detail=auth_service.init_error or "Auth service not configured")
-    
+
     try:
         user = await auth_service.verify_token(token)
         if not user:
@@ -2386,14 +2385,14 @@ async def get_bookkeeper_status(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Get bookkeeper worker status for a business profile.
-    
+
     Returns counts of tasks in various states and current worker health.
     """
     # Verify user has access to this business profile
     role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
-    
+
     orchestrator: Literal["choreo", "legacy"] = "legacy"
     worker_running = False
     worker_last_heartbeat: Optional[str] = None
@@ -2427,7 +2426,7 @@ async def get_bookkeeper_status(
         worker_running = bool(bookkeeper_worker.BOOKKEEPER_WORKER_RUNNING)
         worker_last_heartbeat = bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT.isoformat() if bookkeeper_worker.BOOKKEEPER_WORKER_HEARTBEAT else None
         worker_last_error = bookkeeper_worker.BOOKKEEPER_WORKER_LAST_ERROR
-    
+
     # Count tasks by status
     pending_result = await db.execute(
         select(func.count(Task.id)).where(
@@ -2440,7 +2439,7 @@ async def get_bookkeeper_status(
         )
     )
     tasks_pending = pending_result.scalar() or 0
-    
+
     executing_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
@@ -2452,7 +2451,7 @@ async def get_bookkeeper_status(
         )
     )
     tasks_executing = executing_result.scalar() or 0
-    
+
     booked_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
@@ -2475,7 +2474,7 @@ async def get_bookkeeper_status(
         )
     )
     tasks_booked = booked_result.scalar() or 0
-    
+
     failed_result = await db.execute(
         select(func.count(Task.id)).where(
             and_(
@@ -2487,7 +2486,7 @@ async def get_bookkeeper_status(
         )
     )
     tasks_failed = failed_result.scalar() or 0
-    
+
     # Get currently executing task
     executing_task = await db.execute(
         select(Task).where(
@@ -2500,7 +2499,7 @@ async def get_bookkeeper_status(
         ).order_by(Task.leased_at.desc()).limit(1)
     )
     current_task = executing_task.scalar_one_or_none()
-    
+
     # Get queued tasks (pending, ordered by created)
     queued_result = await db.execute(
         select(Task).where(
@@ -2520,7 +2519,7 @@ async def get_bookkeeper_status(
         }
         for t in queued_result.scalars()
     ]
-    
+
     # Get recent bookings from both legacy and new terminal states.
     recent_result = await db.execute(
         select(Task).where(
@@ -2548,7 +2547,7 @@ async def get_bookkeeper_status(
         }
         for t in recent_result.scalars()
     ]
-    
+
     return BookkeeperStatusResponse(
         orchestrator=orchestrator,
         tasks_pending=tasks_pending,
@@ -2575,14 +2574,14 @@ async def bookkeeper_status_stream(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """SSE stream for real-time bookkeeper status updates.
-    
+
     Streams counts of pending and executing tasks every 2 seconds.
     """
     # Verify access
     role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
-    
+
     async def event_generator():
         while True:
             try:
@@ -2636,14 +2635,14 @@ async def bookkeeper_status_stream(
                         "tasks_failed": failed.scalar() or 0,
                         "timestamp": datetime.utcnow().isoformat(),
                     }
-                    
+
                     yield f"data: {json.dumps(data)}\n\n"
-                    
+
             except Exception as e:
                 yield f"data: {json.dumps({'error': str(e)})}\n\n"
-            
+
             await asyncio.sleep(2)  # Poll every 2 seconds
-    
+
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
@@ -2661,21 +2660,21 @@ async def reset_bookkeeper_task(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Reset a stuck bookkeeping task to pending.
-    
+
     Useful when a task is stuck in LEASED state due to worker crash.
     """
     task = await db.get(Task, task_id)
     if not task or task.deleted_at:
         raise HTTPException(status_code=404, detail="Task not found")
-    
+
     # Verify access
     role = await rbac.get_user_role_in_profile(task.business_profile_id, current_user, db)
     if not role:
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
-    
+
     if task.task_type != TaskType.BOOKKEEPING.value:
         raise HTTPException(status_code=400, detail="Not a bookkeeping task")
-    
+
     # Reset to bookkeeping status
     task.status = TaskStatus.BOOKKEEPING.value
     task.lease_id = None
@@ -2684,7 +2683,7 @@ async def reset_bookkeeper_task(
     task.lease_expires_at = None
     task.attempt_count = 0
     await db.commit()
-    
+
     # Emit event to reprocess
     from app.services.bookkeeper_worker import emit_bookkeeping_event
     await emit_bookkeeping_event(
@@ -2694,5 +2693,5 @@ async def reset_bookkeeper_task(
     )
     # Commit outbox row so the dispatcher can deliver the event.
     await db.commit()
-    
+
     return {"success": True, "task_id": str(task_id), "status": "reset"}

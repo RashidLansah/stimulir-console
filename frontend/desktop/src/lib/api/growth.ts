@@ -147,10 +147,15 @@ export const topicsApi = {
     await apiClient.delete(`${GROWTH_BASE}/topics/${id}`);
   },
 
-  runRadar: async (topicIds?: string[], platforms?: string[]): Promise<{ success: boolean; message: string }> => {
+  runRadar: async (
+    topicIds?: string[],
+    platforms?: string[],
+    businessProfileId?: string
+  ): Promise<{ success: boolean; message: string }> => {
     const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, {
       topic_ids: topicIds,
       platforms: platforms,
+      business_profile_id: businessProfileId,
     });
     return res.data;
   },
@@ -217,8 +222,8 @@ export const radarApi = {
   /**
    * Search a specific platform with custom keywords
    */
-  searchPlatform: async (request: PlatformSearchRequest): Promise<{ 
-    success: boolean; 
+  searchPlatform: async (request: PlatformSearchRequest): Promise<{
+    success: boolean;
     message: string;
     platform: string;
     keywords: string[];
@@ -252,11 +257,15 @@ export const radarApi = {
 // =============================================================================
 
 export interface WorkerStatus {
+  orchestrator?: string;
   running: boolean;
   heartbeat: string | null;
   last_error: string | null;
   tasks_processed: number;
   tasks_failed: number;
+  max_parallel?: number;
+  lease_batch_size?: number;
+  lease_duration_seconds?: number;
 }
 
 export interface QueueStats {
@@ -278,6 +287,9 @@ export interface GrowthWorkerTask {
   status: string;
   platform?: string;
   prompt_name?: string;
+  keyword?: string;
+  subreddit?: string;
+  group_name?: string;
   topic_id?: string;
   lead_id?: string;
   attempt_count: number;
@@ -352,12 +364,30 @@ export interface GrowthOpsWorkerTasksResponse {
   tasks: GrowthOpsWorkerTask[];
 }
 
+export interface GrowthWorkerActivityResponse {
+  success: boolean;
+  has_activity: boolean;
+  tasks_pending: number;
+  tasks_running: number;
+  currently_executing: boolean;
+  queued_tasks: Record<string, number>;
+  last_tick?: string | null;
+  last_error?: string | null;
+  worker: WorkerStatusResponse['worker'];
+  queue: WorkerStatusResponse['queue'];
+}
+
 export const workerApi = {
   /**
    * Get the status of the growth worker and task queue
    */
   getStatus: async (): Promise<WorkerStatusResponse> => {
     const res = await apiClient.get(`${GROWTH_BASE}/worker/status`);
+    return res.data;
+  },
+
+  getActivity: async (): Promise<GrowthWorkerActivityResponse> => {
+    const res = await apiClient.get(`${GROWTH_BASE}/worker/activity`);
     return res.data;
   },
 
@@ -425,8 +455,8 @@ export const growthOpsApi = {
     return growthOpsApi.getOpsStatus();
   },
 
-  runRadar: async (payload?: { topic_ids?: string[]; platforms?: string[]; business_profile_id?: string }): Promise<{ success: boolean; message: string }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, payload || {});
+  runRadar: async (payload: { topic_ids?: string[]; platforms?: string[]; business_profile_id: string }): Promise<{ success: boolean; message: string }> => {
+    const res = await apiClient.post(`${GROWTH_BASE}/radar/run`, payload);
     return res.data;
   },
 
@@ -727,7 +757,7 @@ export const playbooksApi = {
    * Regenerate a specific section of a playbook using LLM.
    */
   regenerateSection: async (
-    id: string, 
+    id: string,
     section: 'value_props' | 'objection_handlers' | 'discovery_questions' | 'competitive_positioning'
   ): Promise<PlaybookRegenerateSectionResponse> => {
     const res = await apiClient.post(`${GROWTH_BASE}/playbooks/${id}/regenerate-section`, null, {
@@ -811,7 +841,10 @@ export const pipelineApi = {
   },
 
   bulkMove: async (data: BulkMoveRequest): Promise<{ success: boolean; moved: number }> => {
-    const res = await apiClient.post(`${GROWTH_BASE}/pipeline/bulk-move`, data);
+    const params = new URLSearchParams();
+    data.lead_ids.forEach((id) => params.append('lead_ids', id));
+    params.set('target_stage', data.target_stage);
+    const res = await apiClient.post(`${GROWTH_BASE}/pipeline/bulk-move?${params.toString()}`);
     return res.data;
   },
 };

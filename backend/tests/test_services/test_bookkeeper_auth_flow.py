@@ -1,5 +1,9 @@
 import sys
 import types
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -12,6 +16,18 @@ if "supabase" not in sys.modules:
 from app.services.bookkeeper_browser_agent import BookkeeperBrowserAgent
 from app.services.bookkeeper_prompts import _enforce_prompt_guardrails
 from app.services.bookkeeper_worker import _classify_blocked_reason, _compute_context_quality, decide_xero_login_policy
+from app.services import bookkeeper_worker as bw
+
+
+class _SessionCtx:
+    def __init__(self, session):
+        self._session = session
+
+    async def __aenter__(self):
+        return self._session
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
 
 
 def test_preflight_sets_authenticated_with_valid_context():
@@ -191,3 +207,61 @@ def test_probe_error_does_not_force_handoff_in_session_only():
     assert allow_login is False
     assert requires_handoff is False
     assert blocked_reason is None
+
+
+@pytest.mark.asyncio
+async def test_execute_prefers_takeover_storage_state_over_cookie_fallback(monkeypatch):
+    monkeypatch.setattr(bw, "_ensure_xero_credentials", lambda: None)
+
+    stored_task = SimpleNamespace(
+        id=uuid4(),
+        extracted_data={},
+    )
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: stored_task)),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "_emit_trace", AsyncMock())
+
+    fallback_context_mock = AsyncMock(side_effect=AssertionError("fallback context should not be used"))
+    monkeypatch.setattr(bw, "_get_browser_context", fallback_context_mock)
+
+    from app.services import bookkeeper_browser_agent as bba
+
+    seen: dict = {}
+
+    async def _fake_probe_auth(*, task_id: str, storage_state: dict):
+        seen["probe_storage_state"] = storage_state
+        return {"authenticated": True, "final_url": "https://go.xero.com/app/!rV3f8/dashboard"}
+
+    async def _fake_execute(*, storage_state: dict, **kwargs):
+        seen["execute_storage_state"] = storage_state
+        return {
+            "success": True,
+            "result": {"reconciled": True, "amount_reconciled": "18.56", "method": "match"},
+            "history": [],
+        }
+
+    monkeypatch.setattr(bba.bookkeeper_browser_agent, "probe_auth", _fake_probe_auth)
+    monkeypatch.setattr(bba.bookkeeper_browser_agent, "execute", _fake_execute)
+
+    task_data = {
+        "id": str(uuid4()),
+        "business_profile_id": str(uuid4()),
+        "extracted_data": {
+            "bookkeeper_takeover_storage_state": {
+                "cookies": [{"name": "sid", "value": "x", "domain": ".xero.com", "path": "/"}],
+                "origins": [{"origin": "https://go.xero.com", "localStorage": [{"name": "k", "value": "v"}]}],
+            },
+            "bookkeeper_takeover_storage_state_at": datetime.utcnow().isoformat(),
+        },
+    }
+
+    out = await bw._execute_browser_step(task_data, "bank_reconciliation")
+
+    assert out["success"] is True
+    assert out["bookkeeper_auth_handoff_source"] == "storage_state"
+    assert fallback_context_mock.await_count == 0
+    assert isinstance(seen["probe_storage_state"].get("origins"), list)
+    assert isinstance(seen["execute_storage_state"].get("origins"), list)

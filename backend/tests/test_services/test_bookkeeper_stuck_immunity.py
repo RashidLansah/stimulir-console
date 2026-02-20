@@ -158,6 +158,39 @@ async def test_watchdog_marks_failed_when_attempts_exhausted(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_watchdog_marks_failed_when_attempts_exhausted_even_if_not_expired(monkeypatch):
+    task = _make_bookkeeping_task(
+        status=TaskStatus.LEASED.value,
+        expired=False,
+        attempt_count=3,
+        max_attempts=3,
+        extracted_data={},
+    )
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    monkeypatch.setattr(bw, "_watchdog_promote_pending_bookkeeping", AsyncMock(return_value=0))
+    monkeypatch.setattr(bw, "_get_last_durable_event_at", AsyncMock(return_value=datetime.utcnow()))
+
+    emitted = []
+
+    async def _emit(task_id, event_type, payload=None):
+        emitted.append((task_id, event_type, payload or {}))
+
+    monkeypatch.setattr(bw, "_emit_trace", _emit)
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", AsyncMock())
+
+    await bw._bookkeeper_watchdog_tick_once()
+
+    assert task.status == TaskStatus.FAILED.value
+    assert task.lease_id is None
+    assert any(e[1] == "STEP_FAILED" for e in emitted)
+
+
+@pytest.mark.asyncio
 async def test_watchdog_reclaims_stalled_lease_without_expiry(monkeypatch):
     # Lease not expired, but no durable progress for longer than stall threshold.
     task = _make_bookkeeping_task(
@@ -194,6 +227,77 @@ async def test_watchdog_reclaims_stalled_lease_without_expiry(monkeypatch):
 
     assert task.status == TaskStatus.BOOKKEEPING.value
     assert int(task.extracted_data.get("bookkeeper_stall_count") or 0) == 1
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 1
     assert len(reenqueued) == 1
+    assert reenqueued[0][2] == 1
     assert any(e[1] == "LEASE_STALLED_RESET" for e in emitted)
 
+
+@pytest.mark.asyncio
+async def test_watchdog_promotes_bookkeeping_task_with_fresh_enqueue_seq(monkeypatch):
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=1,
+        max_attempts=6,
+        extracted_data={},
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+    reenqueued = []
+
+    async def _requeue(*, task_id, business_profile_id, enqueue_seq, **kwargs):
+        reenqueued.append((task_id, business_profile_id, enqueue_seq))
+
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", _requeue)
+
+    promoted = await bw._watchdog_promote_pending_bookkeeping()
+
+    assert promoted == 1
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 1
+    assert task.extracted_data.get("bookkeeper_last_enqueued_at")
+    assert len(reenqueued) == 1
+    assert reenqueued[0][2] == 1
+
+
+@pytest.mark.asyncio
+async def test_backfill_increments_enqueue_seq_before_emit(monkeypatch):
+    task = _make_bookkeeping_task(
+        status=TaskStatus.BOOKKEEPING.value,
+        expired=False,
+        attempt_count=1,
+        max_attempts=6,
+        extracted_data={"bookkeeping_enqueue_seq": 2},
+    )
+    task.lease_id = None
+    task.leased_by = None
+    task.leased_at = None
+    task.lease_expires_at = None
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=_ScalarResult([task])),
+        commit=AsyncMock(),
+    )
+    monkeypatch.setattr(bw, "get_async_session", lambda: _SessionCtx(session))
+
+    reenqueued = []
+
+    async def _requeue(*, task_id, business_profile_id, enqueue_seq, **kwargs):
+        reenqueued.append((task_id, business_profile_id, enqueue_seq))
+
+    monkeypatch.setattr(bw, "emit_bookkeeping_event", _requeue)
+
+    await bw._backfill_pending_tasks()
+
+    assert int(task.extracted_data.get("bookkeeping_enqueue_seq") or 0) == 3
+    assert task.extracted_data.get("bookkeeper_last_enqueued_at")
+    assert len(reenqueued) == 1
+    assert reenqueued[0][2] == 3

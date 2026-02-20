@@ -22,7 +22,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import httpx
 
@@ -226,7 +226,7 @@ class BookkeeperBrowserAgent:
 
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(120.0)  # Lighter task — 2 min is sufficient
+                timeout=httpx.Timeout(float(settings.BOOKKEEPER_VERIFY_TIMEOUT_SECONDS or 120))
             ) as client:
                 response = await client.post(verify_url, json=payload)
                 if response.status_code == 200:
@@ -371,15 +371,20 @@ class BookkeeperBrowserAgent:
         if "demo@xero.com" in merged or "demo_password" in merged or "placeholder credentials" in merged:
             return "placeholder_credentials_used"
         if (
-            "login.xero.com" in merged
+            "failed to parse structured output from model response" in merged
+            or "invalid model output format" in merged
+            or "validation errors for actionmodelunion" in merged
+            or "unbalanced parenthesis at position" in merged
+        ):
+            return "model_action_schema_error"
+        if (
+            ("login.xero.com" in merged and "identity/user/login" in merged)
             or "requires authentication" in merged
             or "task blocked" in merged
             or "stuck at login page" in merged
             or "sign in to xero" in merged
         ):
             return "login_wall"
-        if "invalid model output format" in merged or "validation errors for actionmodelunion" in merged:
-            return "model_action_schema_error"
         return "unknown"
 
     def _extract_history(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:

@@ -199,11 +199,22 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
           return;
         }
 
-        const url = activeProfile
-          ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
-          : '/api/v1/tasks/';
-        const resp = await apiClient.get(url);
-        const sorted: Task[] = (resp.data || [])
+        // Task API defaults to limit=100. Fetch all pages so finance/engineering
+        // tasks are not truncated behind high-volume growth task streams.
+        const pageSize = 200;
+        const allRows: any[] = [];
+        let offset = 0;
+        while (true) {
+          const params: Record<string, any> = { skip: offset, limit: pageSize };
+          if (activeProfile?.id) params.business_profile_id = activeProfile.id;
+          const resp = await apiClient.get('/api/v1/tasks/', { params });
+          const page = resp.data || [];
+          allRows.push(...page);
+          if (page.length < pageSize) break;
+          offset += pageSize;
+        }
+
+        const sorted: Task[] = allRows
           .map(mapTask)
           .filter((t: Task) => matchesOpsDomain(t, opsDomain))
           .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));

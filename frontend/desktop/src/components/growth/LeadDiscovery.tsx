@@ -2,9 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { icpsApi, leadsApi, artifactsApi } from '@/lib/api/growth';
 import type { GrowthICP, GrowthLead, LeadCreate, ICPCreate, GrowthArtifact } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
-import { 
-  Users, 
-  Plus, 
+import {
+  Users,
+  Plus,
   Search,
   Filter,
   RefreshCw,
@@ -94,7 +94,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
         company_sizes: editingICP.company_sizes || [],
         regions: editingICP.regions?.join(', ') || '',
         tech_stack: editingICP.tech_stack?.join(', ') || '',
-        pain_points: editingICP.pain_points?.join(', ') || '',
+        pain_points: editingICP.trigger_signals?.join(', ') || '',
       });
     }
   }, [editingICP]);
@@ -128,7 +128,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
       const params: { icp_id?: string; stage?: any } = {};
       if (selectedICP) params.icp_id = selectedICP;
       if (stageFilter !== 'all') params.stage = stageFilter;
-      
+
       const data = await leadsApi.list(params);
       setLeads(data || []);
     } catch (err: any) {
@@ -236,7 +236,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
         company_sizes: editICPForm.company_sizes.length > 0 ? editICPForm.company_sizes : undefined,
         regions: editICPForm.regions ? editICPForm.regions.split(',').map(r => r.trim()).filter(Boolean) : undefined,
         tech_stack: editICPForm.tech_stack ? editICPForm.tech_stack.split(',').map(t => t.trim()).filter(Boolean) : undefined,
-        pain_points: editICPForm.pain_points ? editICPForm.pain_points.split(',').map(p => p.trim()).filter(Boolean) : undefined,
+        trigger_signals: editICPForm.pain_points ? editICPForm.pain_points.split(',').map(p => p.trim()).filter(Boolean) : undefined,
       });
       addToast('ICP updated successfully', 'success');
       setEditingICP(null);
@@ -257,7 +257,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
       destructive: true,
     });
     if (!shouldDelete) return;
-    
+
     try {
       await icpsApi.delete(icpId);
       addToast('ICP deleted', 'success');
@@ -490,7 +490,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
             </div>
             <div className="font-medium">All Leads</div>
           </button>
-          
+
           {icps.map((icp) => (
             <div
               key={icp.id}
@@ -512,7 +512,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
               >
                 <Pencil className="w-3.5 h-3.5 text-muted-foreground" />
               </button>
-              
+
               {/* Clickable area to select ICP */}
               <button
                 onClick={() => setSelectedICP(icp.id)}
@@ -520,14 +520,9 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
               >
                 <div className="flex items-center justify-between mb-2">
                   <Target className="w-5 h-5 text-primary" />
-                  <span className="text-lg font-bold">{icp.lead_count || 0}</span>
+                  <span className="text-lg font-bold">0</span>
                 </div>
                 <div className="font-medium truncate pr-6">{icp.name}</div>
-                {icp.conversion_rate && (
-                  <div className="text-xs text-muted-foreground mt-1">
-                    {icp.conversion_rate}% conversion
-                  </div>
-                )}
               </button>
             </div>
           ))}

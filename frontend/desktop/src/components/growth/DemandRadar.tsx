@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { cn } from '@/lib/utils';
-import { 
-  Radar, 
-  Plus, 
+import {
+  Radar,
+  Plus,
   Filter,
   RefreshCw,
   Search,
@@ -27,25 +27,27 @@ import { WorkerStatusBar } from './WorkerStatusBar';
 import { AnalysisConfigPanel } from './AnalysisConfigPanel';
 import { SignalFilters, SignalFiltersState } from './SignalFilters';
 import { useToast } from '@/components/ui/toaster';
-import { 
+import { useBusiness } from '@/lib/business-context';
+import {
   projectsApi,
-  topicsApi, 
+  topicsApi,
   topicProjectApi,
-  signalsApi, 
-  subredditsApi, 
-  browserServiceApi, 
-  radarApi, 
+  signalsApi,
+  subredditsApi,
+  browserServiceApi,
+  radarApi,
   linkedinApi,
   workerApi,
-  SubredditResult, 
-  BrowserServiceStatus, 
-  ContextStatusResponse, 
-  PlatformSearchRequest, 
-  CommunityDiscoveryRequest, 
+  SubredditResult,
+  BrowserServiceStatus,
+  ContextStatusResponse,
+  PlatformSearchRequest,
+  CommunityDiscoveryRequest,
   DiscoveredCommunity,
   LinkedInCommunity,
   LinkedInGraphStatus,
   WorkerStatusResponse,
+  GrowthWorkerTask,
 } from '@/lib/api/growth';
 import type { GrowthProject, GrowthTopic, DemandSignal } from '@/lib/types/growth';
 
@@ -61,21 +63,32 @@ const PLATFORMS = [
   { id: 'substack', label: 'Substack', icon: '/icons/substack.svg', emoji: '📝', requiresAuth: false },
 ] as const;
 
+const LOOKBACK_OPTIONS = [
+  { value: '24h', label: 'Last 24 hours' },
+  { value: '3d', label: 'Last 3 days' },
+  { value: '7d', label: 'Last 7 days' },
+  { value: '30d', label: 'Last 30 days' },
+] as const;
+
 // Platform icon component for filter buttons
 function PlatformFilterIcon({ platform }: { platform: typeof PLATFORMS[number] }) {
   const [imgError, setImgError] = React.useState(false);
-  
+
+  if (platform.id === 'all') {
+    return <Globe className="h-3.5 w-3.5" />;
+  }
+
   if (platform.icon && !imgError) {
     return (
-      <img 
-        src={platform.icon} 
-        alt={platform.label} 
+      <img
+        src={platform.icon}
+        alt={platform.label}
         className="w-4 h-4"
         onError={() => setImgError(true)}
       />
     );
   }
-  
+
   return <span>{platform.emoji}</span>;
 }
 
@@ -87,6 +100,7 @@ export interface DemandRadarProps {
 }
 
 export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProps) {
+  const { activeProfile } = useBusiness();
   // Project state
   const [projects, setProjects] = useState<GrowthProject[]>([]);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
@@ -94,7 +108,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const [showProjectForm, setShowProjectForm] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectColor, setNewProjectColor] = useState('#6366F1');
-  
+
   const [topics, setTopics] = useState<GrowthTopic[]>([]);
   const [signals, setSignals] = useState<DemandSignal[]>([]);
   const [loading, setLoading] = useState(true);
@@ -115,123 +129,156 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     subreddits: '',
     twitter_hashtags: '',
     linkedin_keywords: '',
+    lookback_window: '30d' as '24h' | '3d' | '7d' | '30d',
   });
-  
+
   // Topic edit mode
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
 
   // Discovery method: 'reddit-graph' (Map of Reddit), 'linkedin-graph' (Map of LinkedIn), or 'browser' (Browser Agent)
   type DiscoveryMethod = 'reddit-graph' | 'linkedin-graph' | 'browser';
   const [discoveryMethod, setDiscoveryMethod] = useState<DiscoveryMethod>('reddit-graph');
-  
+
   // Subreddit/community discovery state
   const [showSubredditDiscovery, setShowSubredditDiscovery] = useState(false);
   const [discoveredSubreddits, setDiscoveredSubreddits] = useState<SubredditResult[]>([]);
   const [isDiscovering, setIsDiscovering] = useState(false);
   const [selectedSuggestions, setSelectedSuggestions] = useState<Set<string>>(new Set());
   const [graphStatus, setGraphStatus] = useState<{ loaded: boolean; node_count?: number } | null>(null);
-  
+
   // LinkedIn graph status
   const [linkedinGraphStatus, setLinkedinGraphStatus] = useState<LinkedInGraphStatus | null>(null);
-  
+
   // Browser-based discovery results (for LinkedIn, Twitter, etc.)
   const [browserDiscoveryResults, setBrowserDiscoveryResults] = useState<{
     platform: string;
     results: Array<{ name: string; description?: string; url?: string; followers?: number; type?: string }>;
   } | null>(null);
-  
+
   // Browser service status
   const [browserStatus, setBrowserStatus] = useState<BrowserServiceStatus | null>(null);
-  
+
   // Recordings browser modal state
 
-  
+
   // Platform filtering and direct search
   const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>('all');
   const [contextStatus, setContextStatus] = useState<ContextStatusResponse | null>(null);
   const [directSearchKeywords, setDirectSearchKeywords] = useState('');
   const [isSearching, setIsSearching] = useState(false);
-  
+
   // Worker status for tracking radar runs across tab switches
   const [workerStatus, setWorkerStatus] = useState<WorkerStatusResponse | null>(null);
-  const [pollIntervalRef, setPollIntervalRef] = useState<NodeJS.Timeout | null>(null);
-  
+  const [radarTasks, setRadarTasks] = useState<GrowthWorkerTask[]>([]);
+  const [showRadarTasks, setShowRadarTasks] = useState(true);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollTickRef = useRef(0);
+
   // Signal detail modal
   const [selectedSignal, setSelectedSignal] = useState<DemandSignal | null>(null);
-  
+
   // Topic context menu for moving to projects
   const [topicMenuOpen, setTopicMenuOpen] = useState<string | null>(null);
 
   // Check worker status to restore running state after tab switch
+  const fetchRadarTasks = async () => {
+    try {
+      const taskRes = await workerApi.listTasks({
+        task_type: 'radar_scan',
+        limit: 100,
+      });
+      const activeStatuses = new Set(['pending', 'leased', 'running']);
+      const next = taskRes.tasks.filter((task) => activeStatuses.has(task.status));
+      setRadarTasks((prev) => {
+        if (
+          prev.length === next.length &&
+          prev.every((t, i) => t.id === next[i]?.id && t.status === next[i]?.status)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    } catch (err) {
+      console.error('Failed to fetch active radar tasks:', err);
+    }
+  };
+
   const fetchWorkerStatus = async () => {
     try {
       const status = await workerApi.getStatus();
       setWorkerStatus(status);
-      
+
       // If there are pending/running tasks, set isRunningRadar
       const hasPendingTasks = (status.queue.total_pending || 0) > 0 || (status.queue.total_running || 0) > 0;
       if (hasPendingTasks && !isRunningRadar) {
         setIsRunningRadar(true);
+        fetchRadarTasks();
         // Start polling for updates if not already polling
-        if (!pollIntervalRef) {
+        if (!pollIntervalRef.current) {
           startPolling();
         }
       } else if (!hasPendingTasks && isRunningRadar) {
         setIsRunningRadar(false);
-        if (pollIntervalRef) {
-          clearInterval(pollIntervalRef);
-          setPollIntervalRef(null);
+        setRadarTasks([]);
+        if (pollIntervalRef.current) {
+          clearInterval(pollIntervalRef.current);
+          pollIntervalRef.current = null;
         }
       }
-      
+
       return status;
     } catch (err) {
       console.error('Failed to fetch worker status:', err);
       return null;
     }
   };
-  
+
   // Start polling for task completion
   const startPolling = () => {
-    if (pollIntervalRef) return; // Already polling
-    
+    if (pollIntervalRef.current) return; // Already polling
+
     const interval = setInterval(async () => {
       const status = await fetchWorkerStatus();
-      
-      // Refresh signals periodically during scan (works for both selected topic and "All")
-      await fetchSignals(selectedTopic);
-      
-      // Also refresh topics to update signal counts
-      await fetchTopics(selectedProject || undefined);
-      
+      await fetchRadarTasks();
+
+      // Keep UI responsive during polling: avoid heavy list refresh every tick.
+      pollTickRef.current += 1;
+      if (pollTickRef.current % 3 === 0) {
+        await fetchSignals(selectedTopic);
+        await fetchTopics(selectedProject || undefined);
+      }
+
       // Check if all tasks are done
       if (status && status.queue.total_pending === 0 && status.queue.total_running === 0) {
         setIsRunningRadar(false);
+        setRadarTasks([]);
         clearInterval(interval);
-        setPollIntervalRef(null);
-        
+        pollIntervalRef.current = null;
+        pollTickRef.current = 0;
+
         // Final refresh of all data after scan completes
         await Promise.all([
           fetchTopics(selectedProject || undefined),
           fetchProjects(),
           fetchSignals(selectedTopic),
         ]);
-        
+
         addToast('Radar scan completed. Check signals below for new findings.', 'success');
       }
     }, 5000); // Poll every 5 seconds (faster feedback)
-    
-    setPollIntervalRef(interval);
+
+    pollIntervalRef.current = interval;
   };
-  
+
   // Cleanup polling on unmount
   useEffect(() => {
     return () => {
-      if (pollIntervalRef) {
-        clearInterval(pollIntervalRef);
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
       }
     };
-  }, [pollIntervalRef]);
+  }, []);
 
   // Close dropdowns when clicking outside
   useEffect(() => {
@@ -256,7 +303,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     fetchLinkedInGraphStatus();
     fetchWorkerStatus(); // Check if radar is already running
   }, []);
-  
+
   // Fetch projects
   const fetchProjects = async () => {
     try {
@@ -271,7 +318,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       console.error('Failed to fetch projects:', err);
     }
   };
-  
+
   // Re-fetch topics when project changes and clear signals
   useEffect(() => {
     if (selectedProject) {
@@ -281,10 +328,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setSelectedTopic(null);
     }
   }, [selectedProject]);
-  
+
   // Auto-show live view when radar starts running
   // Worker status bar is automatically shown when isRunningRadar is true
-  
+
   const fetchBrowserStatus = async () => {
     try {
       const status = await browserServiceApi.getStatus();
@@ -301,7 +348,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       });
     }
   };
-  
+
   const fetchContextStatus = async () => {
     try {
       const status = await radarApi.getContextStatus();
@@ -310,7 +357,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       console.error('Failed to fetch context status:', err);
     }
   };
-  
+
   const fetchLinkedInGraphStatus = async () => {
     try {
       const status = await linkedinApi.getGraphStatus();
@@ -353,12 +400,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     setLoadingSignals(true);
     try {
       const params: any = {};
-      
+
       // If topicId is provided, filter by topic; otherwise fetch all for the project
       if (topicId) {
         params.topic_id = topicId;
       }
-      
+
       // Also filter by project for extra safety
       if (selectedProject) {
         params.project_id = selectedProject;
@@ -369,7 +416,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         if (signalFilters.status.includes('dismissed')) params.dismissed = true;
       }
       // Platform filter will be applied client-side in filteredSignals
-      
+
       const data = await signalsApi.list(params);
       setSignals(data || []);
     } catch (err: any) {
@@ -392,14 +439,51 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         return;
       }
     }
-    
+
+    const topicScope = selectedTopic
+      ? topics.filter((topic) => topic.id === selectedTopic)
+      : selectedPlatform !== 'all'
+      ? topics.filter((topic) => topic.platform === selectedPlatform)
+      : topics;
+
+    const scopedRun = Boolean(selectedTopic) || selectedPlatform !== 'all';
+
+    const redditMissingSubreddits = topicScope.filter(
+      (topic) => topic.platform === 'reddit' && (!topic.subreddits || topic.subreddits.length === 0)
+    );
+    if (redditMissingSubreddits.length > 0) {
+      if (redditMissingSubreddits.length === 1) {
+        const label = redditMissingSubreddits[0]?.name || 'selected topic';
+        addToast(`Add at least one subreddit to "${label}" before running Reddit radar`, 'warning');
+      } else {
+        addToast(`${redditMissingSubreddits.length} Reddit topics have no subreddits configured`, 'warning');
+      }
+    }
+
+    const linkedinMissingKeywords = topicScope.filter(
+      (topic) => topic.platform === 'linkedin' && (!topic.linkedin_keywords || topic.linkedin_keywords.length === 0)
+    );
+    if (linkedinMissingKeywords.length > 0) {
+      if (linkedinMissingKeywords.length === 1) {
+        const label = linkedinMissingKeywords[0]?.name || 'selected topic';
+        addToast(`Add LinkedIn keywords to "${label}" before running LinkedIn radar`, 'warning');
+      } else {
+        addToast(`${linkedinMissingKeywords.length} LinkedIn topics have no linkedin keywords configured`, 'warning');
+      }
+    }
+
+    const invalidTopicCount = redditMissingSubreddits.length + linkedinMissingKeywords.length;
+    if (invalidTopicCount > 0 && (scopedRun || invalidTopicCount >= topicScope.length)) {
+      return;
+    }
+
     setIsRunningRadar(true);
-    
+
     try {
       // Use topic's platform field directly for deterministic behavior
       let platformFilter: string[] | undefined;
       let platformLabel = 'all platforms';
-      
+
       if (selectedTopic) {
         const topic = topics.find(t => t.id === selectedTopic);
         if (topic?.platform) {
@@ -411,23 +495,34 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         platformFilter = [selectedPlatform];
         platformLabel = PLATFORMS.find(p => p.id === selectedPlatform)?.label || selectedPlatform;
       }
-      
-      const result = await topicsApi.runRadar(selectedTopic ? [selectedTopic] : undefined, platformFilter);
-      
+
+      if (!activeProfile?.id) {
+        addToast('Select a business profile before running Demand Radar', 'warning');
+        setIsRunningRadar(false);
+        return;
+      }
+
+      const result = await topicsApi.runRadar(
+        selectedTopic ? [selectedTopic] : undefined,
+        platformFilter,
+        activeProfile.id,
+      );
+
       // Show task count if available
       const taskCount = (result as any).task_count || 'multiple';
       addToast(
         `Radar scan started with ${taskCount} tasks on ${platformLabel}! Browser agents are searching communities.`,
         'success'
       );
-      
+
       // Start polling to track task completion
       // This polling is resilient to tab switches - it checks worker status
+      await fetchRadarTasks();
       startPolling();
-      
+
     } catch (err: any) {
       const errorDetail = err.response?.data?.detail || err.message || 'Failed to start radar scan';
-      
+
       // Check if it's a browser service connection error
       if (errorDetail.includes('browser_service') || errorDetail.includes('unreachable') || errorDetail.includes('connect')) {
         addToast(
@@ -436,15 +531,13 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         );
         // Refresh browser status
         fetchBrowserStatus();
-      } else if (errorDetail.includes('Superadmin') || errorDetail.includes('403')) {
-        addToast('Superadmin privileges required to run radar scan', 'error');
       } else {
         addToast(errorDetail, 'error');
       }
       setIsRunningRadar(false);
     }
   };
-  
+
   const handleCancelRadar = async () => {
     try {
       const result = await workerApi.cancelAllTasks();
@@ -454,28 +547,28 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       addToast(err.response?.data?.detail || 'Failed to cancel tasks', 'error');
     }
   };
-  
+
   // Direct platform search without pre-defined topics
   const handleDirectSearch = async () => {
     if (!directSearchKeywords.trim()) {
       addToast('Enter keywords to search', 'warning');
       return;
     }
-    
+
     if (selectedPlatform === 'all') {
       addToast('Select a specific platform for direct search', 'warning');
       return;
     }
-    
+
     // Check browser status
     if (!browserStatus?.running) {
       addToast('Browser agent is not running. Start it with: ./scripts/start.sh growth', 'error');
       return;
     }
-    
+
     const platform = selectedPlatform as Exclude<PlatformId, 'all'>;
     const platformConfig = PLATFORMS.find(p => p.id === platform);
-    
+
     // Check if platform requires auth and if context is available
     const hasAuth = contextStatus?.platforms?.[platform]?.has_context ?? false;
     if (platformConfig?.requiresAuth && !hasAuth) {
@@ -484,35 +577,35 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         'warning'
       );
     }
-    
+
     setIsSearching(true);
-    
+
     try {
       const keywords = directSearchKeywords.split(',').map(k => k.trim()).filter(Boolean);
-      
+
       const request: PlatformSearchRequest = {
         platform,
         keywords,
         use_auth: hasAuth,
         max_results: 15,
       };
-      
+
       // Add subreddits for Reddit searches
       if (platform === 'reddit' && newTopic.subreddits) {
         request.subreddits = newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean);
       }
-      
+
       // Add hashtags for Twitter/Instagram
       if ((platform === 'twitter' || platform === 'instagram') && newTopic.twitter_hashtags) {
         request.hashtags = newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean);
       }
-      
+
       const result = await radarApi.searchPlatform(request);
       addToast(
         `${platformConfig?.icon} Search started on ${platformConfig?.label}. Results will appear below.`,
         'success'
       );
-      
+
       // Poll for new signals
       let pollCount = 0;
       const maxPolls = 12;
@@ -524,13 +617,13 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           addToast('Search completed. Check signals below.', 'success');
           return;
         }
-        
+
         // Refresh signals (filter by platform)
         if (selectedTopic) {
           await fetchSignals(selectedTopic);
         }
       }, 10000);
-      
+
     } catch (err: any) {
       const errorDetail = err.response?.data?.detail || err.message || 'Search failed';
       addToast(errorDetail, 'error');
@@ -543,7 +636,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       addToast('Please fill in topic name and keywords', 'warning');
       return;
     }
-    
+
     if (!newTopic.platform) {
       addToast('Please select a platform for this topic', 'warning');
       return;
@@ -558,10 +651,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+        lookback_window: newTopic.lookback_window,
       });
       addToast('Topic created successfully', 'success');
       setShowTopicForm(false);
-      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
       fetchTopics(selectedProject || undefined);
@@ -580,10 +674,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       subreddits: (topic.subreddits || []).join(', '),
       twitter_hashtags: (topic.twitter_hashtags || []).join(', '),
       linkedin_keywords: (topic.linkedin_keywords || []).join(', '),
+      lookback_window: (topic.lookback_window || '30d') as '24h' | '3d' | '7d' | '30d',
     });
     setEditingTopicId(topic.id);
     setShowTopicForm(true);
-    
+
     // Set discovery method based on platform
     if (topic.platform === 'linkedin') {
       setDiscoveryMethod('linkedin-graph');
@@ -596,7 +691,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
 
   const handleUpdateTopic = async () => {
     if (!editingTopicId) return;
-    
+
     if (!newTopic.name || !newTopic.keywords) {
       addToast('Please fill in topic name and keywords', 'warning');
       return;
@@ -610,32 +705,34 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+        lookback_window: newTopic.lookback_window,
       });
-      
+
       // Update local state immediately
-      setTopics(prev => prev.map(t => 
-        t.id === editingTopicId 
-          ? { 
-              ...t, 
+      setTopics(prev => prev.map(t =>
+        t.id === editingTopicId
+          ? {
+              ...t,
               name: newTopic.name,
               keywords: newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean),
               subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
               twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
               linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+              lookback_window: newTopic.lookback_window,
             }
           : t
       ));
-      
+
       addToast('Topic updated successfully', 'success');
       setShowTopicForm(false);
       setEditingTopicId(null);
-      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
     } catch (err: any) {
       console.error('Topic update error:', err.response?.status, err.response?.data);
-      const errorMessage = err.response?.data?.detail 
-        || err.response?.data?.message 
+      const errorMessage = err.response?.data?.detail
+        || err.response?.data?.message
         || (err.response?.status === 403 ? 'Permission denied - superadmin required' : null)
         || (err.response?.status === 404 ? 'Topic not found' : null)
         || 'Failed to update topic';
@@ -646,7 +743,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const handleCancelTopicForm = () => {
     setShowTopicForm(false);
     setEditingTopicId(null);
-    setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '' });
+    setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
     setDiscoveredSubreddits([]);
     setSelectedSuggestions(new Set());
     setShowSubredditDiscovery(false);
@@ -657,12 +754,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
     const existingSubs = newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean);
     const linkedinKeywords = newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean);
-    
+
     // Use linkedin keywords if available for linkedin discovery
-    const searchKeywords = platform === 'linkedin' && linkedinKeywords.length > 0 
-      ? linkedinKeywords 
+    const searchKeywords = platform === 'linkedin' && linkedinKeywords.length > 0
+      ? linkedinKeywords
       : keywords;
-    
+
     if (searchKeywords.length === 0 && existingSubs.length === 0) {
       addToast('Add some keywords first to discover communities', 'warning');
       return;
@@ -671,12 +768,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     setIsDiscovering(true);
     setShowSubredditDiscovery(true);
     setBrowserDiscoveryResults(null);
-    
+
     try {
       // Map of Reddit (graph-based, fast)
       if (platform === 'reddit' && discoveryMethod === 'reddit-graph') {
         let response;
-        
+
         if (existingSubs.length > 0) {
           response = await subredditsApi.discover({
             seeds: existingSubs,
@@ -693,7 +790,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           });
           setDiscoveredSubreddits(response.subreddits);
         }
-        
+
         addToast(`Found ${response.count} related subreddits via Map of Reddit`, 'success');
       }
       // Map of LinkedIn (browser-based, requires auth)
@@ -703,16 +800,16 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           setIsDiscovering(false);
           return;
         }
-        
+
         if (!linkedinGraphStatus?.has_auth) {
           addToast('LinkedIn authentication needed. Login to LinkedIn and sync cookies via stimulir-browser extension.', 'warning');
         }
-        
+
         const response = await linkedinApi.discoverCommunities({
           keywords: searchKeywords,
           max_results: 25,
         });
-        
+
         if (response.success) {
           // Convert to SubredditResult format for compatibility in the UI
           const asSubreddits: SubredditResult[] = response.communities.map(c => ({
@@ -721,7 +818,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             connection_count: c.member_count || c.follower_count || 0,
           }));
           setDiscoveredSubreddits(asSubreddits);
-          
+
           // Store full LinkedIn results with type info
           setBrowserDiscoveryResults({
             platform: 'linkedin',
@@ -733,7 +830,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               type: c.type,
             })),
           });
-          
+
           const breakdown = response.breakdown;
           addToast(
             `Found ${response.count} LinkedIn communities: ${breakdown?.groups || 0} groups, ${breakdown?.companies || 0} companies, ${breakdown?.influencers || 0} influencers, ${breakdown?.hashtags || 0} hashtags`,
@@ -750,9 +847,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           setIsDiscovering(false);
           return;
         }
-        
+
         const hasAuth = contextStatus?.platforms?.[platform]?.has_context ?? false;
-        
+
         const response = await radarApi.discoverCommunities({
           platform,
           keywords: searchKeywords,
@@ -760,7 +857,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           use_auth: hasAuth,
           max_results: 25,
         });
-        
+
         if (response.success) {
           const asSubreddits: SubredditResult[] = response.communities.map(c => ({
             name: c.name,
@@ -768,7 +865,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             connection_count: c.member_count || 0,
           }));
           setDiscoveredSubreddits(asSubreddits);
-          
+
           setBrowserDiscoveryResults({
             platform,
             results: response.communities.map(c => ({
@@ -779,7 +876,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               type: c.type,
             })),
           });
-          
+
           addToast(`Found ${response.count} communities on ${platform} via Browser Agent`, 'success');
         } else {
           throw new Error(response.message || 'Discovery failed');
@@ -793,7 +890,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       setIsDiscovering(false);
     }
   };
-  
+
   // Legacy alias for backwards compatibility
   const handleDiscoverSubreddits = () => handleDiscoverCommunities('reddit');
 
@@ -813,25 +910,25 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   // Add selected subreddits to the topic form
   const addSelectedSubreddits = () => {
     if (selectedSuggestions.size === 0) return;
-    
+
     const currentSubs = newTopic.subreddits
       .split(',')
       .map(s => s.trim().toLowerCase())
       .filter(Boolean);
-    
+
     const newSubs = Array.from(selectedSuggestions).filter(
       s => !currentSubs.includes(s.toLowerCase())
     );
-    
+
     if (newSubs.length > 0) {
       const updatedSubs = currentSubs.length > 0
         ? `${newTopic.subreddits}, ${newSubs.join(', ')}`
         : newSubs.join(', ');
-      
+
       setNewTopic({ ...newTopic, subreddits: updatedSubs });
       addToast(`Added ${newSubs.length} subreddit${newSubs.length > 1 ? 's' : ''}`, 'success');
     }
-    
+
     setSelectedSuggestions(new Set());
     setShowSubredditDiscovery(false);
   };
@@ -852,7 +949,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   // Auto-suggest subreddits when keywords change (debounced)
   useEffect(() => {
     const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
-    
+
     // Only auto-suggest if we have 2+ keywords and no subreddits yet
     if (keywords.length < 2 || newTopic.subreddits.trim().length > 0) {
       return;
@@ -865,7 +962,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           existing_subreddits: [],
           max_results: 10,
         });
-        
+
         if (response.subreddits.length > 0) {
           setDiscoveredSubreddits(response.subreddits);
           setShowSubredditDiscovery(true);
@@ -882,7 +979,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const handleQualifySignal = async (signalId: string) => {
     try {
       await signalsApi.qualify(signalId);
-      setSignals(prev => prev.map(s => 
+      setSignals(prev => prev.map(s =>
         s.id === signalId ? { ...s, stage: 'qualified' as const } : s
       ));
       addToast('Signal qualified and lead created', 'success');
@@ -894,7 +991,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const handleUnqualifySignal = async (signalId: string) => {
     try {
       await signalsApi.unqualify(signalId);
-      setSignals(prev => prev.map(s => 
+      setSignals(prev => prev.map(s =>
         s.id === signalId ? { ...s, stage: 'signal' as const, lead_id: undefined } : s
       ));
       addToast('Signal unqualified and lead removed', 'success');
@@ -906,7 +1003,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const handleDismissSignal = async (signalId: string) => {
     try {
       await signalsApi.dismiss(signalId);
-      setSignals(prev => prev.map(s => 
+      setSignals(prev => prev.map(s =>
         s.id === signalId ? { ...s, dismissed: true } : s
       ));
       addToast('Signal dismissed', 'success');
@@ -930,7 +1027,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       const result = await signalsApi.autoConvert(signalId);
       if (result.success && result.lead_id) {
         // Update signal in local state to show it's converted
-        setSignals(prev => prev.map(s => 
+        setSignals(prev => prev.map(s =>
           s.id === signalId ? { ...s, stage: 'qualified' as const, lead_id: result.lead_id } : s
         ));
         addToast('Signal auto-converted to lead with profile enrichment', 'success');
@@ -1002,6 +1099,37 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     return 'new';
   };
 
+  const normalizeSignalPlatform = (source?: string | null) => {
+    const signalPlatform = source?.toLowerCase() || '';
+    const platformMap: Record<string, string> = {
+      reddit: 'reddit',
+      linkedin: 'linkedin',
+      twitter: 'twitter_x',
+      twitter_x: 'twitter_x',
+      x: 'twitter_x',
+      hackernews: 'hackernews',
+      hacker_news: 'hackernews',
+      instagram: 'instagram',
+      producthunt: 'producthunt',
+      product_hunt: 'producthunt',
+      substack: 'substack',
+    };
+    return platformMap[signalPlatform] || signalPlatform;
+  };
+
+  const platformFilterValue = selectedPlatform === 'twitter' ? 'twitter_x' : selectedPlatform;
+  const displayedTopics = selectedPlatform === 'all'
+    ? topics
+    : topics.filter((topic) => topic.platform === selectedPlatform);
+
+  useEffect(() => {
+    if (!selectedTopic || selectedPlatform === 'all') return;
+    const active = topics.find((t) => t.id === selectedTopic);
+    if (active && active.platform !== selectedPlatform) {
+      setSelectedTopic(null);
+    }
+  }, [selectedPlatform, selectedTopic, topics]);
+
   const filteredSignals = signals.filter(signal => {
     // Search query filter
     if (searchQuery) {
@@ -1013,36 +1141,47 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       );
       if (!matchesSearch) return false;
     }
-    
+
     // Status filter
     if (signalFilters.status.length > 0) {
       const status = getSignalStatus(signal);
       if (!signalFilters.status.includes(status)) return false;
     }
-    
+
     // Platform filter
     if (signalFilters.platforms.length > 0) {
-      const signalPlatform = signal.source?.toLowerCase() || '';
-      // Map signal source to filter value (handle variations like 'twitter' vs 'twitter_x')
-      const platformMap: Record<string, string> = {
-        'reddit': 'reddit',
-        'linkedin': 'linkedin',
-        'twitter': 'twitter_x',
-        'twitter_x': 'twitter_x',
-        'x': 'twitter_x',
-        'hackernews': 'hackernews',
-        'hacker_news': 'hackernews',
-        'instagram': 'instagram',
-        'producthunt': 'producthunt',
-        'product_hunt': 'producthunt',
-        'substack': 'substack',
-      };
-      const normalizedPlatform = platformMap[signalPlatform] || signalPlatform;
+      const normalizedPlatform = normalizeSignalPlatform(signal.source);
       if (!signalFilters.platforms.includes(normalizedPlatform)) return false;
     }
-    
+
+    // Enforce selected platform tab as an additional filter.
+    if (selectedPlatform !== 'all') {
+      const normalizedPlatform = normalizeSignalPlatform(signal.source);
+      if (normalizedPlatform !== platformFilterValue) return false;
+    }
+
     return true;
   });
+
+  const getRadarTaskLabel = (task: GrowthWorkerTask) => {
+    if (task.platform === 'reddit') {
+      if (task.subreddit && task.keyword) return `r/${task.subreddit} - ${task.keyword}`;
+      if (task.subreddit) return `r/${task.subreddit}`;
+    }
+    if (task.platform === 'linkedin') {
+      if (task.group_name && task.keyword) return `${task.group_name} - ${task.keyword}`;
+      if (task.keyword) return task.keyword;
+      if (task.group_name) return task.group_name;
+    }
+    if (task.keyword) return task.keyword;
+    return task.prompt_name || task.task_type;
+  };
+
+  const getRadarTaskBadgeClass = (status: string) => {
+    if (status === 'running') return 'bg-white text-blue-700 border border-blue-300 dark:bg-card dark:text-blue-300 dark:border-blue-700';
+    if (status === 'leased') return 'bg-white text-amber-700 border border-amber-300 dark:bg-card dark:text-amber-300 dark:border-amber-700';
+    return 'bg-white text-slate-600 border border-slate-300 dark:bg-card dark:text-slate-300 dark:border-slate-700';
+  };
 
   if (loading) {
     return (
@@ -1066,7 +1205,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             <div className="flex-1">
               <h3 className="font-semibold text-amber-800 dark:text-amber-200">Browser Agent Not Running</h3>
               <p className="text-sm text-amber-700 dark:text-amber-300 mt-1">
-                {browserStatus.configured 
+                {browserStatus.configured
                   ? 'The growth browser service is configured but not responding. Start it to enable radar scanning.'
                   : 'No browser service URL configured. Set GROWTH_BROWSER_SERVICE_URL in your .env file.'}
               </p>
@@ -1105,7 +1244,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               {browserReady ? 'Agent Ready' : browserStatus?.configured ? 'Agent Offline' : 'Not Configured'}
             </span>
           </div>
-          
+
           {/* Refresh Button */}
           <button
             onClick={() => {
@@ -1119,7 +1258,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
           >
             <RefreshCw className="w-5 h-5" />
           </button>
-          
+
           {isRunningRadar ? (
             <button
               onClick={handleCancelRadar}
@@ -1156,21 +1295,76 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         <WorkerStatusBar isRunning={isRunningRadar || isSearching} />
       )}
 
+      {/* Live Radar Task Status */}
+      {isRunningRadar && (
+        <div className="bg-card border border-border rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setShowRadarTasks((prev) => !prev)}
+              className="flex min-w-0 items-center gap-2 rounded-lg px-1 py-1 text-left hover:bg-secondary/50"
+              aria-expanded={showRadarTasks}
+              aria-label={showRadarTasks ? 'Collapse radar tasks' : 'Expand radar tasks'}
+            >
+              <Loader2 className="w-4 h-4 animate-spin text-primary" />
+              <h3 className="font-semibold">Radar Tasks In Progress</h3>
+              <ChevronDown className={cn('h-4 w-4 text-muted-foreground transition-transform', showRadarTasks && 'rotate-180')} />
+            </button>
+            <span className="text-xs text-muted-foreground whitespace-nowrap">
+              {workerStatus?.queue.total_running || 0} running, {workerStatus?.queue.total_pending || 0} pending
+              {typeof workerStatus?.worker.max_parallel === 'number' ? `, cap ${workerStatus.worker.max_parallel}` : ''}
+            </span>
+          </div>
+
+          {showRadarTasks ? (
+            radarTasks.length > 0 ? (
+            <div
+              className={cn(
+                'space-y-2 overflow-y-auto pr-1 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch]',
+                compact ? 'max-h-[42vh]' : 'max-h-[26rem]'
+              )}
+            >
+              {radarTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="flex items-start justify-between gap-2 bg-white border border-border rounded-lg px-2.5 py-2 sm:gap-3 sm:px-3 dark:bg-card"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium leading-snug break-words line-clamp-2">{getRadarTaskLabel(task)}</p>
+                    <p className="text-xs text-muted-foreground leading-snug break-words line-clamp-2">
+                      {(task.platform || 'unknown').toUpperCase()} - {task.task_type}
+                    </p>
+                  </div>
+                  <span className={cn('shrink-0 text-[11px] rounded-full px-2 py-0.5 capitalize', getRadarTaskBadgeClass(task.status))}>
+                    {task.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+            ) : (
+            <p className="text-sm text-muted-foreground">Queue is warming up. Task details will appear shortly.</p>
+            )
+          ) : (
+            <p className="text-sm text-muted-foreground">Hidden. Expand to view active radar tasks.</p>
+          )}
+        </div>
+      )}
+
       {/* Platform Tabs & Direct Search */}
       <div className={cn("bg-card border border-border rounded-xl space-y-4", compact ? "p-3" : "p-4")}>
         {/* Platform Tabs */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-2">
+        <div className={cn('items-center gap-2 pb-2', compact ? 'flex flex-wrap overflow-visible' : 'flex overflow-x-auto')}>
           {PLATFORMS.map((platform) => {
             const hasContext = contextStatus?.platforms?.[platform.id]?.has_context ?? false;
             const isSelected = selectedPlatform === platform.id;
-            
+
             return (
               <button
                 key={platform.id}
                 onClick={() => setSelectedPlatform(platform.id)}
                 className={cn(
-                  "flex items-center gap-2 rounded-lg font-medium whitespace-nowrap transition-colors",
-                  compact ? "px-2.5 py-1.5 text-xs" : "px-3 py-2 text-sm",
+                  "inline-flex items-center gap-2 rounded-lg font-medium whitespace-nowrap transition-colors",
+                  compact ? "px-2.5 py-1.5 text-[11px]" : "px-3 py-2 text-sm",
                   isSelected
                     ? "bg-primary text-primary-foreground"
                     : "bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground"
@@ -1188,7 +1382,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             );
           })}
         </div>
-        
+
         {/* Direct Search Bar */}
         {selectedPlatform !== 'all' && (
           <div className={cn("flex items-center gap-3", compact && "flex-col items-stretch")}>
@@ -1226,14 +1420,14 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             </button>
           </div>
         )}
-        
+
         {/* Auth hint for selected platform */}
-        {selectedPlatform !== 'all' && PLATFORMS.find(p => p.id === selectedPlatform)?.requiresAuth && 
+        {selectedPlatform !== 'all' && PLATFORMS.find(p => p.id === selectedPlatform)?.requiresAuth &&
          !contextStatus?.platforms?.[selectedPlatform]?.has_context && (
           <div className="flex items-center gap-2 p-3 bg-amber-50 dark:bg-amber-950/30 rounded-lg text-sm">
             <Zap className="w-4 h-4 text-amber-500" />
             <span className="text-amber-700 dark:text-amber-300">
-              For best results, login to {PLATFORMS.find(p => p.id === selectedPlatform)?.label} in your browser, 
+              For best results, login to {PLATFORMS.find(p => p.id === selectedPlatform)?.label} in your browser,
               then sync cookies using the stimulir-browser extension.
             </span>
           </div>
@@ -1255,82 +1449,102 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             New Project
           </button>
         </div>
-        
+
         {/* Project Dropdown */}
-        <div className="relative" data-project-dropdown>
-          <button
-            onClick={() => setShowProjectDropdown(!showProjectDropdown)}
-            className="w-full flex items-center justify-between px-4 py-3 bg-secondary/50 hover:bg-secondary rounded-lg transition-colors"
-          >
-            <div className="flex items-center gap-3">
-              <div 
-                className="w-3 h-3 rounded-full" 
-                style={{ backgroundColor: projects.find(p => p.id === selectedProject)?.color || '#6366F1' }}
-              />
-              <span className="font-medium">
-                {projects.find(p => p.id === selectedProject)?.name || 'Select Project'}
-              </span>
-              {projects.find(p => p.id === selectedProject)?.is_default && (
-                <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
-              )}
+        {compact ? (
+          <div className="space-y-2">
+            <div className="rounded-lg border border-border bg-secondary/30 px-3 py-2">
+              <label className="mb-1 block text-xs font-medium text-muted-foreground">Select project</label>
+              <select
+                value={selectedProject || ''}
+                onChange={(e) => setSelectedProject(e.target.value || null)}
+                className="w-full rounded-md border border-border bg-card px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-primary/40"
+              >
+                {projects.length === 0 ? <option value="">No projects</option> : null}
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name} ({project.topic_count} topics, {project.signal_count || 0} signals)
+                  </option>
+                ))}
+              </select>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">
-                {projects.find(p => p.id === selectedProject)?.topic_count || 0} topics, {' '}
-                {projects.find(p => p.id === selectedProject)?.signal_count || 0} signals
-              </span>
-              <ChevronDown className={cn("w-4 h-4 transition-transform", showProjectDropdown && "rotate-180")} />
-            </div>
-          </button>
-          
-          {/* Dropdown Menu */}
-          {showProjectDropdown && (
-            <div className="absolute z-20 w-full mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden">
-              {projects.map((project) => (
-                <button
-                  key={project.id}
-                  onClick={() => {
-                    setSelectedProject(project.id);
-                    setShowProjectDropdown(false);
-                  }}
-                  className={cn(
-                    "w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/50 transition-colors",
-                    selectedProject === project.id && "bg-secondary"
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <div 
-                      className="w-3 h-3 rounded-full" 
-                      style={{ backgroundColor: project.color || '#6366F1' }}
-                    />
-                    <span className="font-medium">{project.name}</span>
-                    {project.is_default && (
-                      <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
+          </div>
+        ) : (
+          <div className="relative" data-project-dropdown>
+            <button
+              onClick={() => setShowProjectDropdown(!showProjectDropdown)}
+              className="w-full flex items-center justify-between px-4 py-3 bg-secondary/50 hover:bg-secondary rounded-lg transition-colors"
+            >
+              <div className="flex items-center gap-3">
+                <div
+                  className="w-3 h-3 rounded-full"
+                  style={{ backgroundColor: projects.find(p => p.id === selectedProject)?.color || '#6366F1' }}
+                />
+                <span className="font-medium">
+                  {projects.find(p => p.id === selectedProject)?.name || 'Select Project'}
+                </span>
+                {projects.find(p => p.id === selectedProject)?.is_default && (
+                  <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">
+                  {projects.find(p => p.id === selectedProject)?.topic_count || 0} topics, {' '}
+                  {projects.find(p => p.id === selectedProject)?.signal_count || 0} signals
+                </span>
+                <ChevronDown className={cn("w-4 h-4 transition-transform", showProjectDropdown && "rotate-180")} />
+              </div>
+            </button>
+
+            {/* Dropdown Menu */}
+            {showProjectDropdown && (
+              <div className="absolute z-20 w-full mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden">
+                {projects.map((project) => (
+                  <button
+                    key={project.id}
+                    onClick={() => {
+                      setSelectedProject(project.id);
+                      setShowProjectDropdown(false);
+                    }}
+                    className={cn(
+                      "w-full flex items-center justify-between px-4 py-3 hover:bg-secondary/50 transition-colors",
+                      selectedProject === project.id && "bg-secondary"
                     )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs text-muted-foreground">
-                      {project.topic_count} topics
-                    </span>
-                    {!project.is_default && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteProject(project.id);
-                        }}
-                        className="p-1 hover:bg-red-100 dark:hover:bg-red-900/30 rounded text-red-500"
-                        title="Delete project"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-        
+                  >
+                    <div className="flex items-center gap-3">
+                      <div
+                        className="w-3 h-3 rounded-full"
+                        style={{ backgroundColor: project.color || '#6366F1' }}
+                      />
+                      <span className="font-medium">{project.name}</span>
+                      {project.is_default && (
+                        <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">Default</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-xs text-muted-foreground">
+                        {project.topic_count} topics
+                      </span>
+                      {!project.is_default && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteProject(project.id);
+                          }}
+                          className="p-1 hover:bg-red-100 dark:hover:bg-red-900/30 rounded text-red-500"
+                          title="Delete project"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* New Project Form */}
         {showProjectForm && (
           <div className="mt-3 p-3 bg-secondary/30 rounded-lg space-y-3">
@@ -1377,7 +1591,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             </div>
           </div>
         )}
-        
+
         {/* Analysis Configuration for selected project */}
         {selectedProject && (
           <AnalysisConfigPanel projectId={selectedProject} className="mt-3" />
@@ -1425,7 +1639,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                     className={cn(
                       "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm border transition-all",
                       newTopic.platform === platform.id
-                        ? platform.id === 'linkedin' 
+                        ? platform.id === 'linkedin'
                           ? "bg-blue-600 text-white border-blue-600"
                           : platform.id === 'reddit'
                           ? "bg-orange-500 text-white border-orange-500"
@@ -1440,7 +1654,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                 ))}
               </div>
             </div>
-            
+
             <input
               type="text"
               placeholder="Topic name"
@@ -1455,15 +1669,35 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               onChange={(e) => setNewTopic({ ...newTopic, keywords: e.target.value })}
               className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
-            
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">Lookback Window</label>
+              <select
+                value={newTopic.lookback_window}
+                onChange={(e) =>
+                  setNewTopic({
+                    ...newTopic,
+                    lookback_window: e.target.value as '24h' | '3d' | '7d' | '30d',
+                  })
+                }
+                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+              >
+                {LOOKBACK_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             {/* Discovery Method Toggle */}
-            <div className="flex items-center gap-2 p-2 bg-secondary/50 rounded-lg">
+            <div className={cn('p-2 bg-secondary/50 rounded-lg', compact ? 'space-y-2' : 'flex items-center gap-2')}>
               <span className="text-xs text-muted-foreground">Discovery:</span>
-              <div className="flex rounded-lg overflow-hidden border border-border">
+              <div className={cn('rounded-lg overflow-hidden border border-border', compact ? 'grid grid-cols-3' : 'flex')}>
                 <button
                   onClick={() => setDiscoveryMethod('reddit-graph')}
                   className={cn(
-                    "px-3 py-1 text-xs font-medium transition-colors",
+                    "px-3 py-1 text-xs font-medium transition-colors inline-flex items-center justify-center gap-1",
                     discoveryMethod === 'reddit-graph'
                       ? "bg-primary text-primary-foreground"
                       : "bg-background hover:bg-secondary"
@@ -1476,20 +1710,20 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                 <button
                   onClick={() => setDiscoveryMethod('linkedin-graph')}
                   className={cn(
-                    "px-3 py-1 text-xs font-medium transition-colors",
+                    "px-3 py-1 text-xs font-medium transition-colors inline-flex items-center justify-center gap-1",
                     discoveryMethod === 'linkedin-graph'
                       ? "bg-blue-600 text-white"
                       : "bg-background hover:bg-secondary"
                   )}
                   title="Map of LinkedIn - discover groups, companies, influencers"
                 >
-                  <Map className="w-3 h-3 inline mr-1" />
-                  LinkedIn
+                  <img src="/icons/linkedin.svg" alt="LinkedIn" className="h-3.5 w-3.5" />
+                  <span className={cn(compact && 'hidden sm:inline')}>LinkedIn</span>
                 </button>
                 <button
                   onClick={() => setDiscoveryMethod('browser')}
                   className={cn(
-                    "px-3 py-1 text-xs font-medium transition-colors",
+                    "px-3 py-1 text-xs font-medium transition-colors inline-flex items-center justify-center gap-1",
                     discoveryMethod === 'browser'
                       ? "bg-gradient-to-r from-orange-500 to-amber-500 text-white"
                       : "bg-background hover:bg-secondary"
@@ -1510,11 +1744,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
 
             {/* Communities Discovery - dynamic based on selected method */}
             <div className="space-y-2">
-              <div className="flex gap-2">
+              <div className={cn('flex gap-2', compact && 'flex-col')}>
                 <input
                   type="text"
                   placeholder={
-                    discoveryMethod === 'reddit-graph' 
+                    discoveryMethod === 'reddit-graph'
                       ? "Subreddits (comma-separated, e.g., webdev, programming)"
                       : discoveryMethod === 'linkedin-graph'
                       ? "LinkedIn groups, companies (comma-separated, e.g., CFO Network, Fintech)"
@@ -1528,23 +1762,24 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                       setNewTopic({ ...newTopic, subreddits: e.target.value });
                     }
                   }}
-                  className="flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  className="min-w-0 flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
                 />
                 <button
                   onClick={() => handleDiscoverCommunities(discoveryMethod === 'linkedin-graph' ? 'linkedin' : 'reddit')}
                   disabled={isDiscovering || (discoveryMethod === 'browser' && !browserStatus?.running)}
                   className={cn(
-                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
+                    "flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all min-w-0",
                     discoveryMethod === 'reddit-graph'
                       ? "bg-primary text-primary-foreground hover:bg-primary/90"
                       : discoveryMethod === 'linkedin-graph'
                       ? "bg-blue-600 text-white hover:bg-blue-700"
                       : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600",
-                    "disabled:opacity-50 disabled:cursor-not-allowed"
+                    "disabled:opacity-50 disabled:cursor-not-allowed",
+                    compact && 'w-full'
                   )}
                   title={
-                    discoveryMethod === 'reddit-graph' 
-                      ? "Discover via Map of Reddit" 
+                    discoveryMethod === 'reddit-graph'
+                      ? "Discover via Map of Reddit"
                       : discoveryMethod === 'linkedin-graph'
                       ? "Discover via Map of LinkedIn"
                       : "Discover via Browser Agent"
@@ -1555,10 +1790,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   ) : (
                     <Map className="w-4 h-4" />
                   )}
-                  <span className="hidden sm:inline">Discover</span>
+                  <span className={cn(compact ? 'inline' : 'hidden sm:inline')}>Discover</span>
                 </button>
               </div>
-              
+
               {/* Discovery method hint */}
               {discoveryMethod === 'reddit-graph' && graphStatus?.loaded && (
                 <p className="text-xs text-muted-foreground flex items-center gap-1">
@@ -1579,87 +1814,91 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                 </p>
               )}
             </div>
-            
+
             {/* LinkedIn Keywords (for browser-based discovery) */}
             <div className="space-y-2">
-              <div className="flex gap-2">
+              <div className={cn('flex gap-2', compact && 'flex-col')}>
                 <input
                   type="text"
                   placeholder="LinkedIn keywords (optional, for LinkedIn radar)"
                   value={newTopic.linkedin_keywords}
                   onChange={(e) => setNewTopic({ ...newTopic, linkedin_keywords: e.target.value })}
-                  className="flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  className="min-w-0 flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
                 />
-                <button
-                  onClick={() => handleDiscoverCommunities('linkedin')}
-                  disabled={isDiscovering || !browserStatus?.running}
-                  className={cn(
-                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
-                    "bg-blue-500 text-white hover:bg-blue-600",
-                    "disabled:opacity-50 disabled:cursor-not-allowed"
-                  )}
-                  title="Discover LinkedIn groups, companies, and influencers"
-                >
-                  {isDiscovering ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <span>🔵</span>
-                  )}
-                  <span className="hidden sm:inline">LinkedIn</span>
-                </button>
-                <button
-                  onClick={() => handleDiscoverCommunities('twitter')}
-                  disabled={isDiscovering || !browserStatus?.running}
-                  className={cn(
-                    "flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all",
-                    "bg-sky-500 text-white hover:bg-sky-600",
-                    "disabled:opacity-50 disabled:cursor-not-allowed"
-                  )}
-                  title="Discover Twitter hashtags and accounts"
-                >
-                  {isDiscovering ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <span>🐦</span>
-                  )}
-                  <span className="hidden sm:inline">Twitter</span>
-                </button>
+                <div className={cn('flex gap-2', compact && 'grid grid-cols-2')}>
+                  <button
+                    onClick={() => handleDiscoverCommunities('linkedin')}
+                    disabled={isDiscovering || !browserStatus?.running}
+                    className={cn(
+                      'flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all min-w-0',
+                      'bg-blue-500 text-white hover:bg-blue-600',
+                      'disabled:opacity-50 disabled:cursor-not-allowed',
+                      compact && 'w-full'
+                    )}
+                    title="Discover LinkedIn groups, companies, and influencers"
+                  >
+                    {isDiscovering ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <img src="/icons/linkedin.svg" alt="LinkedIn" className="h-3.5 w-3.5" />
+                    )}
+                    <span className={cn(compact ? 'hidden' : 'hidden sm:inline')}>LinkedIn</span>
+                  </button>
+                  <button
+                    onClick={() => handleDiscoverCommunities('twitter')}
+                    disabled={isDiscovering || !browserStatus?.running}
+                    className={cn(
+                      'flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium transition-all min-w-0',
+                      'bg-sky-500 text-white hover:bg-sky-600',
+                      'disabled:opacity-50 disabled:cursor-not-allowed',
+                      compact && 'w-full'
+                    )}
+                    title="Discover Twitter hashtags and accounts"
+                  >
+                    {isDiscovering ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <img src="/icons/twitter.svg" alt="X" className="h-3.5 w-3.5" />
+                    )}
+                    <span className={cn(compact ? 'hidden' : 'hidden sm:inline')}>Twitter</span>
+                  </button>
+                </div>
               </div>
             </div>
 
             {/* Community Discovery Panel - adapts to platform */}
             {showSubredditDiscovery && (() => {
               // Determine which platform we're discovering for
-              const discoveryPlatform = browserDiscoveryResults?.platform || 
-                (discoveryMethod === 'linkedin-graph' ? 'linkedin' : 
+              const discoveryPlatform = browserDiscoveryResults?.platform ||
+                (discoveryMethod === 'linkedin-graph' ? 'linkedin' :
                  discoveryMethod === 'reddit-graph' ? 'reddit' : 'reddit');
-              
+
               const platformConfig: Record<string, { title: string; icon: string; color: string; prefix: string; emptyMsg: string }> = {
-                reddit: { 
-                  title: 'Related Subreddits', 
-                  icon: '🟠', 
+                reddit: {
+                  title: 'Related Subreddits',
+                  icon: '🟠',
                   color: 'text-orange-500',
                   prefix: 'r/',
                   emptyMsg: 'No related subreddits found. Try different keywords or seed subreddits.'
                 },
-                linkedin: { 
-                  title: 'LinkedIn Communities', 
-                  icon: '🔵', 
+                linkedin: {
+                  title: 'LinkedIn Communities',
+                  icon: '🔵',
                   color: 'text-blue-600',
                   prefix: '',
                   emptyMsg: 'No LinkedIn communities found. Try different keywords.'
                 },
-                twitter: { 
-                  title: 'Twitter/X Communities', 
-                  icon: '⚫', 
+                twitter: {
+                  title: 'Twitter/X Communities',
+                  icon: '⚫',
                   color: 'text-gray-800',
                   prefix: '#',
                   emptyMsg: 'No Twitter communities found. Try different keywords.'
                 },
               };
-              
+
               const config = platformConfig[discoveryPlatform] || platformConfig.reddit;
-              
+
               return (
                 <div className="p-3 bg-background border border-border rounded-lg space-y-3">
                   <div className="flex items-center justify-between">
@@ -1679,8 +1918,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                     <div className="flex items-center justify-center py-6">
                       <Loader2 className={cn("w-5 h-5 animate-spin", config.color)} />
                       <span className="ml-2 text-sm text-muted-foreground">
-                        {discoveryPlatform === 'linkedin' 
-                          ? 'Discovering LinkedIn groups, companies, influencers...' 
+                        {discoveryPlatform === 'linkedin'
+                          ? 'Discovering LinkedIn groups, companies, influencers...'
                           : 'Analyzing community relationships...'}
                       </span>
                     </div>
@@ -1701,7 +1940,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                                   ? discoveryPlatform === 'linkedin' ? "bg-blue-600 text-white" : "bg-orange-500 text-white"
                                   : "bg-secondary hover:bg-secondary/80"
                               )}
-                              title={extraInfo?.type 
+                              title={extraInfo?.type
                                 ? `${extraInfo.type} | ${sub.connection_count} members/followers`
                                 : `Score: ${sub.score} | Connections: ${sub.connection_count}${sub.via?.length ? ` | Via: ${sub.via.join(', ')}` : ''}`}
                             >
@@ -1725,7 +1964,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                           );
                         })}
                       </div>
-                      
+
                       {selectedSuggestions.size > 0 && (
                         <div className="flex items-center justify-between pt-2 border-t border-border">
                           <span className="text-xs text-muted-foreground">
@@ -1735,8 +1974,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                             onClick={addSelectedSubreddits}
                             className={cn(
                               "flex items-center gap-1.5 px-3 py-1.5 text-white rounded-lg text-xs font-medium transition-colors",
-                              discoveryPlatform === 'linkedin' 
-                                ? "bg-blue-600 hover:bg-blue-700" 
+                              discoveryPlatform === 'linkedin'
+                                ? "bg-blue-600 hover:bg-blue-700"
                                 : "bg-orange-500 hover:bg-orange-600"
                             )}
                           >
@@ -1798,11 +2037,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                 ? "bg-white/20"
                 : "bg-background"
             )}>
-              {topics.reduce((sum, t) => sum + (t.signal_count || 0), 0)}
+              {displayedTopics.reduce((sum, t) => sum + (t.signal_count || 0), 0)}
             </span>
           </button>
-          
-          {topics.map((topic) => (
+
+          {displayedTopics.map((topic) => (
             <div key={topic.id} className="relative group" data-topic-menu>
               <button
                 onClick={() => setSelectedTopic(topic.id)}
@@ -1828,7 +2067,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   {topic.signal_count || 0}
                 </span>
                 {/* Edit icon - visible on hover */}
-                <Pencil 
+                <Pencil
                   className={cn(
                     "w-3 h-3 opacity-0 group-hover:opacity-50 hover:!opacity-100 transition-opacity",
                     selectedTopic === topic.id && "text-primary-foreground"
@@ -1839,15 +2078,15 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                   }}
                 />
                 {/* Dropdown trigger */}
-                <ChevronDown 
-                  className="w-3 h-3 opacity-50 hover:opacity-100" 
+                <ChevronDown
+                  className="w-3 h-3 opacity-50 hover:opacity-100"
                   onClick={(e) => {
                     e.stopPropagation();
                     setTopicMenuOpen(topicMenuOpen === topic.id ? null : topic.id);
                   }}
                 />
               </button>
-              
+
               {/* Topic context menu */}
               {topicMenuOpen === topic.id && (
                 <div className="absolute z-30 top-full left-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg overflow-hidden">
@@ -1864,8 +2103,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                         project.id === topic.project_id && "opacity-50 cursor-not-allowed"
                       )}
                     >
-                      <div 
-                        className="w-2.5 h-2.5 rounded-full" 
+                      <div
+                        className="w-2.5 h-2.5 rounded-full"
                         style={{ backgroundColor: project.color || '#6366F1' }}
                       />
                       <span>{project.name}</span>
@@ -1907,7 +2146,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               )}
             </div>
           ))}
-          {topics.length === 0 && (
+          {displayedTopics.length === 0 && (
             <p className="text-sm text-muted-foreground">
               No topics yet. Create one to start capturing signals.
             </p>
@@ -1947,11 +2186,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             {filteredSignals.map((signal) => {
               // Convert numeric sentiment to string for SignalCard
               const sentimentLabel = signal.sentiment !== undefined
-                ? signal.sentiment > 0.3 ? 'positive' 
-                  : signal.sentiment < -0.3 ? 'negative' 
+                ? signal.sentiment > 0.3 ? 'positive'
+                  : signal.sentiment < -0.3 ? 'negative'
                   : 'neutral'
                 : undefined;
-              
+
               return (
                 <SignalCard
                   key={signal.id}
@@ -2021,8 +2260,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             pain_points: selectedSignal.pain_points,
             buying_triggers: selectedSignal.buying_triggers,
             sentiment: selectedSignal.sentiment !== undefined
-              ? selectedSignal.sentiment > 0.3 ? 'positive' 
-                : selectedSignal.sentiment < -0.3 ? 'negative' 
+              ? selectedSignal.sentiment > 0.3 ? 'positive'
+                : selectedSignal.sentiment < -0.3 ? 'negative'
                 : 'neutral'
               : undefined,
             urgency_score: computeDemandSignalConfidence(selectedSignal) ?? undefined,

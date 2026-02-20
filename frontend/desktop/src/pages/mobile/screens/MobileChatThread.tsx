@@ -37,47 +37,64 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
 
   const threadType = (searchParams.get('thread') || 'workspace') as 'task' | 'workspace';
   const taskId = searchParams.get('taskId') || '';
+  const taskIdsParam = searchParams.get('taskIds') || '';
+  const taskIds = useMemo(
+    () => taskIdsParam.split(',').map((v) => v.trim()).filter(Boolean),
+    [taskIdsParam]
+  );
   const prompt = searchParams.get('prompt') || '';
 
   const entity = useMemo(() => parseMobileEntityId(taskId), [taskId]);
 
   const [taskAttachment, setTaskAttachment] = useState<ChatAttachment | null>(null);
+  const [taskAttachments, setTaskAttachments] = useState<ChatAttachment[]>([]);
   const [pinnedItems, setPinnedItems] = useState<ContextStudioPinnedItem[]>([]);
 
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
-      if (threadType !== 'task' || !taskId) {
+      if (threadType !== 'task' || (!taskId && taskIds.length === 0)) {
         setTaskAttachment(null);
+        setTaskAttachments([]);
         setPinnedItems([]);
         return;
       }
       try {
-        let t: any = null;
-        if (entity.kind === 'task') {
-          const resp = await apiClient.get(`/api/v1/tasks/${entity.id}`);
-          t = resp.data;
-        } else if (entity.kind === 'growth-signal') {
-          const signal = await signalsApi.get(entity.id);
-          const card = mapSignalToGrowthBoardCard(signal);
-          t = mapGrowthBoardCardToTask(card);
-        } else if (entity.kind === 'growth-lead') {
-          const lead = await leadsApi.get(entity.id);
-          const card = mapLeadToGrowthBoardCard(lead);
-          t = mapGrowthBoardCardToTask(card);
+        const idsToLoad = taskIds.length > 0 ? taskIds : [taskId];
+        const loaded: any[] = [];
+
+        for (const rawId of idsToLoad) {
+          const parsed = parseMobileEntityId(rawId);
+          let t: any = null;
+          if (parsed.kind === 'task') {
+            // eslint-disable-next-line no-await-in-loop
+            const resp = await apiClient.get(`/api/v1/tasks/${parsed.id}`);
+            t = resp.data;
+          } else if (parsed.kind === 'growth-signal') {
+            // eslint-disable-next-line no-await-in-loop
+            const signal = await signalsApi.get(parsed.id);
+            const card = mapSignalToGrowthBoardCard(signal);
+            t = mapGrowthBoardCardToTask(card);
+          } else if (parsed.kind === 'growth-lead') {
+            // eslint-disable-next-line no-await-in-loop
+            const lead = await leadsApi.get(parsed.id);
+            const card = mapLeadToGrowthBoardCard(lead);
+            t = mapGrowthBoardCardToTask(card);
+          }
+          if (t) loaded.push(t);
         }
 
         if (cancelled) return;
-        if (!t) throw new Error('Task not found');
+        if (loaded.length === 0) throw new Error('Task not found');
 
-        const pinned: ContextStudioPinnedItem = {
+        const pinned = loaded.map((t) => ({
           id: String(t.id),
           title: String(t.summary || 'Task'),
           subtitle: `${String(t.status || 'unknown')}${t.task_type || t.type ? ` · ${String(t.task_type || t.type).replaceAll('_', ' ')}` : ''}`,
           json: t,
-        };
-        setPinnedItems([pinned]);
-        setTaskAttachment({
+        })) as ContextStudioPinnedItem[];
+
+        const attachments: ChatAttachment[] = loaded.map((t) => ({
           id: String(t.id),
           type: 'task',
           name: String(t.summary || 'Task'),
@@ -94,10 +111,15 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             status: t.status,
             taskType: t.task_type || t.type,
           },
-        });
+        }));
+
+        setPinnedItems(pinned);
+        setTaskAttachments(attachments);
+        setTaskAttachment(attachments[0] || null);
       } catch {
         if (cancelled) return;
         setTaskAttachment(null);
+        setTaskAttachments([]);
         setPinnedItems([]);
       }
     };
@@ -105,14 +127,15 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     return () => {
       cancelled = true;
     };
-  }, [entity.id, entity.kind, taskId, threadType]);
+  }, [entity.id, entity.kind, taskId, taskIds, threadType]);
 
   const handleRemovePinned = useCallback((removeId: string) => {
     setPinnedItems((prev) => prev.filter((p) => p.id !== removeId));
-    if (String(removeId) === String(taskId)) {
+    setTaskAttachments((prev) => prev.filter((a) => String(a.id) !== String(removeId)));
+    if (String(removeId) === String(taskId) && taskIds.length === 0) {
       setTaskAttachment(null);
     }
-  }, [taskId]);
+  }, [taskId, taskIds.length]);
 
   const handleInvokeGrowthTool = useCallback(
     async (tool: 'growth_radar' | 'growth_experiment' | 'growth_apply_lead', payload?: { pinnedItems?: ContextStudioPinnedItem[] }) => {
@@ -137,7 +160,11 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
         return;
       }
       if (tool === 'growth_radar') {
-        await growthOpsApi.runRadar();
+        if (!activeProfile?.id) {
+          addToast('Select a business profile before running Demand Radar', 'warning');
+          return;
+        }
+        await growthOpsApi.runRadar({ business_profile_id: activeProfile.id });
         addToast('Demand Radar triggered', 'success');
         return;
       }
@@ -149,7 +176,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
       await experimentsApi.run(drafts[0].id);
       addToast(`Experiment triggered: ${drafts[0].name}`, 'success');
     },
-    [addToast, opsDomain, session?.user?.email, session?.user?.id]
+    [activeProfile?.id, addToast, opsDomain, session?.user?.email, session?.user?.id]
   );
 
   const scopedTitle = useMemo(() => {
@@ -157,8 +184,18 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     return `${biz}`;
   }, [activeProfile?.name]);
 
-  const topicId = threadType === 'task' && taskId ? taskId : `workspace:${domainTag(opsDomain)}:${activeProfile?.id || 'global'}:${monthKey}`;
-  const scopeKey = threadType === 'task' && taskId ? `mobile:task:${taskId}:${monthKey}` : `mobile:workspace:${domainTag(opsDomain)}:${activeProfile?.id || 'global'}:${monthKey}`;
+  const topicId =
+    threadType === 'task' && (taskId || taskIds.length > 0)
+      ? taskIds.length > 0
+        ? `task-list:${taskIds.join(',')}`
+        : taskId
+      : `workspace:${domainTag(opsDomain)}:${activeProfile?.id || 'global'}:${monthKey}`;
+  const scopeKey =
+    threadType === 'task' && (taskId || taskIds.length > 0)
+      ? taskIds.length > 0
+        ? `mobile:task-list:${taskIds.join(',')}:${monthKey}`
+        : `mobile:task:${taskId}:${monthKey}`
+      : `mobile:workspace:${domainTag(opsDomain)}:${activeProfile?.id || 'global'}:${monthKey}`;
 
 
   return (
@@ -194,18 +231,18 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             sessionTopicId: topicId,
             sessionMetadata: {
               domain: domainTag(opsDomain),
-              threadType: threadType === 'task' ? 'task_thread' : 'month_workspace',
+               threadType: threadType === 'task' ? (taskIds.length > 0 ? 'task_list_thread' : 'task_thread') : 'month_workspace',
               modeContext: 'swipe',
               toolsIntended: getToolsIntendedForOpsDomain(opsDomain),
               monthKey,
               scopeKey,
               topicId: topicId,
-              taskCount: threadType === 'task' ? 1 : 0,
+               taskCount: threadType === 'task' ? (taskIds.length > 0 ? taskIds.length : 1) : 0,
               businessProfileId: activeProfile?.id,
             },
             autoResume: mode !== 'new',
             sessionId: mode === 'session' ? sessionId : undefined,
-            pinnedAttachments: taskAttachment ? [taskAttachment] : [],
+            pinnedAttachments: taskAttachments.length > 0 ? taskAttachments : (taskAttachment ? [taskAttachment] : []),
             initialPrompt: prompt || undefined,
             availableTools:
               opsDomain === 'growth' ? (['growth_radar', 'growth_experiment', 'growth_apply_lead'] as const) : undefined,

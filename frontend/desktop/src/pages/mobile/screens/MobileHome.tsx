@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -46,7 +46,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectionMode, setSelectionMode] = useState(false);
   const [growthMoveOpen, setGrowthMoveOpen] = useState(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const ignoreNextClickRef = useRef(false);
 
   const {
     monthKey,
@@ -108,16 +111,43 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   };
 
   const toggleSelected = (taskId: string) => {
+    setSelectionMode(true);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(taskId)) next.delete(taskId);
       else next.add(taskId);
+      if (next.size === 0) setSelectionMode(false);
       return next;
     });
   };
 
   const clearSelection = () => {
     setSelectedIds(new Set());
+    setSelectionMode(false);
+  };
+
+  const selectAllVisible = () => {
+    setSelectionMode(true);
+    setSelectedIds(new Set(tasks.map((t) => t.id)));
+  };
+
+  const startLongPress = (taskId: string) => {
+    if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = window.setTimeout(() => {
+      ignoreNextClickRef.current = true;
+      setSelectionMode(true);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.add(taskId);
+        return next;
+      });
+    }, 420);
+  };
+
+  const cancelLongPress = () => {
+    if (!longPressTimerRef.current) return;
+    window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = null;
   };
 
   const bulkApprove = async () => {
@@ -297,32 +327,75 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                 : 'pb-[calc(var(--mobile-tabs-h,4rem)+env(safe-area-inset-bottom)+12px)]'
             )}
           >
+            <div className="mb-2 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectionMode && selectedIds.size === 0) {
+                    setSelectionMode(false);
+                  } else {
+                    setSelectionMode(true);
+                  }
+                }}
+                className={cn(
+                  'rounded-xl border px-3 py-2 text-xs font-bold',
+                  selectionMode ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-primary' : 'border-border bg-card text-foreground'
+                )}
+              >
+                {selectionMode ? 'Selecting' : 'Select'}
+              </button>
+              <button
+                type="button"
+                onClick={selectAllVisible}
+                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-bold text-foreground"
+              >
+                Select all
+              </button>
+              {selectedIds.size > 0 ? (
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="ml-auto rounded-xl border border-border bg-card px-3 py-2 text-xs font-bold text-muted-foreground"
+                >
+                  Clear ({selectedIds.size})
+                </button>
+              ) : null}
+            </div>
             <div className="space-y-3">
               {tasks.map((t) => (
                 <div key={t.id} className="rounded-2xl border border-border bg-card p-3 shadow-sm">
                   <div className="flex items-start gap-3">
-                    <button
-                      type="button"
-                      onClick={() => toggleSelected(t.id)}
-                      className="mt-0.5 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-border bg-card"
-                      aria-label={selectedIds.has(t.id) ? 'Deselect' : 'Select'}
-                    >
-                      {selectedIds.has(t.id) ? (
-                        <CheckSquare className="h-5 w-5 text-primary" />
-                      ) : (
-                        <Square className="h-5 w-5 text-muted-foreground" />
-                      )}
-                    </button>
+                    {selectionMode ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelected(t.id)}
+                        className="mt-0.5 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-border bg-card"
+                        aria-label={selectedIds.has(t.id) ? 'Deselect' : 'Select'}
+                      >
+                        {selectedIds.has(t.id) ? (
+                          <CheckSquare className="h-5 w-5 text-primary" />
+                        ) : (
+                          <Square className="h-5 w-5 text-muted-foreground" />
+                        )}
+                      </button>
+                    ) : null}
 
                     <button
                       type="button"
                       onClick={() => {
-                        if (selectedIds.size > 0) {
+                        if (ignoreNextClickRef.current) {
+                          ignoreNextClickRef.current = false;
+                          return;
+                        }
+                        if (selectionMode) {
                           toggleSelected(t.id);
                           return;
                         }
                         navigate(`${basePath}/task/${t.id}`);
                       }}
+                      onTouchStart={() => startLongPress(t.id)}
+                      onTouchEnd={cancelLongPress}
+                      onTouchCancel={cancelLongPress}
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -418,6 +491,18 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
               <div className="ml-auto flex items-center gap-2">
                 <button
                   type="button"
+                  onClick={() => {
+                    const params = new URLSearchParams();
+                    params.set('thread', 'task');
+                    params.set('taskIds', Array.from(selectedIds).join(','));
+                    navigate(`${basePath}/inbox/new?${params.toString()}`);
+                  }}
+                  className="rounded-xl border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] px-3 py-2 text-xs font-bold text-primary"
+                >
+                  Chat
+                </button>
+                <button
+                  type="button"
                   onClick={() => setGrowthMoveOpen(true)}
                   disabled={growthSelected.leads.length === 0}
                   className="rounded-xl border border-border bg-secondary/20 px-3 py-2 text-xs font-bold text-foreground disabled:opacity-40"
@@ -443,8 +528,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
             onApprove={bulkApprove}
             onSkip={clearSelection}
             onContext={() => {
-              const first = Array.from(selectedIds)[0];
-              if (first) navigate(`${basePath}/task/${first}?ask=1`);
+              const params = new URLSearchParams();
+              params.set('thread', 'task');
+              params.set('taskIds', Array.from(selectedIds).join(','));
+              navigate(`${basePath}/inbox/new?${params.toString()}`);
             }}
           />
         )

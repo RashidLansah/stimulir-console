@@ -732,11 +732,27 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return;
       }
 
-      const url = activeProfile
-        ? `/api/v1/tasks/?business_profile_id=${activeProfile.id}`
-        : '/api/v1/tasks/';
-      const response = await apiClient.get(url);
-      const sortedTasks = response.data
+      // Task API defaults to limit=100. For busy profiles (especially with many growth tasks),
+      // finance/engineering items can be truncated out of the first page and appear as "empty".
+      // Fetch in pages to ensure the board sees the full profile task set.
+      const pageSize = 200;
+      const fetchAllProfileTasks = async () => {
+        const collected: any[] = [];
+        let offset = 0;
+        while (true) {
+          const params: Record<string, any> = { skip: offset, limit: pageSize };
+          if (activeProfile?.id) params.business_profile_id = activeProfile.id;
+          const response = await apiClient.get('/api/v1/tasks/', { params });
+          const page = response.data || [];
+          collected.push(...page);
+          if (page.length < pageSize) break;
+          offset += pageSize;
+        }
+        return collected;
+      };
+
+      const allProfileTasks = await fetchAllProfileTasks();
+      const sortedTasks = allProfileTasks
         .map(mapTask)
         .filter((task: Task) => matchesOpsDomain(task, opsDomain))
         .sort((a: Task, b: Task) => (b.confidence ?? 0) - (a.confidence ?? 0));
@@ -774,7 +790,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     filtered = filtered.filter(t => {
       const confidence = t.confidence ?? 0;
-      return confidence >= filters.confidenceRange[0] && 
+      return confidence >= filters.confidenceRange[0] &&
              confidence <= filters.confidenceRange[1];
     });
 
@@ -794,7 +810,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     filtered = filtered.filter(t => {
       const confidence = t.confidence ?? 0;
-      return confidence >= filters.confidenceRange[0] && 
+      return confidence >= filters.confidenceRange[0] &&
              confidence <= filters.confidenceRange[1];
     });
 
@@ -924,7 +940,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
       if (viewMode !== 'swipe' || tasks.length === 0) return;
       const currentTask = tasks[0];
-      
+
       switch (e.key) {
         case 'ArrowRight':
         case ' ':
@@ -1132,10 +1148,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const handleUndo = async () => {
       // Revert UI state - put task back at beginning of queue
       setTasks(prev => [{ ...task, status: originalStatus }, ...prev]);
-      setAllTasks(prev => prev.map(t => 
+      setAllTasks(prev => prev.map(t =>
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
-      
+
       // Revert in database
       try {
         await apiClient.put(`/api/v1/tasks/${taskId}`, { status: originalStatus, verified_at: null });
@@ -1148,9 +1164,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // Optimistic UI update - remove from swipe queue
     setTasks(prev => prev.filter(t => t.id !== taskId));
-    
+
     // Update status in allTasks
-    setAllTasks(prev => prev.map(t => 
+    setAllTasks(prev => prev.map(t =>
       t.id === taskId ? { ...t, status: newStatus } : t
     ));
 
@@ -1163,16 +1179,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     // API call to persist status change
     try {
-      await apiClient.put(`/api/v1/tasks/${taskId}`, { 
-        status: newStatus, 
-        verified_at: new Date().toISOString() 
+      await apiClient.put(`/api/v1/tasks/${taskId}`, {
+        status: newStatus,
+        verified_at: new Date().toISOString()
       });
     } catch (error) {
       console.error("Failed to update task:", error);
       addToast("Failed to update task", "error");
       // Revert on error
       setTasks(prev => [task, ...prev]);
-      setAllTasks(prev => prev.map(t => 
+      setAllTasks(prev => prev.map(t =>
         t.id === taskId ? { ...t, status: originalStatus } : t
       ));
     }
@@ -1195,13 +1211,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     const oldStatus = task.status;
 
     // Optimistic UI update
-    setAllTasks(prev => prev.map(t => 
+    setAllTasks(prev => prev.map(t =>
       t.id === taskId ? { ...t, status: newStatus as Task['status'] } : t
     ));
-    setTasks(prev => prev.map(t => 
+    setTasks(prev => prev.map(t =>
       t.id === taskId ? { ...t, status: newStatus as Task['status'] } : t
     ));
-    
+
     // Update selected task if it's the one being changed
     if (selectedTask?.id === taskId) {
       setSelectedTask(prev => prev ? { ...prev, status: newStatus as Task['status'] } : null);
@@ -1216,11 +1232,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       leased: opsDomain === 'engineering' ? 'Assigned to worker' : 'Assigned to agent',
       failed: 'Marked failed'
     };
-    addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`, 
-      newStatus === 'approved' ? 'approve' : 
-      newStatus === 'rejected' ? 'reject' : 
+    addToast(`${statusLabels[newStatus]}: ${task.summary.slice(0, 40)}...`,
+      newStatus === 'approved' ? 'approve' :
+      newStatus === 'rejected' ? 'reject' :
       newStatus === 'needs_context' ? 'context' :
-      newStatus === 'failed' ? 'error' : 'info', 
+      newStatus === 'failed' ? 'error' : 'info',
       3000
     );
 
@@ -1237,10 +1253,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       console.error("Failed to update task status:", error);
       addToast("Failed to update task", "error");
       // Revert on error
-      setAllTasks(prev => prev.map(t => 
+      setAllTasks(prev => prev.map(t =>
         t.id === taskId ? { ...t, status: oldStatus as Task['status'] } : t
       ));
-      setTasks(prev => prev.map(t => 
+      setTasks(prev => prev.map(t =>
         t.id === taskId ? { ...t, status: oldStatus as Task['status'] } : t
       ));
       if (selectedTask?.id === taskId) {
@@ -1311,40 +1327,40 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
       return;
     }
-    
+
     const currentLane = getKanbanStatus(task);
-    
+
     // If moving from needs_context to leased, cancel context requests first
     if (currentLane === 'needs_context' && targetLane === 'leased') {
       try {
         // Cancel all pending context requests for this task
         const response = await apiClient.get(`/api/v1/context/requests/task/${task.id}`);
         const contextRequests = response.data || [];
-        
+
         for (const request of contextRequests) {
           if (request.status === 'pending') {
             await apiClient.delete(`/api/v1/context/requests/${request.id}`);
           }
         }
-        
+
         // Remove needs_context tag from task
         const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
-        await apiClient.put(`/api/v1/tasks/${task.id}`, { 
+        await apiClient.put(`/api/v1/tasks/${task.id}`, {
           status: 'leased',
           tags: updatedTags
         });
-        
+
         // Update local state
-        setAllTasks(prev => prev.map(t => 
+        setAllTasks(prev => prev.map(t =>
           t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
         ));
-        setTasks(prev => prev.map(t => 
+        setTasks(prev => prev.map(t =>
           t.id === task.id ? { ...t, status: 'leased' as const, tags: updatedTags } : t
         ));
         if (selectedTask?.id === task.id) {
           setSelectedTask(prev => prev ? { ...prev, status: 'leased' as const, tags: updatedTags } : null);
         }
-        
+
         addToast('Context request cancelled, task moved to agent', 'info', 3000);
         return;
       } catch (error) {
@@ -1353,7 +1369,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         return;
       }
     }
-    
+
     handleStatusChange(task.id, targetLane as KanbanStatus);
   }, [canDropInLane, handleStatusChange, selectedTask, addToast, opsDomain, fetchTasks]);
 
@@ -1475,14 +1491,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     );
   }
 
-  // pendingTasks for swipe mode (only show tasks that can be actioned)
-  const pendingTasks = tasks.filter(t => t.status === 'pending');
+  // Swipe queue: pending + needs_context should behave the same in swipe mode.
+  const swipeTasks = tasks.filter(
+    (t) => t.status === 'pending' || t.status === 'needs_context'
+  );
   const orderedPendingTasks = focusedTaskId
     ? [
-        ...pendingTasks.filter(task => task.id === focusedTaskId),
-        ...pendingTasks.filter(task => task.id !== focusedTaskId),
+        ...swipeTasks.filter(task => task.id === focusedTaskId),
+        ...swipeTasks.filter(task => task.id !== focusedTaskId),
       ]
-    : pendingTasks;
+    : swipeTasks;
   const currentTask = orderedPendingTasks[0];
   const selectedTasksForBulk = allTasks.filter((task) => selectedTaskIds.has(task.id));
   const actionTasks =
@@ -1583,11 +1601,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
     setIsValidationChatOpen(true);
   };
-  
-  // Auto-switch to list view if filtering non-pending tasks
+
+  // Keep swipe mode for pending + needs_context workflows.
   const swipeFilterCompatible =
     filters.status.length === 0 ||
-    (filters.status.length === 1 && filters.status[0] === 'pending');
+    (filters.status.length === 1 &&
+      (filters.status[0] === 'pending' || filters.status[0] === 'needs_context'));
   const shouldShowSwipe = viewMode === 'swipe' && swipeFilterCompatible;
 
   if (!activeProfile && !loading) {
@@ -1615,7 +1634,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           <Building2 className="w-24 h-24 text-muted-foreground/20 mb-6" />
           <h2 className="text-2xl font-bold text-foreground mb-2">Welcome to Stimulir</h2>
           <p className="text-muted-foreground max-w-md mb-8">
-            To get started, create a business profile to manage your tasks, 
+            To get started, create a business profile to manage your tasks,
             or ask an owner to invite you to an existing business.
           </p>
           <Link
@@ -1782,7 +1801,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   <p className="text-sm mt-2">
                     {opsDomain === 'engineering' || opsDomain === 'growth'
                       ? 'No queued tasks to execute.'
-                      : 'No pending tasks to verify.'}
+                      : 'No pending/context tasks to verify.'}
                   </p>
                   <button
                     onClick={() => fetchTasks(true)}
@@ -1802,11 +1821,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   {orderedPendingTasks.length > 1 && (
                     <div className="absolute w-full max-w-md bg-card rounded-xl shadow-md border border-border h-[420px] scale-95 translate-y-4 opacity-70" />
                   )}
-                  
-                  <SwipeArea 
-                    key={currentTask.id} 
-                    task={currentTask} 
-                    onSwipe={(dir) => handleSwipe(currentTask.id, dir)} 
+
+                  <SwipeArea
+                    key={currentTask.id}
+                    task={currentTask}
+                    onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
                     onClick={() => handleTaskSelect(currentTask)}
                   />
                 </>
@@ -1935,7 +1954,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   <Filter className="w-16 h-16 mb-4 opacity-30" />
                   <p className="text-xl font-semibold text-foreground">No tasks match filters</p>
                   <p className="text-sm mt-2">Try adjusting your filter settings</p>
-                  <button 
+                  <button
                     onClick={() => setFilters({ status: [], type: [], confidenceRange: [0, 100] })}
                     className="mt-4 px-4 py-2 text-sm bg-secondary hover:bg-secondary/80 rounded-lg transition-colors"
                   >
@@ -1954,7 +1973,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                       exit={{ opacity: 0, scale: 0.9 }}
                       transition={{ delay: index * 0.05 }}
                     >
-                      <div 
+                      <div
                         onClick={(event) =>
                           (() => {
                             handleListTaskSelect(task, {
@@ -2018,33 +2037,33 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   : 'No tasks in current scope'}
               </div>
               <div className="flex justify-center gap-4 max-w-md mx-auto">
-                <ActionButton 
-                  icon={<X className="w-6 h-6" />} 
-                  label={opsDomain === 'engineering' ? 'Fail' : 'Reject'} 
+                <ActionButton
+                  icon={<X className="w-6 h-6" />}
+                  label={opsDomain === 'engineering' ? 'Fail' : 'Reject'}
                   color="red"
                   onClick={handleRejectFromBar}
                   shortcut="← or X"
                   disabled={!canModerate}
                 />
-                <ActionButton 
-                  icon={<SkipForward className="w-6 h-6" />} 
-                  label="Skip" 
+                <ActionButton
+                  icon={<SkipForward className="w-6 h-6" />}
+                  label="Skip"
                   color="gray"
                   onClick={handleSkipFromBar}
                   shortcut="↑"
                   disabled={!canModerate}
                 />
-                <ActionButton 
-                  icon={<MessageSquare className="w-6 h-6" />} 
-                  label="Context" 
+                <ActionButton
+                  icon={<MessageSquare className="w-6 h-6" />}
+                  label="Context"
                   color="blue"
                   onClick={handleContextFromBar}
                   shortcut="C"
                   disabled={!canAct}
                 />
-                <ActionButton 
-                  icon={<Check className="w-6 h-6" />} 
-                  label={opsDomain === 'engineering' ? 'Complete' : 'Approve'} 
+                <ActionButton
+                  icon={<Check className="w-6 h-6" />}
+                  label={opsDomain === 'engineering' ? 'Complete' : 'Approve'}
                   color="green"
                   onClick={handleApproveFromBar}
                   shortcut="→ or Space"
@@ -2124,15 +2143,15 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   if (task) {
                     const updatedTags = (task.tags || []).filter(tag => tag !== 'needs_context');
                     try {
-                      await apiClient.put(`/api/v1/tasks/${taskId}`, { 
+                      await apiClient.put(`/api/v1/tasks/${taskId}`, {
                         status: 'leased',
                         tags: updatedTags
                       });
                       // Update local state
-                      setAllTasks(prev => prev.map(t => 
+                      setAllTasks(prev => prev.map(t =>
                         t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
                       ));
-                      setTasks(prev => prev.map(t => 
+                      setTasks(prev => prev.map(t =>
                         t.id === taskId ? { ...t, status: 'leased' as const, tags: updatedTags } : t
                       ));
                       if (selectedTask?.id === taskId) {
@@ -2250,16 +2269,16 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   );
 }
 
-function ActionButton({ 
-  icon, 
-  label, 
-  color, 
+function ActionButton({
+  icon,
+  label,
+  color,
   onClick,
   shortcut,
   disabled = false,
-}: { 
-  icon: React.ReactNode; 
-  label: string; 
+}: {
+  icon: React.ReactNode;
+  label: string;
   color: 'red' | 'green' | 'blue' | 'gray';
   onClick: () => void | Promise<void>;
   shortcut: string;
@@ -2273,7 +2292,7 @@ function ActionButton({
   };
 
   return (
-    <button 
+    <button
       onClick={onClick}
       disabled={disabled}
       className={`flex flex-col items-center justify-center gap-1 w-16 h-16 p-2 rounded-xl border transition-all ${disabled ? 'opacity-40 cursor-not-allowed' : 'hover:scale-105'} ${colors[color]}`}

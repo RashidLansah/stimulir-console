@@ -1,0 +1,31 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: backend-ruff
+        name: backend ruff
+        entry: bash scripts/pre-commit-checks.sh backend-ruff
+        language: system
+        files: ^backend/.*\.py$
+        stages: [pre-commit]
+
+      - id: frontend-eslint
+        name: frontend eslint
+        entry: bash scripts/pre-commit-checks.sh frontend-lint
+        language: system
+        files: ^frontend/desktop/.*\.(ts|tsx|js|jsx)$
+        stages: [pre-commit]
+
+      - id: backend-pytest
+        name: backend pytest
+        entry: bash scripts/pre-commit-checks.sh backend-pytest
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

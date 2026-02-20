@@ -104,7 +104,7 @@ interface ExecutionDetail {
   reauth_requested_at?: string | null;
   browser_context_request_id?: string | null;
   bookkeeper_evidence?: Record<string, unknown> | null;
-  completion_gate?: 'json' | 'evidence' | 'none';
+  completion_gate?: 'browser_verification' | 'json' | 'evidence' | 'none';
   completion_gate_reason?: string | null;
 }
 
@@ -333,8 +333,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const modalContent = (
     <AnimatePresence>
       {isOpen && (
-        <div 
-          className="fixed inset-0 z-[9999]" 
+        <div
+          className="fixed inset-0 z-[9999]"
           style={{ isolation: 'isolate' }}
           onClick={onClose}
         >
@@ -353,12 +353,12 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
             className="absolute inset-0 flex items-center justify-center p-4"
           >
-            <div 
+            <div
               onClick={(e) => e.stopPropagation()}
               className="bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col w-full max-w-4xl h-[80vh]"
             >
               {/* Header - isolated stacking context above iframe */}
-              <div 
+              <div
                 className="px-4 py-3 border-b border-border flex items-center justify-between bg-secondary/30 shrink-0"
                 style={{ position: 'relative', zIndex: 9999, isolation: 'isolate' }}
               >
@@ -426,8 +426,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         type="button"
                         className={cn(
                           "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors cursor-pointer",
-                          viewMode === 'timeline' 
-                            ? "bg-primary/10 text-primary" 
+                          viewMode === 'timeline'
+                            ? "bg-primary/10 text-primary"
                             : "text-muted-foreground hover:text-foreground"
                         )}
                       >
@@ -447,8 +447,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         className={cn(
                           "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
                           canUseBrowserViews ? "cursor-pointer" : "cursor-not-allowed opacity-50",
-                          viewMode === 'split' 
-                            ? "bg-primary/10 text-primary" 
+                          viewMode === 'split'
+                            ? "bg-primary/10 text-primary"
                             : "text-muted-foreground hover:text-foreground"
                         )}
                       >
@@ -468,8 +468,8 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                         className={cn(
                           "flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors",
                           canUseBrowserViews ? "cursor-pointer" : "cursor-not-allowed opacity-50",
-                          viewMode === 'screenshots' 
-                            ? "bg-primary/10 text-primary" 
+                          viewMode === 'screenshots'
+                            ? "bg-primary/10 text-primary"
                             : "text-muted-foreground hover:text-foreground"
                         )}
                       >
@@ -534,7 +534,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                     )}
                     {executionDetail?.status === 'approved' && executionDetail?.completion_gate && executionDetail.completion_gate !== 'none' && (
                       <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 font-medium">
-                        {executionDetail.completion_gate === 'evidence' ? 'Finalized (Evidence)' : 'Finalized (JSON)'}
+                        {executionDetail.completion_gate === 'evidence'
+                          ? 'Finalized (Evidence)'
+                          : executionDetail.completion_gate === 'browser_verification'
+                            ? 'Finalized (Browser)'
+                            : 'Finalized (JSON)'}
                       </span>
                     )}
                   </div>

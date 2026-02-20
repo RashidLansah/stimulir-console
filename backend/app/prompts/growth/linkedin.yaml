@@ -4,40 +4,48 @@
 #
 # Variables available:
 #   {keyword} - Search keyword
-#   {keywords} - Comma-separated list of keywords
+#   {lookback_label} - Human-readable lookback window
 
 signal_search:
   name: "linkedin_search_{keyword}"
-  description: "Search LinkedIn for '{keyword}' professional discussions with all comments"
+  description: "Search LinkedIn for '{keyword}' professional discussions ({lookback_label})"
   platform: "linkedin"
-  estimated_duration_seconds: 180
+  estimated_duration_seconds: 240
   requires_auth: true
   prompt: |
     Go to https://www.linkedin.com/search/results/content/?keywords={keyword}&sortBy=%22date_posted%22
-    
-    If prompted to log in, return: done({{"error":"authentication_required","message":"LinkedIn login required"}})
-    
-    Click FIRST post to open it.
-    
-    SCROLL DOWN 3 TIMES to load all comments. Wait 1 second between scrolls.
+
+    Wait for the page to load.
+
+    IF you see a login or sign-in page:
+      done({{"error":"authentication_required","message":"LinkedIn login required"}})
+
+    Wait for the feed/results to fully render (up to 3 seconds).
+
+    Only keep posts from {lookback_label}. If a result is clearly older, skip it.
+
+    WITHOUT clicking any posts yet, visually scan the FIRST 3 POSTS in the results feed.
+    For each post collect from the feed view:
+    - author (full name shown)
+    - author_profile_url (the /in/... profile link if visible)
+    - author_title (job title/company shown under name if visible)
+    - posted_ago (relative time e.g. "2d", "1w", "3h")
+    - content (first 300 chars of post text visible in the feed)
+    - score (reaction/like count if shown)
+    - num_comments (comments count if shown)
+    - source_id: extract the activity ID from the post's share URL or from any "urn:li:activity:XXXXXXXXXX" visible in page source. If you cannot find it, use a hash of author+posted_ago as a fallback string.
+
+    Then click the FIRST POST to open it fully.
     Click "Load more comments" if visible.
-    
-    Extract from the post:
-    - source_id: post ID from URL
-    - title: null (LinkedIn posts don't have titles)
-    - author (full name)
-    - author_profile_url (profile link)
-    - posted_ago (e.g. "2d", "1w", "3h")
-    - content (full post text)
-    - score (reactions/likes count)
-    - num_comments (total comments shown)
-    
-    Extract ALL VISIBLE comments after scrolling:
-    - author (commenter name)
+    SCROLL DOWN 2 TIMES. Wait 1 second between scrolls.
+    Extract ALL VISIBLE comments:
+    - author (commenter full name)
     - text (full comment text)
-    - posted_ago (e.g. "1d", "5h")
-    
-    done([{{"source":"linkedin","source_id":"...","title":null,"author":"John Smith","author_profile_url":"https://linkedin.com/in/...","posted_ago":"2d","content":"full post text...","score":150,"num_comments":30,"comments":[{{"author":"Jane Doe","text":"full comment...","posted_ago":"1d"}}]}}])
+    - posted_ago
+
+    Return all 3 posts. Include full comments only for the first post.
+
+    done([{{"source":"linkedin","source_id":"7418998298314776577","title":null,"author":"Jane Smith","author_profile_url":"https://www.linkedin.com/in/janesmith","author_title":"CFO at Acme Corp","posted_ago":"2d","content":"full post text here up to 300 chars...","score":145,"num_comments":23,"comments":[{{"author":"John Doe","text":"full comment text here","posted_ago":"1d"}}]}},{{"source":"linkedin","source_id":"7418998298314776578","title":null,"author":"Bob Jones","author_profile_url":"https://www.linkedin.com/in/bobjones","author_title":"VP Finance","posted_ago":"3d","content":"second post content...","score":89,"num_comments":12,"comments":[]}},{{"source":"linkedin","source_id":"7418998298314776579","title":null,"author":"Alice Chen","author_profile_url":"https://www.linkedin.com/in/alicechen","author_title":"Controller","posted_ago":"5d","content":"third post content...","score":67,"num_comments":8,"comments":[]}}])
 
 company_research:
   name: "linkedin_company_{company}"
@@ -47,22 +55,23 @@ company_research:
   requires_auth: true
   prompt: |
     Go to https://www.linkedin.com/company/{company}/
-    
-    If prompted to log in, return: done({{"error":"authentication_required","message":"LinkedIn login required"}})
-    
+
+    IF you see a login page:
+      done({{"error":"authentication_required","message":"LinkedIn login required"}})
+
     SCROLL DOWN 2 TIMES on company page.
-    
+
     Extract company info:
     - name
     - industry
     - company_size (employee count)
     - description
-    
+
     Click "Posts" tab. Extract recent posts with engagement.
-    
+
     Click "People" tab. Look for:
     - CFO, VP Finance, Controller titles
     - Founders, CEOs
     - Note their names and titles
-    
+
     done({{"company":"...","industry":"...","size":"...","recent_posts":[{{"content":"...","posted_ago":"...","reactions":100}}],"decision_makers":[{{"name":"...","title":"CFO","profile_url":"..."}}]}})

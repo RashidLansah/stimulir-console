@@ -1,18 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { personasApi, experimentsApi } from '@/lib/api/growth';
-import type { 
-  GrowthPersona, 
-  GrowthExperiment, 
-  ExperimentCreate, 
+import type {
+  GrowthPersona,
+  GrowthExperiment,
+  ExperimentCreate,
   ExperimentConfig,
   SocialPlatform,
   NetworkRegion,
-  ExperimentStatus 
+  ExperimentStatus
 } from '@/lib/types/growth';
 import { cn } from '@/lib/utils';
-import { 
-  FlaskConical, 
-  Plus, 
+import {
+  FlaskConical,
+  Plus,
   Play,
   RefreshCw,
   Users,
@@ -145,7 +145,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         persona_distribution: newExperiment.persona_distribution,
         platform_weights: newExperiment.platform_weights,
       };
-      
+
       const experimentData: ExperimentCreate = {
         name: newExperiment.name,
         description: newExperiment.description || undefined,
@@ -154,7 +154,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
         persona_ids: newExperiment.persona_ids,
         config,
       };
-      
+
       await experimentsApi.create(experimentData);
       addToast('Experiment created', 'success');
       setShowCreateModal(false);
@@ -230,11 +230,11 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
   };
 
   const statusColors: Record<ExperimentStatus, string> = {
-    draft: 'bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400',
-    running: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',
-    completed: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
-    failed: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
-    cancelled: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
+    draft: 'bg-white border border-slate-300 text-slate-600 dark:bg-card dark:border-slate-700 dark:text-slate-300',
+    running: 'bg-white border border-blue-300 text-blue-700 dark:bg-card dark:border-blue-700 dark:text-blue-300',
+    completed: 'bg-white border border-green-300 text-green-700 dark:bg-card dark:border-green-700 dark:text-green-300',
+    failed: 'bg-white border border-red-300 text-red-700 dark:bg-card dark:border-red-700 dark:text-red-300',
+    cancelled: 'bg-white border border-amber-300 text-amber-700 dark:bg-card dark:border-amber-700 dark:text-amber-300',
   };
 
   if (loading) {
@@ -733,7 +733,7 @@ export function ExperimentLab({ compact = false }: ExperimentLabProps) {
           </button>
         </div>
       )}
-      
+
       {/* Experiment Results Modal */}
       {selectedExperiment && (
         <ExperimentResults

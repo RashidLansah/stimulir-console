@@ -347,7 +347,11 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
         return;
       }
       if (tool === 'growth_radar') {
-        await growthOpsApi.runRadar();
+        if (!activeProfile?.id) {
+          addToast('Select a business profile before running Demand Radar', 'warning');
+          return;
+        }
+        await growthOpsApi.runRadar({ business_profile_id: activeProfile.id });
         addToast('Demand Radar triggered', 'success');
         return;
       }
@@ -359,7 +363,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
       await experimentsApi.run(drafts[0].id);
       addToast(`Experiment triggered: ${drafts[0].name}`, 'success');
     },
-    [addToast, frozenContext?.tasks, opsDomain]
+    [activeProfile?.id, addToast, frozenContext?.tasks, opsDomain]
   );
 
   return (

@@ -30,6 +30,8 @@ MODEL_ALIASES: Dict[str, str] = {
 }
 
 DEFAULT_FALLBACK_MODEL = "MiniMaxAI/MiniMax-M2.1"
+BOOKKEEPER_AGENT_1 = "bookkeeper-agent-1"
+BOOKKEEPER_AGENT_2 = "bookkeeper-agent-2"
 
 
 class WorkerRuntimeConfig:
@@ -39,7 +41,9 @@ class WorkerRuntimeConfig:
         self.sessions_dir = Path("/tmp/browser-sessions")
         self.recordings_dir = Path("/tmp/recordings")
         self.hybrie_api_key = os.getenv("HYBRIE_API_KEY", "")
-        self.model_base_url = os.getenv("AGENT_MODEL_BASE_URL", "http://localhost:9090/v1")
+        raw_base_url = os.getenv("AGENT_MODEL_BASE_URL", "http://localhost:9090/v1").rstrip("/")
+        # HybrIE relay uses OpenAI-compatible routes under /v1.
+        self.model_base_url = raw_base_url if raw_base_url.endswith("/v1") else f"{raw_base_url}/v1"
         # Some HybrIE models can be slower under load; keep this configurable.
         self.llm_timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
         self.fallback_llm_model = self._resolve_model(os.getenv("FALLBACK_LLM_MODEL", DEFAULT_FALLBACK_MODEL))
@@ -51,9 +55,67 @@ class WorkerRuntimeConfig:
             or "moonshotai/Kimi-K2.5"
         )
         self.llm_model = self._resolve_model(requested_model)
+        self.bookkeeper_agent_1_model = self._resolve_model(
+            os.getenv("BOOKKEEPER_AGENT_1_MODEL", self.llm_model)
+        )
+        self.bookkeeper_agent_2_model = self._resolve_model(
+            os.getenv("BOOKKEEPER_AGENT_2_MODEL", self.llm_model)
+        )
+
+        # Bookkeeper execute/verify profiles (agent-1 and agent-2).
+        self.bookkeeper_agent_1_max_steps = self._read_int_env(
+            "BOOKKEEPER_AGENT_1_MAX_STEPS", 30, minimum=1
+        )
+        self.bookkeeper_agent_2_max_steps = self._read_int_env(
+            "BOOKKEEPER_AGENT_2_MAX_STEPS", 20, minimum=1
+        )
+        self.bookkeeper_agent_1_max_actions_per_step = self._read_int_env(
+            "BOOKKEEPER_AGENT_1_MAX_ACTIONS_PER_STEP", 6, minimum=1
+        )
+        self.bookkeeper_agent_2_max_actions_per_step = self._read_int_env(
+            "BOOKKEEPER_AGENT_2_MAX_ACTIONS_PER_STEP", 4, minimum=1
+        )
+        self.bookkeeper_agent_1_llm_timeout_seconds = self._read_float_env(
+            "BOOKKEEPER_AGENT_1_LLM_TIMEOUT_SECONDS",
+            self.llm_timeout_seconds,
+            minimum=30.0,
+        )
+        self.bookkeeper_agent_2_llm_timeout_seconds = self._read_float_env(
+            "BOOKKEEPER_AGENT_2_LLM_TIMEOUT_SECONDS",
+            self.llm_timeout_seconds,
+            minimum=30.0,
+        )
 
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
+
+    def _read_int_env(self, name: str, default: int, *, minimum: int = 1) -> int:
+        raw = os.getenv(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("Invalid %s=%r; using default=%s", name, raw, default)
+            return default
+        if value < minimum:
+            logger.warning("%s=%s below minimum=%s; clamping", name, value, minimum)
+            return minimum
+        return value
+
+    def _read_float_env(self, name: str, default: float, *, minimum: float = 0.0) -> float:
+        raw = os.getenv(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            logger.warning("Invalid %s=%r; using default=%s", name, raw, default)
+            return default
+        if value < minimum:
+            logger.warning("%s=%s below minimum=%s; clamping", name, value, minimum)
+            return minimum
+        return value
 
     def _resolve_model(self, value: str) -> str:
         key = (value or "").strip()
@@ -61,10 +123,35 @@ class WorkerRuntimeConfig:
             return "moonshotai/Kimi-K2.5"
         return MODEL_ALIASES.get(key.lower(), key)
 
-    def resolve_model(self, override: Optional[str]) -> str:
+    def resolve_model(self, override: Optional[str], *, agent_name: Optional[str] = None) -> str:
         if not override:
+            if self.service_name.lower().startswith("bookkeeper"):
+                if agent_name == BOOKKEEPER_AGENT_2:
+                    return self.bookkeeper_agent_2_model
+                return self.bookkeeper_agent_1_model
             return self.llm_model
         return self._resolve_model(override)
+
+    def get_agent_max_steps(self, agent_name: Optional[str]) -> int:
+        if self.service_name.lower().startswith("bookkeeper"):
+            if agent_name == BOOKKEEPER_AGENT_2:
+                return self.bookkeeper_agent_2_max_steps
+            return self.bookkeeper_agent_1_max_steps
+        return 20
+
+    def get_agent_max_actions_per_step(self, agent_name: Optional[str]) -> Optional[int]:
+        if self.service_name.lower().startswith("bookkeeper"):
+            if agent_name == BOOKKEEPER_AGENT_2:
+                return self.bookkeeper_agent_2_max_actions_per_step
+            return self.bookkeeper_agent_1_max_actions_per_step
+        return None
+
+    def get_agent_llm_timeout_seconds(self, agent_name: Optional[str]) -> float:
+        if self.service_name.lower().startswith("bookkeeper"):
+            if agent_name == BOOKKEEPER_AGENT_2:
+                return self.bookkeeper_agent_2_llm_timeout_seconds
+            return self.bookkeeper_agent_1_llm_timeout_seconds
+        return self.llm_timeout_seconds
 
 
 class WorkerRuntime:
@@ -157,47 +244,72 @@ class WorkerRuntime:
         if session and hasattr(session, "close"):
             await session.close()
 
-    def build_agent(self, task: str, llm: Any, browser: Any) -> Any:
+    def build_agent(self, task: str, llm: Any, browser: Any, *, agent_name: Optional[str] = None) -> Any:
         # Prefer supplying a controller when available (more consistent action parsing).
+        llm_timeout_seconds = self.config.get_agent_llm_timeout_seconds(agent_name)
+        max_actions_per_step = self.config.get_agent_max_actions_per_step(agent_name)
+
         kwargs: Dict[str, Any] = {
             "task": task,
             "llm": llm,
             "browser": browser,
             "use_vision": False,
             # Let browser-use control its own retry loop; avoid premature 75s timeouts.
-            "llm_timeout": int(self.config.llm_timeout_seconds),
+            "llm_timeout": int(llm_timeout_seconds),
         }
+        if max_actions_per_step:
+            kwargs["max_actions_per_step"] = int(max_actions_per_step)
         # MiniMax fallback (or any configured fallback) for transient provider errors/timeouts.
         if self.config.fallback_llm_model and self.config.fallback_llm_model != self.config.llm_model:
             kwargs["fallback_llm"] = ChatOpenAI(
                 model=self.config.fallback_llm_model,
                 api_key=self.config.hybrie_api_key,
                 base_url=self.config.model_base_url,
-                timeout=self.config.llm_timeout_seconds,
+                timeout=llm_timeout_seconds,
             )
         if Controller is not None:
             kwargs["controller"] = Controller()
 
-        try:
-            return Agent(**kwargs)
-        except TypeError:
-            kwargs.pop("controller", None)
-            kwargs.pop("use_vision", None)
-            kwargs.pop("llm_timeout", None)
-            kwargs.pop("fallback_llm", None)
-            return Agent(**kwargs)
+        # Try progressively simpler payloads for browser-use compatibility.
+        attempts = [dict(kwargs)]
 
-    def build_llm(self, requested_model: Optional[str]) -> Any:
-        model = self.config.resolve_model(requested_model)
+        if "controller" in kwargs:
+            no_controller = dict(kwargs)
+            no_controller.pop("controller", None)
+            attempts.append(no_controller)
+
+        compat = dict(kwargs)
+        for key in ("controller", "use_vision", "llm_timeout", "max_actions_per_step", "fallback_llm"):
+            compat.pop(key, None)
+        attempts.append(compat)
+        attempts.append({"task": task, "llm": llm, "browser": browser})
+
+        last_error: Optional[Exception] = None
+        for attempt_kwargs in attempts:
+            try:
+                return Agent(**attempt_kwargs)
+            except TypeError as exc:
+                last_error = exc
+                continue
+
+        if last_error is not None:
+            raise last_error
+        return Agent(task=task, llm=llm, browser=browser)
+
+    def build_llm(self, requested_model: Optional[str], *, agent_name: Optional[str] = None) -> Any:
+        model = self.config.resolve_model(requested_model, agent_name=agent_name)
+        llm_timeout_seconds = self.config.get_agent_llm_timeout_seconds(agent_name)
         logger.info(
-            "worker_runtime_llm service=%s model=%s base_url=%s",
+            "worker_runtime_llm service=%s agent=%s model=%s base_url=%s timeout=%ss",
             self.config.service_name,
+            agent_name or "default",
             model,
             self.config.model_base_url,
+            int(llm_timeout_seconds),
         )
         return ChatOpenAI(
             model=model,
             api_key=self.config.hybrie_api_key,
             base_url=self.config.model_base_url,
-            timeout=self.config.llm_timeout_seconds,
+            timeout=llm_timeout_seconds,
         )

@@ -22,15 +22,14 @@ from app.models.browser_context import (
     StoredBrowserContext,
 )
 from fastapi import Request
-from app.models.task import Task, BusinessProfile, TaskStatus, TaskType
+from app.models.task import Task, TaskStatus, TaskType
 from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
-from app.services.research_prompts import get_research_prompts_async, get_all_required_domains
-from app.services.worker_executor import TASK_DOMAIN_MAP
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import datetime, timedelta
 from uuid import UUID
+from urllib.parse import urlparse
 import uuid
 import logging
 import httpx
@@ -48,7 +47,7 @@ class CreateBrowserContextRequest(BaseModel):
     task_id: UUID
     business_profile_id: UUID
     domains: List[str]  # e.g., [".google.com", ".slack.com"]
-    storage_types: List[str] = ["cookies", "localStorage"]
+    storage_types: List[str] = Field(default_factory=lambda: ["cookies", "localStorage"])
 
 
 class CreateBrowserContextResponse(BaseModel):
@@ -78,7 +77,7 @@ class PendingContextRequest(BaseModel):
 class ProvideContextRequest(BaseModel):
     """Request from extension to provide context."""
     encrypted_context: dict  # Encrypted cookies, localStorage
-    context_metadata: dict = {}  # tabs, history (not sensitive)
+    context_metadata: dict = Field(default_factory=dict)  # tabs, history (not sensitive)
 
 
 class DeclineContextRequest(BaseModel):
@@ -96,7 +95,7 @@ class BrowserContextAuditCreate(BaseModel):
     request_id: UUID
     task_id: UUID
     action: str  # context_provided, context_declined
-    domains: List[str] = []
+    domains: List[str] = Field(default_factory=list)
     cookie_count: int = 0
     local_storage_count: int = 0
     history_count: int = 0
@@ -114,7 +113,7 @@ class TakeoverStartResponse(BaseModel):
 
 
 class TakeoverCompleteRequest(BaseModel):
-    context_metadata: dict = {}
+    context_metadata: dict = Field(default_factory=dict)
 
 
 class TakeoverCompleteResponse(BaseModel):
@@ -217,7 +216,18 @@ async def _resume_task_from_takeover(task: Task, db: AsyncSession) -> Optional[d
     existing["takeover_completed_at"] = now_iso
     existing["auth_profile_state"] = "healthy"
     existing["auth_probe_at"] = now_iso
-    existing.pop("blocked_reason", None)
+    for stale_key in (
+        "blocked_reason",
+        "needs_context_reason",
+        "auth_blocked",
+        "reauth_required",
+        "auth_reauth_retry_exhausted",
+        "auth_reauth_retry_count",
+        "reauth_reason",
+        "reauth_detected_at",
+        "last_reauth_attempt_count",
+    ):
+        existing.pop(stale_key, None)
     task.extracted_data = existing
 
     task.lease_id = None
@@ -598,7 +608,7 @@ async def start_takeover(
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     now = datetime.utcnow()
-    metadata = context_request.context_metadata or {}
+    metadata = dict(context_request.context_metadata or {})
     existing_takeover_session = str(metadata.get("takeover_session_id") or "").strip()
     takeover_completed_at = metadata.get("takeover_completed_at")
 
@@ -741,7 +751,7 @@ async def complete_takeover(
         raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
     now = datetime.utcnow()
-    metadata = context_request.context_metadata or {}
+    metadata = dict(context_request.context_metadata or {})
     already_completed = bool(
         context_request.status == BrowserContextRequestStatus.PROVIDED.value
         and metadata.get("takeover_completed_at")
@@ -749,8 +759,19 @@ async def complete_takeover(
 
     # If a managed auth session exists, pull cookies from it and upsert into StoredBrowserContext.
     # This makes takeover mobile/desktop friendly without relying on the extension.
-    metadata = context_request.context_metadata or {}
-    agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
+    metadata = dict(context_request.context_metadata or {})
+    payload_context_metadata = dict(payload.context_metadata or {})
+    agent_auth_session_id = str(
+        metadata.get("agent_auth_session_id")
+        or payload_context_metadata.get("agent_auth_session_id")
+        or ""
+    ).strip()
+    if not agent_auth_session_id:
+        task_for_handoff = await db.get(Task, context_request.task_id)
+        if task_for_handoff and isinstance(task_for_handoff.extracted_data, dict):
+            agent_auth_session_id = str(
+                task_for_handoff.extracted_data.get("agent_auth_session_id") or ""
+            ).strip()
 
     def _normalize_cookie_urls(raw_cookies: list) -> list:
         """Ensure cookies have a Playwright-compatible `url` field.
@@ -772,8 +793,52 @@ async def complete_takeover(
             normalized.append(c)
         return normalized
 
+    def _cookie_host(cookie: dict) -> str:
+        domain = str(cookie.get("domain") or "").strip().lower()
+        if domain:
+            return domain.lstrip(".")
+        raw_url = str(cookie.get("url") or "").strip()
+        if raw_url:
+            try:
+                return urlparse(raw_url).hostname or ""
+            except Exception:
+                return ""
+        return ""
+
+    def _is_xero_cookie(cookie: dict) -> bool:
+        host = _cookie_host(cookie)
+        return bool(host and "xero.com" in host)
+
+    def _cookie_key(cookie: dict) -> tuple[str, str, str]:
+        return (
+            str(cookie.get("name") or ""),
+            str(cookie.get("domain") or ""),
+            str(cookie.get("path") or "/"),
+        )
+
+    def _merge_xero_cookies(existing_raw: list, refreshed_raw: list) -> list:
+        """Merge refreshed Xero cookies into an existing mixed-provider cookie jar.
+
+        Managed Xero takeover can return only Xero-scoped cookies. If we overwrite the
+        full stored jar, we can accidentally drop unrelated auth (e.g. LinkedIn) used
+        by growth/agent workers. Preserve non-Xero cookies and only replace Xero scope.
+        """
+        existing = [dict(c) for c in (existing_raw or []) if isinstance(c, dict)]
+        refreshed = [dict(c) for c in (refreshed_raw or []) if isinstance(c, dict)]
+
+        kept_non_xero = [c for c in existing if not _is_xero_cookie(c)]
+
+        merged_by_key: dict[tuple[str, str, str], dict] = {}
+        for c in kept_non_xero:
+            merged_by_key[_cookie_key(c)] = c
+        for c in refreshed:
+            merged_by_key[_cookie_key(c)] = c
+
+        return list(merged_by_key.values())
+
     # If takeover is already marked complete, allow "Resume automation" to be pressed again
     # without re-calling the managed auth service; the goal is to requeue Choreo deterministically.
+    fresh_takeover_storage_state: Optional[dict] = None
     if agent_auth_session_id and not already_completed:
         try:
             service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
@@ -787,7 +852,17 @@ async def complete_takeover(
 
                 authenticated = bool(auth_payload.get("authenticated"))
                 blocked_reason = auth_payload.get("blocked_reason")
-                cookies = auth_payload.get("cookies") or []
+                raw_storage_state = auth_payload.get("storage_state")
+                storage_state_payload = dict(raw_storage_state) if isinstance(raw_storage_state, dict) else {}
+                cookies = storage_state_payload.get("cookies")
+                if not isinstance(cookies, list):
+                    cookies = auth_payload.get("cookies") or []
+                origins = storage_state_payload.get("origins")
+                if not isinstance(origins, list):
+                    origins = []
+                normalized_cookies = _normalize_cookie_urls(cookies if isinstance(cookies, list) else [])
+                storage_state = {"cookies": normalized_cookies, "origins": origins}
+                fresh_takeover_storage_state = storage_state
                 probe_payload: Optional[dict] = None
 
                 if not authenticated:
@@ -804,8 +879,6 @@ async def complete_takeover(
                     probe_timeout_s = float(
                         getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0
                     )
-                    normalized_cookies = _normalize_cookie_urls(cookies if isinstance(cookies, list) else [])
-                    storage_state = {"cookies": normalized_cookies, "origins": []}
                     try:
                         async with httpx.AsyncClient(timeout=probe_timeout_s) as client:
                             probe_resp = await client.post(
@@ -830,15 +903,34 @@ async def complete_takeover(
                     probe_final_url = (probe_payload or {}).get("final_url")
                     probe_blocked_reason = (probe_payload or {}).get("blocked_reason")
                     if not probe_authenticated:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                "Xero session is not usable yet (still unauthenticated). "
-                                f"blocked_reason={probe_blocked_reason or 'unknown'} "
-                                f"final_url={probe_final_url or 'unknown'}. "
-                                "Finish login in the takeover session and retry."
-                            ),
+                        probe_final_url_text = str(probe_final_url or "").lower()
+                        definitive_login_wall = bool(
+                            probe_blocked_reason in {"login_wall", "policy_login_blocked", "waf_block"}
+                            or (
+                                "login.xero.com" in probe_final_url_text
+                                and "/identity/user/login" in probe_final_url_text
+                            )
                         )
+                        if definitive_login_wall:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "Refreshed session is still unauthenticated "
+                                    f"({probe_blocked_reason or 'login_wall'}). Complete login and retry."
+                                ),
+                            )
+                        # Soft-fail only for non-definitive probe outcomes (infra/timeouts/ambiguous).
+                        logger.warning(
+                            "complete_takeover probe_gate_soft_fail request_id=%s "
+                            "probe_final_url=%s blocked_reason=%s — "
+                            "continuing; worker will re-probe with grace period",
+                            request_id,
+                            probe_final_url,
+                            probe_blocked_reason or "unknown",
+                        )
+                        payload_context_metadata["probe_gate_soft_fail"] = True
+                        payload_context_metadata["probe_gate_blocked_reason"] = probe_blocked_reason
+                        payload_context_metadata["probe_gate_final_url"] = probe_final_url
 
                 # Upsert stored cookies for this profile.
                 now = datetime.utcnow()
@@ -849,7 +941,9 @@ async def complete_takeover(
                 )
                 stored = stored_res.scalar_one_or_none()
                 if stored:
-                    stored.cookies = cookies
+                    # Preserve non-Xero cookies so Growth/Agent auth isn't clobbered
+                    # by a Xero-only managed takeover refresh.
+                    stored.cookies = _merge_xero_cookies(stored.cookies or [], normalized_cookies)
                     stored.domains = list({*(stored.domains or []), ".xero.com"})
                     stored.updated_at = now
                     stored.refresh_requested = False
@@ -859,7 +953,7 @@ async def complete_takeover(
                 else:
                     stored = StoredBrowserContext(
                         business_profile_id=context_request.business_profile_id,
-                        cookies=cookies,
+                        cookies=normalized_cookies,
                         domains=[".xero.com"],
                         created_by=UUID(current_user["id"]) if current_user and current_user.get("id") else None,
                         updated_by=UUID(current_user["id"]) if current_user and current_user.get("id") else None,
@@ -867,35 +961,47 @@ async def complete_takeover(
                     db.add(stored)
 
                 # Mark metadata so resume path is allowed even if extension did nothing.
-                payload.context_metadata = dict(payload.context_metadata or {})
-                payload.context_metadata["context_refreshed"] = True
+                payload_context_metadata["context_refreshed"] = True
                 # Prefer the deterministic bookkeeper probe URL if available.
-                payload.context_metadata["auth_probe_final_url"] = (
+                payload_context_metadata["auth_probe_final_url"] = (
                     (probe_payload or {}).get("final_url") if probe_payload else auth_payload.get("final_url")
                 )
-                payload.context_metadata["auth_probe_at"] = now.isoformat()
+                payload_context_metadata["auth_probe_at"] = now.isoformat()
+                payload_context_metadata["bookkeeper_auth_handoff_source"] = "storage_state"
         except HTTPException:
             raise
         except Exception as exc:
             logger.warning("Managed auth session complete failed for request %s: %s", request_id, exc)
 
     has_fresh_context = await _has_fresh_stored_context(db, context_request.business_profile_id)
-    provided_context_refreshed = bool((payload.context_metadata or {}).get("context_refreshed"))
+    provided_context_refreshed = bool(payload_context_metadata.get("context_refreshed"))
     has_request_context = bool(context_request.encrypted_context)
     # Strict freshness gate only on first completion. Subsequent "Resume automation" presses
     # should still requeue Choreo even if the stored cookies are older than the short probe TTL;
     # the bookkeeper worker will probe deterministically and re-request takeover if needed.
     if not already_completed:
         if not (has_fresh_context or provided_context_refreshed or has_request_context):
+            logger.warning(
+                "takeover_complete_rejected_no_fresh_context request_id=%s agent_auth_session_id=%s "
+                "has_fresh_context=%s provided_context_refreshed=%s has_request_context=%s",
+                request_id,
+                bool(agent_auth_session_id),
+                has_fresh_context,
+                provided_context_refreshed,
+                has_request_context,
+            )
             raise HTTPException(
                 status_code=400,
                 detail="Fresh browser context not detected. Refresh session context before resuming automation.",
             )
 
     if not already_completed:
-        metadata.update(payload.context_metadata or {})
-        metadata["takeover_completed_at"] = now.isoformat()
-        context_request.context_metadata = metadata
+        merged_metadata = dict(context_request.context_metadata or {})
+        merged_metadata.update(payload_context_metadata)
+        if agent_auth_session_id and not merged_metadata.get("agent_auth_session_id"):
+            merged_metadata["agent_auth_session_id"] = agent_auth_session_id
+        merged_metadata["takeover_completed_at"] = now.isoformat()
+        context_request.context_metadata = merged_metadata
         context_request.status = BrowserContextRequestStatus.PROVIDED.value
         context_request.provided_at = now
         context_request.decline_reason = None
@@ -904,6 +1010,13 @@ async def complete_takeover(
     pending_choreo_event: Optional[dict] = None
     task = await db.get(Task, context_request.task_id)
     if task:
+        if task.task_type == TaskType.BOOKKEEPING.value and isinstance(fresh_takeover_storage_state, dict):
+            extracted = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+            extracted["bookkeeper_takeover_storage_state"] = fresh_takeover_storage_state
+            extracted["bookkeeper_takeover_storage_state_at"] = now.isoformat()
+            extracted["bookkeeper_auth_handoff_source"] = "storage_state"
+            task.extracted_data = extracted
+
         await _emit_task_durable_event(
             db=db,
             task_id=task.id,
@@ -1072,7 +1185,7 @@ async def list_pre_authorized_domains(
         .where(
             and_(
                 PreAuthorizedDomain.business_profile_id == business_profile_id,
-                PreAuthorizedDomain.is_active == True
+                PreAuthorizedDomain.is_active
             )
         )
         .order_by(PreAuthorizedDomain.created_at.desc())
@@ -1115,7 +1228,7 @@ async def create_pre_authorized_domain(
             and_(
                 PreAuthorizedDomain.business_profile_id == business_profile_id,
                 PreAuthorizedDomain.domain_pattern == domain_data.domain_pattern,
-                PreAuthorizedDomain.is_active == True
+                PreAuthorizedDomain.is_active
             )
         )
     )
@@ -1223,7 +1336,7 @@ async def get_pending_silent_context_requests(
         .where(
             and_(
                 PreAuthorizedDomain.business_profile_id == business_profile_id,
-                PreAuthorizedDomain.is_active == True
+                PreAuthorizedDomain.is_active
             )
         )
     )

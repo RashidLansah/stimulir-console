@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-import orjson
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -109,6 +108,7 @@ class SessionCompleteResponse(BaseModel):
     final_url: Optional[str] = None
     blocked_reason: Optional[str] = None
     cookies: list[dict[str, Any]] = []
+    storage_state: Optional[dict[str, Any]] = None
     completed_at: datetime
 
 
@@ -304,6 +304,19 @@ async def complete_session(session_id: str) -> SessionCompleteResponse:
         cookies = await sess.context.cookies()
     except Exception:
         cookies = []
+    storage_state: Optional[dict[str, Any]] = None
+    try:
+        state = await sess.context.storage_state()
+        if isinstance(state, dict):
+            storage_state = {
+                "cookies": state.get("cookies") or cookies,
+                "origins": state.get("origins") or [],
+            }
+    except Exception:
+        storage_state = {
+            "cookies": cookies,
+            "origins": [],
+        }
 
     # Close immediately on complete; backend will persist cookies and re-run automation.
     await _cleanup_session(session_id)
@@ -315,6 +328,7 @@ async def complete_session(session_id: str) -> SessionCompleteResponse:
         final_url=final_url,
         blocked_reason=blocked,
         cookies=cookies,
+        storage_state=storage_state,
         completed_at=_utcnow(),
     )
 
@@ -392,7 +406,6 @@ def _render_takeover_page(session_id: str) -> str:
         </div>
 	        <div style="display:flex; gap: 10px; align-items:center;">
 	          <button class="btn" id="btnRefresh">Reload status</button>
-	          <button class="btn" id="btnOpenRemote">Open remote</button>
 	          <button class="btn primary" id="btnDone">I'm logged in</button>
 	        </div>
       </div>
@@ -479,7 +492,7 @@ def _render_takeover_page(session_id: str) -> str:
             mfaBox.classList.add('hide');
           }} else {{
             const reason = data.blocked_reason ? String(data.blocked_reason) : '';
-            statusEl.textContent = reason ? `Auth: unauthenticated (blocked: ${reason})` : 'Auth: unauthenticated';
+            statusEl.textContent = reason ? `Auth: unauthenticated (blocked: ${{reason}})` : 'Auth: unauthenticated';
             if (data.blocked_reason === 'mfa_required') {{
               mfaBox.classList.remove('hide');
               ensureRemoteOpen();
@@ -494,7 +507,7 @@ def _render_takeover_page(session_id: str) -> str:
         try {{
           const resp = await fetch(`/sessions/${{sessionId}}/debug/keyboard-test`, {{ method: 'POST' }});
           if (!resp.ok) {{
-            statusEl.textContent = `Keyboard test failed (${resp.status})`;
+            statusEl.textContent = `Keyboard test failed (${{resp.status}})`;
             return;
           }}
           ensureRemoteOpen();
@@ -508,7 +521,7 @@ def _render_takeover_page(session_id: str) -> str:
         try {{
           const resp = await fetch(`/sessions/${{sessionId}}/debug/open-xero-login`, {{ method: 'POST' }});
           if (!resp.ok) {{
-            statusEl.textContent = `Back to Xero failed (${resp.status})`;
+            statusEl.textContent = `Back to Xero failed (${{resp.status}})`;
             return;
           }}
           ensureRemoteOpen();
@@ -650,7 +663,6 @@ def _render_takeover_page(session_id: str) -> str:
       document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
       document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
       document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
-      document.getElementById('btnOpenRemote').addEventListener('click', () => {{ ensureRemoteOpen(); refreshStreamStatus(); }});
       refreshStatus();
       refreshStreamStatus();
       setInterval(refreshStatus, 5000);
@@ -688,12 +700,14 @@ def _render_takeover_page_v2(session_id: str) -> str:
       }
       html, body { height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
       .wrap { height: 100%; display: flex; flex-direction: column; }
-      .top { display:flex; align-items:center; justify-content:space-between; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }
+      .top { display:flex; align-items:center; justify-content:space-between; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }
       .brand { display:flex; gap: 10px; align-items:center; }
       .mark { width: 12px; height: 12px; border-radius: 999px; background: var(--st-accent); box-shadow: 0 0 0 4px rgba(255,183,0,0.15); }
       .title { font-weight: 700; letter-spacing: -0.01em; }
       .sub { font-size: 12px; color: var(--st-muted); }
-      .btn { appearance:none; border:1px solid var(--st-border); background: white; padding: 8px 10px; border-radius: 10px; font-weight: 600; cursor: pointer; }
+      .actions { display:flex; gap: 8px; align-items:center; justify-content:flex-end; flex-wrap: wrap; }
+      .actions .btn { flex: 0 1 auto; }
+      .btn { appearance:none; border:1px solid var(--st-border); background: white; padding: 10px 12px; border-radius: 10px; font-weight: 600; font-size: 13px; line-height: 1.2; min-height: 40px; min-width: 112px; white-space: nowrap; cursor: pointer; }
       .btn.primary { border-color: rgba(201,160,122,0.35); background: linear-gradient(180deg, rgba(201,160,122,0.22), rgba(201,160,122,0.10)); }
       .btn:disabled { opacity: 0.5; cursor: not-allowed; }
       .main { flex: 1; display: grid; grid-template-columns: 390px 1fr; gap: 14px; padding: 14px; }
@@ -710,7 +724,8 @@ def _render_takeover_page_v2(session_id: str) -> str:
       label { font-size: 12px; color: var(--st-muted); }
       input { border: 1px solid var(--st-border); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; }
       input:focus { box-shadow: 0 0 0 4px rgba(201,160,122,0.18); border-color: rgba(201,160,122,0.45); }
-      .row { display:flex; gap: 10px; align-items:center; flex-wrap: wrap; margin-top: 10px; }
+      .row { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; align-items:stretch; margin-top: 10px; }
+      .row .btn { width: 100%; }
       /* Keep the key auth chips on a single line; allow wrap only on very small screens. */
       .tagrow { display:flex; gap: 8px; align-items: center; flex-wrap: nowrap; margin-top: 8px; overflow: hidden; }
       .pill { display:inline-flex; align-items:center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--st-border); font-size: 12px; color: var(--st-muted); background: rgba(255,255,255,0.75); }
@@ -725,13 +740,32 @@ def _render_takeover_page_v2(session_id: str) -> str:
       .success-box { margin-top: 14px; padding: 16px; border-radius: 12px; border: 1px solid rgba(34,197,94,0.25); background: rgba(34,197,94,0.06); }
       .success-box .success-title { font-weight: 700; font-size: 14px; color: rgba(21,128,61,1); }
       .success-box .success-sub { font-size: 12px; color: var(--st-muted); margin-top: 4px; }
+      .remote-hd { display:flex; align-items:center; justify-content:space-between; gap: 8px; }
       .hide { display:none; }
       @media (max-width: 980px) {
         .main { grid-template-columns: 1fr; }
         iframe { height: 65vh; }
       }
+      @media (max-width: 980px) {
+        .top { flex-direction: column; align-items: stretch; }
+        .actions { width: 100%; justify-content: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .actions .btn { width: 100%; }
+        .actions .btn.primary { grid-column: auto; }
+      }
+      @media (max-width: 560px) {
+        .wrap { min-height: 100%; }
+        .main { padding: 10px; gap: 10px; }
+        .card .hd, .card .bd { padding: 10px; }
+        .title { font-size: 17px; }
+        .sub { font-size: 11px; }
+        .pill { font-size: 11px; padding: 5px 8px; }
+        .remote-hd { align-items: flex-start; flex-direction: column; }
+        .remote-hd #streamStatus { align-self: flex-start; }
+      }
       @media (max-width: 480px) {
         .tagrow { flex-wrap: wrap; }
+        .row { grid-template-columns: 1fr; }
+        .actions { grid-template-columns: 1fr; }
       }
     </style>
   </head>
@@ -745,9 +779,8 @@ def _render_takeover_page_v2(session_id: str) -> str:
             <div class="sub">Session-only takeover. Credentials are entered by you, not the agent.</div>
           </div>
         </div>
-        <div style="display:flex; gap: 10px; align-items:center;">
+        <div class="actions">
           <button class="btn" id="btnRefresh">Refresh status</button>
-          <button class="btn" id="btnOpenRemote">Open remote browser</button>
           <button class="btn primary" id="btnDone">Snapshot session</button>
         </div>
       </div>
@@ -802,7 +835,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
         </div>
 
         <div class="card">
-          <div class="hd">
+          <div class="hd remote-hd">
             <div>
               <div style="font-weight:700;">Remote browser</div>
               <div class="muted">If the view is blank, wait 5–10 seconds and refresh status.</div>
@@ -1043,7 +1076,6 @@ def _render_takeover_page_v2(session_id: str) -> str:
       document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
       document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
       document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
-      document.getElementById('btnOpenRemote').addEventListener('click', () => { ensureRemoteOpen(); refreshStreamStatus(); });
 
       refreshStatus();
       refreshStreamStatus();

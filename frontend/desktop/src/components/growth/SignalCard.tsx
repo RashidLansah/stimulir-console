@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { 
-  ExternalLink, 
-  MessageSquare, 
+import {
+  ExternalLink,
+  MessageSquare,
   ThumbsUp,
   Clock,
   Zap,
@@ -35,18 +35,18 @@ function PlatformIcon({ source, size = 'sm' }: { source: string; size?: 'sm' | '
   const config = PLATFORM_CONFIG[source.toLowerCase()];
   const sizeClass = size === 'sm' ? 'w-5 h-5' : 'w-8 h-8';
   const textSize = size === 'sm' ? 'text-[10px]' : 'text-sm';
-  
+
   if (config && !imgError) {
     return (
-      <img 
-        src={config.icon} 
-        alt={source} 
+      <img
+        src={config.icon}
+        alt={source}
         className={sizeClass}
         onError={() => setImgError(true)}
       />
     );
   }
-  
+
   // Fallback: colored circle with letter
   const bgClass = config?.bg || 'bg-secondary';
   return (
@@ -130,13 +130,13 @@ export function SignalCard({
   const [isAutoConverting, setIsAutoConverting] = useState(false);
   const [autoConvertError, setAutoConvertError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  
+
   const handleAutoConvert = async () => {
     if (!onAutoConvert) return;
-    
+
     setIsAutoConverting(true);
     setAutoConvertError(null);
-    
+
     try {
       const result = await onAutoConvert(id);
       if (!result.success) {
@@ -148,10 +148,10 @@ export function SignalCard({
       setIsAutoConverting(false);
     }
   };
-  
+
   // Check if signal has author info for auto-conversion
   const canAutoConvert = !!(author || authorProfileUrl) && !leadId && status !== 'dismissed';
-  
+
   const handleAnalyze = async () => {
     setIsAnalyzing(true);
     try {
@@ -165,13 +165,13 @@ export function SignalCard({
       setIsAnalyzing(false);
     }
   };
-  
+
   // Build source URL from sourceId if url not provided
   const getSourceUrl = () => {
     if (url) return url;
     if (sourceUrl) return sourceUrl;
     if (!sourceId) return null;
-    
+
     if (source.toLowerCase() === 'reddit') {
       const postId = sourceId.replace('t3_', '');
       return `https://www.reddit.com/comments/${postId}`;
@@ -180,9 +180,9 @@ export function SignalCard({
     }
     return null;
   };
-  
+
   const sourceLink = getSourceUrl();
-  
+
   const sentimentColors = {
     positive: 'text-green-600 bg-green-100 dark:bg-green-900/30',
     neutral: 'text-gray-600 bg-gray-100 dark:bg-gray-900/30',
@@ -211,7 +211,7 @@ export function SignalCard({
   };
 
   return (
-    <div 
+    <div
       className={cn(
         "bg-card border border-border rounded-xl border-l-4 transition-all hover:shadow-md flex flex-col",
         compact ? "p-3" : "p-4",
@@ -231,14 +231,16 @@ export function SignalCard({
             {author ? `@${author}` : <span className="italic text-muted-foreground/50">Unknown author</span>}
           </span>
         </div>
-        
+
         <div className="flex items-center gap-2 flex-shrink-0">
           {/* Intent score - always show for consistency */}
           <div className={cn(
-            "flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium",
-            intentScore !== undefined && intentScore >= 70 ? "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400" :
-            intentScore !== undefined && intentScore >= 40 ? "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400" :
-            "bg-gray-100 text-gray-700 dark:bg-gray-900/30 dark:text-gray-400"
+            "flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border bg-white dark:bg-card",
+            intentScore !== undefined && intentScore >= 70
+              ? "text-green-700 border-green-300 dark:text-green-300 dark:border-green-700"
+              : intentScore !== undefined && intentScore >= 40
+                ? "text-amber-700 border-amber-300 dark:text-amber-300 dark:border-amber-700"
+                : "text-slate-600 border-slate-300 dark:text-slate-300 dark:border-slate-700"
           )}>
             <Zap className="w-3 h-3" />
             {intentScore ?? '-'}
@@ -401,7 +403,7 @@ export function SignalCard({
           )}
           {/* Show linked lead indicator */}
           {leadId && (
-            <span className="flex items-center gap-1 px-2 py-1 bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 rounded text-xs font-medium">
+            <span className="flex items-center gap-1 px-2 py-1 rounded text-xs font-semibold border bg-white text-emerald-700 border-emerald-300 dark:bg-card dark:text-emerald-300 dark:border-emerald-700">
               <UserPlus className="w-3 h-3" />
               Lead Created
             </span>

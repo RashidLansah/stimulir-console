@@ -35,20 +35,14 @@ function LegacyContextRedirect() {
 }
 
 function GrowthOpsRoute() {
-  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-  if (!enabled) return <Navigate to="/admin/growth" replace />;
   return <ResponsiveOpsRoute opsDomain="growth" />;
 }
 
 function MobileGrowthOpsRoute() {
-  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-  if (!enabled) return <Navigate to="/admin/growth" replace />;
   return <MobileOpsRoute opsDomain="growth" />;
 }
 
 function GrowthOpsContextRoute() {
-  const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-  if (!enabled) return <Navigate to="/admin/growth" replace />;
   return <ContextStudio opsDomain="growth" />;
 }
 
@@ -109,9 +103,7 @@ const routes = [
         path: "mobile/engineering/*",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <MobileOpsRoute opsDomain="engineering" />
-            </RequireOverlord>
+            <MobileOpsRoute opsDomain="engineering" />
           </RequireAuth>
         ),
       },
@@ -119,9 +111,7 @@ const routes = [
         path: "mobile/growth/*",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <MobileGrowthOpsRoute />
-            </RequireOverlord>
+            <MobileGrowthOpsRoute />
           </RequireAuth>
         ),
       },
@@ -139,9 +129,7 @@ const routes = [
         path: "ops/engineering/*",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <ResponsiveOpsRoute opsDomain="engineering" />
-            </RequireOverlord>
+            <ResponsiveOpsRoute opsDomain="engineering" />
           </RequireAuth>
         ),
       },
@@ -149,11 +137,9 @@ const routes = [
         path: "ops/engineering/context/:taskId",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <ErrorBoundary name="Context Studio">
-                <ContextStudio opsDomain="engineering" />
-              </ErrorBoundary>
-            </RequireOverlord>
+            <ErrorBoundary name="Context Studio">
+              <ContextStudio opsDomain="engineering" />
+            </ErrorBoundary>
           </RequireAuth>
         ),
       },
@@ -161,9 +147,7 @@ const routes = [
         path: "ops/growth/*",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <GrowthOpsRoute />
-            </RequireOverlord>
+            <GrowthOpsRoute />
           </RequireAuth>
         ),
       },
@@ -171,11 +155,9 @@ const routes = [
         path: "ops/growth/context/:taskId",
         element: (
           <RequireAuth>
-            <RequireOverlord>
-              <ErrorBoundary name="Context Studio">
-                <GrowthOpsContextRoute />
-              </ErrorBoundary>
-            </RequireOverlord>
+            <ErrorBoundary name="Context Studio">
+              <GrowthOpsContextRoute />
+            </ErrorBoundary>
           </RequireAuth>
         ),
       },
