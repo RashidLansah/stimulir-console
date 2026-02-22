@@ -11,7 +11,7 @@ services:
   # Choreo - Durable Workflow Orchestration
   # Replaces the hacky WorkerExecutor with proper step-level checkpointing
   choreo:
-    image: ghcr.io/tosi-n/choreo:0.1.4
+    image: ghcr.io/tosi-n/choreo:latest
     platform: linux/amd64
     # Local dev override (uncomment to build from source):
     # build:
@@ -185,13 +185,15 @@ services:
       - CHOREO_SERVER_URL=http://choreo:8080
       - CHOREO_ENABLED=true
       # Tool-services (internal executors)
-      # NOTE: mailcli/accountingcli/doccli are disabled in local compose for now.
-      # - MAILCLI_URL=http://mailcli:8000
-      # - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
-      # - ACCOUNTINGCLI_URL=http://accountingcli:8000
-      # - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
-      # - DOCCLI_URL=http://doccli:8000
-      # - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
+      - MAILCLI_URL=${MAILCLI_URL:-http://mailcli:8000}
+      - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
+      - ACCOUNTINGCLI_URL=${ACCOUNTINGCLI_URL:-http://accountingcli:8000}
+      - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
+      - DOCCLI_URL=${DOCCLI_URL:-http://doccli:8000}
+      - ACCOUNTING_XERO_SOURCE=${ACCOUNTING_XERO_SOURCE:-nango}
+      - ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE=${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}
+      - ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE=${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}
+      - ACCOUNTING_ENABLE_SAGE=${ACCOUNTING_ENABLE_SAGE:-false}
       # Choreo worker throughput (defaults are conservative; bump for local debugging)
       - CHOREO_MAX_CONCURRENT=${CHOREO_MAX_CONCURRENT:-4}
       - CHOREO_BATCH_SIZE=${CHOREO_BATCH_SIZE:-4}
@@ -658,7 +660,6 @@ services:
   #     context: ../doccli
   #     dockerfile: service/Dockerfile
   #   environment:
-  #     - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
   #     - DOCCLI_DATABASE_URL=sqlite+aiosqlite:////data/doccli.db
   #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
   #     - CHOREO_SERVER_URL=http://choreo:8080
@@ -678,7 +679,6 @@ services:
   #     context: ../doccli
   #     dockerfile: worker/Dockerfile
   #   environment:
-  #     - DOCCLI_INTERNAL_API_KEY=${DOCCLI_INTERNAL_API_KEY:-doccli-dev-token}
   #     - DOCCLI_DATABASE_URL=sqlite+aiosqlite:////data/doccli.db
   #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
   #     - CHOREO_SERVER_URL=http://choreo:8080

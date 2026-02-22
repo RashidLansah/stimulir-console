@@ -6,6 +6,7 @@ export interface Provider {
   logo: string;
   available: boolean;
   scopes: string[];
+  source?: 'nango' | 'tool_accounting';
 }
 
 export interface Integration {
@@ -21,6 +22,7 @@ export interface Integration {
   last_sync_at?: string;
   sync_frequency: string;
   enabled_syncs: string[];
+  source?: 'nango' | 'tool_accounting';
 }
 
 export interface SyncTelemetry {
@@ -58,6 +60,9 @@ export interface ConnectResponse {
 export const PROVIDER_ICONS: Record<string, string> = {
   xero: '/assets/integrations/xero.svg',
   quickbooks: '/assets/integrations/quickbooks.svg',
+  free_agent: '/assets/integrations/free-agent.svg',
+  gmail: '/assets/integrations/gmail.svg',
+  outlook: '/assets/integrations/outlook.svg',
   sage: '/assets/integrations/sage.svg',
 };
 
@@ -81,4 +86,3 @@ export const ALERT_SEVERITY_COLORS: Record<string, string> = {
   warning: 'bg-yellow-100 text-yellow-800',
   critical: 'bg-red-100 text-red-800',
 };
-

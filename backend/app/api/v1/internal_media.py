@@ -12,14 +12,18 @@ from app.services.supabase_storage import supabase_storage_service
 router = APIRouter()
 
 
-def _require_tool_key(request: Request) -> None:
+def _require_tool_key(request: Request, *, provider: str = "") -> None:
     token = request.headers.get("X-Internal-API-Key")
     allowed = [
         settings.MAILCLI_INTERNAL_API_KEY,
         settings.ACCOUNTINGCLI_INTERNAL_API_KEY,
-        settings.DOCCLI_INTERNAL_API_KEY,
     ]
+    if settings.DOCCLI_INTERNAL_API_KEY:
+        allowed.append(settings.DOCCLI_INTERNAL_API_KEY)
     allowed = [a for a in allowed if a]
+    doccli_no_key_mode = (provider or "").strip().lower() == "doccli" and not settings.DOCCLI_INTERNAL_API_KEY
+    if doccli_no_key_mode and not token:
+        return
     if not allowed:
         raise HTTPException(status_code=500, detail="Tool internal keys not configured")
     if token not in allowed:
@@ -40,7 +44,7 @@ async def upload_media(
 
     Tool-services do not hold Supabase credentials. They send bytes here, the backend uploads.
     """
-    _require_tool_key(request)
+    _require_tool_key(request, provider=provider)
 
     data = await file.read()
     if not data:
@@ -61,4 +65,3 @@ async def upload_media(
         raise HTTPException(status_code=500, detail="Upload failed")
 
     return {"url": url, "business_profile_id": business_profile_id, "provider": provider}
-

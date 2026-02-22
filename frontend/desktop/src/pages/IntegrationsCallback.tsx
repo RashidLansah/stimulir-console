@@ -5,10 +5,10 @@ type CallbackStatus = 'loading' | 'success' | 'error';
 
 /**
  * OAuth callback page for Nango integrations.
- * 
+ *
  * This page is opened in a popup window during the OAuth flow.
  * After OAuth completes, Nango redirects here with connection info.
- * 
+ *
  * We send a postMessage to the parent window and display a status message.
  */
 export function IntegrationsCallback() {
@@ -19,7 +19,7 @@ export function IntegrationsCallback() {
     const handleCallback = () => {
       // Parse URL parameters
       const params = new URLSearchParams(window.location.search);
-      
+
       // Nango passes these parameters after OAuth
       const connectionId = params.get('connection_id');
       // MCP OAuth callback (Pattern A) uses provider/status params.
@@ -34,6 +34,16 @@ export function IntegrationsCallback() {
           setStatus('success');
           setMessage('Connection successful! This window will close automatically.');
           if (window.opener) {
+            if (connectionId) {
+              window.opener.postMessage(
+                {
+                  type: 'OAUTH_SUCCESS',
+                  connectionId,
+                  provider,
+                },
+                window.location.origin
+              );
+            }
             window.opener.postMessage(
               {
                 // Back-compat: older listeners used ENGINEERING_OAUTH_*.
@@ -52,6 +62,13 @@ export function IntegrationsCallback() {
         if (window.opener) {
           window.opener.postMessage(
             {
+              type: 'OAUTH_ERROR',
+              error: errorDescription || error || 'Authorization failed',
+            },
+            window.location.origin
+          );
+          window.opener.postMessage(
+            {
               type: 'MCP_OAUTH_ERROR',
               provider,
               error: errorDescription || error || 'Authorization failed',
@@ -61,12 +78,12 @@ export function IntegrationsCallback() {
         }
         return;
       }
-      
+
       if (error) {
         // OAuth failed
         setStatus('error');
         setMessage(errorDescription || error || 'Authorization failed');
-        
+
         // Notify parent window
         if (window.opener) {
           window.opener.postMessage({
@@ -76,19 +93,19 @@ export function IntegrationsCallback() {
         }
         return;
       }
-      
+
       if (connectionId) {
         // OAuth successful
         setStatus('success');
         setMessage('Connection successful! This window will close automatically.');
-        
+
         // Notify parent window
         if (window.opener) {
           window.opener.postMessage({
             type: 'OAUTH_SUCCESS',
             connectionId
           }, window.location.origin);
-          
+
           // Auto-close after a short delay
           setTimeout(() => {
             window.close();
@@ -96,7 +113,7 @@ export function IntegrationsCallback() {
         }
         return;
       }
-      
+
       // No parameters - might be a direct navigation
       setStatus('error');
       setMessage('Invalid callback. Please try connecting again from the app.');
@@ -111,9 +128,9 @@ export function IntegrationsCallback() {
       <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-xl p-8 max-w-md w-full text-center">
         {/* Logo/Branding */}
         <div className="mb-6">
-          <img 
-            src="/icon-48.png" 
-            alt="Stimulir" 
+          <img
+            src="/icon-48.png"
+            alt="Stimulir"
             className="w-12 h-12 mx-auto"
           />
         </div>

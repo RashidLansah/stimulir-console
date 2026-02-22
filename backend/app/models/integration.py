@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, Float, DateTime, ForeignKey, Boolean, Text, JSON, Enum as SQLEnum
+from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Text, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -13,8 +13,9 @@ import enum
 
 class IntegrationProvider(str, enum.Enum):
     XERO = "xero"
-    QUICKBOOKS = "quickbooks"  # Future
-    SAGE = "sage"              # Future
+    QUICKBOOKS = "quickbooks"
+    FREE_AGENT = "free_agent"
+    SAGE = "sage"
 
 
 class ConnectionStatus(str, enum.Enum):
@@ -64,11 +65,11 @@ class AlertStatus(str, enum.Enum):
 
 class NangoConnection(Base):
     """
-    Stores OAuth connections to accounting providers (Xero, QuickBooks, Sage)
-    managed through Nango unified API.
-    
+    Stores OAuth connections to accounting providers.
+    This table now stores both Nango and tool-accounting sourced connections.
+
     BUSINESS RULE: A business can only have ONE active accounting integration at a time.
-    This constraint is enforced at the API level (not database level) to allow 
+    This constraint is enforced at the API level (not database level) to allow
     soft-deletes and historical records. When connecting a new provider, the existing
     active connection must be disconnected first.
     """
@@ -78,7 +79,7 @@ class NangoConnection(Base):
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
 
     # Nango identifiers
-    provider = Column(String, nullable=False)  # "xero", "quickbooks", "sage"
+    provider = Column(String, nullable=False)  # "xero", "quickbooks", "free_agent", "sage"
     connection_id = Column(String, nullable=False, unique=True)  # From Nango
 
     # Multi-tenant support (e.g., Xero organizations)
@@ -112,6 +113,13 @@ class NangoConnection(Base):
     sync_telemetry = relationship("SyncTelemetry", back_populates="connection", cascade="all, delete-orphan")
     alerts = relationship("IntegrationAlert", back_populates="connection", cascade="all, delete-orphan")
     tasks = relationship("Task", back_populates="source_connection")
+
+    @property
+    def source(self) -> str:
+        """Connection source (nango or tool_accounting) derived from connection_id."""
+        if (self.connection_id or "").startswith("tool_accounting:"):
+            return "tool_accounting"
+        return "nango"
 
 
 # =============================================================================
@@ -238,4 +246,3 @@ class IntegrationAlert(Base):
     connection = relationship("NangoConnection", back_populates="alerts")
     acknowledged_by_user = relationship("User", foreign_keys=[acknowledged_by])
     resolved_by_user = relationship("User", foreign_keys=[resolved_by])
-

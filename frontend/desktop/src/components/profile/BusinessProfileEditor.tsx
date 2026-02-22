@@ -19,15 +19,11 @@ import {
   ChevronDown,
   ChevronRight,
   AlertCircle,
-  Check,
   Mail,
-  Shield,
   UserPlus,
   Link2,
   Link2Off,
   RefreshCw,
-  CheckCircle2,
-  XCircle,
   Clock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -35,6 +31,8 @@ import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+type MailPreviewProvider = 'gmail' | 'outlook';
+type AccountingPreviewProvider = 'quickbooks' | 'free_agent';
 
 interface McpConfig {
   provider: McpProvider;
@@ -46,6 +44,20 @@ interface McpConfig {
   last_error?: string | null;
   updated_at?: string | null;
 }
+
+const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
+  xero: { blurb: 'Bank feeds, bills and invoices' },
+  quickbooks: { blurb: 'Banking, bills and invoices' },
+  free_agent: { blurb: 'Transactions, bills and expenses' },
+  sage: { blurb: 'Accounts and ledger sync' },
+};
+
+const MAIL_PREVIEW_META: Record<MailPreviewProvider, { label: string; blurb: string }> = {
+  gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
+  outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
+};
+
+const ACCOUNTING_PREVIEW_PROVIDER_SET = new Set<AccountingPreviewProvider>(['quickbooks', 'free_agent']);
 
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
@@ -460,6 +472,34 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  const handleSwitchProvider = async (provider: Provider) => {
+    if (!integration) {
+      await handleConnect(provider);
+      return;
+    }
+    if (integration.provider === provider.key) {
+      return;
+    }
+
+    const currentProvider = providers.find((p) => p.key === integration.provider)?.display_name || integration.provider;
+    const shouldSwitch = await confirm({
+      title: 'Switch Accounting Provider',
+      message: `Disconnect ${currentProvider} and connect ${provider.display_name}?`,
+      confirmText: 'Switch',
+      destructive: true,
+    });
+    if (!shouldSwitch) return;
+
+    try {
+      await apiClient.delete(`/api/v1/integrations/${integration.id}`);
+      setIntegration(null);
+      addToast(`Disconnected ${currentProvider}. Continue connecting ${provider.display_name}.`, 'info');
+      await handleConnect(provider);
+    } catch (error) {
+      addToast('Failed to switch provider', 'error');
+    }
+  };
+
   const handleSync = async () => {
     if (!integration) return;
     setSyncing(true);
@@ -583,6 +623,20 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     if (!row.has_token && !(row.config as any)?.installation_id) return 'Not connected';
     if (row.last_error) return 'Error';
     return 'Connected';
+  };
+
+  const getAccountingProviderStatus = (provider: Provider) => {
+    const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
+    if (isCurrent) {
+      if (integration.status === 'error') return { label: 'Error', dot: 'bg-red-500' };
+      if (integration.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
+      return { label: 'Connected', dot: 'bg-emerald-500' };
+    }
+    if (ACCOUNTING_PREVIEW_PROVIDER_SET.has(provider.key as AccountingPreviewProvider)) {
+      return { label: 'Coming Soon', dot: 'bg-slate-400' };
+    }
+    if (!provider.available) return { label: 'Coming Soon', dot: 'bg-zinc-400' };
+    return { label: 'Not Connected', dot: 'bg-muted-foreground/50' };
   };
 
   const tabs = [
@@ -857,168 +911,263 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                   <div className="flex justify-center py-12">
                     <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
                   </div>
-                ) : integration ? (
-                  /* Connected State */
-                  <div className="space-y-4">
-                    {/* Success Header */}
-                    <div className="flex items-center justify-center gap-2 py-3 bg-green-50 dark:bg-green-950/30 rounded-xl border border-green-200 dark:border-green-800">
-                      <CheckCircle2 className="w-5 h-5 text-green-600" />
-                      <span className="font-medium text-green-700 dark:text-green-400">Integration Active</span>
-                    </div>
-
-                    {/* Connection Card */}
-                    <div className="p-5 rounded-xl bg-card border border-border">
-                      {/* Provider & Org Info */}
-                      <div className="flex items-start gap-4 mb-5">
-                        {PROVIDER_ICONS[integration.provider] ? (
-                          <div className="p-2 bg-slate-100 dark:bg-slate-800 rounded-xl">
-                            <img
-                              src={PROVIDER_ICONS[integration.provider]}
-                              alt={integration.provider}
-                              className="w-10 h-10"
-                            />
-                          </div>
-                        ) : (
-                          <div className="w-14 h-14 bg-secondary rounded-xl flex items-center justify-center">
-                            <Link2 className="w-7 h-7 text-muted-foreground" />
-                          </div>
-                        )}
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs text-muted-foreground uppercase tracking-wider mb-1">
-                            Connected via {integration.provider}
-                          </p>
-                          <h3 className="text-lg font-bold text-foreground truncate">
-                            {integration.tenant_name || 'Organization Connected'}
-                          </h3>
-                          <div className="flex items-center gap-3 mt-2 text-xs text-muted-foreground">
-                            {integration.connected_at && (
-                              <span className="flex items-center gap-1">
-                                <Clock className="w-3 h-3" />
-                                Connected {new Date(integration.connected_at).toLocaleDateString()}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Sync Status */}
-                      <div className="flex items-center justify-between p-3 bg-secondary/50 rounded-lg mb-4">
-                        <div className="flex items-center gap-2">
-                          <RefreshCw className="w-4 h-4 text-muted-foreground" />
-                          <span className="text-sm text-muted-foreground">Last sync</span>
-                        </div>
-                        <span className="text-sm font-medium">
-                          {integration.last_sync_at
-                            ? new Date(integration.last_sync_at).toLocaleString(undefined, {
-                                month: 'short',
-                                day: 'numeric',
-                                hour: '2-digit',
-                                minute: '2-digit'
-                              })
-                            : 'Never'
-                          }
-                        </span>
-                      </div>
-
-                      {/* Actions */}
-                      <div className="flex flex-col gap-3 sm:flex-row">
-                        <button
-                          onClick={handleSync}
-                          disabled={syncing || integration.status !== 'active'}
-                          className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50 transition-all"
-                        >
-                          <RefreshCw className={cn("w-4 h-4", syncing && "animate-spin")} />
-                          {syncing ? 'Syncing...' : 'Sync Now'}
-                        </button>
-                        <button
-                          onClick={handleDisconnect}
-                          className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all"
-                        >
-                          <Link2Off className="w-4 h-4" />
-                          Disconnect
-                        </button>
-                      </div>
-                    </div>
-
-                    <p className="text-xs text-muted-foreground text-center">
-                      Only one accounting integration per business is allowed.
-                    </p>
-                  </div>
                 ) : (
-                  /* Not Connected State */
-                  <div className="space-y-4">
-                    <div className="text-center py-4">
-                      <Link2Off className="w-12 h-12 mx-auto mb-3 text-muted-foreground/40" />
-                      <h3 className="font-semibold text-foreground mb-1">No Integration Connected</h3>
-                      <p className="text-sm text-muted-foreground">
-                        Connect your accounting software to sync transactions automatically.
-                      </p>
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                    <div className="mb-3 flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
+                        <p className="text-xs text-muted-foreground">
+                          One active accounting provider per business. Connect, verify, sync, and switch providers from one surface.
+                        </p>
+                      </div>
                     </div>
 
                     <div className="space-y-2">
-                      {providers.map((provider) => (
-                        <div
-                          key={provider.key}
-                          className={cn(
-                            "flex items-center justify-between p-4 rounded-xl border transition-all",
-                            provider.available
-                              ? "bg-secondary/30 border-border hover:border-primary/50 hover:bg-secondary/50"
-                              : "bg-secondary/10 border-border/50 opacity-60"
-                          )}
-                        >
-                          <div className="flex items-center gap-3">
-                            {PROVIDER_ICONS[provider.key] ? (
-                              <img
-                                src={PROVIDER_ICONS[provider.key]}
-                                alt={provider.display_name}
-                                className={cn("w-10 h-10 rounded-lg", !provider.available && "grayscale")}
-                              />
-                            ) : (
-                              <div className="w-10 h-10 bg-secondary rounded-lg flex items-center justify-center">
-                                <Link2 className="w-5 h-5 text-muted-foreground" />
-                              </div>
+                      {providers.map((provider) => {
+                        const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
+                        const isPreview = ACCOUNTING_PREVIEW_PROVIDER_SET.has(provider.key as AccountingPreviewProvider);
+                        const status = getAccountingProviderStatus(provider);
+                        const isNango = (provider.source ?? 'nango') === 'nango';
+                        const canConnect = Boolean(provider.available && !integration && !isPreview);
+                        const canSwitch = Boolean(provider.available && integration && !isCurrent && !isPreview);
+                        const canSync = Boolean(isCurrent && integration?.status === 'active');
+                        const connectedAt = isCurrent ? integration?.connected_at : undefined;
+                        const lastSyncAt = isCurrent ? integration?.last_sync_at : undefined;
+                        const tenantName = isCurrent ? integration?.tenant_name : undefined;
+                        const errorMessage = isCurrent ? integration?.error_message : undefined;
+
+                        return (
+                          <div
+                            key={provider.key}
+                            className={cn(
+                              "rounded-xl border transition-all p-4",
+                              isCurrent
+                                ? "bg-card border-primary/40"
+                                : "bg-secondary/30 border-border hover:border-primary/30",
+                              isPreview && !isCurrent && "opacity-70 blur-[0.45px]"
                             )}
-                            <div>
-                              <p className="font-medium">{provider.display_name}</p>
-                              <p className="text-xs text-muted-foreground">
-                                {provider.available ? 'Available' : 'Coming Soon'}
-                              </p>
+                          >
+                            <div className="flex items-start gap-3">
+                              <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0 overflow-hidden">
+                                {PROVIDER_ICONS[provider.key] ? (
+                                  <img
+                                    src={PROVIDER_ICONS[provider.key]}
+                                    alt={provider.display_name}
+                                    className={cn(
+                                      "h-7 w-7",
+                                      !provider.available && !isCurrent && !isPreview && "grayscale"
+                                    )}
+                                  />
+                                ) : (
+                                  <Link2 className="h-4 w-4 text-muted-foreground" />
+                                )}
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <p className="font-medium text-foreground">{provider.display_name}</p>
+                                      <span
+                                        className={cn("inline-block h-2.5 w-2.5 rounded-full", status.dot)}
+                                        title={status.label}
+                                        aria-label={status.label}
+                                      />
+                                      {isPreview ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                          Preview
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <p className="text-xs text-muted-foreground">
+                                      {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
+                                    </p>
+                                    {tenantName ? (
+                                      <p className="text-xs text-muted-foreground mt-1 truncate">
+                                        {tenantName}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  <span
+                                    className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+                                    title="Workspace where this tool is intended to be used"
+                                  >
+                                    finance
+                                  </span>
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    source: {isNango ? 'nango' : 'tool'}
+                                  </span>
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    {status.label}
+                                  </span>
+                                  {connectedAt ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                      <Clock className="h-3 w-3" />
+                                      Connected {new Date(connectedAt).toLocaleDateString()}
+                                    </span>
+                                  ) : null}
+                                  {lastSyncAt ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                      <RefreshCw className="h-3 w-3" />
+                                      Last sync {new Date(lastSyncAt).toLocaleDateString()}
+                                    </span>
+                                  ) : null}
+                                  {errorMessage ? (
+                                    <span className="inline-flex items-center gap-1 text-[11px] text-red-600">
+                                      <AlertCircle className="h-3 w-3" />
+                                      {errorMessage}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+                              {isCurrent ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={handleSync}
+                                    disabled={syncing || !canSync}
+                                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    <RefreshCw className={cn("w-3.5 h-3.5", syncing && "animate-spin")} />
+                                    {syncing ? 'Syncing…' : 'Sync Now'}
+                                  </button>
+                                  {isNango ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleVerifyNango(provider.key)}
+                                      disabled={connecting}
+                                      className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                      title="Refresh from Nango if OAuth completed externally"
+                                    >
+                                      Verify
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    onClick={handleDisconnect}
+                                    disabled={connecting}
+                                    className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
+                                  >
+                                    <Link2Off className="w-4 h-4" />
+                                    Disconnect
+                                  </button>
+                                </>
+                              ) : canConnect ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleConnect(provider)}
+                                  disabled={connecting}
+                                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                >
+                                  {connecting ? 'Connecting...' : 'Connect'}
+                                </button>
+                              ) : canSwitch ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSwitchProvider(provider)}
+                                  disabled={connecting}
+                                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                                >
+                                  {connecting ? 'Switching...' : 'Switch'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                                >
+                                  {isPreview ? 'Connect' : 'Coming Soon'}
+                                </button>
+                              )}
                             </div>
                           </div>
-
-                          {provider.available ? (
-                            <div className="flex gap-2">
-                              <button
-                                onClick={() => handleVerifyNango(provider.key)}
-                                disabled={connecting}
-                                className="px-3 py-2 bg-secondary text-foreground border border-border rounded-lg text-sm font-medium hover:bg-secondary/80 disabled:opacity-50"
-                                title="If you completed OAuth but don't see the connection, click to sync from Nango"
-                              >
-                                <RefreshCw className={cn("w-4 h-4", connecting && "animate-spin")} />
-                              </button>
-                              <button
-                                onClick={() => handleConnect(provider)}
-                                disabled={connecting}
-                                className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                              >
-                                {connecting ? 'Connecting...' : 'Connect'}
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="px-3 py-1.5 bg-secondary text-muted-foreground rounded-lg text-xs">
-                              Coming Soon
-                            </span>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
-                    <p className="text-xs text-muted-foreground text-center pt-2">
-                      <RefreshCw className="w-3 h-3 inline-block mr-1" />
-                      Click the sync button if you completed OAuth but don't see the connection.
+                    <p className="text-xs text-muted-foreground text-center pt-3">
+                      Only one accounting integration per business is allowed.
                     </p>
                   </div>
                 )}
+
+                <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                  <div className="mb-3 flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-foreground">Mail Integrations (Preview)</h3>
+                      <p className="text-xs text-muted-foreground">
+                        Gmail and Outlook are visible now and will be enabled after the `mailcli` rollout.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {(['gmail', 'outlook'] as const).map((provider) => (
+                      <div
+                        key={provider}
+                        className="rounded-xl border border-border bg-secondary/30 p-4 opacity-70 blur-[0.45px]"
+                        aria-disabled="true"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0">
+                            {PROVIDER_ICONS[provider] ? (
+                              <img
+                                src={PROVIDER_ICONS[provider]}
+                                alt={MAIL_PREVIEW_META[provider].label}
+                                className="h-7 w-7"
+                              />
+                            ) : (
+                              <Link2 className="h-4 w-4 text-muted-foreground" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <p className="font-medium text-foreground">{MAIL_PREVIEW_META[provider].label}</p>
+                                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-slate-400" />
+                                  <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    Preview
+                                  </span>
+                                </div>
+                                <p className="text-xs text-muted-foreground">{MAIL_PREVIEW_META[provider].blurb}</p>
+                              </div>
+                            </div>
+
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                mail
+                              </span>
+                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                source: mailcli
+                              </span>
+                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                Coming soon
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+                          <button
+                            type="button"
+                            disabled
+                            className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                          >
+                            Connect
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
                 {isOverlord ? (
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
@@ -1130,7 +1279,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                     disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
                                     className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
-                                    Test Connection
+                                    Verify
                                   </button>
                                   <button
                                     type="button"

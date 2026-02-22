@@ -35,6 +35,8 @@ locals {
   bookkeeper_browser_internal_url = "http://stimulir-bookkeeper-browser-service.${local.service_discovery_namespace}:8888"
   research_browser_internal_url   = "http://stimulir-research-browser-service.${local.service_discovery_namespace}:8888"
   agent_auth_internal_url         = "http://stimulir-agent-auth-service.${local.service_discovery_namespace}:8888"
+  accountingcli_internal_url      = "http://stimulir-accountingcli.${local.service_discovery_namespace}:8000"
+  doccli_internal_url             = "http://stimulir-doccli.${local.service_discovery_namespace}:8000"
 
   repositories = [
     "stimulir-api",
@@ -59,6 +61,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/nango"], null),
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
+    try(module.secrets_manager.secret_arns["backend/accounting"], null),
   ])
   choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_ping_image_effective = trimspace(var.agent_ping_image) != "" ? trimspace(var.agent_ping_image) : "ghcr.io/tosi-n/agent-ping:0.1.0"
@@ -87,6 +90,8 @@ locals {
     RESEARCH_BROWSER_SERVICE_URL                  = local.research_browser_internal_url
     AGENT_AUTH_SERVICE_URL                        = local.agent_auth_internal_url
     AGENT_AUTH_PUBLIC_URL                         = local.agent_auth_public_url
+    ACCOUNTINGCLI_URL                             = local.accountingcli_internal_url
+    DOCCLI_URL                                    = local.doccli_internal_url
     NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK = "true"
   }
 
@@ -173,6 +178,110 @@ locals {
       })
       secrets = {
         SANDBOX_AGENT_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+      }
+    }
+    "stimulir-accountingcli" = {
+      image         = var.accountingcli_api_image
+      cpu           = 1024
+      memory        = 2048
+      port          = 8000
+      desired_count = var.accountingcli_api_desired_count
+      environment = {
+        CHOREO_SERVER_URL            = local.choreo_internal_url
+        BACKEND_PUBLIC_ORIGIN        = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
+        QUICKBOOKS_ENV               = var.quickbooks_env
+        QUICKBOOKS_BASE_URL          = var.quickbooks_base_url
+        FREE_AGENT_AUTHORIZATION_URL = var.free_agent_authorization_url
+        FREE_AGENT_TOKEN_URL         = var.free_agent_token_url
+        FREE_AGENT_BASE_URL          = var.free_agent_base_url
+      }
+      secrets = {
+        ACCOUNTINGCLI_INTERNAL_API_KEY     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_INTERNAL_API_KEY::"
+        ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY::"
+        ACCOUNTINGCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        XERO_CLIENT_ID                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_ID::"
+        XERO_CLIENT_SECRET                 = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_SECRET::"
+        XERO_SCOPE                         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_SCOPE::"
+        XERO_AUTHORIZATION_URL             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_AUTHORIZATION_URL::"
+        XERO_TOKEN_URL                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_TOKEN_URL::"
+        XERO_REVOKE_TOKEN_URL              = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_REVOKE_TOKEN_URL::"
+        XERO_BASE_URL                      = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_BASE_URL::"
+        QUICKBOOKS_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_ID::"
+        QUICKBOOKS_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_SECRET::"
+        QUICKBOOKS_SCOPE                   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_SCOPE::"
+        QUICKBOOKS_AUTHORIZATION_URL       = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_AUTHORIZATION_URL::"
+        QUICKBOOKS_TOKEN_URL               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_TOKEN_URL::"
+        FREE_AGENT_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_ID::"
+        FREE_AGENT_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_SECRET::"
+        FREE_AGENT_REVOKE_TOKEN_URL        = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_REVOKE_TOKEN_URL::"
+      }
+    }
+    "stimulir-accountingcli-worker" = {
+      image         = var.accountingcli_worker_image
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.accountingcli_worker_desired_count
+      environment = {
+        CHOREO_SERVER_URL            = local.choreo_internal_url
+        BACKEND_PUBLIC_ORIGIN        = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
+        QUICKBOOKS_ENV               = var.quickbooks_env
+        QUICKBOOKS_BASE_URL          = var.quickbooks_base_url
+        FREE_AGENT_AUTHORIZATION_URL = var.free_agent_authorization_url
+        FREE_AGENT_TOKEN_URL         = var.free_agent_token_url
+        FREE_AGENT_BASE_URL          = var.free_agent_base_url
+      }
+      secrets = {
+        ACCOUNTINGCLI_INTERNAL_API_KEY     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_INTERNAL_API_KEY::"
+        ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY::"
+        ACCOUNTINGCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        XERO_CLIENT_ID                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_ID::"
+        XERO_CLIENT_SECRET                 = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_SECRET::"
+        XERO_SCOPE                         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_SCOPE::"
+        XERO_AUTHORIZATION_URL             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_AUTHORIZATION_URL::"
+        XERO_TOKEN_URL                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_TOKEN_URL::"
+        XERO_REVOKE_TOKEN_URL              = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_REVOKE_TOKEN_URL::"
+        XERO_BASE_URL                      = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_BASE_URL::"
+        QUICKBOOKS_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_ID::"
+        QUICKBOOKS_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_SECRET::"
+        QUICKBOOKS_SCOPE                   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_SCOPE::"
+        QUICKBOOKS_AUTHORIZATION_URL       = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_AUTHORIZATION_URL::"
+        QUICKBOOKS_TOKEN_URL               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_TOKEN_URL::"
+        FREE_AGENT_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_ID::"
+        FREE_AGENT_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_SECRET::"
+        FREE_AGENT_REVOKE_TOKEN_URL        = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_REVOKE_TOKEN_URL::"
+      }
+    }
+    "stimulir-doccli" = {
+      image         = var.doccli_api_image
+      cpu           = 1024
+      memory        = 2048
+      port          = 8000
+      desired_count = var.doccli_api_desired_count
+      environment = {
+        CHOREO_SERVER_URL           = local.choreo_internal_url
+        BACKEND_INTERNAL_UPLOAD_URL = "${local.api_internal_url}/api/v1/internal/media/upload"
+        HYBRIE_API_URL              = local.hybrie_internal_url
+      }
+      secrets = {
+        DOCCLI_DATABASE_URL = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        DOCCLI_VISION_MODEL = "${try(module.secrets_manager.secret_arns["backend/doccli"], "")}:DOCCLI_VISION_MODEL::"
+        HYBRIE_API_KEY      = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+      }
+    }
+    "stimulir-doccli-worker" = {
+      image         = var.doccli_worker_image
+      cpu           = 1024
+      memory        = 2048
+      desired_count = var.doccli_worker_desired_count
+      environment = {
+        CHOREO_SERVER_URL           = local.choreo_internal_url
+        BACKEND_INTERNAL_UPLOAD_URL = "${local.api_internal_url}/api/v1/internal/media/upload"
+        HYBRIE_API_URL              = local.hybrie_internal_url
+      }
+      secrets = {
+        DOCCLI_DATABASE_URL = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        DOCCLI_VISION_MODEL = "${try(module.secrets_manager.secret_arns["backend/doccli"], "")}:DOCCLI_VISION_MODEL::"
+        HYBRIE_API_KEY      = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
       }
     }
     "stimulir-choreo" = {
@@ -743,9 +852,35 @@ module "secrets_manager" {
     # Do not manage legacy provider secrets.
     "backend/hybrie",
     "backend/notification",
+    "backend/accounting",
+    "backend/doccli",
     "frontend/public",
     "apple/signing",
   ]
+  secret_values = {
+    "backend/accounting" = {
+      ACCOUNTINGCLI_INTERNAL_API_KEY     = "REPLACE_ME"
+      ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
+      XERO_CLIENT_ID                     = "REPLACE_ME"
+      XERO_CLIENT_SECRET                 = "REPLACE_ME"
+      XERO_SCOPE                         = "offline_access"
+      XERO_AUTHORIZATION_URL             = "https://login.xero.com/identity/connect/authorize"
+      XERO_TOKEN_URL                     = "https://identity.xero.com/connect/token"
+      XERO_REVOKE_TOKEN_URL              = ""
+      XERO_BASE_URL                      = "https://api.xero.com"
+      QUICKBOOKS_CLIENT_ID               = "REPLACE_ME"
+      QUICKBOOKS_CLIENT_SECRET           = "REPLACE_ME"
+      QUICKBOOKS_SCOPE                   = "com.intuit.quickbooks.accounting"
+      QUICKBOOKS_AUTHORIZATION_URL       = "https://appcenter.intuit.com/connect/oauth2"
+      QUICKBOOKS_TOKEN_URL               = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
+      FREE_AGENT_CLIENT_ID               = "REPLACE_ME"
+      FREE_AGENT_CLIENT_SECRET           = "REPLACE_ME"
+      FREE_AGENT_REVOKE_TOKEN_URL        = ""
+    }
+    "backend/doccli" = {
+      DOCCLI_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
+    }
+  }
   tags = local.tags
 }
 

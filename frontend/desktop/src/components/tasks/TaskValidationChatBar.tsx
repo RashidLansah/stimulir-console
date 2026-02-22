@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Beaker, FileText, Image, Link2, Monitor, Plus, Radar, Send, Terminal, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { Beaker, Camera, FileText, Image, Link2, Monitor, Plus, Radar, Send, Terminal, UserPlus } from 'lucide-react';
 import type { Task } from './TaskCard';
 import { buildSeedContext, parseAgentIntent, type ViewMode } from '@/lib/tasks/agent-intent';
 import { cn } from '@/lib/utils';
@@ -18,6 +18,8 @@ interface TaskValidationChatBarProps {
   onContext: (taskId: string) => Promise<void> | void;
   onAsk: (seed: string, query: string, taskId?: string) => Promise<void> | void;
   onError: (message: string) => void;
+  onAttachBankStatement?: (file: File) => Promise<void> | void;
+  bankStatementUploadBusy?: boolean;
   extraActions?: Array<{
     id: string;
     label: string;
@@ -60,6 +62,8 @@ export function TaskValidationChatBar({
   onContext,
   onAsk,
   onError,
+  onAttachBankStatement,
+  bankStatementUploadBusy = false,
   extraActions,
 }: TaskValidationChatBarProps) {
   const [input, setInput] = useState('');
@@ -69,6 +73,10 @@ export function TaskValidationChatBar({
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const statementFileInputRef = useRef<HTMLInputElement | null>(null);
+  const statementImageInputRef = useRef<HTMLInputElement | null>(null);
+  const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
   const [executionTarget, setExecutionTarget] = useState<ExecutionTarget>(() => {
     try {
       const raw = localStorage.getItem('stimulir_task_chat_exec_target_v1');
@@ -90,7 +98,40 @@ export function TaskValidationChatBar({
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
     return ua.includes('electron') ? 'desktop' : 'web';
   }, []);
+  const isMobileClient = useMemo(() => {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+    return ua.includes('iphone') || ua.includes('ipad') || ua.includes('android') || ua.includes('mobile');
+  }, []);
   const localModeAllowed = clientPlatform === 'desktop';
+  const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
+  const cameraCaptureEnabled = false;
+  const primaryAttachLabel = isMobileClient ? 'Camera' : 'Screenshot';
+
+  const openStatementPicker = useCallback(
+    (mode: 'camera' | 'photos' | 'files') => {
+      if (!onAttachBankStatement || bankStatementUploadBusy) return;
+      if (mode === 'camera') {
+        // Camera/screenshot capture disabled for now in action bar.
+        return;
+      }
+      if (mode === 'photos') {
+        statementImageInputRef.current?.click();
+        return;
+      }
+      statementFileInputRef.current?.click();
+    },
+    [bankStatementUploadBusy, onAttachBankStatement]
+  );
+
+  const handleStatementInputChange = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.currentTarget.value = '';
+      if (!file || !onAttachBankStatement) return;
+      await onAttachBankStatement(file);
+    },
+    [onAttachBankStatement]
+  );
 
   const targetTask = useMemo(() => {
     if (viewMode === 'swipe') return currentTask;
@@ -271,6 +312,25 @@ export function TaskValidationChatBar({
   const suggestionsOpen = false;
   const toolsOpen = toolsMenuOpen && toolsSuggestions.length > 0;
 
+  useEffect(() => {
+    if (!toolsOpen && !suggestionsOpen) return;
+
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (composerRef.current && composerRef.current.contains(target)) return;
+      setToolsMenuOpen(false);
+      setMentionDismissed(true);
+    };
+
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside, { passive: true });
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [suggestionsOpen, toolsOpen]);
+
   const submit = async () => {
     const text = input.trim();
     if (!text || isSubmitting) return;
@@ -386,7 +446,7 @@ export function TaskValidationChatBar({
           ) : null}
           <span className="text-muted-foreground/70">{executionHint}</span>
         </div>
-          <div className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
+          <div ref={composerRef} className="flex items-end gap-3 rounded-2xl border border-border bg-card px-4 py-3 shadow-sm transition-shadow focus-within:border-primary/40 focus-within:shadow-[0_0_0_3px_hsl(var(--primary)/0.10)]">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
@@ -407,39 +467,57 @@ export function TaskValidationChatBar({
                    <div className="px-3 py-2 text-[10px] font-semibold text-muted-foreground/70">Tools</div>
                    <div className="px-3 pb-2">
                      <div className="flex items-center gap-2">
-                       <button
-                         type="button"
-                         disabled
-                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                         title="Coming soon"
-                       >
-                         <span className="inline-flex items-center justify-center gap-1.5">
-                           <Monitor className="h-3.5 w-3.5" />
-                           Screenshot
-                         </span>
-                       </button>
-                       <button
-                         type="button"
-                         disabled
-                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                         title="Coming soon"
-                       >
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('camera')}
+                          disabled={!canAttachStatement || !cameraCaptureEnabled}
+                          className={cn(
+                            'flex-1 rounded-xl border px-3 py-2 text-[12px] font-semibold transition-colors',
+                            canAttachStatement && cameraCaptureEnabled
+                              ? 'border-border bg-[hsl(var(--accent,28_30%_95%))] text-foreground hover:bg-secondary/50'
+                              : 'border-border bg-secondary/30 text-muted-foreground/70 cursor-not-allowed'
+                          )}
+                          title="Camera/Screenshot currently unavailable"
+                        >
+                          <span className="inline-flex items-center justify-center gap-1.5">
+                            {isMobileClient ? <Camera className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
+                            {primaryAttachLabel}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('photos')}
+                          disabled={!canAttachStatement}
+                          className={cn(
+                            'flex-1 rounded-xl border px-3 py-2 text-[12px] font-semibold transition-colors',
+                            canAttachStatement
+                              ? 'border-border bg-[hsl(var(--accent,28_30%_95%))] text-foreground hover:bg-secondary/50'
+                              : 'border-border bg-secondary/30 text-muted-foreground/70 cursor-not-allowed'
+                          )}
+                          title="Select statement photo"
+                        >
                          <span className="inline-flex items-center justify-center gap-1.5">
                            <Image className="h-3.5 w-3.5" />
                            Photos
                          </span>
                        </button>
-                       <button
-                         type="button"
-                         disabled
-                         className="flex-1 rounded-xl border border-border bg-secondary/30 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                         title="Coming soon"
-                       >
-                         <span className="inline-flex items-center justify-center gap-1.5">
-                           <FileText className="h-3.5 w-3.5" />
-                           Files
-                         </span>
-                       </button>
+                        <button
+                          type="button"
+                          onClick={() => openStatementPicker('files')}
+                          disabled={!canAttachStatement}
+                          className={cn(
+                            'flex-1 rounded-xl border px-3 py-2 text-[12px] font-semibold transition-colors',
+                            canAttachStatement
+                              ? 'border-border bg-[hsl(var(--accent,28_30%_95%))] text-foreground hover:bg-secondary/50'
+                              : 'border-border bg-secondary/30 text-muted-foreground/70 cursor-not-allowed'
+                          )}
+                          title="Select statement PDF"
+                        >
+                          <span className="inline-flex items-center justify-center gap-1.5">
+                            <FileText className="h-3.5 w-3.5" />
+                            {bankStatementUploadBusy ? 'Processing...' : 'Files'}
+                          </span>
+                        </button>
                      </div>
                    </div>
                    <div className="max-h-[240px] overflow-auto">
@@ -552,6 +630,28 @@ export function TaskValidationChatBar({
             <Send className="h-4 w-4" />
           </button>
         </div>
+        <input
+          ref={statementCameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
+        <input
+          ref={statementImageInputRef}
+          type="file"
+          accept="image/*,.heic,.heif"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
+        <input
+          ref={statementFileInputRef}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
       </div>
     </div>
   );

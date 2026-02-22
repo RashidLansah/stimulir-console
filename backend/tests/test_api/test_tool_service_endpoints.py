@@ -95,6 +95,31 @@ def test_internal_media_upload_requires_internal_key(monkeypatch):
         assert body["business_profile_id"] == "bp-1"
 
 
+def test_internal_media_upload_allows_doccli_without_key(monkeypatch):
+    from app.api.v1 import internal_media
+
+    monkeypatch.setattr(internal_media.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
+    monkeypatch.setattr(internal_media.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+    monkeypatch.setattr(internal_media.settings, "DOCCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(
+        internal_media.supabase_storage_service,
+        "upload_generic",
+        AsyncMock(return_value="https://example.com/doc"),
+    )
+
+    app = FastAPI()
+    app.include_router(internal_media.router, prefix="/api/v1/internal/media")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/internal/media/upload",
+            files={"file": ("statement.csv", b"csv", "text/csv")},
+            data={"business_profile_id": "bp-1", "provider": "doccli"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["url"] == "https://example.com/doc"
+
+
 def test_tool_mail_authorize_url_proxies(monkeypatch):
     from app.api.v1 import tool_mail
 
@@ -196,7 +221,6 @@ def test_tool_doc_create_job_proxies(monkeypatch):
     [
         ("app.api.v1.tool_mail", "MAILCLI_INTERNAL_API_KEY"),
         ("app.api.v1.tool_accounting", "ACCOUNTINGCLI_INTERNAL_API_KEY"),
-        ("app.api.v1.tool_doc", "DOCCLI_INTERNAL_API_KEY"),
     ],
 )
 def test_tool_endpoints_500_when_not_configured(monkeypatch, module_path: str, attr: str):
@@ -224,5 +248,37 @@ def test_tool_endpoints_500_when_not_configured(monkeypatch, module_path: str, a
             )
 
         assert resp.status_code == 500
+
+    app.dependency_overrides.clear()
+
+
+def test_tool_doc_allows_empty_internal_key(monkeypatch):
+    from app.api.v1 import tool_doc
+
+    monkeypatch.setattr(tool_doc.settings, "DOCCLI_URL", "http://doccli:8000")
+    monkeypatch.setattr(tool_doc.settings, "DOCCLI_INTERNAL_API_KEY", "")
+
+    expected = [("POST", "http://doccli:8000/internal/bank-statement/jobs")]
+    responses = {
+        ("POST", "http://doccli:8000/internal/bank-statement/jobs"): ({"job_id": "j1"}, 200)
+    }
+
+    def _fake_ctor(*args, **kwargs):
+        return _FakeAsyncClient(expected=expected.copy(), responses=responses.copy())
+
+    monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.include_router(tool_doc.router, prefix="/api/v1/tool-doc")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-doc/bank-statement/jobs",
+            headers={"Authorization": "Bearer test"},
+            json={"business_profile_id": "bp-1", "input_file_url": "https://example.com/in.pdf"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["job_id"] == "j1"
 
     app.dependency_overrides.clear()

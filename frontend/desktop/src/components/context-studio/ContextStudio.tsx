@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Beaker,
@@ -33,6 +33,13 @@ import type { ChatAttachment, StreamEvent } from '@/lib/types/agent-chat';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
 import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
+import { useToast } from '@/components/ui/toaster';
+import {
+  createBankStatementJob,
+  ingestBankStatementJob,
+  pollUntilTerminal,
+  uploadBankStatement,
+} from '@/lib/api/bank-statements';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
   const base = parsed.identifier || parsed.id || `artifact-${Date.now()}`;
@@ -196,6 +203,8 @@ function ChatInputArea({
   onInvokeTool,
   activeTool,
   isMobilePlatform,
+  onAttachBankStatement,
+  bankStatementUploadBusy = false,
 }: {
   pinnedItems: ContextStudioPinnedItem[];
   onRemovePinnedItem?: (id: string) => void;
@@ -215,6 +224,8 @@ function ChatInputArea({
   onInvokeTool?: (tool: ContextStudioTool) => void;
   activeTool?: ContextStudioTool | null;
   isMobilePlatform: boolean;
+  onAttachBankStatement?: (file: File) => Promise<void>;
+  bankStatementUploadBusy?: boolean;
 }) {
   const showPinnedTray = pinnedItems.length > 0;
   const canOpenTools = Boolean(
@@ -228,6 +239,9 @@ function ChatInputArea({
   const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
   const [toolsDrawerQuery, setToolsDrawerQuery] = useState('');
   const toolsSearchRef = useRef<HTMLInputElement | null>(null);
+  const statementFileInputRef = useRef<HTMLInputElement | null>(null);
+  const statementImageInputRef = useRef<HTMLInputElement | null>(null);
+  const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
   const connectedSoftTools = useMemo(() => {
     const allowed = new Set((toolTags || []).map((t) => String(t || '').trim().toLowerCase()).filter(Boolean));
     return SOFT_TOOL_DESCRIPTORS.filter((soft) => allowed.has(soft.tag)).map((soft) => soft.command);
@@ -248,6 +262,30 @@ function ChatInputArea({
     const match = input.match(/(^|\\s)(@\\S*)$/);
     return match ? match[2] : '';
   }, [input]);
+
+  const canAttachStatement = Boolean(onAttachBankStatement) && !bankStatementUploadBusy;
+  const cameraCaptureEnabled = false;
+
+  const openStatementPicker = useCallback((kind: 'camera' | 'photos' | 'files') => {
+    if (!onAttachBankStatement || bankStatementUploadBusy) return;
+    if (kind === 'camera') {
+      // Camera/screenshot capture disabled for now in Context Studio.
+      return;
+    }
+    if (kind === 'photos') {
+      statementImageInputRef.current?.click();
+      return;
+    }
+    statementFileInputRef.current?.click();
+  }, [bankStatementUploadBusy, onAttachBankStatement]);
+
+  const handleStatementInputChange = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !onAttachBankStatement) return;
+    await onAttachBankStatement(file);
+    setToolsDrawerOpen(false);
+  }, [onAttachBankStatement]);
 
   const insertSuggestion = useCallback((command: string) => {
     setInput((prev) => prev.replace(/(^|\\s)@\\S*$/, `$1${command} `));
@@ -607,7 +645,7 @@ function ChatInputArea({
 	                      <div className="min-w-0">
 	                        <div className="text-[12px] font-bold text-foreground">Tools</div>
 	                        <div className="mt-0.5 text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-	                          Type to filter, click to insert. Camera/photos/files coming soon.
+                          Type to filter, click to insert. Attach bank statements with photos/files.
 	                        </div>
 	                      </div>
 	                      <button
@@ -632,20 +670,22 @@ function ChatInputArea({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('camera')}
+                      disabled={!canAttachStatement || !cameraCaptureEnabled}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title="Camera/Screenshot currently unavailable"
                     >
                       <span className="inline-flex items-center justify-center gap-1.5">
-                        <Camera className="h-3.5 w-3.5" />
-                        Camera
+                        {isMobilePlatform ? <Camera className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
+                        {isMobilePlatform ? 'Camera' : 'Screenshot'}
                       </span>
                     </button>
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('photos')}
+                      disabled={!canAttachStatement}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
                     >
                       <span className="inline-flex items-center justify-center gap-1.5">
                         <Image className="h-3.5 w-3.5" />
@@ -654,13 +694,14 @@ function ChatInputArea({
                     </button>
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('files')}
+                      disabled={!canAttachStatement}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
                     >
                       <span className="inline-flex items-center justify-center gap-1.5">
                         <FileText className="h-3.5 w-3.5" />
-                        Files
+                        {bankStatementUploadBusy ? 'Processing...' : 'Files'}
                       </span>
                     </button>
                   </div>
@@ -852,6 +893,29 @@ function ChatInputArea({
           </div>
         </div>
 
+        <input
+          ref={statementCameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
+        <input
+          ref={statementImageInputRef}
+          type="file"
+          accept="image/*,.heic,.heif"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
+        <input
+          ref={statementFileInputRef}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="hidden"
+          onChange={handleStatementInputChange}
+        />
+
         {/* Mobile: tools drawer triggered by + */}
         <AnimatePresence>
           {isMobilePlatform && toolsDrawerOpen ? (
@@ -876,7 +940,7 @@ function ChatInputArea({
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="text-sm font-bold text-foreground">Tools</div>
-                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Camera/photos/files coming soon.</div>
+                      <div className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]/70">Type to filter, tap to insert. Attach bank statements with photos/files.</div>
                     </div>
                     <button
                       type="button"
@@ -899,27 +963,30 @@ function ChatInputArea({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('camera')}
+                      disabled={!canAttachStatement || !cameraCaptureEnabled}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title="Camera/Screenshot currently unavailable"
                     >
-                      Camera (soon)
+                      Camera
                     </button>
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('photos')}
+                      disabled={!canAttachStatement}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title={onAttachBankStatement ? "Select statement photo" : "Bank statement intake available in Finance workspace"}
                     >
-                      Photos (soon)
+                      Photos
                     </button>
                     <button
                       type="button"
-                      disabled
-                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70 cursor-not-allowed"
-                      title="Coming soon"
+                      onClick={() => openStatementPicker('files')}
+                      disabled={!canAttachStatement}
+                      className="flex-1 rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-[hsl(var(--chat-muted,30_10%_55%))]/70"
+                      title={onAttachBankStatement ? "Select statement PDF" : "Bank statement intake available in Finance workspace"}
                     >
-                      Files (soon)
+                      {bankStatementUploadBusy ? 'Processing...' : 'Files'}
                     </button>
                   </div>
                 </div>
@@ -1033,8 +1100,10 @@ export function ContextStudio({
   layout = { variant: 'fullpage', defaultMode: 'chat_only' },
 }: ContextStudioProps) {
   const { user } = useAuth();
+  const { addToast } = useToast();
   const [input, setInput] = useState(chat.initialPrompt || '');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const seededOnceRef = useRef(false);
   const [lastParsedMessageIds, setLastParsedMessageIds] = useState<Set<string>>(new Set());
   const [artifactMenuOpen, setArtifactMenuOpen] = useState(false);
@@ -1107,6 +1176,12 @@ export function ContextStudio({
     }
     return deduped;
   }, [chat.pinnedAttachments, runtimePinnedAttachments]);
+
+  const businessProfileId = useMemo(() => {
+    const raw = (chat.sessionMetadata as Record<string, any> | undefined)?.businessProfileId;
+    if (typeof raw !== 'string') return '';
+    return raw.trim();
+  }, [chat.sessionMetadata]);
 
   const buildDeveloperWorkerPin = useCallback((): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
     const fallback = {
@@ -1276,6 +1351,60 @@ export function ContextStudio({
     setRuntimePinnedItems([]);
     setRuntimePinnedAttachments([]);
   }, [pinnedContext?.onClear]);
+
+  const handleAttachBankStatement = useCallback(
+    async (file: File) => {
+      if (chat.transport !== 'finance') {
+        addToast('Bank statement ingestion is only available in Finance workspace.', 'info');
+        return;
+      }
+      if (!businessProfileId) {
+        const msg = 'Select a business profile before uploading a bank statement.';
+        setLocalError(msg);
+        addToast(msg, 'warning');
+        return;
+      }
+
+      setBankStatementUploadBusy(true);
+      try {
+        setLocalError(null);
+        addToast(`Uploading ${file.name}...`, 'info', 1800);
+        const upload = await uploadBankStatement(file, businessProfileId);
+        const job = await createBankStatementJob({
+          business_profile_id: businessProfileId,
+          input_file_url: upload.input_file_url,
+        });
+        const finished = await pollUntilTerminal(job.job_id, {
+          timeoutMs: 300_000,
+          intervalMs: 2_000,
+        });
+        if (finished.status !== 'completed') {
+          throw new Error(finished.error || 'Bank statement extraction failed');
+        }
+        const ingest = await ingestBankStatementJob(job.job_id, businessProfileId);
+        if (ingest.tasks_created > 0) {
+          addToast(
+            `Created ${ingest.tasks_created} bank transaction task${ingest.tasks_created === 1 ? '' : 's'}.`,
+            'success',
+            3200
+          );
+        } else {
+          addToast(
+            `No new tasks created (${ingest.tasks_deduped} duplicates skipped).`,
+            'info',
+            3200
+          );
+        }
+      } catch (err: any) {
+        const msg = err?.message || 'Bank statement ingestion failed';
+        setLocalError(msg);
+        addToast(msg, 'error');
+      } finally {
+        setBankStatementUploadBusy(false);
+      }
+    },
+    [addToast, businessProfileId, chat.transport]
+  );
 
   useEffect(() => {
     if (!artifactMenuOpen) return;
@@ -1854,6 +1983,8 @@ export function ContextStudio({
                     onInvokeTool={handleInvokeTool}
                     activeTool={activeTool}
                     isMobilePlatform={isMobilePlatform}
+                    onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                    bankStatementUploadBusy={bankStatementUploadBusy}
                   />
                 </div>
               </Panel>
@@ -1893,6 +2024,8 @@ export function ContextStudio({
                 onInvokeTool={handleInvokeTool}
                 activeTool={activeTool}
                 isMobilePlatform={isMobilePlatform}
+                onAttachBankStatement={chat.transport === 'finance' ? handleAttachBankStatement : undefined}
+                bankStatementUploadBusy={bankStatementUploadBusy}
               />
             </div>
           )}

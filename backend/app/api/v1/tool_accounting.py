@@ -68,9 +68,28 @@ async def authorize_url(
 @router.get("/oauth/callback/{provider}")
 async def callback(provider: str, request: Request):
     callback_url = str(request.url)
-    await _accountingcli_post(f"/internal/oauth/{provider}/exchange", json_body={"callback_url": callback_url})
-    q = urllib.parse.urlencode({"oauth": "success", "provider": provider})
-    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}?{q}", status_code=302)
+    try:
+        result = await _accountingcli_post(
+            f"/internal/oauth/{provider}/exchange",
+            json_body={"callback_url": callback_url},
+        )
+        connection_id = str(result.get("business_profile_id") or "")
+        params = {
+            "provider": provider,
+            "status": "success",
+        }
+        if connection_id:
+            params["connection_id"] = connection_id
+        q = urllib.parse.urlencode(params)
+    except Exception as e:
+        q = urllib.parse.urlencode(
+            {
+                "provider": provider,
+                "status": "error",
+                "error": str(e),
+            }
+        )
+    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}/integrations/callback?{q}", status_code=302)
 
 
 @router.get("/oauth/{provider}/status")

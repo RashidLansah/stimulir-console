@@ -66,7 +66,7 @@ function parseDevWorkerError(error: any, fallback: string): DevWorkerErrorDetail
   }
   if (statusCode === 403) {
     return {
-      message: 'Developer worker requires Overlord permission for EngineeringOps.',
+      message: 'Developer worker requires Overlord permission for Engineering.',
       errorCode: 'DEVELOPER_WORKER_FORBIDDEN',
       retryable: false,
       availabilityState: 'offline',
@@ -243,7 +243,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     setIsLoading(true);
     setError(null);
     setErrorDetail(null);
-    
+
     try {
       const existingSessions = await developerWorkerApi.sessions.list({
         chatSessionId,
@@ -274,14 +274,14 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
         chatSessionId,
         ...opts,
       });
-      
+
       setSession(response.session);
-      
+
       if (autoConnect) {
         connectStream(response.session.id);
         startKeepAlive(response.session.id);
       }
-      
+
       return response.session;
     } catch (err: any) {
       const parsed = parseDevWorkerError(err, 'Failed to create developer session');
@@ -344,7 +344,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     setErrorDetail(null);
     setCurrentOutput('');
     outputBufferRef.current = '';
-    
+
     try {
       const response = await developerWorkerApi.actions.execute({
         sessionId: session.id,
@@ -385,7 +385,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
 
   const readFile = useCallback(async (path: string): Promise<string> => {
     if (!session) throw new Error('No active developer session');
-    
+
     const content = await developerWorkerApi.files.read(session.id, path);
     return content.content;
   }, [session]);
@@ -409,7 +409,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       return [];
     }
     if (!session) throw new Error('No active developer session');
-    
+
     return developerWorkerApi.files.list(session.id, path);
   }, [capabilities, session]);
 
@@ -421,7 +421,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
       return [];
     }
     if (!session) throw new Error('No active developer session');
-    
+
     return developerWorkerApi.files.search(session.id, pattern, options);
   }, [capabilities, session]);
 
@@ -468,7 +468,7 @@ export function useDevSession(options: UseDevSessionOptions): UseDevSessionRetur
     error,
     errorDetail,
     capabilities,
-    
+
     // Actions
     createSession,
     refreshCapabilities,
