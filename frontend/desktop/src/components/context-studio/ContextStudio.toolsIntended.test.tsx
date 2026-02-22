@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
 import { ContextStudio } from './ContextStudio';
+import { ToastProvider } from '@/components/ui/toaster';
 
 vi.mock('@/lib/hooks/useAgentChat', () => ({
   useAgentChat: vi.fn(() => ({
@@ -39,8 +41,10 @@ vi.mock('@/lib/auth/auth-context', () => ({
 }));
 
 describe('ContextStudio toolsIntended tags', () => {
+  const renderStudio = (node: ReactNode) => render(<ToastProvider>{node}</ToastProvider>);
+
   it('renders tool tags when provided in session metadata', () => {
-    render(
+    renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace', subtitle: 'Sub' }}
         chat={{
@@ -56,7 +60,7 @@ describe('ContextStudio toolsIntended tags', () => {
   });
 
   it('does not render tool tags when toolsIntended is missing', () => {
-    render(
+    renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
         chat={{
@@ -73,7 +77,7 @@ describe('ContextStudio toolsIntended tags', () => {
 
   it('caps tool tags at 12 entries', () => {
     const tools = Array.from({ length: 20 }).map((_, idx) => `tool_${idx}`);
-    render(
+    renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
         chat={{
@@ -89,4 +93,3 @@ describe('ContextStudio toolsIntended tags', () => {
     expect(screen.queryByText('tool_12')).toBeNull();
   });
 });
-
