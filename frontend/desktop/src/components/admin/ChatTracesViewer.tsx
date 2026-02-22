@@ -177,8 +177,8 @@ export function TracesViewer() {
   ] as const;
 
   const ENGINEERING_CATEGORIES = [
-    { id: 'engineering_all', label: 'All Engineering', icon: Cpu, description: 'All EngineeringOps traces' },
-    { id: 'engineering_chat', label: 'Engineering: Chat', icon: MessageSquare, description: 'EngineeringOps Context Studio chats' },
+    { id: 'engineering_all', label: 'All Engineering', icon: Cpu, description: 'All Engineering traces' },
+    { id: 'engineering_chat', label: 'Engineering: Chat', icon: MessageSquare, description: 'Engineering Context Studio chats' },
     { id: 'engineering_devworker', label: 'Engineering: Dev Worker', icon: Terminal, description: 'Developer Worker task handoffs' },
   ] as const;
 
@@ -607,7 +607,7 @@ export function TracesViewer() {
           <Filter className="w-4 h-4 text-muted-foreground" />
           <span className="text-sm text-muted-foreground">Category:</span>
         </div>
-        
+
         {/* Main categories (All Traces, Worker Tasks) */}
         <div className="flex items-center gap-1">
           {MAIN_CATEGORIES.map((cat) => {
@@ -633,7 +633,7 @@ export function TracesViewer() {
                 <span>{cat.label}</span>
                 {/* Floating badge for category type */}
                 {BadgeIcon && (
-                  <span 
+                  <span
                     className={cn(
                       "absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-card border border-border shadow-sm",
                       cat.badge?.color
@@ -798,14 +798,14 @@ export function TracesViewer() {
               showGrowthDropdown && "rotate-180"
             )} />
             {/* Floating Admin badge for Growth Engine */}
-            <span 
+            <span
               className="absolute -top-1.5 -right-1.5 p-0.5 rounded-full bg-card border border-border shadow-sm text-orange-500"
               title="Admin"
             >
               <ShieldCheck className="w-2.5 h-2.5" />
             </span>
           </button>
-          
+
           <AnimatePresence>
             {showGrowthDropdown && (
               <motion.div

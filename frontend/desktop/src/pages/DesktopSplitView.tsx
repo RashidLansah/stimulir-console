@@ -43,6 +43,12 @@ import {
   normalizeLeadStageToGrowthLane,
   type GrowthPipelineLane,
 } from '@/lib/growth/board-mapper';
+import {
+  createBankStatementJob,
+  ingestBankStatementJob,
+  pollUntilTerminal,
+  uploadBankStatement,
+} from '@/lib/api/bank-statements';
 
 
 // Mock session data for demo
@@ -485,6 +491,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     confidenceRange: [0, 100],
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
   const lastVisibleFetchAtRef = useRef(0);
   const kanbanScrollRef = useRef<HTMLDivElement | null>(null);
@@ -694,6 +701,51 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       addToast(match ? `Focused: ${selection.title}` : 'Open Context to discuss worker item', 'info', 2000);
     },
     [addToast, allTasks, opsDomain]
+  );
+
+  const handleAttachBankStatement = useCallback(
+    async (file: File) => {
+      if (opsDomain !== 'finance') {
+        addToast('Bank statement intake is only available in Finance workspace.', 'info');
+        return;
+      }
+      if (!activeProfile?.id) {
+        addToast('Select a business profile before uploading a bank statement.', 'warning');
+        return;
+      }
+
+      setBankStatementUploadBusy(true);
+      try {
+        addToast(`Uploading ${file.name}...`, 'info', 1800);
+        const upload = await uploadBankStatement(file, activeProfile.id);
+        const job = await createBankStatementJob({
+          business_profile_id: activeProfile.id,
+          input_file_url: upload.input_file_url,
+        });
+        const finished = await pollUntilTerminal(job.job_id, {
+          timeoutMs: 300_000,
+          intervalMs: 2_000,
+        });
+        if (finished.status !== 'completed') {
+          throw new Error(finished.error || 'Bank statement extraction failed');
+        }
+        const ingest = await ingestBankStatementJob(job.job_id, activeProfile.id);
+        if (ingest.tasks_created > 0) {
+          addToast(
+            `Created ${ingest.tasks_created} bank transaction task${ingest.tasks_created === 1 ? '' : 's'}.`,
+            'success',
+            3200
+          );
+        } else {
+          addToast(`No new tasks created (${ingest.tasks_deduped} duplicates skipped).`, 'info', 3200);
+        }
+      } catch (err: any) {
+        addToast(err?.message || 'Bank statement ingestion failed', 'error');
+      } finally {
+        setBankStatementUploadBusy(false);
+      }
+    },
+    [activeProfile?.id, addToast, opsDomain]
   );
 
   const fetchTasks = useCallback(async (isManualRefresh = false) => {
@@ -2114,6 +2166,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 openContextStudio(taskId, seed, query, actionTasks);
               }}
               onError={(message) => addToast(message, 'error')}
+              onAttachBankStatement={opsDomain === 'finance' ? handleAttachBankStatement : undefined}
+              bankStatementUploadBusy={bankStatementUploadBusy}
             />
           )}
         </div>

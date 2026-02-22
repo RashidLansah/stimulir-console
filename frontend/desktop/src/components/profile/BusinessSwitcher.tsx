@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useBusiness } from '@/lib/business-context';
-import { 
-  Building2, 
-  ChevronDown, 
-  Plus, 
+import {
+  Building2,
+  ChevronDown,
+  Plus,
   Check,
   LayoutDashboard,
   BriefcaseBusiness,
@@ -172,7 +172,7 @@ export function BusinessSwitcher({
                 Your Businesses
               </p>
             </div>
-            
+
             <div className="p-1 max-h-[300px] overflow-y-auto">
               {profiles.map((profile) => (
                 <button
@@ -183,8 +183,8 @@ export function BusinessSwitcher({
                   }}
                   className={cn(
                     "w-full flex items-center gap-3 px-3 py-2 text-sm rounded-lg transition-colors",
-                    activeProfile?.id === profile.id 
-                      ? "bg-primary/5 text-primary" 
+                    activeProfile?.id === profile.id
+                      ? "bg-primary/5 text-primary"
                       : "text-foreground hover:bg-secondary"
                   )}
                 >
@@ -221,7 +221,7 @@ export function BusinessSwitcher({
                   )}
                 >
                   <BriefcaseBusiness className="h-4 w-4 text-primary" />
-                  <span className="flex-1 text-left">FinanceOps</span>
+                  <span className="flex-1 text-left">Finance</span>
                   {activeOp === 'finance' ? <Check className="h-4 w-4" /> : null}
                 </button>
                 {isOverlord ? (
@@ -235,7 +235,7 @@ export function BusinessSwitcher({
                     )}
                   >
                     <Wrench className="h-4 w-4 text-primary" />
-                    <span className="flex-1 text-left">EngineeringOps</span>
+                    <span className="flex-1 text-left">Engineering</span>
                     {activeOp === 'engineering' ? <Check className="h-4 w-4" /> : null}
                   </button>
                 ) : null}
@@ -250,7 +250,7 @@ export function BusinessSwitcher({
                     )}
                   >
                     <LayoutDashboard className="h-4 w-4 text-primary" />
-                    <span className="flex-1 text-left">GrowthOps</span>
+                    <span className="flex-1 text-left">Growth</span>
                     {activeOp === 'growth' ? <Check className="h-4 w-4" /> : null}
                   </button>
                 ) : null}
@@ -258,7 +258,7 @@ export function BusinessSwitcher({
             </div>
 
             <div className="p-1 border-t border-border mt-1">
-              <button 
+              <button
                 onClick={() => {
                   setIsOpen(false);
                   navigate('/profiles');
@@ -268,7 +268,7 @@ export function BusinessSwitcher({
                 <LayoutDashboard className="w-4 h-4 text-muted-foreground" />
                 Manage All Profiles
               </button>
-              <button 
+              <button
                 onClick={() => {
                   setIsOpen(false);
                   navigate('/profiles'); // Open creation flow

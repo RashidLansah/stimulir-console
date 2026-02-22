@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from typing import Any
-from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.api import deps
 from app.core.config import settings
@@ -14,7 +13,7 @@ router = APIRouter()
 
 def _internal_headers() -> dict[str, str]:
     if not settings.DOCCLI_INTERNAL_API_KEY:
-        raise HTTPException(status_code=500, detail="DOCCLI_INTERNAL_API_KEY not configured")
+        return {}
     return {"X-Internal-API-Key": settings.DOCCLI_INTERNAL_API_KEY}
 
 
@@ -65,4 +64,3 @@ async def get_transactions(job_id: str, current_user: dict = Depends(deps.get_cu
 @router.get("/bank-statement/jobs/{job_id}/csv")
 async def get_csv(job_id: str, current_user: dict = Depends(deps.get_current_user)):
     return await _doccli_get(f"/internal/bank-statement/jobs/{job_id}/csv")
-

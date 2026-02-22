@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Camera, FileText, Image, Plus } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Beaker, Link2, Radar, Terminal, UserPlus, X } from 'lucide-react';
 import apiClient from '@/lib/api/client';
-import { cn } from '@/lib/utils';
 import type { OpsDomain } from '../MobileOpsShell';
 import type { Task } from '@/components/tasks/TaskCard';
 import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
@@ -14,6 +13,13 @@ import { useMobileBasePath } from '../MobileNavContext';
 import { parseMobileEntityId } from '../lib/entity-id';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
+import {
+  createBankStatementJob,
+  ingestBankStatementJob,
+  pollUntilTerminal,
+  uploadBankStatement,
+} from '@/lib/api/bank-statements';
+import { useBusiness } from '@/lib/business-context';
 
 function mapTask(raw: any): Task {
   const tags = Array.isArray(raw.tags) ? [...raw.tags] : [];
@@ -44,11 +50,15 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { addToast } = useToast();
+  const { activeProfile } = useBusiness();
 
   const [task, setTask] = useState<Task | null>(null);
   const [loading, setLoading] = useState(true);
   const askRef = useRef<HTMLInputElement | null>(null);
   const askBarRef = useRef<HTMLDivElement | null>(null);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const imagePickerRef = useRef<HTMLInputElement | null>(null);
+  const cameraPickerRef = useRef<HTMLInputElement | null>(null);
 
   const shouldFocusAsk = searchParams.get('ask') === '1';
 
@@ -165,6 +175,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
   const [askText, setAskText] = useState('');
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
+  const [statementUploadBusy, setStatementUploadBusy] = useState(false);
 
   const chatSeedQuery = useMemo(() => {
     if (!task) return '';
@@ -183,6 +194,69 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     if (initialPrompt) params.set('prompt', initialPrompt);
     navigate(`${basePath}/inbox/new?${params.toString()}`);
   };
+
+  const ingestStatementFile = useCallback(async (file: File) => {
+    if (opsDomain !== 'finance') {
+      addToast('Bank statement ingestion is available in Finance only.', 'info');
+      return;
+    }
+    if (!activeProfile?.id) {
+      addToast('Select a business profile before uploading a bank statement.', 'warning');
+      return;
+    }
+
+    setStatementUploadBusy(true);
+    try {
+      addToast(`Uploading ${file.name}...`, 'info', 1500);
+      const upload = await uploadBankStatement(file, activeProfile.id);
+      const job = await createBankStatementJob({
+        business_profile_id: activeProfile.id,
+        input_file_url: upload.input_file_url,
+      });
+      const finished = await pollUntilTerminal(job.job_id, {
+        timeoutMs: 300_000,
+        intervalMs: 2_000,
+      });
+      if (finished.status !== 'completed') {
+        throw new Error(finished.error || 'Bank statement extraction failed');
+      }
+      const ingest = await ingestBankStatementJob(job.job_id, activeProfile.id);
+      if (ingest.tasks_created > 0) {
+        addToast(
+          `Created ${ingest.tasks_created} bank transaction task${ingest.tasks_created === 1 ? '' : 's'}.`,
+          'success',
+          3200
+        );
+      } else {
+        addToast(`No new tasks created (${ingest.tasks_deduped} duplicates skipped).`, 'info', 3200);
+      }
+      setToolsOpen(false);
+    } catch (err: any) {
+      addToast(err?.message || 'Failed to ingest bank statement', 'error');
+    } finally {
+      setStatementUploadBusy(false);
+    }
+  }, [activeProfile?.id, addToast, opsDomain]);
+
+  const openStatementPicker = useCallback((kind: 'camera' | 'photos' | 'files') => {
+    if (statementUploadBusy) return;
+    if (kind === 'camera') {
+      // Camera capture disabled for now.
+      return;
+    }
+    if (kind === 'photos') {
+      imagePickerRef.current?.click();
+      return;
+    }
+    filePickerRef.current?.click();
+  }, [statementUploadBusy]);
+
+  const onStatementInputChange = useCallback(async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await ingestStatementFile(file);
+  }, [ingestStatementFile]);
 
   const tools = useMemo(() => {
     const items: Array<{ key: string; label: string; command: string; description: string; icon: React.ReactNode }> = [
@@ -385,9 +459,10 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => openStatementPicker('camera')}
                     disabled
-                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                    title="Coming soon"
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-muted-foreground/70"
+                    title="Camera currently unavailable"
                   >
                     <span className="inline-flex items-center justify-center gap-1.5">
                       <Camera className="h-3.5 w-3.5" />
@@ -396,9 +471,10 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
                   </button>
                   <button
                     type="button"
-                    disabled
-                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                    title="Coming soon"
+                    onClick={() => openStatementPicker('photos')}
+                    disabled={statementUploadBusy}
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-muted-foreground/70"
+                    title="Select statement photo"
                   >
                     <span className="inline-flex items-center justify-center gap-1.5">
                       <Image className="h-3.5 w-3.5" />
@@ -407,13 +483,14 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
                   </button>
                   <button
                     type="button"
-                    disabled
-                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-muted-foreground/70 cursor-not-allowed"
-                    title="Coming soon"
+                    onClick={() => openStatementPicker('files')}
+                    disabled={statementUploadBusy}
+                    className="flex-1 rounded-xl border border-border bg-secondary/20 px-3 py-2 text-[12px] font-semibold text-foreground disabled:cursor-not-allowed disabled:text-muted-foreground/70"
+                    title="Select statement file (PDF or image)"
                   >
                     <span className="inline-flex items-center justify-center gap-1.5">
                       <FileText className="h-3.5 w-3.5" />
-                      Files
+                      {statementUploadBusy ? 'Processing...' : 'Files'}
                     </span>
                   </button>
                 </div>
@@ -451,6 +528,29 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
           </>
         ) : null}
       </AnimatePresence>
+
+      <input
+        ref={cameraPickerRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={onStatementInputChange}
+      />
+      <input
+        ref={imagePickerRef}
+        type="file"
+        accept="image/*,.heic,.heif"
+        className="hidden"
+        onChange={onStatementInputChange}
+      />
+        <input
+          ref={filePickerRef}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="hidden"
+          onChange={onStatementInputChange}
+        />
 
       <MobileActionBar
         disabled={!canAct}

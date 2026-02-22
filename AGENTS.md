@@ -309,3 +309,135 @@ VITE_SUPABASE_ANON_KEY=...
 - API docs: `docs/API_SPECIFICATION.md`
 - Setup: `docs/QUICK_START.md`
 - Architecture: `docs/INTEGRATION_ARCHITECTURE.md`
+
+---
+
+## Figma MCP Integration Rules
+
+These rules define how to translate Figma designs into code for this project. Follow them for every Figma-driven implementation task.
+
+### Required Workflow (do not skip steps)
+
+1. Call `get_design_context` with the `nodeId` and `fileKey` — this is the primary source of truth
+2. If the response is too large, call `get_metadata` for the high-level node map, then re-fetch specific nodes with `get_design_context`
+3. Call `get_screenshot` for a visual reference of the exact variant being implemented
+4. Download any required assets, then start implementation
+5. Translate the MCP output (React + Tailwind) into this project's conventions (see rules below)
+6. Validate the final UI against the Figma screenshot for 1:1 visual parity before marking complete
+
+### Design Token Rules
+
+- **IMPORTANT: Never hardcode hex colors in feature components.**
+- Web/desktop: semantic colors come from CSS custom properties in `frontend/desktop/src/index.css`, referenced via Tailwind semantic utilities (`bg-background`, `text-foreground`, `bg-card`, `text-muted-foreground`, `bg-primary`, `text-primary-foreground`, `bg-secondary`, `bg-muted`, `border-border`, `ring-ring`, etc.).
+- Native iOS (Expo/React Native): semantic colors come from `frontend/mobile/src/lib/theme.ts`; add/update tokens there before using new colors in screens.
+- The brand warm tan (`~#c9a07a`) maps to `--primary: 28 41% 63%` in the `finance-ops-theme` and `--chat-accent: 28 41% 63%` inside `.context-studio`
+- Two scoped themes exist — apply the right wrapper class:
+  - `.finance-ops-theme` — task feed, desktop split view, mobile shell
+  - `.context-studio` — chat/AI studio views; uses `--chat-*` variables
+- Border radius tokens: `rounded-lg` = `var(--radius)` (0.5rem), `rounded-md`, `rounded-sm`
+- Spacing follows a 4px/4pt scale across web and native — do not invent custom spacing values
+
+### Typography Rules
+
+- UI chrome font: `font-family: var(--font-sans)` → `Manrope` — applied to `body` globally; no need to re-declare
+- Chat/prose content: `font-family: var(--font-chat)` → `Lora` serif — use `.chat-prose` class inside `.context-studio`
+- Monospace (code, terminal): `font-family: var(--font-mono)` → `IBM Plex Mono` — applied globally to `code`, `pre`, `kbd`
+- **IMPORTANT: Do not import or use other font families.** These three are the only project fonts.
+
+### Component Library Rules
+
+- **IMPORTANT: Always check `frontend/desktop/src/components/ui/` first** before creating new primitives
+  - Existing UI components: `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter`, `Badge`, `Toaster`, `AppDialog`, `CurrencySelector`
+  - All use the shadcn/ui pattern: `React.forwardRef` + `cn()` for className merging
+- Feature components are organized by domain directory — place new components in the matching folder:
+  - `components/tasks/` — task cards, swipe area, filters, validation chat bar
+  - `components/growth/` — pipeline kanban, signals, lead cards, experiment lab
+  - `components/profile/` — business switcher, profile editor, profile card
+  - `components/integrations/` — connect modal
+  - `components/context-studio/` — AI chat, artifact pane, thinking blocks
+  - `components/replay/` — session replay viewer
+  - `components/layout/` — layout primitives (e.g. `MonthYearSelector`)
+  - `components/brand/` — `StimulirLogo` and other brand assets
+  - `components/auth/` — `RequireAuth`, `RequireOverlord`, `UserProfile`
+  - `components/admin/` — admin-only panels
+  - `components/ui/` — generic, reusable primitives (shadcn pattern)
+- All components must accept a `className` prop passed through `cn()` for composition
+- Component variants use `class-variance-authority` (`cva`) — follow the `Badge` pattern
+
+### Styling Rules
+
+- Use **Tailwind CSS v4** utility classes — this project uses `@import "tailwindcss"` with an `@theme` block, **not** `tailwind.config.js`
+- Merge classes with `cn()` from `@/lib/utils` (clsx + tailwind-merge) — never concatenate class strings manually
+- **IMPORTANT: Do not use inline `style={{}}` for colors, spacing, or typography** — use Tailwind utilities or CSS variables
+- Responsive behavior uses standard Tailwind breakpoints (`sm:`, `md:`, `lg:`, `xl:`)
+- Scrollbar hiding: use the `.scrollbar-hide` utility class (defined in `index.css`)
+- Animations: use **Framer Motion** (`motion`, `AnimatePresence`) — already a project dependency
+
+### Icon Rules
+
+- **IMPORTANT: Do not install new icon packages.** The project uses `lucide-react` exclusively
+- Standard icon sizes: `h-4 w-4` (small/inline), `h-5 w-5` (medium/tab), `h-6 w-6` (large)
+- Import icons by name: `import { Check, X, MessageSquare } from 'lucide-react'`
+- Integration service logos are static SVGs in `frontend/desktop/public/assets/integrations/` (xero.svg, quickbooks.svg, sage.svg, gmail.svg, outlook.svg, free-agent.svg) — reference as `/assets/integrations/<name>.svg`
+- Brand logo: `<StimulirLogo />` from `@/components/brand/StimulirLogo` — renders `/icon-48.png`
+
+### Asset Rules
+
+- **IMPORTANT: If the Figma MCP server returns a localhost URL for an image or SVG, use that source directly** — do not create placeholders
+- Static assets belong in `frontend/desktop/public/`
+- Reference public assets with a root-relative path (e.g., `/assets/integrations/xero.svg`)
+- Do not import SVGs as React components unless the file is inside `src/` — public SVGs are served as static files
+
+### Path Aliases
+
+- Use `@/` as the alias for `frontend/desktop/src/` in all imports (configured in `vite.config.ts`)
+- Examples: `@/lib/utils`, `@/components/ui/card`, `@/lib/auth/auth-context`
+
+### Mobile Webview Rules
+
+- Mobile routes live under `/mobile/{finance|growth|engineering}/*`
+- The root mobile shell is `MobileOpsShell` (`pages/mobile/MobileOpsShell.tsx`) — it wraps all mobile screens
+- Screens are in `pages/mobile/screens/`: `MobileHome`, `MobileInbox`, `MobileChatThread`, `MobileLive`, `MobileMore`, `MobileTaskDetail`
+- Bottom navigation: `MobileBottomTabs` — 4 tabs: Task, Inbox, Live, More
+- Use `h-[100dvh]` (not `h-screen`) for full-height mobile containers to handle dynamic viewport (iOS toolbar)
+- Apply `pb-[env(safe-area-inset-bottom)]` on bottom bars for iPhone notch/home indicator
+- The `.mobile-shell` class is added to `<html>` and `<body>` when in mobile mode (disables overscroll, locks scroll)
+- The `--mobile-tabs-h` CSS variable is set dynamically by `MobileBottomTabs` — use it to offset scrollable content above the tab bar
+- Apply the `.finance-ops-theme` class on the root container of any mobile shell
+
+### Native iOS Parity Rules
+
+- Treat mobile web + Figma as the parity contract for native iOS.
+- Source-of-truth order for any parity task:
+  1. Figma node variant (`get_design_context` + `get_screenshot`)
+  2. Existing web implementation in `frontend/desktop/src/pages/mobile/`
+  3. Product requirements in `frontend/mobile/PARITY_SPEC.md`
+- Implement native screens in `frontend/mobile/src/screens/` and shared primitives in `frontend/mobile/src/components/` (create this folder when needed).
+- Keep styling tokenized via `frontend/mobile/src/lib/theme.ts`; avoid one-off color constants in screen files.
+- Match metrics and structure exactly: spacing rhythm, radii, chip/button heights, header/action bar/tab bar heights, and safe-area behavior.
+- Match behavior exactly: swipe direction semantics and thresholds, pull-to-refresh, filter sheet behavior, deep-link routing, and loading/empty/error/offline states.
+- Validate each implemented state with side-by-side screenshot checks (Figma vs iOS simulator) before merging.
+- During migration from hybrid shell, gate native rollout by flow and only switch default authenticated routing in `frontend/mobile/src/navigation/RootNavigator.tsx` when that flow reaches parity.
+
+### Desktop Split View Rules
+
+- Main desktop view: `DesktopSplitView` (`pages/DesktopSplitView.tsx`)
+- Uses `react-resizable-panels` for the resizable task list / detail pane split
+- Wrap desktop views in `.finance-ops-theme` for the warm neutral background
+
+### State Management Rules
+
+- Global auth state: `useAuth()` from `@/lib/auth/auth-context` (via `AuthProvider`)
+- Global business profile state: `useBusiness()` from `@/lib/business-context` (via `BusinessProvider`)
+- Feature-level state: Zustand stores in `@/lib/stores/` (e.g., `scope-store`)
+- Toasts: `useToast()` from `@/components/ui/toaster`
+- Modal/dialog: `AppDialogProvider` from `@/components/ui/app-dialog`
+
+### Project-Specific Conventions
+
+- Every protected page must be wrapped in `<RequireAuth>` in the router (`main.tsx`)
+- Admin-only pages additionally require `<RequireOverlord>`
+- Business profile context is required for data-fetching — always check `activeProfile` is set before API calls
+- API calls use `apiClient` from `@/lib/api/client` (Axios instance with auth headers)
+- The app supports both Electron (hash router, `file://`) and web (browser router) — never rely on `window.location.pathname` directly; use React Router hooks
+- `opsDomain` prop (`'finance' | 'engineering' | 'growth'`) is threaded through shells and screens to scope API calls and routing

@@ -16,15 +16,16 @@ from app.core.config import settings
 from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
 import httpx
 from app.models.integration import (
-    NangoConnection, 
-    SyncTelemetry, 
-    IntegrationAuditLog, 
+    NangoConnection,
+    SyncTelemetry,
+    IntegrationAuditLog,
     IntegrationAlert,
     ConnectionStatus,
     SyncStatus,
     AlertStatus,
     AlertSeverity
 )
+from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.api import deps
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
@@ -38,6 +39,20 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent")
+MAIL_PROVIDER_KEYS = ("gmail", "outlook")
+MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
+ALL_PROVIDER_KEYS = ACCOUNTING_PROVIDER_KEYS + MAIL_PROVIDER_KEYS + MCP_PROVIDER_KEYS
+
+
+def _empty_provider_counts() -> Dict[str, int]:
+    return {provider: 0 for provider in ALL_PROVIDER_KEYS}
+
+
+def _mcp_has_credentials(token_encrypted: Optional[str], config: Any) -> bool:
+    has_installation = isinstance(config, dict) and bool(config.get("installation_id"))
+    return bool(token_encrypted or has_installation)
 
 # Pydantic models for admin
 class AdminStats(BaseModel):
@@ -113,7 +128,7 @@ async def superadmin_only(
     user_id = uuid.UUID(current_user["id"])
     result = await db.execute(select(User).where(User.id == user_id))
     db_user = result.scalar_one_or_none()
-    
+
     if not db_user or not db_user.is_superadmin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -412,10 +427,10 @@ async def get_global_stats(
     """Get platform-wide statistics for the Overlord Dashboard"""
     # Total Users
     users_count = (await db.execute(select(func.count(User.id)))).scalar()
-    
+
     # Total Businesses
     biz_count = (await db.execute(select(func.count(BusinessProfile.id)))).scalar()
-    
+
     # Total Tasks - exclude graduated bank_transactions to avoid double-counting
     tasks_count = (await db.execute(
         select(func.count(Task.id)).where(
@@ -427,13 +442,13 @@ async def get_global_stats(
             )
         )
     )).scalar()
-    
+
     # Active Users (last 24h - placeholder logic using updated_at)
     yesterday = datetime.utcnow() - timedelta(days=1)
     active_count = (await db.execute(
         select(func.count(User.id)).where(User.updated_at >= yesterday)
     )).scalar()
-    
+
     return {
         "total_users": users_count or 0,
         "total_businesses": biz_count or 0,
@@ -534,15 +549,15 @@ async def impersonate_user(
 ):
     """
     Generate a signal/token for the frontend to switch to this user's context.
-    Note: Real impersonation usually requires a specialized JWT. 
+    Note: Real impersonation usually requires a specialized JWT.
     For now, we return user metadata to allow the frontend to 'view as'.
     """
     result = await db.execute(select(User).where(User.id == user_id))
     target_user = result.scalar_one_or_none()
-    
+
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+
     return {
         "status": "success",
         "impersonated_user": {
@@ -569,6 +584,7 @@ class AdminConnectionOut(BaseModel):
     business_profile_id: uuid.UUID
     business_name: Optional[str]
     provider: str
+    source: str = "nango"
     connection_id: str
     tenant_name: Optional[str]
     status: str
@@ -576,7 +592,7 @@ class AdminConnectionOut(BaseModel):
     connected_at: Optional[datetime]
     last_sync_at: Optional[datetime]
     connected_by_email: Optional[str]
-    
+
     class Config:
         from_attributes = True
 
@@ -600,7 +616,7 @@ class AdminAlertOut(BaseModel):
     message: str
     status: str
     created_at: datetime
-    
+
     class Config:
         from_attributes = True
 
@@ -615,7 +631,7 @@ class AdminAuditLogOut(BaseModel):
     details: Dict[str, Any]
     ip_address: Optional[str]
     created_at: datetime
-    
+
     class Config:
         from_attributes = True
 
@@ -635,25 +651,28 @@ async def admin_list_integrations(
     query = select(NangoConnection, BusinessProfile.name.label("business_name"), User.email.label("connected_by_email"))\
         .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)\
         .outerjoin(User, NangoConnection.connected_by == User.id)
-    
+
+    query = query.where(NangoConnection.provider != "sage")
+
     if status_filter:
         query = query.where(NangoConnection.status == status_filter)
     if provider:
         query = query.where(NangoConnection.provider == provider)
     if business_id:
         query = query.where(NangoConnection.business_profile_id == business_id)
-    
+
     query = query.order_by(desc(NangoConnection.created_at))
-    
+
     result = await db.execute(query)
     rows = result.all()
-    
-    return [
+
+    nango_connections = [
         AdminConnectionOut(
             id=row.NangoConnection.id,
             business_profile_id=row.NangoConnection.business_profile_id,
             business_name=row.business_name,
             provider=row.NangoConnection.provider,
+            source="nango",
             connection_id=row.NangoConnection.connection_id,
             tenant_name=row.NangoConnection.tenant_name,
             status=row.NangoConnection.status,
@@ -665,6 +684,69 @@ async def admin_list_integrations(
         for row in rows
     ]
 
+    mcp_query = (
+        select(
+            EngineeringIntegrationConfig,
+            BusinessProfile.name.label("business_name"),
+            User.email.label("connected_by_email"),
+        )
+        .join(BusinessProfile, EngineeringIntegrationConfig.business_profile_id == BusinessProfile.id)
+        .outerjoin(User, EngineeringIntegrationConfig.created_by == User.id)
+    )
+    if provider:
+        mcp_query = mcp_query.where(EngineeringIntegrationConfig.provider == provider)
+    if business_id:
+        mcp_query = mcp_query.where(EngineeringIntegrationConfig.business_profile_id == business_id)
+    mcp_query = mcp_query.order_by(desc(EngineeringIntegrationConfig.updated_at))
+    mcp_rows = (await db.execute(mcp_query)).all()
+
+    mcp_connections: List[AdminConnectionOut] = []
+    for row in mcp_rows:
+        cfg = row.EngineeringIntegrationConfig
+        if cfg.provider not in MCP_PROVIDER_KEYS:
+            continue
+
+        has_credentials = _mcp_has_credentials(cfg.token_encrypted, cfg.config)
+        if cfg.last_error:
+            status_value = ConnectionStatus.ERROR.value
+        elif cfg.enabled and has_credentials:
+            status_value = ConnectionStatus.ACTIVE.value
+        elif cfg.enabled and not has_credentials:
+            status_value = ConnectionStatus.ERROR.value
+        else:
+            status_value = ConnectionStatus.DISCONNECTED.value
+
+        if status_filter and status_filter != status_value:
+            continue
+
+        config = cfg.config if isinstance(cfg.config, dict) else {}
+        tenant_name = (
+            config.get("tenant_name")
+            or config.get("workspace_name")
+            or config.get("org_name")
+            or config.get("team_name")
+        )
+        mcp_connections.append(
+            AdminConnectionOut(
+                id=cfg.id,
+                business_profile_id=cfg.business_profile_id,
+                business_name=row.business_name,
+                provider=cfg.provider,
+                source="mcp",
+                connection_id=f"mcp:{cfg.provider}:{cfg.business_profile_id}",
+                tenant_name=tenant_name,
+                status=status_value,
+                error_message=cfg.last_error,
+                connected_at=cfg.created_at,
+                last_sync_at=None,
+                connected_by_email=row.connected_by_email,
+            )
+        )
+
+    merged = nango_connections + mcp_connections
+    merged.sort(key=lambda c: c.connected_at or datetime.min, reverse=True)
+    return merged
+
 
 @router.get("/integrations/health", response_model=IntegrationHealthSummary)
 async def admin_integration_health(
@@ -672,43 +754,89 @@ async def admin_integration_health(
     admin: User = Depends(superadmin_only)
 ):
     """Get health summary of all integrations"""
-    
+
     # Total integrations
-    total = (await db.execute(select(func.count(NangoConnection.id)))).scalar() or 0
-    
+    total = (
+        await db.execute(
+            select(func.count(NangoConnection.id)).where(NangoConnection.provider != "sage")
+        )
+    ).scalar() or 0
+
     # By status
     status_result = await db.execute(
         select(NangoConnection.status, func.count(NangoConnection.id))
+        .where(NangoConnection.provider != "sage")
         .group_by(NangoConnection.status)
     )
     by_status = {row[0]: row[1] for row in status_result.all()}
-    
+
     # By provider
     provider_result = await db.execute(
         select(NangoConnection.provider, func.count(NangoConnection.id))
+        .where(NangoConnection.provider != "sage")
         .group_by(NangoConnection.provider)
     )
-    by_provider = {row[0]: row[1] for row in provider_result.all()}
-    
-    # Recent failures (last 24h)
+    by_provider = _empty_provider_counts()
+    for provider, count in provider_result.all():
+        by_provider[provider] = count
+
     yesterday = datetime.utcnow() - timedelta(days=1)
+
+    # Include MCP integration providers in overall integration health.
+    mcp_rows = (
+        await db.execute(
+            select(
+                EngineeringIntegrationConfig.provider,
+                EngineeringIntegrationConfig.enabled,
+                EngineeringIntegrationConfig.token_encrypted,
+                EngineeringIntegrationConfig.last_error,
+                EngineeringIntegrationConfig.config,
+                EngineeringIntegrationConfig.updated_at,
+            )
+        )
+    ).all()
+    mcp_recent_failures = 0
+    for provider, enabled, token_encrypted, last_error, config, updated_at in mcp_rows:
+        has_credentials = _mcp_has_credentials(token_encrypted, config)
+        is_configured = bool(enabled or has_credentials or last_error)
+        if not is_configured:
+            continue
+
+        by_provider[provider] = by_provider.get(provider, 0) + 1
+        total += 1
+        if last_error:
+            by_status[ConnectionStatus.ERROR.value] = by_status.get(ConnectionStatus.ERROR.value, 0) + 1
+            if updated_at and updated_at >= yesterday:
+                mcp_recent_failures += 1
+        elif has_credentials:
+            by_status[ConnectionStatus.ACTIVE.value] = by_status.get(ConnectionStatus.ACTIVE.value, 0) + 1
+        elif enabled and not has_credentials:
+            by_status[ConnectionStatus.ERROR.value] = by_status.get(ConnectionStatus.ERROR.value, 0) + 1
+        else:
+            by_status[ConnectionStatus.DISCONNECTED.value] = by_status.get(ConnectionStatus.DISCONNECTED.value, 0) + 1
+
+    # Recent failures (last 24h)
     recent_failures = (await db.execute(
         select(func.count(SyncTelemetry.id))
+        .join(NangoConnection, SyncTelemetry.connection_id == NangoConnection.id)
         .where(
+            NangoConnection.provider != "sage",
             SyncTelemetry.status == SyncStatus.FAILED.value,
             SyncTelemetry.created_at >= yesterday
         )
     )).scalar() or 0
-    
+    recent_failures += mcp_recent_failures
+
     # Stale connections (no sync in 24h)
     stale_connections = (await db.execute(
         select(func.count(NangoConnection.id))
         .where(
+            NangoConnection.provider != "sage",
             NangoConnection.status == ConnectionStatus.ACTIVE.value,
             NangoConnection.last_sync_at < yesterday
         )
     )).scalar() or 0
-    
+
     return IntegrationHealthSummary(
         total=total,
         by_status=by_status,
@@ -727,49 +855,56 @@ async def admin_telemetry_dashboard(
     admin: User = Depends(superadmin_only)
 ):
     """Get global sync telemetry dashboard data"""
-    
+
     # Default to last 7 days
     if not from_date:
         from_date = datetime.utcnow() - timedelta(days=7)
     if not to_date:
         to_date = datetime.utcnow()
-    
-    base_query = select(SyncTelemetry).where(
+
+    base_query = select(SyncTelemetry).join(
+        NangoConnection,
+        SyncTelemetry.connection_id == NangoConnection.id,
+    ).where(
         SyncTelemetry.created_at >= from_date,
-        SyncTelemetry.created_at <= to_date
+        SyncTelemetry.created_at <= to_date,
+        NangoConnection.provider != "sage",
     )
-    
+
     if provider:
-        base_query = base_query.join(NangoConnection).where(NangoConnection.provider == provider)
-    
+        base_query = base_query.where(NangoConnection.provider == provider)
+
     result = await db.execute(base_query)
     syncs = result.scalars().all()
-    
+
     total_syncs = len(syncs)
     successful = sum(1 for s in syncs if s.status == SyncStatus.SUCCESS.value)
     success_rate = (successful / total_syncs * 100) if total_syncs > 0 else 0.0
-    
+
     durations = [s.duration_ms for s in syncs if s.duration_ms]
     avg_duration = sum(durations) / len(durations) if durations else 0.0
-    
+
     records_synced = sum((s.records_added or 0) + (s.records_updated or 0) for s in syncs)
-    
+
     # By status
     by_status: Dict[str, int] = {}
     for s in syncs:
         by_status[s.status] = by_status.get(s.status, 0) + 1
-    
+
     # By provider - need to join with connections
-    provider_counts: Dict[str, int] = {}
+    provider_counts: Dict[str, int] = _empty_provider_counts()
     for s in syncs:
         # Get provider from connection
         conn_result = await db.execute(
-            select(NangoConnection.provider).where(NangoConnection.id == s.connection_id)
+            select(NangoConnection.provider).where(
+                NangoConnection.id == s.connection_id,
+                NangoConnection.provider != "sage",
+            )
         )
         prov = conn_result.scalar_one_or_none()
         if prov:
             provider_counts[prov] = provider_counts.get(prov, 0) + 1
-    
+
     return AdminTelemetrySummary(
         total_syncs=total_syncs,
         success_rate=round(success_rate, 2),
@@ -787,19 +922,20 @@ async def admin_recent_failures(
     admin: User = Depends(superadmin_only)
 ):
     """Get recent failed syncs across all businesses"""
-    
-    result = await db.execute(
+
+    nango_result = await db.execute(
         select(SyncTelemetry, NangoConnection.provider, BusinessProfile.name.label("business_name"))
         .join(NangoConnection, SyncTelemetry.connection_id == NangoConnection.id)
         .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)
-        .where(SyncTelemetry.status == SyncStatus.FAILED.value)
+        .where(
+            SyncTelemetry.status == SyncStatus.FAILED.value,
+            NangoConnection.provider != "sage",
+        )
         .order_by(desc(SyncTelemetry.created_at))
         .limit(limit)
     )
-    
-    rows = result.all()
-    
-    return [
+
+    nango_failures = [
         {
             "id": str(row.SyncTelemetry.id),
             "business_name": row.business_name,
@@ -809,8 +945,46 @@ async def admin_recent_failures(
             "started_at": row.SyncTelemetry.started_at,
             "duration_ms": row.SyncTelemetry.duration_ms
         }
-        for row in rows
+        for row in nango_result.all()
     ]
+
+    mcp_rows = (
+        await db.execute(
+            select(
+                EngineeringIntegrationConfig.id,
+                EngineeringIntegrationConfig.provider,
+                EngineeringIntegrationConfig.last_error,
+                EngineeringIntegrationConfig.updated_at,
+                BusinessProfile.name.label("business_name"),
+            )
+            .join(BusinessProfile, EngineeringIntegrationConfig.business_profile_id == BusinessProfile.id)
+            .where(EngineeringIntegrationConfig.last_error.isnot(None))
+            .order_by(desc(EngineeringIntegrationConfig.updated_at))
+            .limit(limit)
+        )
+    ).all()
+
+    mcp_failures = [
+        {
+            "id": str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"mcp-failure:{row.id}:{row.updated_at.isoformat() if row.updated_at else ''}",
+                )
+            ),
+            "business_name": row.business_name,
+            "provider": row.provider,
+            "sync_type": "mcp-validation",
+            "error_message": row.last_error,
+            "started_at": row.updated_at,
+            "duration_ms": None,
+        }
+        for row in mcp_rows
+    ]
+
+    failures = nango_failures + mcp_failures
+    failures.sort(key=lambda f: f.get("started_at") or datetime.min, reverse=True)
+    return failures[:limit]
 
 
 @router.get("/alerts", response_model=List[AdminAlertOut])
@@ -821,26 +995,26 @@ async def admin_list_alerts(
     admin: User = Depends(superadmin_only)
 ):
     """Get all alerts across all businesses"""
-    
+
     query = select(
-        IntegrationAlert, 
+        IntegrationAlert,
         BusinessProfile.name.label("business_name"),
         NangoConnection.provider.label("provider")
     )\
         .join(BusinessProfile, IntegrationAlert.business_profile_id == BusinessProfile.id)\
         .outerjoin(NangoConnection, IntegrationAlert.connection_id == NangoConnection.id)
-    
+
     if status_filter:
         query = query.where(IntegrationAlert.status == status_filter)
     if severity:
         query = query.where(IntegrationAlert.severity == severity)
-    
+
     query = query.order_by(desc(IntegrationAlert.created_at))
-    
+
     result = await db.execute(query)
     rows = result.all()
-    
-    return [
+
+    nango_alerts = [
         AdminAlertOut(
             id=row.IntegrationAlert.id,
             business_profile_id=row.IntegrationAlert.business_profile_id,
@@ -855,7 +1029,61 @@ async def admin_list_alerts(
             created_at=row.IntegrationAlert.created_at
         )
         for row in rows
+        if row.provider != "sage"
     ]
+
+    include_mcp_alerts = status_filter in (None, "", AlertStatus.ACTIVE.value)
+    mcp_alerts: List[AdminAlertOut] = []
+    if include_mcp_alerts:
+        mcp_rows = (
+            await db.execute(
+                select(
+                    EngineeringIntegrationConfig.id,
+                    EngineeringIntegrationConfig.business_profile_id,
+                    EngineeringIntegrationConfig.provider,
+                    EngineeringIntegrationConfig.enabled,
+                    EngineeringIntegrationConfig.token_encrypted,
+                    EngineeringIntegrationConfig.config,
+                    EngineeringIntegrationConfig.last_error,
+                    EngineeringIntegrationConfig.updated_at,
+                    BusinessProfile.name.label("business_name"),
+                )
+                .join(BusinessProfile, EngineeringIntegrationConfig.business_profile_id == BusinessProfile.id)
+                .where(EngineeringIntegrationConfig.last_error.isnot(None))
+                .order_by(desc(EngineeringIntegrationConfig.updated_at))
+            )
+        ).all()
+
+        for row in mcp_rows:
+            has_credentials = _mcp_has_credentials(row.token_encrypted, row.config)
+            severity_value = (
+                AlertSeverity.WARNING.value if (row.enabled and has_credentials) else AlertSeverity.CRITICAL.value
+            )
+            if severity and severity_value != severity:
+                continue
+
+            mcp_alerts.append(
+                AdminAlertOut(
+                    id=uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"mcp-alert:{row.id}:{row.updated_at.isoformat() if row.updated_at else ''}",
+                    ),
+                    business_profile_id=row.business_profile_id,
+                    business_name=row.business_name,
+                    connection_id=None,
+                    provider=row.provider,
+                    alert_type="mcp_validation_failed",
+                    severity=severity_value,
+                    title=f"{row.provider} integration error",
+                    message=row.last_error or "Unknown integration error",
+                    status=AlertStatus.ACTIVE.value,
+                    created_at=row.updated_at or datetime.utcnow(),
+                )
+            )
+
+    alerts = nango_alerts + mcp_alerts
+    alerts.sort(key=lambda a: a.created_at or datetime.min, reverse=True)
+    return alerts
 
 
 @router.post("/alerts/{alert_id}/resolve")
@@ -866,20 +1094,20 @@ async def admin_resolve_alert(
     admin: User = Depends(superadmin_only)
 ):
     """Resolve an alert as admin"""
-    
+
     result = await db.execute(select(IntegrationAlert).where(IntegrationAlert.id == alert_id))
     alert = result.scalar_one_or_none()
-    
+
     if not alert:
         raise HTTPException(status_code=404, detail="Alert not found")
-    
+
     alert.status = AlertStatus.RESOLVED.value
     alert.resolved_at = datetime.utcnow()
     alert.resolved_by = admin.id
     alert.resolution_note = resolution_note
-    
+
     await db.commit()
-    
+
     return {"message": "Alert resolved", "alert_id": str(alert_id)}
 
 
@@ -896,7 +1124,7 @@ async def admin_audit_logs(
     admin: User = Depends(superadmin_only)
 ):
     """Get integration audit logs"""
-    
+
     query = select(
         IntegrationAuditLog,
         BusinessProfile.name.label("business_name"),
@@ -904,7 +1132,7 @@ async def admin_audit_logs(
     )\
         .join(BusinessProfile, IntegrationAuditLog.business_profile_id == BusinessProfile.id)\
         .outerjoin(User, IntegrationAuditLog.user_id == User.id)
-    
+
     if business_id:
         query = query.where(IntegrationAuditLog.business_profile_id == business_id)
     if user_id:
@@ -915,12 +1143,12 @@ async def admin_audit_logs(
         query = query.where(IntegrationAuditLog.created_at >= from_date)
     if to_date:
         query = query.where(IntegrationAuditLog.created_at <= to_date)
-    
+
     query = query.order_by(desc(IntegrationAuditLog.created_at)).offset(offset).limit(limit)
-    
+
     result = await db.execute(query)
     rows = result.all()
-    
+
     return [
         AdminAuditLogOut(
             id=row.IntegrationAuditLog.id,
@@ -953,16 +1181,16 @@ async def admin_force_resync(
 
     result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
     connection = result.scalar_one_or_none()
-    
+
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
-    
+
     if connection.status != ConnectionStatus.ACTIVE.value:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot sync - connection status is {connection.status}"
         )
-    
+
     # Create telemetry record
     telemetry = SyncTelemetry(
         connection_id=connection.id,
@@ -973,7 +1201,7 @@ async def admin_force_resync(
         triggered_by_user_id=admin.id
     )
     db.add(telemetry)
-    
+
     # Log admin action
     audit_log = IntegrationAuditLog(
         business_profile_id=connection.business_profile_id,
@@ -986,13 +1214,13 @@ async def admin_force_resync(
         is_admin_action=True
     )
     db.add(audit_log)
-    
+
     try:
         result = await nango_service.trigger_sync(
             provider=connection.provider,
             connection_id=connection.connection_id
         )
-        
+
         telemetry.status = SyncStatus.SUCCESS.value
         telemetry.completed_at = datetime.utcnow()
         telemetry.duration_ms = int((telemetry.completed_at - telemetry.started_at).total_seconds() * 1000)
@@ -1014,14 +1242,14 @@ async def admin_force_resync(
             "sync_id": str(telemetry.id),
             "tasks_created": tasks_created
         }
-        
+
     except NangoError as e:
         telemetry.status = SyncStatus.FAILED.value
         telemetry.completed_at = datetime.utcnow()
         telemetry.error_message = e.message
-        
+
         await db.commit()
-        
+
         raise HTTPException(status_code=500, detail=f"Sync failed: {e.message}")
 
 
@@ -1034,13 +1262,13 @@ async def admin_force_disconnect(
     admin: User = Depends(superadmin_only)
 ):
     """Force disconnect as admin (with audit logging)"""
-    
+
     result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
     connection = result.scalar_one_or_none()
-    
+
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
-    
+
     try:
         await nango_service.delete_connection(
             provider=connection.provider,
@@ -1048,11 +1276,11 @@ async def admin_force_disconnect(
         )
     except NangoError:
         pass  # Continue even if Nango deletion fails
-    
+
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.disconnected_at = datetime.utcnow()
     connection.disconnected_by = admin.id
-    
+
     # Log admin action
     audit_log = IntegrationAuditLog(
         business_profile_id=connection.business_profile_id,
@@ -1065,7 +1293,7 @@ async def admin_force_disconnect(
         is_admin_action=True
     )
     db.add(audit_log)
-    
+
     await db.commit()
 
     return {"message": "Integration disconnected by admin"}
@@ -2859,11 +3087,11 @@ async def admin_list_traces(
     This endpoint combines:
     1. AgentChat records (LLM chat traces)
     2. DurableSessionEvent records (research worker execution traces)
-    
+
     Categories:
     - Worker Tasks: Business task execution (has task_id, no growth_ prefix)
     - Growth Traces: Admin-level Growth Engine operations
-    
+
     Growth Engine context types:
     - growth_radar: Demand radar signal capture
     - growth_signal: Signal processing & qualification
@@ -2953,7 +3181,7 @@ async def admin_list_traces(
     from sqlalchemy import func
 
     session_stats = []
-    
+
     # Only query DurableSessionEvent if NOT filtering by growth context types
     if not context_type and not context_type_prefix:
         # Get distinct session_ids with their event stats
@@ -3134,7 +3362,6 @@ async def admin_get_trace_detail(
         get_chat_tool_calls,
         get_chat_debug_logs
     )
-    from sqlalchemy import func
 
     # Handle durable session traces
     if chat_id.startswith("durable:"):

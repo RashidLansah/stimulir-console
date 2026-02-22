@@ -241,6 +241,15 @@ load_env() {
         export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     fi
 
+    # Tool-service routing defaults (shared OAuth facade + internal executors).
+    export MAILCLI_URL="${MAILCLI_URL:-http://mailcli:8000}"
+    export ACCOUNTINGCLI_URL="${ACCOUNTINGCLI_URL:-http://accountingcli:8000}"
+    export DOCCLI_URL="${DOCCLI_URL:-http://doccli:8000}"
+    export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-nango}"
+    export ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE="${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}"
+    export ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE="${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}"
+    export ACCOUNTING_ENABLE_SAGE="${ACCOUNTING_ENABLE_SAGE:-false}"
+
     # Helpful warning: OAuth-based MCP integrations require these settings. If you
     # store them in AWS Secrets Manager (recommended), make sure your integration
     # secret id/name is included in AWS_SECRETS_MANAGER_SECRET_IDS.
@@ -280,7 +289,7 @@ load_env() {
     if [ -z "$HYBRIE_API_KEY" ]; then
         log_warn "HYBRIE_API_KEY is not set in backend/.env"
     fi
-    
+
     if [ -z "$GROWTH_BROWSER_SERVICE_URL" ]; then
         log_warn "GROWTH_BROWSER_SERVICE_URL is not set - Growth Engine radar won't work"
     fi
@@ -709,7 +718,7 @@ show_status() {
 
     echo ""
     echo -e "${CYAN}Growth Engine Services:${NC}"
-    
+
     # Growth browser service status (port 8889)
     GROWTH_BROWSER_SERVICE_PORT=8889
     GROWTH_BROWSER_NOVNC_PORT=6081
@@ -718,7 +727,7 @@ show_status() {
     else
         echo -e "  growth-browser API:   ${RED}✗ Not running${NC} (start with: $0 growth)"
     fi
-    
+
     # Growth noVNC status
     if curl -s "http://localhost:$GROWTH_BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
         echo -e "  growth noVNC View:    ${GREEN}✓ Running${NC} (http://localhost:$GROWTH_BROWSER_NOVNC_PORT)"

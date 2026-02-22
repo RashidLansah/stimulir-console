@@ -60,6 +60,14 @@ class Settings(BaseSettings):
     DOCCLI_URL: str = "http://doccli:8000"
     DOCCLI_INTERNAL_API_KEY: str = ""
 
+    # Accounting provider routing:
+    # - nango: use Nango integration flow
+    # - tool: use internal accountingcli flow
+    ACCOUNTING_XERO_SOURCE: str = "nango"
+    ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "tool"
+    ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "tool"
+    ACCOUNTING_ENABLE_SAGE: bool = False
+
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
     ALERT_CONSECUTIVE_FAILURES_THRESHOLD: int = 3

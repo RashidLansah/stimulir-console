@@ -82,6 +82,8 @@ output "internal_service_urls" {
     sandbox_agent = local.sandbox_agent_internal_url
     choreo        = local.choreo_internal_url
     agent_ping    = local.agent_ping_internal_url
+    accountingcli = local.accountingcli_internal_url
+    doccli        = local.doccli_internal_url
   }
 }
 

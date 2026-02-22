@@ -10,10 +10,10 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useAuth } from '@/lib/auth/auth-context';
-import { 
-  Plus, 
-  Building2, 
-  Search, 
+import {
+  Plus,
+  Building2,
+  Search,
   TrendingUp,
   Activity,
   PieChart,
@@ -23,7 +23,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 
 interface ProfileStats {
@@ -58,7 +58,7 @@ export function BusinessProfiles() {
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  
+
   const { addToast } = useToast();
   const isMobile = useIsMobile();
   const navigate = useNavigate();
@@ -166,7 +166,7 @@ export function BusinessProfiles() {
 
   const handleUpdateProfile = async (data: Partial<BusinessProfile>) => {
     if (!selectedProfile) return;
-    
+
     try {
       const response = await apiClient.put(`/api/v1/business-profiles/${selectedProfile.id}`, data);
       setProfiles(prev => prev.map(p => p.id === selectedProfile.id ? response.data : p));
@@ -192,10 +192,18 @@ export function BusinessProfiles() {
     }
   };
 
-  const filteredProfiles = profiles.filter(p => 
+  const filteredProfiles = profiles.filter(p =>
     p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     p.industry?.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const handleBack = () => {
+    if (window.history.length > 1) {
+      navigate(-1);
+      return;
+    }
+    navigate(resolveBasePath(), { replace: true });
+  };
 
   if (loading) {
     return (
@@ -234,12 +242,14 @@ export function BusinessProfiles() {
           {/* Desktop header */}
           <div className="hidden sm:flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-4">
-              <Link 
-                to="/"
+              <button
+                type="button"
+                onClick={handleBack}
                 className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                aria-label="Go back"
               >
                 <ArrowLeft className="w-5 h-5 text-muted-foreground" />
-              </Link>
+              </button>
               <div className="flex items-center gap-3">
                 <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-card shadow-sm ring-1 ring-border">
                   <StimulirLogo size={22} />
@@ -345,27 +355,27 @@ export function BusinessProfiles() {
 
                 {/* Stats Grid */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-5 sm:mb-6">
-                  <StatCard 
-                    label="Total Tasks" 
-                    value={selectedStats.total_tasks} 
+                  <StatCard
+                    label="Total Tasks"
+                    value={selectedStats.total_tasks}
                     icon={<Activity className="w-5 h-5" />}
                     color="blue"
                   />
-                  <StatCard 
-                    label="Approved" 
-                    value={selectedStats.approved_tasks} 
+                  <StatCard
+                    label="Approved"
+                    value={selectedStats.approved_tasks}
                     icon={<TrendingUp className="w-5 h-5" />}
                     color="green"
                   />
-                  <StatCard 
-                    label="Avg Confidence" 
-                    value={`${selectedStats.avg_confidence}%`} 
+                  <StatCard
+                    label="Avg Confidence"
+                    value={`${selectedStats.avg_confidence}%`}
                     icon={<PieChart className="w-5 h-5" />}
                     color="purple"
                   />
-                  <StatCard 
-                    label="Verification Rate" 
-                    value={`${Math.round(selectedStats.verification_rate * 100)}%`} 
+                  <StatCard
+                    label="Verification Rate"
+                    value={`${Math.round(selectedStats.verification_rate * 100)}%`}
                     icon={<Activity className="w-5 h-5" />}
                     color="orange"
                   />
@@ -390,7 +400,7 @@ export function BusinessProfiles() {
                       <p className="text-sm text-muted-foreground">No vendors yet</p>
                     )}
                   </div>
-                  
+
                   <div>
                     <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
                       Top Categories
@@ -418,23 +428,23 @@ export function BusinessProfiles() {
                   <div className="flex items-center gap-2">
                     {selectedStats.total_tasks > 0 && (
                       <>
-                        <div 
-                          className="h-3 bg-yellow-500 rounded-l-full" 
+                        <div
+                          className="h-3 bg-yellow-500 rounded-l-full"
                           style={{ width: `${(selectedStats.pending_tasks / selectedStats.total_tasks) * 100}%` }}
                           title={`Pending: ${selectedStats.pending_tasks}`}
                         />
-                        <div 
-                          className="h-3 bg-green-500" 
+                        <div
+                          className="h-3 bg-green-500"
                           style={{ width: `${(selectedStats.approved_tasks / selectedStats.total_tasks) * 100}%` }}
                           title={`Approved: ${selectedStats.approved_tasks}`}
                         />
-                        <div 
-                          className="h-3 bg-red-500" 
+                        <div
+                          className="h-3 bg-red-500"
                           style={{ width: `${(selectedStats.rejected_tasks / selectedStats.total_tasks) * 100}%` }}
                           title={`Rejected: ${selectedStats.rejected_tasks}`}
                         />
-                        <div 
-                          className="h-3 bg-blue-500 rounded-r-full" 
+                        <div
+                          className="h-3 bg-blue-500 rounded-r-full"
                           style={{ width: `${(selectedStats.needs_context_tasks / selectedStats.total_tasks) * 100}%` }}
                           title={`Needs Context: ${selectedStats.needs_context_tasks}`}
                         />
@@ -462,13 +472,13 @@ export function BusinessProfiles() {
                       Manage →
                     </button>
                   </div>
-                  
+
                   {selectedProfile.integration ? (
                     <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
                       {PROVIDER_ICONS[selectedProfile.integration.provider] ? (
-                        <img 
-                          src={PROVIDER_ICONS[selectedProfile.integration.provider]} 
-                          alt={selectedProfile.integration.provider} 
+                        <img
+                          src={PROVIDER_ICONS[selectedProfile.integration.provider]}
+                          alt={selectedProfile.integration.provider}
                           className="w-8 h-8 rounded"
                         />
                       ) : (
@@ -596,7 +606,7 @@ function StatCard({ label, value, icon, color }: { label: string; value: string 
     purple: 'bg-purple-100 text-purple-600',
     orange: 'bg-orange-100 text-orange-600',
   };
-  
+
   return (
     <div className="bg-secondary/30 rounded-xl p-3 sm:p-4">
       <div className={cn("p-2 rounded-lg w-fit mb-2", colors[color as keyof typeof colors])}>

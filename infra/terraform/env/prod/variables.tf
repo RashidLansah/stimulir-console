@@ -73,6 +73,26 @@ variable "hybrie_image" {
   default = ""
 }
 
+variable "accountingcli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.1"
+}
+
+variable "accountingcli_worker_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.1-worker"
+}
+
+variable "doccli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/doccli:v0.1.1"
+}
+
+variable "doccli_worker_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/doccli:v0.1.1-worker"
+}
+
 variable "environment" {
   type    = string
   default = "prod"
@@ -166,6 +186,51 @@ variable "bookkeeper_browser_service_desired_count" {
 variable "research_browser_service_desired_count" {
   type    = number
   default = 1
+}
+
+variable "accountingcli_api_desired_count" {
+  type    = number
+  default = 2
+}
+
+variable "accountingcli_worker_desired_count" {
+  type    = number
+  default = 2
+}
+
+variable "doccli_api_desired_count" {
+  type    = number
+  default = 2
+}
+
+variable "doccli_worker_desired_count" {
+  type    = number
+  default = 2
+}
+
+variable "quickbooks_env" {
+  type    = string
+  default = "production"
+}
+
+variable "quickbooks_base_url" {
+  type    = string
+  default = "https://quickbooks.api.intuit.com"
+}
+
+variable "free_agent_authorization_url" {
+  type    = string
+  default = "https://api.freeagent.com/v2/approve_app"
+}
+
+variable "free_agent_token_url" {
+  type    = string
+  default = "https://api.freeagent.com/v2/token_endpoint"
+}
+
+variable "free_agent_base_url" {
+  type    = string
+  default = "https://api.freeagent.com"
 }
 
 variable "enable_choreo" {

@@ -261,6 +261,45 @@ export function AgentChat({
     setAttachments(prev => prev.filter(a => a.id !== attachmentId));
   };
 
+  const readAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+  const handleFilesPicked = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const maxBytes = 12 * 1024 * 1024;
+    const picked = Array.from(files).slice(0, 5);
+
+    for (const file of picked) {
+      if (file.size > maxBytes) {
+        addToast(`${file.name} is too large (max 12MB).`, 'warning');
+        continue;
+      }
+      try {
+        const dataUrl = await readAsDataUrl(file);
+        const isImage = (file.type || '').startsWith('image/');
+        const attachment: ChatAttachment = {
+          id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          type: isImage ? 'image' : 'file',
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || undefined,
+          content: dataUrl,
+          metadata: {
+            source: 'local_upload',
+          },
+        };
+        handleAddAttachment(attachment);
+      } catch (err: any) {
+        addToast(err?.message || `Failed to attach ${file.name}`, 'error');
+      }
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -351,7 +390,7 @@ export function AgentChat({
                 "max-h-48"
               )}
             />
-            
+
             {/* Bottom toolbar inside input */}
             <div className="flex items-center justify-between px-3 pb-3">
               {/* Left: Plus button */}
@@ -359,8 +398,8 @@ export function AgentChat({
                 onClick={() => setShowPlusMenu(!showPlusMenu)}
                 className={cn(
                   "flex items-center justify-center w-8 h-8 rounded-lg border transition-colors",
-                  showPlusMenu 
-                    ? "bg-secondary border-border text-foreground" 
+                  showPlusMenu
+                    ? "bg-secondary border-border text-foreground"
                     : "border-border/50 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-border"
                 )}
                 title="Add content"
@@ -394,7 +433,7 @@ export function AgentChat({
                   className={cn(
                     "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
                     (message.trim() || attachments.length > 0)
-                      ? "bg-primary text-primary-foreground hover:bg-primary/90" 
+                      ? "bg-primary text-primary-foreground hover:bg-primary/90"
                       : "bg-secondary text-muted-foreground"
                   )}
                 >
@@ -469,16 +508,7 @@ export function AgentChat({
               </div>
             </>
           )}
-          
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              addToast('File upload coming soon', 'info');
-            }}
-          />
+
         </div>
 
         {/* Quick suggestions based on mode */}
@@ -538,7 +568,7 @@ export function AgentChat({
               onRetry={msg.status === 'error' ? retryLastMessage : undefined}
             />
           ))}
-          
+
           {/* Auto Mode Action Proposal */}
           {mode === 'auto' && autoModeAction && (
             <div className="px-4 py-3">
@@ -550,9 +580,9 @@ export function AgentChat({
                   const result = await executeAutoModeAction(action, autoExecuted);
                   if (result.success) {
                     addToast(
-                      autoExecuted 
-                        ? `Auto-executed: ${action.title}` 
-                        : result.message || 'Action executed successfully', 
+                      autoExecuted
+                        ? `Auto-executed: ${action.title}`
+                        : result.message || 'Action executed successfully',
                       'success'
                     );
                   } else {
@@ -565,7 +595,7 @@ export function AgentChat({
               />
             </div>
           )}
-          
+
           {/* Pending Actions (for non-auto modes) */}
           {mode !== 'auto' && pendingActions && pendingActions.length > 0 && (
             <div className="px-4 py-3 space-y-3">
@@ -590,7 +620,7 @@ export function AgentChat({
               ))}
             </div>
           )}
-          
+
           <div ref={messagesEndRef} />
         </div>
       </div>
@@ -623,7 +653,7 @@ export function AgentChat({
                 "max-h-48"
               )}
             />
-            
+
             {/* Bottom toolbar */}
             <div className="flex items-center justify-between px-3 pb-3">
               {/* Left: Plus button */}
@@ -631,8 +661,8 @@ export function AgentChat({
                 onClick={() => setShowPlusMenu(!showPlusMenu)}
                 className={cn(
                   "flex items-center justify-center w-8 h-8 rounded-lg border transition-colors",
-                  showPlusMenu 
-                    ? "bg-secondary border-border text-foreground" 
+                  showPlusMenu
+                    ? "bg-secondary border-border text-foreground"
                     : "border-border/50 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-border"
                 )}
                 title="Add content"
@@ -689,8 +719,8 @@ export function AgentChat({
                     disabled={!message.trim() || isLoading}
                     className={cn(
                       "flex items-center justify-center w-8 h-8 rounded-lg transition-all",
-                      message.trim() 
-                        ? "bg-primary text-primary-foreground hover:bg-primary/90" 
+                      message.trim()
+                        ? "bg-primary text-primary-foreground hover:bg-primary/90"
                         : "bg-secondary text-muted-foreground"
                     )}
                   >
@@ -974,6 +1004,17 @@ export function AgentChat({
         {/* Content */}
         {messages.length === 0 ? emptyState : messagesView}
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            handleFilesPicked(e.target.files);
+            e.target.value = '';
+          }}
+        />
+
         {/* Loading */}
         {isLoading && messages.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center bg-background/50">
@@ -1015,7 +1056,7 @@ export function AgentChat({
   // Account for: header(64) + nav(48) + main py-8(32) + dropdown(60) + gap(24) + pb-4(16) ≈ 244px
   return (
     <>
-      <div 
+      <div
         className="w-full rounded-xl border border-border overflow-hidden"
         style={{ height: 'calc(100vh - 250px)' }}
       >
@@ -1035,13 +1076,13 @@ export function AgentChat({
 }
 
 // Quick suggestion button
-function QuickSuggestion({ 
-  icon: Icon, 
-  label, 
-  onClick 
-}: { 
-  icon: React.ComponentType<{ className?: string }>; 
-  label: string; 
+function QuickSuggestion({
+  icon: Icon,
+  label,
+  onClick
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
   onClick: () => void;
 }) {
   return (
@@ -1056,13 +1097,13 @@ function QuickSuggestion({
 }
 
 // Plus menu item
-function PlusMenuItem({ 
-  icon: Icon, 
-  label, 
-  onClick 
-}: { 
-  icon: React.ComponentType<{ className?: string }>; 
-  label: string; 
+function PlusMenuItem({
+  icon: Icon,
+  label,
+  onClick
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
   onClick: () => void;
 }) {
   return (
