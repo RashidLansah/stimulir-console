@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import type { BusinessProfile } from '../types/api';
 import { fetchBusinessProfiles } from '../lib/api';
+import { fixturesEnabled, getFixtureProfiles } from '../lib/parity-fixtures';
 import { useAuth } from './auth';
 
 const STORAGE_KEY = 'stimulir:selected_business_profile_id';
@@ -53,16 +54,24 @@ export function ProfileProvider({ children }: { children: React.ReactNode }) {
 
     setLoading(true);
     try {
-      const rows = await fetchBusinessProfiles();
+      const rows = fixturesEnabled ? getFixtureProfiles() : await fetchBusinessProfiles();
       setProfiles(rows);
 
+      if (rows.length === 0) {
+        // No profiles available — clear any stale selection.
+        if (selectedProfileId) {
+          await setSelectedProfileId(null);
+        }
+        return;
+      }
+
       // If no selection, default to first profile.
-      if (!selectedProfileId && rows.length > 0) {
+      if (!selectedProfileId) {
         await setSelectedProfileId(rows[0].id);
       }
 
-      // If selected profile no longer exists, clear.
-      if (selectedProfileId && rows.length > 0 && !rows.some((p) => p.id === selectedProfileId)) {
+      // If selected profile no longer exists, reset to first.
+      if (selectedProfileId && !rows.some((p) => p.id === selectedProfileId)) {
         await setSelectedProfileId(rows[0].id);
       }
     } finally {

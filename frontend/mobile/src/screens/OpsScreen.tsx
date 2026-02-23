@@ -3,185 +3,534 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
+  Modal,
   PanResponder,
+  Pressable,
   RefreshControl,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { RouteProp } from '@react-navigation/native';
 
-import type { RootStackParamList } from '../navigation/types';
+import type { MainTabParamList, RootStackParamList } from '../navigation/types';
+import type { OpsDomain } from '../lib/ops-domain';
 import type { Task } from '../types/api';
-import { fetchTasks, fetchTasksForProfile, updateTaskStatus } from '../lib/api';
-import { matchesOpsDomain, type OpsDomain } from '../lib/ops-domain';
 import { useProfiles } from '../state/profile';
+import { useOpsDomain } from '../state/ops-domain';
+import { useMonthScope } from '../state/month-scope';
+import {
+  useMobileOpsTasks,
+  type MobileTaskFiltersState,
+  type MobileViewMode,
+  type MonthScope,
+} from '../hooks/useMobileOpsTasks';
+import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
+import { MobileActionBar } from '../components/mobile/MobileActionBar';
+import { MobileCard } from '../components/mobile/MobileCard';
+import { Icon, type IconName } from '../components/mobile/Icon';
+import { colors, mobileMetrics, radii, spacing, typography } from '../lib/theme';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
+type HomeRoute = RouteProp<MainTabParamList, 'Home'>;
 
-type ViewMode = 'queue' | 'swipe';
+type OpsDomainValue = 'finance' | 'engineering' | 'growth';
 
-type UndoState = {
-  taskId: string;
-  prevStatus: string;
-  nextStatus: string;
+type HeaderStat = {
+  id: string;
   label: string;
-  swipeIndexBefore?: number;
+  value: number;
+  tone: 'amber' | 'neutral' | 'blue' | 'indigo';
 };
 
-function formatPercent(score: number | null | undefined) {
-  const v = typeof score === 'number' ? Math.round(score) : 0;
-  return `${Math.max(0, Math.min(100, v))}%`;
+type ConfidenceOption = {
+  id: string;
+  label: string;
+  icon: IconName;
+  color: string;
+  range: [number, number];
+};
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const OPS_DOMAINS: Array<{ value: OpsDomainValue; label: string }> = [
+  { value: 'finance', label: 'Finance' },
+  { value: 'engineering', label: 'Engineering' },
+  { value: 'growth', label: 'Growth' },
+];
+
+const CONFIDENCE_OPTIONS: ConfidenceOption[] = [
+  { id: 'high', label: 'High (90-100%)', icon: 'trending-up', color: colors.success, range: [90, 100] },
+  { id: 'medium', label: 'Medium (70-89%)', icon: 'minus', color: '#b45309', range: [70, 89] },
+  { id: 'low', label: 'Low (50-69%)', icon: 'trending-down', color: '#ea580c', range: [50, 69] },
+  { id: 'verylow', label: 'Very Low (<50%)', icon: 'trending-down', color: colors.reject, range: [0, 49] },
+];
+
+function defaultViewModeForDomain(domain: OpsDomain): MobileViewMode {
+  return domain === 'finance' ? 'swipe' : 'board';
 }
 
-function statusLabel(status: string) {
+function monthLabel(scope: MonthScope): string {
+  return `${MONTHS[scope.month - 1]} ${scope.year}`;
+}
+
+function clamp(score: number | null | undefined) {
+  const v = typeof score === 'number' ? Math.round(score) : 0;
+  return Math.max(0, Math.min(100, v));
+}
+
+function formatAgo(dateStr?: string | null) {
+  if (!dateStr) return '';
+  const ts = +new Date(dateStr);
+  if (!Number.isFinite(ts)) return '';
+  const diffMin = Math.floor((Date.now() - ts) / 60_000);
+  if (diffMin < 60) return `${Math.max(0, diffMin)}m ago`;
+  const h = Math.floor(diffMin / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+function formatDate(dateStr?: string | null): string {
+  if (!dateStr) return '';
+  const ts = +new Date(dateStr);
+  if (!Number.isFinite(ts)) return dateStr;
+  return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function shortId(id: string) {
+  return id.replace(/-/g, '').slice(0, 8).toLowerCase();
+}
+
+function amountLabel(task: Task): string {
+  const ed = (task.extracted_data || {}) as Record<string, unknown>;
+  const raw = ed.amount ?? ed.total_amount ?? ed.transaction_amount ?? ed.deal_value;
+  const curRaw = ed.currency ?? ed.currency_code ?? 'GBP';
+  const amount = typeof raw === 'number' ? raw : Number(raw || 0);
+  const currency = typeof curRaw === 'string' ? curRaw.toUpperCase() : 'GBP';
+  const sym = currency === 'USD' ? '$' : currency === 'EUR' ? 'EUR ' : '£';
+  if (!Number.isFinite(amount) || amount === 0) return '';
+  return `${sym} ${amount.toFixed(2)}`;
+}
+
+function extractedFields(task: Task): { vendor: string; category: string; date: string; description: string } {
+  const ed = (task.extracted_data || {}) as Record<string, unknown>;
+  const str = (v: unknown) => (v != null ? String(v) : '');
+  return {
+    vendor: str(ed.vendor ?? ed.vendor_name ?? ed.contact_name ?? ed.supplier ?? ed.author ?? ed.company_name ?? ''),
+    category: str(ed.category ?? ed.account_category ?? ed.expense_category ?? ed.growth_stage ?? ed.stage ?? ''),
+    date: str(ed.date ?? ed.transaction_date ?? ed.created_date ?? task.created_at ?? ''),
+    description: str(ed.description ?? ed.notes ?? ed.memo ?? ed.post_content ?? ''),
+  };
+}
+
+function typeChip(taskType: string, domain: OpsDomain): { label: string; bg: string; border: string; textColor: string; icon: IconName } {
+  const t = String(taskType || '').toLowerCase();
+
+  if (domain === 'growth' || t.includes('growth')) {
+    return {
+      label: 'Growth Signal',
+      bg: 'rgba(59,130,246,0.12)',
+      border: 'rgba(59,130,246,0.35)',
+      textColor: '#1d4ed8',
+      icon: 'zap',
+    };
+  }
+  if (t.includes('reconcil')) {
+    return {
+      label: 'Reconciliation',
+      bg: 'rgba(249,115,22,0.12)',
+      border: 'rgba(249,115,22,0.35)',
+      textColor: '#ea580c',
+      icon: 'refresh-cw',
+    };
+  }
+  if (t.includes('invoice')) {
+    return {
+      label: 'Invoice',
+      bg: 'rgba(99,102,241,0.10)',
+      border: 'rgba(99,102,241,0.30)',
+      textColor: '#6366f1',
+      icon: 'file-text',
+    };
+  }
+  if (t.includes('expense')) {
+    return {
+      label: 'Expense',
+      bg: 'rgba(16,185,129,0.10)',
+      border: 'rgba(16,185,129,0.30)',
+      textColor: '#059669',
+      icon: 'tag',
+    };
+  }
+  if (t.includes('bank')) {
+    return {
+      label: 'Bank Transaction',
+      bg: 'rgba(59,130,246,0.10)',
+      border: 'rgba(59,130,246,0.30)',
+      textColor: '#2563eb',
+      icon: 'layers',
+    };
+  }
+  if (t.includes('engineering') || t.includes('developer') || t.includes('linear')) {
+    return {
+      label: 'Engineering Issue',
+      bg: 'rgba(100,116,139,0.12)',
+      border: 'rgba(100,116,139,0.30)',
+      textColor: '#475569',
+      icon: 'tag',
+    };
+  }
+
+  return {
+    label: String(taskType || 'Task').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    bg: colors.secondary,
+    border: colors.border,
+    textColor: colors.foreground,
+    icon: 'file-text',
+  };
+}
+
+function statusLabel(status: string): string {
   const s = String(status || '').toLowerCase();
-  if (s === 'needs_context') return 'needs context';
-  return s || 'pending';
+  if (s === 'needs_context') return 'Needs Context';
+  if (s === 'needs_human') return 'Needs Human';
+  return s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function statusOptionsForDomain(domain: OpsDomain): Array<{ id: string; label: string }> {
+  if (domain === 'engineering') {
+    return [
+      { id: 'pending', label: 'Backlog' },
+      { id: 'needs_context', label: 'Blocked' },
+      { id: 'leased', label: 'Executing' },
+      { id: 'approved', label: 'Completed' },
+      { id: 'failed', label: 'Failed' },
+    ];
+  }
+  if (domain === 'growth') {
+    return [
+      { id: 'signals', label: 'Signals' },
+      { id: 'qualified', label: 'Qualified' },
+      { id: 'contacted', label: 'Contacted' },
+      { id: 'engaged', label: 'Engaged' },
+      { id: 'demo', label: 'Demo' },
+      { id: 'converted', label: 'Converted' },
+      { id: 'lost', label: 'Lost' },
+    ];
+  }
+  return [
+    { id: 'pending', label: 'Pending' },
+    { id: 'needs_context', label: 'Context' },
+    { id: 'leased', label: 'Leased' },
+    { id: 'approved', label: 'Approved' },
+    { id: 'rejected', label: 'Rejected' },
+    { id: 'failed', label: 'Failed' },
+  ];
+}
+
+function typeOptionsFromTasks(tasks: Task[], domain: OpsDomain): Array<{ id: string; label: string; icon: IconName }> {
+  const fallback =
+    domain === 'growth'
+      ? [
+          { id: 'growth_signal', label: 'Growth Signal', icon: 'zap' as IconName },
+          { id: 'growth_lead', label: 'Growth Lead', icon: 'tag' as IconName },
+        ]
+      : [
+          { id: 'invoice', label: 'Invoice', icon: 'file-text' as IconName },
+          { id: 'expense', label: 'Expense', icon: 'tag' as IconName },
+          { id: 'reconciliation', label: 'Reconciliation', icon: 'refresh-cw' as IconName },
+          { id: 'bank_transaction', label: 'Bank Transaction', icon: 'layers' as IconName },
+        ];
+
+  const uniq = Array.from(new Set(tasks.map((task) => String(task.task_type || '').toLowerCase().trim()).filter(Boolean)));
+  if (uniq.length === 0) return fallback;
+
+  return uniq.map((id) => {
+    if (id.includes('invoice')) return { id, label: 'Invoice', icon: 'file-text' as IconName };
+    if (id.includes('expense')) return { id, label: 'Expense', icon: 'tag' as IconName };
+    if (id.includes('reconcil')) return { id, label: 'Reconciliation', icon: 'refresh-cw' as IconName };
+    if (id.includes('bank')) return { id, label: 'Bank Transaction', icon: 'layers' as IconName };
+    if (id.includes('growth')) return { id, label: id.replace(/_/g, ' '), icon: 'zap' as IconName };
+    return {
+      id,
+      label: id.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+      icon: 'tag' as IconName,
+    };
+  });
+}
+
+function buildHeaderStats(
+  domain: OpsDomain,
+  attentionCounts: { pending: number; needs_context: number },
+  boardCounts: Record<string, number>
+): HeaderStat[] {
+  if (domain === 'engineering') {
+    return [
+      { id: 'pending', label: 'Backlog', value: attentionCounts.pending || 0, tone: 'amber' },
+      { id: 'needs_context', label: 'Blocked', value: attentionCounts.needs_context || 0, tone: 'neutral' },
+    ];
+  }
+  if (domain === 'growth') {
+    return [
+      { id: 'signals', label: 'Signals', value: boardCounts.signals || 0, tone: 'blue' },
+      { id: 'qualified', label: 'Qualified', value: boardCounts.qualified || 0, tone: 'indigo' },
+    ];
+  }
+  return [
+    { id: 'pending', label: 'Pending', value: attentionCounts.pending || 0, tone: 'amber' },
+    { id: 'needs_context', label: 'Context', value: attentionCounts.needs_context || 0, tone: 'neutral' },
+  ];
+}
+
+function statusPillStyles(tone: HeaderStat['tone'], active: boolean) {
+  if (tone === 'blue') {
+    return {
+      backgroundColor: active ? 'rgba(59,130,246,0.20)' : 'rgba(59,130,246,0.10)',
+      borderColor: 'rgba(59,130,246,0.40)',
+      textColor: '#1e40af',
+    };
+  }
+  if (tone === 'indigo') {
+    return {
+      backgroundColor: active ? 'rgba(99,102,241,0.20)' : 'rgba(99,102,241,0.10)',
+      borderColor: 'rgba(99,102,241,0.35)',
+      textColor: '#4338ca',
+    };
+  }
+  if (tone === 'amber') {
+    return {
+      backgroundColor: active ? 'rgba(245,158,11,0.22)' : 'rgba(245,158,11,0.14)',
+      borderColor: 'rgba(245,158,11,0.35)',
+      textColor: '#92400e',
+    };
+  }
+  return {
+    backgroundColor: active ? colors.secondary : 'rgba(148,163,184,0.14)',
+    borderColor: colors.border,
+    textColor: colors.foreground,
+  };
 }
 
 export function OpsScreen() {
   const navigation = useNavigation<Nav>();
+  const route = useRoute<HomeRoute>();
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
+  const { opsDomain, setOpsDomain } = useOpsDomain();
+  const { monthScope, setMonthScope } = useMonthScope();
+  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
-  const [opsDomain, setOpsDomain] = useState<OpsDomain>('finance');
-  const [viewMode, setViewMode] = useState<ViewMode>('queue');
-  const [statusFilter, setStatusFilter] = useState<string>('pending');
+  // Baseline visuals should match the original compact webview look on iPhone sizes.
+  const compactWidth = screenWidth <= 440;
+  const tinyWidth = screenWidth <= 360;
+  const shortHeight = screenHeight <= 760;
+  const compactUi = compactWidth || shortHeight;
+  const topChevronSize = compactUi ? 12 : 14;
+  const toolbarIconSize = compactUi ? 18 : 20;
 
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [undo, setUndo] = useState<UndoState | null>(null);
-  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [viewMode, setViewMode] = useState<MobileViewMode>(defaultViewModeForDomain(opsDomain));
+  const [businessOpen, setBusinessOpen] = useState(false);
+  const [monthOpen, setMonthOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
-  const load = useCallback(async () => {
-    setError(null);
-    const rows = selectedProfileId
-      ? await fetchTasksForProfile(selectedProfileId)
-      : await fetchTasks();
-    setTasks(rows);
-  }, [selectedProfileId]);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  useEffect(() => {
-    (async () => {
-      setLoading(true);
-      try {
-        await load();
-      } catch (err: any) {
-        setError(err?.message || 'Failed to load tasks');
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [load]);
+  const {
+    loading,
+    refreshing,
+    error,
+    tasks,
+    allTasks,
+    currentTask,
+    filters,
+    setFilters,
+    attentionCounts,
+    board,
+    refresh,
+    updateTaskStatus,
+    skipTask,
+  } = useMobileOpsTasks({
+    opsDomain,
+    selectedProfileId,
+    profilesLoading,
+    viewMode,
+    monthScope,
+  });
 
-  const onRefresh = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      await load();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to refresh');
-    } finally {
-      setRefreshing(false);
-    }
-  }, [load]);
-
-  const visibleTasks = useMemo(() => {
-    return tasks.filter((t) => matchesOpsDomain(t, opsDomain));
-  }, [opsDomain, tasks]);
-
-  const queueTasks = useMemo(() => {
-    const status = String(statusFilter || '').toLowerCase();
-    const base = visibleTasks.filter((t) => String(t.status || '').toLowerCase() === status);
-    base.sort((a, b) => (b.confidence_score || 0) - (a.confidence_score || 0));
-    return base;
-  }, [statusFilter, visibleTasks]);
-
-  const swipeQueue = useMemo(() => {
-    return visibleTasks
-      .filter((t) => String(t.status || '').toLowerCase() === 'pending')
-      .sort((a, b) => (b.confidence_score || 0) - (a.confidence_score || 0));
-  }, [visibleTasks]);
-
-  const [swipeIndex, setSwipeIndex] = useState(0);
-  useEffect(() => {
-    setSwipeIndex(0);
-  }, [opsDomain, selectedProfileId]);
-
-  const currentSwipeTask = swipeQueue[swipeIndex] || null;
-
-  const clearUndo = useCallback(() => {
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    setUndo(null);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (undoTimerRef.current) {
-        clearTimeout(undoTimerRef.current);
-      }
-    };
-  }, []);
-
-  const showUndo = useCallback((next: UndoState) => {
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    setUndo(next);
-    undoTimerRef.current = setTimeout(() => {
-      setUndo(null);
-      undoTimerRef.current = null;
-    }, 5500);
-  }, []);
-
-  const mutateStatus = useCallback(
-    async (task: Task, nextStatus: string, opts?: { showUndo?: boolean; swipeIndexBefore?: number }): Promise<boolean> => {
-      const prev = task;
-      setTasks((cur) => cur.map((t) => (t.id === task.id ? { ...t, status: nextStatus } : t)));
-      try {
-        const verifiedAt =
-          nextStatus === 'approved' || nextStatus === 'rejected'
-            ? new Date().toISOString()
-            : nextStatus === 'pending'
-              ? null
-              : undefined;
-        const updated = await updateTaskStatus({ taskId: task.id, status: nextStatus, verifiedAt });
-        setTasks((cur) => cur.map((t) => (t.id === task.id ? updated : t)));
-
-        if (opts?.showUndo) {
-          const label = nextStatus === 'approved' ? 'Approved' : nextStatus === 'rejected' ? 'Rejected' : 'Updated';
-          showUndo({
-            taskId: task.id,
-            prevStatus: String(prev.status || 'pending'),
-            nextStatus,
-            label,
-            swipeIndexBefore: opts.swipeIndexBefore,
-          });
-        }
-
-        return true;
-      } catch (err: any) {
-        setTasks((cur) => cur.map((t) => (t.id === task.id ? prev : t)));
-        setError(err?.message || 'Failed to update task');
-        return false;
-      }
-    },
-    [showUndo]
+  const pan = useRef(new Animated.ValueXY()).current;
+  const panStartTsRef = useRef(0);
+  const [swipeHint, setSwipeHint] = useState<string | null>(null);
+  const approveOpacity = useMemo(
+    () =>
+      pan.x.interpolate({
+        inputRange: [0, 40, 140],
+        outputRange: [0, 0.25, 0.9],
+        extrapolate: 'clamp',
+      }),
+    [pan.x]
+  );
+  const rejectOpacity = useMemo(
+    () =>
+      pan.x.interpolate({
+        inputRange: [-140, -40, 0],
+        outputRange: [0.9, 0.25, 0],
+        extrapolate: 'clamp',
+      }),
+    [pan.x]
+  );
+  const skipOpacity = useMemo(
+    () =>
+      pan.y.interpolate({
+        inputRange: [-140, -40, 0],
+        outputRange: [0.9, 0.25, 0],
+        extrapolate: 'clamp',
+      }),
+    [pan.y]
+  );
+  const contextOpacity = useMemo(
+    () =>
+      pan.y.interpolate({
+        inputRange: [0, 40, 140],
+        outputRange: [0, 0.25, 0.9],
+        extrapolate: 'clamp',
+      }),
+    [pan.y]
+  );
+  const cardOpacity = useMemo(
+    () =>
+      pan.x.interpolate({
+        inputRange: [-200, -100, 0, 100, 200],
+        outputRange: [0.6, 1, 1, 1, 0.6],
+        extrapolate: 'clamp',
+      }),
+    [pan.x]
   );
 
-  // --- Swipe gesture ---
-  const pan = useRef(new Animated.ValueXY()).current;
-  const [swipeHint, setSwipeHint] = useState<string | null>(null);
+  useEffect(() => {
+    const incomingDomain = route.params?.opsDomain;
+    if (!incomingDomain || incomingDomain === opsDomain) return;
+    void setOpsDomain(incomingDomain);
+  }, [opsDomain, route.params?.opsDomain, setOpsDomain]);
 
-  const resetCard = useCallback(() => {
+  useEffect(() => {
+    setViewMode(defaultViewModeForDomain(opsDomain));
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    setFilters({ status: [], type: [], confidenceRange: [0, 100] });
+  }, [opsDomain, setFilters]);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+    if (viewMode !== 'list') {
+      setSelectionMode(false);
+    }
+  }, [viewMode, tasks.length]);
+
+  useEffect(() => {
+    pan.setValue({ x: 0, y: 0 });
+    setSwipeHint(null);
+  }, [currentTask?.id, pan]);
+
+  const activeProfile = useMemo(
+    () => profiles.find((profile) => profile.id === selectedProfileId) || null,
+    [profiles, selectedProfileId]
+  );
+
+  const headerStats = useMemo(
+    () => buildHeaderStats(opsDomain, attentionCounts, board.counts as Record<string, number>),
+    [attentionCounts, board.counts, opsDomain]
+  );
+
+  const statusOptions = useMemo(() => statusOptionsForDomain(opsDomain), [opsDomain]);
+  const typeOptions = useMemo(() => typeOptionsFromTasks(allTasks, opsDomain), [allTasks, opsDomain]);
+
+  const onRefresh = useCallback(async () => {
+    await refresh(true);
+  }, [refresh]);
+
+  const toggleHeaderFilter = useCallback(
+    (statusId: string) => {
+      setFilters((prev) => {
+        const active = prev.status.length === 1 && prev.status[0] === statusId;
+        return {
+          ...prev,
+          status: active ? [] : [statusId],
+        };
+      });
+    },
+    [setFilters]
+  );
+
+  const toggleTypeFilter = useCallback(
+    (taskType: string) => {
+      setFilters((prev) => {
+        const exists = prev.type.includes(taskType);
+        return {
+          ...prev,
+          type: exists ? prev.type.filter((row) => row !== taskType) : [...prev.type, taskType],
+        };
+      });
+    },
+    [setFilters]
+  );
+
+  const setConfidenceRange = useCallback(
+    (range: [number, number]) => {
+      setFilters((prev) => {
+        const current: [number, number] = [prev.confidenceRange[0], prev.confidenceRange[1]];
+        const same = current[0] === range[0] && current[1] === range[1];
+        return {
+          ...prev,
+          confidenceRange: same ? [0, 100] : range,
+        };
+      });
+    },
+    [setFilters]
+  );
+
+  const resetFilters = useCallback(() => {
+    setFilters({ status: [], type: [], confidenceRange: [0, 100] });
+  }, [setFilters]);
+
+  const toggleSelectItem = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    setSelectionMode(false);
+  }, []);
+
+  const selectAllVisible = useCallback(() => {
+    setSelectionMode(true);
+    setSelectedIds(new Set(tasks.map((task) => task.id)));
+  }, [tasks]);
+
+  const bulkUpdate = useCallback(
+    async (status: string) => {
+      const ids = Array.from(selectedIds);
+      for (const id of ids) {
+        // eslint-disable-next-line no-await-in-loop
+        await updateTaskStatus(id, status);
+      }
+      clearSelection();
+      await refresh(true);
+    },
+    [clearSelection, refresh, selectedIds, updateTaskStatus]
+  );
+
+  const resetSwipeCard = useCallback(() => {
     setSwipeHint(null);
     Animated.spring(pan, {
       toValue: { x: 0, y: 0 },
@@ -191,356 +540,1588 @@ export function OpsScreen() {
 
   const commitSwipe = useCallback(
     async (direction: 'left' | 'right' | 'up' | 'down') => {
-      const t = currentSwipeTask;
-      if (!t) return;
+      const task = currentTask;
+      if (!task) return;
 
       if (direction === 'up') {
-        // skip = move to end (just advance index)
-        setSwipeIndex((i) => Math.min(i + 1, Math.max(0, swipeQueue.length - 1)));
-        resetCard();
+        skipTask(task.id);
+        resetSwipeCard();
         return;
       }
 
       if (direction === 'down') {
-        navigation.navigate('ContextStudio', { taskId: t.id });
-        resetCard();
+        navigation.navigate('TaskDetail', { taskId: task.id, opsDomain, focusAsk: true });
+        resetSwipeCard();
         return;
       }
 
-      const nextStatus = direction === 'right' ? 'approved' : 'rejected';
-      const ok = await mutateStatus(t, nextStatus, { showUndo: true, swipeIndexBefore: swipeIndex });
-      if (!ok) {
-        resetCard();
-        return;
-      }
-      setSwipeIndex((i) => Math.min(i + 1, Math.max(0, swipeQueue.length - 1)));
-      resetCard();
+      await updateTaskStatus(task.id, direction === 'right' ? 'approved' : 'rejected');
+      resetSwipeCard();
     },
-    [currentSwipeTask, mutateStatus, navigation, resetCard, swipeIndex, swipeQueue.length]
+    [currentTask, navigation, opsDomain, resetSwipeCard, skipTask, updateTaskStatus]
   );
 
-  const handleUndo = useCallback(async () => {
-    if (!undo) return;
-    const t = tasks.find((x) => x.id === undo.taskId) || null;
-    const fallback: Task =
-      t ||
-      ({
-        id: undo.taskId,
-        summary: '',
-        status: undo.nextStatus,
-        task_type: 'task',
-        confidence_score: null,
-      } as any);
-    clearUndo();
-    await mutateStatus(fallback, undo.prevStatus, { showUndo: false });
-    if (typeof undo.swipeIndexBefore === 'number') {
-      setSwipeIndex(Math.max(0, undo.swipeIndexBefore));
-    }
-  }, [clearUndo, mutateStatus, tasks, undo]);
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onStartShouldSetPanResponderCapture: () => true,
+        onMoveShouldSetPanResponder: (_evt, gesture) => Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6,
+        onMoveShouldSetPanResponderCapture: (_evt, gesture) => Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6,
+        onPanResponderGrant: () => {
+          panStartTsRef.current = Date.now();
+        },
+        onPanResponderMove: (_evt, gesture) => {
+          pan.setValue({ x: gesture.dx, y: gesture.dy });
+          const absX = Math.abs(gesture.dx);
+          const absY = Math.abs(gesture.dy);
+          if (absX > absY) {
+            if (gesture.dx > 24) setSwipeHint('Approve');
+            else if (gesture.dx < -24) setSwipeHint('Reject');
+            else setSwipeHint(null);
+            return;
+          }
+          if (gesture.dy < -24) setSwipeHint('Skip');
+          else if (gesture.dy > 24) setSwipeHint('Context');
+          else setSwipeHint(null);
+        },
+        onPanResponderRelease: (_evt, gesture) => {
+          const threshold = 100;
+          const fastDistance = 50;
+          const velocityThreshold = 0.5;
+          const absX = Math.abs(gesture.dx);
+          const absY = Math.abs(gesture.dy);
+          const elapsed = Date.now() - panStartTsRef.current;
 
-  const panResponder = useMemo(() => {
-    return PanResponder.create({
-      onMoveShouldSetPanResponder: (_evt, gesture) => {
-        return Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6;
-      },
-      onPanResponderMove: (_evt, gesture) => {
-        pan.setValue({ x: gesture.dx, y: gesture.dy });
-        const absX = Math.abs(gesture.dx);
-        const absY = Math.abs(gesture.dy);
-        if (absX > absY) {
-          if (gesture.dx > 24) setSwipeHint('approve');
-          else if (gesture.dx < -24) setSwipeHint('reject');
-          else setSwipeHint(null);
-        } else {
-          if (gesture.dy < -24) setSwipeHint('skip');
-          else if (gesture.dy > 24) setSwipeHint('context');
-          else setSwipeHint(null);
-        }
-      },
-      onPanResponderRelease: async (_evt, gesture) => {
-        const absX = Math.abs(gesture.dx);
-        const absY = Math.abs(gesture.dy);
-        const threshold = 90;
-        if (absX > absY && absX > threshold) {
-          await commitSwipe(gesture.dx > 0 ? 'right' : 'left');
-          return;
-        }
-        if (absY > absX && absY > threshold) {
-          await commitSwipe(gesture.dy > 0 ? 'down' : 'up');
-          return;
-        }
-        resetCard();
-      },
-    });
-  }, [commitSwipe, pan, resetCard]);
+          if (absX > absY) {
+            if (gesture.dx > threshold || (gesture.dx > fastDistance && gesture.vx > velocityThreshold)) {
+              void commitSwipe('right');
+              return;
+            }
+            if (gesture.dx < -threshold || (gesture.dx < -fastDistance && gesture.vx < -velocityThreshold)) {
+              void commitSwipe('left');
+              return;
+            }
+          }
+
+          if (absY > absX) {
+            if (gesture.dy < -threshold || (gesture.dy < -fastDistance && gesture.vy < -velocityThreshold)) {
+              void commitSwipe('up');
+              return;
+            }
+            if (gesture.dy > threshold || (gesture.dy > fastDistance && gesture.vy > velocityThreshold)) {
+              void commitSwipe('down');
+              return;
+            }
+          }
+
+          if (absX < 8 && absY < 8 && elapsed < 260 && currentTask) {
+            navigation.navigate('TaskDetail', { taskId: currentTask.id, opsDomain });
+            resetSwipeCard();
+            return;
+          }
+
+          resetSwipeCard();
+        },
+        onPanResponderTerminationRequest: () => false,
+      }),
+    [commitSwipe, currentTask, navigation, opsDomain, pan, resetSwipeCard]
+  );
+
+  const swipeTask = currentTask;
+
+  const listData = tasks;
+  const boardLanes = board.lanes as Array<{ id: string; label: string; dot: string }>;
+  const boardGroups = board.groups as Record<string, Task[]>;
 
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.header}>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.title}>Ops</Text>
-          <Text style={styles.subtitle}>Queue + swipe + context</Text>
-        </View>
-        <View style={styles.modeRow}>
-          <TouchableOpacity
-            style={[styles.modePill, viewMode !== 'queue' && styles.modePillInactive]}
-            onPress={() => setViewMode('queue')}
-          >
-            <Text style={[styles.modeText, viewMode !== 'queue' && styles.modeTextInactive]}>Queue</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.modePill, viewMode !== 'swipe' && styles.modePillInactive]}
-            onPress={() => setViewMode('swipe')}
-          >
-            <Text style={[styles.modeText, viewMode !== 'swipe' && styles.modeTextInactive]}>Swipe</Text>
-          </TouchableOpacity>
-        </View>
+      <View style={[styles.topBar, compactUi && styles.topBarCompact]}>
+        <TouchableOpacity style={[styles.headerChip, styles.headerChipCompany, compactUi && styles.headerChipCompact]} onPress={() => setBusinessOpen(true)}>
+          <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+            {activeProfile?.name || (profilesLoading ? 'Loading...' : 'Select business')}
+          </Text>
+          <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+        </TouchableOpacity>
+
+        <View style={[styles.topBarSpacer, tinyWidth && styles.topBarSpacerCompact]} />
+
+        <TouchableOpacity style={[styles.headerChip, styles.headerChipMonth, compactUi && styles.headerChipCompact]} onPress={() => setMonthOpen(true)}>
+          <Text style={[styles.headerChipText, compactUi && styles.headerChipTextCompact]} numberOfLines={1}>
+            {monthLabel(monthScope)}
+          </Text>
+          <Icon name="chevron-down" size={topChevronSize} color={colors.mutedForeground} />
+        </TouchableOpacity>
       </View>
 
-      {error ? <Text style={styles.inlineError}>{error}</Text> : null}
+      <View style={[styles.toolbar, compactUi && styles.toolbarCompact]}>
+        <View style={styles.toolbarSegmentSlot}>
+          <MobileSegmentedControl<MobileViewMode>
+            value={viewMode}
+            onChange={setViewMode}
+            compact={compactUi}
+            style={styles.toolbarSegmentControl}
+            items={[
+              {
+                value: 'swipe',
+                label: 'Swipe',
+                iconOnly: true,
+                icon: <Icon name="layers" size={toolbarIconSize} color={viewMode === 'swipe' ? colors.foreground : colors.mutedForeground} />,
+              },
+              {
+                value: 'list',
+                label: 'List',
+                iconOnly: true,
+                icon: <Icon name="list" size={toolbarIconSize} color={viewMode === 'list' ? colors.foreground : colors.mutedForeground} />,
+              },
+              {
+                value: 'board',
+                label: 'Board',
+                iconOnly: true,
+                icon: <Icon name="board" size={toolbarIconSize} color={viewMode === 'board' ? colors.foreground : colors.mutedForeground} />,
+              },
+            ]}
+          />
+        </View>
 
-      <View style={styles.row}>
-        {([
-          { key: 'finance', label: 'Finance' },
-          { key: 'engineering', label: 'Engineering' },
-          { key: 'growth', label: 'Growth' },
-        ] as const).map((d) => {
-          const active = d.key === opsDomain;
+        <View style={styles.toolbarIconSlot}>
+          <TouchableOpacity style={[styles.iconBtn, styles.iconBtnFill, compactUi && styles.iconBtnCompact]} onPress={() => setFiltersOpen(true)}>
+            <Icon name="filter" size={toolbarIconSize} color={colors.foreground} />
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.toolbarIconSlot}>
+          <TouchableOpacity style={[styles.iconBtn, styles.iconBtnFill, compactUi && styles.iconBtnCompact]} onPress={() => void onRefresh()}>
+            <Icon name="refresh-cw" size={toolbarIconSize} color={refreshing ? colors.primary : colors.foreground} />
+          </TouchableOpacity>
+        </View>
+
+        {headerStats.map((stat) => {
+          const active = filters.status.length === 1 && filters.status[0] === stat.id;
+          const tone = statusPillStyles(stat.tone, active);
           return (
-            <TouchableOpacity
-              key={d.key}
-              style={[styles.pill, !active && styles.pillInactive]}
-              onPress={() => setOpsDomain(d.key)}
-            >
-              <Text style={[styles.pillText, !active && styles.pillTextInactive]}>{d.label}</Text>
-            </TouchableOpacity>
+            <View key={stat.id} style={styles.toolbarPillSlot}>
+              <TouchableOpacity
+                style={[
+                  styles.statusPill,
+                  styles.statusPillFill,
+                  compactUi && styles.statusPillCompact,
+                  { backgroundColor: tone.backgroundColor, borderColor: tone.borderColor },
+                ]}
+                onPress={() => toggleHeaderFilter(stat.id)}
+              >
+                <Text style={[styles.statusPillText, compactUi && styles.statusPillTextCompact, { color: tone.textColor }]} numberOfLines={1}>
+                  {stat.value} {stat.label}
+                </Text>
+              </TouchableOpacity>
+            </View>
           );
         })}
       </View>
 
-      <View style={styles.row}>
-        <Text style={styles.profileLabel}>Business</Text>
-        <FlatList
-          horizontal
-          data={[{ id: 'all', name: 'All' }, ...profiles] as any[]}
-          keyExtractor={(p) => p.id}
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ gap: 10, paddingRight: 12 }}
-          renderItem={({ item }) => {
-            const id = item.id === 'all' ? null : item.id;
-            const active = id === selectedProfileId;
-            return (
-              <TouchableOpacity
-                style={[styles.smallPill, !active && styles.smallPillInactive]}
-                onPress={() => setSelectedProfileId(id)}
-                disabled={profilesLoading}
-              >
-                <Text style={[styles.smallPillText, !active && styles.smallPillTextInactive]} numberOfLines={1}>
-                  {item.name}
-                </Text>
-              </TouchableOpacity>
-            );
-          }}
-        />
-      </View>
+      {error ? <Text style={styles.inlineError}>{error}</Text> : null}
 
       {loading ? (
         <View style={styles.center}>
-          <ActivityIndicator size="large" color="#FFB700" />
+          <ActivityIndicator size="large" color={colors.primary} />
         </View>
-      ) : viewMode === 'queue' ? (
-        <>
-          <View style={styles.row}>
-            {['pending', 'needs_context', 'approved', 'rejected', 'failed'].map((s) => {
-              const active = s === statusFilter;
-              return (
-                <TouchableOpacity
-                  key={s}
-                  style={[styles.smallPill, !active && styles.smallPillInactive]}
-                  onPress={() => setStatusFilter(s)}
+      ) : viewMode === 'swipe' ? (
+        <View style={styles.swipeRoot}>
+          {swipeTask ? (
+            <View style={[styles.swipeCardArea, compactUi && styles.swipeCardAreaCompact, shortHeight && styles.swipeCardAreaShort]}>
+                <View style={styles.swipeStage}>
+                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayApprove, { opacity: approveOpacity }]}>
+                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleApprove]}>
+                      <Icon name="check" size={compactUi ? 18 : 22} color="#ffffff" />
+                    </View>
+                  </Animated.View>
+
+                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayReject, { opacity: rejectOpacity }]}>
+                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleReject]}>
+                      <Icon name="x" size={compactUi ? 18 : 22} color="#ffffff" />
+                    </View>
+                  </Animated.View>
+
+                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlaySkip, { opacity: skipOpacity }]}>
+                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleSkip]}>
+                      <Icon name="skip-forward" size={compactUi ? 18 : 22} color="#ffffff" />
+                    </View>
+                  </Animated.View>
+
+                  <Animated.View pointerEvents="none" style={[styles.swipeOverlay, styles.swipeOverlayContext, { opacity: contextOpacity }]}>
+                    <View style={[styles.swipeOverlayBubble, styles.swipeOverlayBubbleContext]}>
+                      <Icon name="message-square" size={compactUi ? 18 : 22} color="#ffffff" />
+                    </View>
+                  </Animated.View>
+
+                <Animated.View
+                  {...panResponder.panHandlers}
+                  style={[
+                    styles.swipeCardMotion,
+                    {
+                      opacity: cardOpacity,
+                      transform: [
+                        { translateX: pan.x },
+                        { translateY: pan.y },
+                        {
+                          rotate: pan.x.interpolate({
+                            inputRange: [-220, 0, 220],
+                            outputRange: ['-9deg', '0deg', '9deg'],
+                          }),
+                        },
+                      ],
+                    },
+                  ]}
                 >
-                  <Text style={[styles.smallPillText, !active && styles.smallPillTextInactive]}>{statusLabel(s)}</Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-
-          <FlatList
-            data={queueTasks}
-            keyExtractor={(t) => t.id}
-            contentContainerStyle={styles.list}
-            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FFB700" />}
-            renderItem={({ item }) => (
-              <View style={styles.card}>
-                <TouchableOpacity onPress={() => navigation.navigate('TaskDetail', { taskId: item.id })}>
-                  <Text style={styles.cardTitle} numberOfLines={2}>
-                    {item.summary || item.task_type}
-                  </Text>
-                  <View style={styles.metaRow}>
-                    <Text style={styles.metaText}>Status: {statusLabel(item.status)}</Text>
-                    <Text style={styles.metaText}>Conf: {formatPercent(item.confidence_score)}</Text>
-                  </View>
-                </TouchableOpacity>
-
-                <View style={styles.actionRow}>
-                  <TouchableOpacity style={[styles.actionBtn, styles.btnApprove]} onPress={() => mutateStatus(item, 'approved', { showUndo: true })}>
-                    <Text style={styles.btnTextDark}>Approve</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={[styles.actionBtn, styles.btnReject]} onPress={() => mutateStatus(item, 'rejected', { showUndo: true })}>
-                    <Text style={styles.btnTextLight}>Reject</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={[styles.actionBtn, styles.btnContext]} onPress={() => navigation.navigate('ContextStudio', { taskId: item.id })}>
-                    <Text style={styles.btnTextLight}>Context</Text>
-                  </TouchableOpacity>
+                  <SwipeCard task={swipeTask} opsDomain={opsDomain} />
+                </Animated.View>
                 </View>
-              </View>
-            )}
-            ListEmptyComponent={
-              <View style={styles.empty}>
-                <Text style={styles.emptyTitle}>No tasks</Text>
-                <Text style={styles.emptyText}>Try another status or refresh.</Text>
-              </View>
-            }
-          />
-        </>
-      ) : (
-        <View style={styles.swipeWrap}>
-          {currentSwipeTask ? (
-            <>
-              <View style={styles.swipeLegend}>
-                <Text style={styles.legendText}>Left: Reject · Right: Approve</Text>
-                <Text style={styles.legendText}>Up: Skip · Down: Context</Text>
-              </View>
 
-              <Animated.View
-                {...panResponder.panHandlers}
-                style={[
-                  styles.swipeCard,
-                  {
-                    transform: [{ translateX: pan.x }, { translateY: pan.y }, { rotate: pan.x.interpolate({
-                      inputRange: [-220, 0, 220],
-                      outputRange: ['-10deg', '0deg', '10deg'],
-                    }) }],
-                  },
-                ]}
-              >
-                <Text style={styles.swipeTitle} numberOfLines={3}>{currentSwipeTask.summary || currentSwipeTask.task_type}</Text>
-                <Text style={styles.swipeMeta}>Confidence {formatPercent(currentSwipeTask.confidence_score)}</Text>
                 {swipeHint ? (
-                  <View style={styles.hintPill}>
-                    <Text style={styles.hintText}>{swipeHint}</Text>
+                  <View style={styles.swipeHintPill}>
+                    <Text style={styles.swipeHintText}>{swipeHint}</Text>
                   </View>
                 ) : null}
 
-                <TouchableOpacity
-                  style={styles.openBtn}
-                  onPress={() => navigation.navigate('ContextStudio', { taskId: currentSwipeTask.id })}
-                >
-                  <Text style={styles.openBtnText}>Open Context Studio</Text>
-                </TouchableOpacity>
-              </Animated.View>
-
-              <View style={styles.swipeCount}>
-                <Text style={styles.metaText}>Pending: {swipeQueue.length} · Showing {Math.min(swipeIndex + 1, swipeQueue.length)}/{swipeQueue.length}</Text>
-              </View>
-            </>
+                <Text style={styles.swipeMeta}>
+                  Pending {tasks.length}
+                </Text>
+            </View>
           ) : (
-            <View style={styles.empty}>
-              <Text style={styles.emptyTitle}>No pending tasks</Text>
-              <Text style={styles.emptyText}>Switch domain or refresh.</Text>
-              <TouchableOpacity style={styles.refreshBtn} onPress={onRefresh}>
-                <Text style={styles.refreshBtnText}>Refresh</Text>
+            <ScrollView
+              contentContainerStyle={styles.emptyWrap}
+              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
+            >
+              <View style={styles.emptyCard}>
+                <Icon name="inbox" size={28} color={colors.mutedForeground} />
+                <Text style={styles.emptyTitle}>No pending tasks</Text>
+                <Text style={styles.emptyText}>Switch workspace, profile, or refresh.</Text>
+              </View>
+            </ScrollView>
+          )}
+
+          <View style={styles.swipeActionDock}>
+            <MobileActionBar
+              compact={compactUi}
+              onReject={() => void commitSwipe('left')}
+              onSkip={() => void commitSwipe('up')}
+              onContext={() => void commitSwipe('down')}
+              onApprove={() => void commitSwipe('right')}
+            />
+          </View>
+        </View>
+      ) : viewMode === 'list' ? (
+        <View style={{ flex: 1 }}>
+          <View style={styles.selectRow}>
+            <TouchableOpacity
+              style={[styles.selectBtn, selectionMode && styles.selectBtnActive]}
+              onPress={() => {
+                if (selectionMode) clearSelection();
+                else setSelectionMode(true);
+              }}
+            >
+              <Text style={[styles.selectBtnText, selectionMode && styles.selectBtnTextActive]}>{selectionMode ? 'Done' : 'Select'}</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.selectBtn} onPress={selectAllVisible}>
+              <Text style={styles.selectBtnText}>Select all</Text>
+            </TouchableOpacity>
+
+            {selectionMode && selectedIds.size > 0 ? (
+              <TouchableOpacity style={styles.selectBtn} onPress={clearSelection}>
+                <Text style={styles.selectBtnText}>Clear ({selectedIds.size})</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
+          {selectionMode && selectedIds.size > 0 ? (
+            <View style={styles.bulkRow}>
+              <TouchableOpacity style={[styles.bulkBtn, styles.bulkApprove]} onPress={() => void bulkUpdate('approved')}>
+                <Text style={[styles.bulkBtnText, { color: colors.success }]}>Approve</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.bulkBtn, styles.bulkReject]} onPress={() => void bulkUpdate('rejected')}>
+                <Text style={[styles.bulkBtnText, { color: colors.reject }]}>Reject</Text>
               </TouchableOpacity>
             </View>
-          )}
+          ) : null}
+
+          <FlatList
+            data={listData}
+            keyExtractor={(task) => task.id}
+            contentContainerStyle={styles.listContent}
+            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
+            renderItem={({ item }) => {
+              const confidence = clamp(item.confidence_score);
+              const amount = amountLabel(item);
+              const selected = selectedIds.has(item.id);
+              return (
+                <TouchableOpacity
+                  style={[styles.listCard, selected && styles.listCardSelected]}
+                  onPress={() => {
+                    if (selectionMode) {
+                      toggleSelectItem(item.id);
+                      return;
+                    }
+                    navigation.navigate('TaskDetail', { taskId: item.id, opsDomain });
+                  }}
+                  onLongPress={() => {
+                    if (!selectionMode) setSelectionMode(true);
+                    toggleSelectItem(item.id);
+                  }}
+                  activeOpacity={0.78}
+                >
+                  <View style={styles.listCardTop}>
+                    <Text style={styles.listCardTitle} numberOfLines={2}>{item.summary || item.task_type}</Text>
+                    <Text style={styles.listCardPercent}>{confidence}%</Text>
+                  </View>
+                  <Text style={styles.listCardMeta}>
+                    {String(item.task_type || '').replace(/_/g, ' ')}
+                    {amount ? ` · ${amount}` : ''}
+                  </Text>
+                  <View style={styles.listConfTrack}>
+                    <View style={[styles.listConfFill, { width: `${confidence}%`, backgroundColor: confidence >= 70 ? colors.successStrong : colors.reject }]} />
+                  </View>
+                </TouchableOpacity>
+              );
+            }}
+            ListEmptyComponent={
+              <View style={styles.emptyCard}>
+                <Icon name="inbox" size={28} color={colors.mutedForeground} />
+                <Text style={styles.emptyTitle}>No tasks</Text>
+                <Text style={styles.emptyText}>Try clearing filters or refreshing.</Text>
+              </View>
+            }
+          />
         </View>
+      ) : (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.boardOuter}>
+          {boardLanes.map((lane) => {
+            const laneTasks = boardGroups[lane.id] || [];
+            return (
+              <View key={lane.id} style={styles.boardCol}>
+                <View style={styles.boardColHeader}>
+                  <View style={[styles.boardDot, { backgroundColor: lane.dot }]} />
+                  <Text style={styles.boardColTitle}>{lane.label}</Text>
+                  <View style={styles.boardCountBubble}>
+                    <Text style={styles.boardCountText}>{laneTasks.length}</Text>
+                  </View>
+                </View>
+
+                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.boardCardsWrap}>
+                  {laneTasks.map((task) => {
+                    const chip = typeChip(task.task_type, opsDomain);
+                    const confidence = clamp(task.confidence_score);
+                    return (
+                      <TouchableOpacity
+                        key={task.id}
+                        onPress={() => navigation.navigate('TaskDetail', { taskId: task.id, opsDomain })}
+                        activeOpacity={0.8}
+                      >
+                        <MobileCard style={styles.boardCard}>
+                          <View style={[styles.typeChip, { backgroundColor: chip.bg, borderColor: chip.border, alignSelf: 'flex-start' }]}>
+                            <Icon name={chip.icon} size={11} color={chip.textColor} />
+                            <Text style={[styles.typeChipText, { color: chip.textColor }]} numberOfLines={1}>
+                              {chip.label}
+                            </Text>
+                          </View>
+                          <Text style={styles.boardCardTitle} numberOfLines={2}>{task.summary || task.task_type}</Text>
+                          <Text style={styles.boardCardMeta}>Confidence</Text>
+                          <View style={styles.listConfTrack}>
+                            <View
+                              style={[
+                                styles.listConfFill,
+                                {
+                                  width: `${confidence}%`,
+                                  backgroundColor: confidence >= 70 ? colors.successStrong : colors.reject,
+                                },
+                              ]}
+                            />
+                          </View>
+                        </MobileCard>
+                      </TouchableOpacity>
+                    );
+                  })}
+                  {laneTasks.length === 0 ? (
+                    <View style={styles.boardEmpty}>
+                      <Text style={styles.boardEmptyText}>No tasks</Text>
+                    </View>
+                  ) : null}
+                </ScrollView>
+              </View>
+            );
+          })}
+        </ScrollView>
       )}
 
-      {undo ? (
-        <View style={styles.undoBar}>
-          <Text style={styles.undoText} numberOfLines={1}>
-            {undo.label}
-          </Text>
-          <TouchableOpacity style={styles.undoButton} onPress={handleUndo}>
-            <Text style={styles.undoButtonText}>Undo</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.undoDismiss} onPress={clearUndo}>
-            <Text style={styles.undoDismissText}>Dismiss</Text>
-          </TouchableOpacity>
-        </View>
-      ) : null}
+      <BusinessSheet
+        visible={businessOpen}
+        profiles={profiles}
+        selectedProfileId={selectedProfileId}
+        opsDomain={opsDomain}
+        compact={compactUi}
+        short={shortHeight}
+        onSelectProfile={(id) => {
+          void setSelectedProfileId(id);
+          setBusinessOpen(false);
+        }}
+        onSelectDomain={(nextDomain) => {
+          void setOpsDomain(nextDomain);
+          setBusinessOpen(false);
+        }}
+        onClose={() => setBusinessOpen(false)}
+      />
+
+      <MonthSheet
+        visible={monthOpen}
+        monthScope={monthScope}
+        compact={compactUi}
+        short={shortHeight}
+        onSelectMonth={(month) => {
+          void setMonthScope({ ...monthScope, month });
+          setMonthOpen(false);
+        }}
+        onClose={() => setMonthOpen(false)}
+      />
+
+      <FilterSheet
+        visible={filtersOpen}
+        filters={filters}
+        statusOptions={statusOptions}
+        typeOptions={typeOptions}
+        compact={compactUi}
+        short={shortHeight}
+        onToggleStatus={(id) => {
+          setFilters((prev) => {
+            const exists = prev.status.includes(id);
+            return {
+              ...prev,
+              status: exists ? prev.status.filter((row) => row !== id) : [...prev.status, id],
+            };
+          });
+        }}
+        onClearStatus={() => {
+          setFilters((prev) => ({ ...prev, status: [] }));
+        }}
+        onToggleType={toggleTypeFilter}
+        onSelectConfidence={setConfidenceRange}
+        onReset={resetFilters}
+        onClose={() => setFiltersOpen(false)}
+      />
     </SafeAreaView>
   );
 }
 
+function SwipeCard({
+  task,
+  opsDomain,
+}: {
+  task: Task;
+  opsDomain: OpsDomain;
+}) {
+  const chip = typeChip(task.task_type, opsDomain);
+  const confidence = clamp(task.confidence_score);
+  const fields = extractedFields(task);
+  const amount = amountLabel(task);
+  const extracted = (task.extracted_data || {}) as Record<string, unknown>;
+  const execMode = String(extracted.execution_mode ?? extracted.mode ?? '').toLowerCase();
+  const showBrowserChip = execMode === 'browser';
+  const rawTags = Array.isArray(task.tags) ? task.tags.map((tag) => String(tag).toLowerCase().trim()) : [];
+  const badges: Array<{ label: string; tone: 'info' | 'success' }> = [];
+
+  if (rawTags.some((tag) => tag.includes('invoice'))) {
+    badges.push({ label: 'Invoice Found', tone: 'info' });
+  }
+  if (rawTags.some((tag) => tag.includes('auto') || tag.includes('match'))) {
+    badges.push({ label: 'Auto-matched', tone: 'success' });
+  }
+  if (badges.length === 0 && opsDomain === 'finance') {
+    badges.push({ label: 'Invoice Found', tone: 'info' }, { label: 'Auto-matched', tone: 'success' });
+  }
+
+  return (
+    <View pointerEvents="none" style={styles.swipeCard}>
+      <View style={styles.swipeTopRow}>
+        <View style={[styles.swipeTypeChip, { backgroundColor: chip.bg, borderColor: chip.border }]}>
+          <Icon name={chip.icon} size={12} color={chip.textColor} />
+          <Text style={[styles.swipeTypeChipText, { color: chip.textColor }]}>{chip.label}</Text>
+        </View>
+        {task.created_at ? (
+          <View style={styles.ageWrap}>
+            <Icon name="clock" size={13} color={colors.mutedForeground} />
+            <Text style={styles.ageText}>{formatAgo(task.created_at)}</Text>
+          </View>
+        ) : null}
+      </View>
+
+      {showBrowserChip ? (
+        <View style={styles.browserChip}>
+          <Icon name="globe" size={11} color="#7c3aed" />
+          <Text style={styles.browserChipText}>Browser</Text>
+        </View>
+      ) : null}
+
+      <Text style={styles.swipeTitle}>{task.summary || task.task_type}</Text>
+
+      {badges.length > 0 ? (
+        <View style={styles.badgesRow}>
+          {badges.slice(0, 2).map((badge) => (
+            <View key={badge.label} style={[styles.badgeChip, badge.tone === 'success' ? styles.badgeChipSuccess : styles.badgeChipInfo]}>
+              <Icon name="tag" size={11} color={badge.tone === 'success' ? colors.success : '#1d4ed8'} />
+              <Text style={[styles.badgeChipText, { color: badge.tone === 'success' ? colors.success : '#1d4ed8' }]}>{badge.label}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      <View style={styles.swipeDivider} />
+
+      <View style={styles.amountRow}>
+        <Text style={styles.amountLabel}>Amount</Text>
+        <Text style={styles.amountValue}>{amount || '—'}</Text>
+      </View>
+
+      <View style={styles.dataGrid}>
+        <View style={styles.dataGridRow}>
+          <View style={styles.dataCell}>
+            <Text style={styles.dataCellLabel}>Vendor</Text>
+            <Text style={styles.dataCellValue} numberOfLines={2}>{fields.vendor || 'Not available'}</Text>
+          </View>
+          <View style={styles.dataCell}>
+            <Text style={styles.dataCellLabel}>Category</Text>
+            <Text style={styles.dataCellValue} numberOfLines={2}>{fields.category || '—'}</Text>
+          </View>
+        </View>
+
+        <View style={styles.dataGridRow}>
+          <View style={styles.dataCell}>
+            <Text style={styles.dataCellLabel}>Date</Text>
+            <Text style={styles.dataCellValue}>{formatDate(fields.date) || '—'}</Text>
+          </View>
+          <View style={styles.dataCellGhost} />
+        </View>
+
+        <View style={styles.dataCellFull}>
+          <Text style={styles.dataCellLabel}>Description</Text>
+          <Text style={styles.dataCellValueMuted} numberOfLines={3}>{fields.description || 'No extracted context'}</Text>
+        </View>
+      </View>
+
+      <View style={styles.swipeBodySpacer} />
+
+      <View style={styles.confidenceSection}>
+        <View style={styles.confidenceFooter}>
+          <View style={styles.confidenceLeft}>
+            <Icon name={confidence >= 70 ? 'trending-up' : 'trending-down'} size={18} color={confidence >= 70 ? colors.success : colors.reject} />
+            <Text style={[styles.confidenceText, { color: confidence >= 70 ? colors.success : colors.reject }]}>{confidence}% Confidence</Text>
+          </View>
+          <Text style={styles.confidenceId}>ID: {shortId(task.id)}</Text>
+        </View>
+
+        <View style={styles.confidenceTrack}>
+          <View style={[styles.confidenceFill, { width: `${confidence}%`, backgroundColor: confidence >= 70 ? colors.successStrong : colors.reject }]} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function BusinessSheet({
+  visible,
+  profiles,
+  selectedProfileId,
+  opsDomain,
+  compact,
+  short,
+  onSelectProfile,
+  onSelectDomain,
+  onClose,
+}: {
+  visible: boolean;
+  profiles: Array<{ id: string; name: string; industry?: string | null }>;
+  selectedProfileId: string | null;
+  opsDomain: OpsDomain;
+  compact: boolean;
+  short: boolean;
+  onSelectProfile: (id: string) => void;
+  onSelectDomain: (domain: OpsDomainValue) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <Pressable style={styles.sheetBackdrop} onPress={onClose}>
+        <Pressable style={[styles.sheet, compact && styles.sheetCompact, short && styles.sheetShort]} onPress={() => undefined}>
+          <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
+            <View style={styles.sheetHeadingWrap}>
+              <View style={styles.sheetTitleRow}>
+                <Icon name="building-2" size={15} color={colors.mutedForeground} />
+                <Text style={styles.sheetTitle}>Business</Text>
+              </View>
+              <Text style={styles.sheetSubtitle}>Switch company and workspace</Text>
+            </View>
+            <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
+              <Icon name="x" size={16} color={colors.foreground} />
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView contentContainerStyle={[styles.sheetBody, compact && styles.sheetBodyCompact]}>
+            {profiles.length === 0 ? (
+              <View style={styles.profileEmptyCard}>
+                <Text style={styles.profileEmptyTitle}>No business profiles</Text>
+                <Text style={styles.profileEmptyText}>Create or join a business profile to load workspace tasks.</Text>
+              </View>
+            ) : null}
+
+            {profiles.map((profile) => {
+              const active = profile.id === selectedProfileId;
+              return (
+                <TouchableOpacity
+                  key={profile.id}
+                  style={[styles.profileCard, active && styles.profileCardActive]}
+                  onPress={() => onSelectProfile(profile.id)}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.profileName}>{profile.name}</Text>
+                    <Text style={styles.profileIndustry}>{profile.industry || 'Technology'}</Text>
+                  </View>
+                  {active ? <Icon name="check" size={16} color={colors.foreground} /> : null}
+                </TouchableOpacity>
+              );
+            })}
+
+            <View style={styles.workspaceBlock}>
+              <Text style={styles.workspaceLabel}>OPS WORKSPACE</Text>
+              <View style={styles.workspaceRow}>
+                {OPS_DOMAINS.map((domain) => {
+                  const active = opsDomain === domain.value;
+                  return (
+                    <TouchableOpacity
+                      key={domain.value}
+                      style={[styles.workspacePill, compact && styles.workspacePillCompact, active && styles.workspacePillActive]}
+                      onPress={() => onSelectDomain(domain.value)}
+                    >
+                      <Text style={[styles.workspacePillText, compact && styles.workspacePillTextCompact, active && styles.workspacePillTextActive]}>{domain.label}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              <Text style={styles.workspaceHint}>Workspace is part of the company switcher.</Text>
+            </View>
+          </ScrollView>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+function MonthSheet({
+  visible,
+  monthScope,
+  compact,
+  short,
+  onSelectMonth,
+  onClose,
+}: {
+  visible: boolean;
+  monthScope: MonthScope;
+  compact: boolean;
+  short: boolean;
+  onSelectMonth: (month: number) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <Pressable style={styles.sheetBackdrop} onPress={onClose}>
+        <Pressable style={[styles.sheetSmall, compact && styles.sheetSmallCompact, short && styles.sheetSmallShort]} onPress={() => undefined}>
+          <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
+            <View>
+              <Text style={styles.sheetTitle}>Month</Text>
+              <Text style={styles.sheetSubtitle}>{monthLabel(monthScope)}</Text>
+            </View>
+            <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
+              <Icon name="x" size={16} color={colors.foreground} />
+            </TouchableOpacity>
+          </View>
+
+          <View style={[styles.monthGrid, compact && styles.monthGridCompact]}>
+            {Array.from({ length: 4 }).map((_, rowIdx) => (
+              <View key={`month-row-${rowIdx}`} style={styles.monthGridRow}>
+                {MONTHS.slice(rowIdx * 3, rowIdx * 3 + 3).map((monthName, colIdx) => {
+                  const value = rowIdx * 3 + colIdx + 1;
+                  const active = monthScope.month === value;
+                  return (
+                    <TouchableOpacity key={monthName} style={[styles.monthCell, compact && styles.monthCellCompact, active && styles.monthCellActive]} onPress={() => onSelectMonth(value)}>
+                      <Text style={[styles.monthCellText, compact && styles.monthCellTextCompact, active && styles.monthCellTextActive]}>{monthName}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ))}
+          </View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+function FilterSheet({
+  visible,
+  filters,
+  statusOptions,
+  typeOptions,
+  compact,
+  short,
+  onToggleStatus,
+  onClearStatus,
+  onToggleType,
+  onSelectConfidence,
+  onReset,
+  onClose,
+}: {
+  visible: boolean;
+  filters: MobileTaskFiltersState;
+  statusOptions: Array<{ id: string; label: string }>;
+  typeOptions: Array<{ id: string; label: string; icon: IconName }>;
+  compact: boolean;
+  short: boolean;
+  onToggleStatus: (id: string) => void;
+  onClearStatus: () => void;
+  onToggleType: (id: string) => void;
+  onSelectConfidence: (range: [number, number]) => void;
+  onReset: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <Pressable style={styles.sheetBackdrop} onPress={onClose}>
+        <Pressable style={[styles.sheetLarge, compact && styles.sheetLargeCompact, short && styles.sheetLargeShort]} onPress={() => undefined}>
+          <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
+            <View>
+              <Text style={styles.sheetTitle}>Filter Tasks</Text>
+              <Text style={styles.sheetSubtitle}>Refine what you see on Home</Text>
+            </View>
+            <View style={styles.sheetHeaderActions}>
+              <TouchableOpacity onPress={onReset}>
+                <Text style={styles.resetText}>Reset</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.sheetClose} onPress={onClose}>
+                <Icon name="x" size={16} color={colors.foreground} />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <ScrollView contentContainerStyle={[styles.sheetBody, compact && styles.sheetBodyCompact]}>
+            <Text style={styles.filterLabel}>STATUS</Text>
+            <View style={styles.filterRowWrap}>
+              <TouchableOpacity
+                style={[styles.filterPill, filters.status.length === 0 && styles.filterPillActive]}
+                onPress={onClearStatus}
+              >
+                <Text style={[styles.filterPillText, filters.status.length === 0 && styles.filterPillTextActive]}>All</Text>
+              </TouchableOpacity>
+
+              {statusOptions.map((option) => {
+                const active = filters.status.includes(option.id);
+                return (
+                  <TouchableOpacity key={option.id} style={[styles.filterPill, active && styles.filterPillActive]} onPress={() => onToggleStatus(option.id)}>
+                    <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>{option.label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Text style={styles.filterLabel}>TYPE</Text>
+            <View style={styles.filterRowWrap}>
+              {typeOptions.map((option) => {
+                const active = filters.type.includes(option.id);
+                return (
+                  <TouchableOpacity key={option.id} style={[styles.filterTypeChip, active && styles.filterTypeChipActive]} onPress={() => onToggleType(option.id)}>
+                    <Icon name={option.icon} size={14} color={active ? colors.foreground : colors.mutedForeground} />
+                    <Text style={[styles.filterTypeText, active && styles.filterTypeTextActive]}>{option.label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Text style={styles.filterLabel}>CONFIDENCE</Text>
+            {CONFIDENCE_OPTIONS.map((option) => {
+              const active = filters.confidenceRange[0] === option.range[0] && filters.confidenceRange[1] === option.range[1];
+              return (
+                <TouchableOpacity
+                  key={option.id}
+                  style={[styles.confidenceItem, active && styles.confidenceItemActive]}
+                  onPress={() => onSelectConfidence(option.range)}
+                >
+                  <View style={styles.confidenceIconWrap}>
+                    <Icon name={option.icon} size={16} color={option.color} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.confidenceLabel}>{option.label}</Text>
+                    <Text style={styles.confidenceSub}>Tap to toggle</Text>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+
+          <View style={styles.sheetFooter}>
+            <TouchableOpacity style={styles.applyBtn} onPress={onClose}>
+              <Text style={styles.applyBtnText}>Apply Filters</Text>
+            </TouchableOpacity>
+          </View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#0f172a' },
-  header: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 10, flexDirection: 'row', gap: 12, alignItems: 'flex-end' },
-  title: { color: '#f8fafc', fontSize: 26, fontWeight: '900', letterSpacing: -0.5 },
-  subtitle: { color: '#94a3b8', marginTop: 4 },
-  modeRow: { flexDirection: 'row', gap: 10 },
-  modePill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
-  modePillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
-  modeText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
-  modeTextInactive: { color: '#e2e8f0' },
-  row: { paddingHorizontal: 16, paddingBottom: 10, flexDirection: 'row', gap: 10, alignItems: 'center' },
-  pill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
-  pillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
-  pillText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
-  pillTextInactive: { color: '#e2e8f0' },
-  profileLabel: { color: '#94a3b8', fontSize: 12, fontWeight: '800', letterSpacing: 0.6, textTransform: 'uppercase' },
-  smallPill: { backgroundColor: '#FFC800', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8, maxWidth: 180 },
-  smallPillInactive: { backgroundColor: 'rgba(17, 24, 39, 0.85)', borderWidth: 1, borderColor: 'rgba(51,65,85,0.9)' },
-  smallPillText: { color: '#0f172a', fontWeight: '900', fontSize: 12 },
-  smallPillTextInactive: { color: '#e2e8f0' },
-  inlineError: { color: '#fda4af', paddingHorizontal: 16, paddingBottom: 6 },
+  safe: { flex: 1, backgroundColor: colors.background },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  list: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 24, gap: 10 },
-  card: { backgroundColor: '#111827', borderRadius: 18, padding: 14, borderWidth: 1, borderColor: 'rgba(51, 65, 85, 0.9)' },
-  cardTitle: { color: '#f8fafc', fontWeight: '800', fontSize: 15, lineHeight: 20 },
-  metaRow: { marginTop: 10, flexDirection: 'row', justifyContent: 'space-between', gap: 10 },
-  metaText: { color: '#cbd5e1', fontSize: 12 },
-  actionRow: { marginTop: 12, flexDirection: 'row', gap: 10 },
-  actionBtn: { flex: 1, borderRadius: 14, paddingVertical: 10, alignItems: 'center', borderWidth: 1 },
-  btnApprove: { backgroundColor: '#FFC800', borderColor: 'rgba(255,200,0,0.7)' },
-  btnReject: { backgroundColor: 'rgba(248, 113, 113, 0.15)', borderColor: 'rgba(248, 113, 113, 0.5)' },
-  btnContext: { backgroundColor: 'rgba(59, 130, 246, 0.15)', borderColor: 'rgba(59, 130, 246, 0.5)' },
-  btnTextDark: { color: '#0f172a', fontWeight: '900' },
-  btnTextLight: { color: '#e2e8f0', fontWeight: '900' },
-  empty: { padding: 18, borderRadius: 18, borderWidth: 1, borderColor: 'rgba(51,65,85,0.6)', margin: 16 },
-  emptyTitle: { color: '#e2e8f0', fontWeight: '800' },
-  emptyText: { color: '#94a3b8', marginTop: 6 },
-  refreshBtn: { marginTop: 14, borderWidth: 1, borderColor: 'rgba(255,200,0,0.4)', borderRadius: 14, paddingVertical: 12, alignItems: 'center' },
-  refreshBtnText: { color: '#FFC800', fontWeight: '900' },
-  swipeWrap: { flex: 1, paddingHorizontal: 16, paddingTop: 8 },
-  swipeLegend: { paddingVertical: 8 },
-  legendText: { color: '#94a3b8', fontSize: 12 },
-  swipeCard: { flex: 1, maxHeight: 420, backgroundColor: '#111827', borderRadius: 22, padding: 16, borderWidth: 1, borderColor: 'rgba(51, 65, 85, 0.9)', justifyContent: 'space-between' },
-  swipeTitle: { color: '#f8fafc', fontWeight: '900', fontSize: 18, lineHeight: 22 },
-  swipeMeta: { color: '#cbd5e1', marginTop: 10 },
-  hintPill: { marginTop: 12, alignSelf: 'flex-start', backgroundColor: 'rgba(255,200,0,0.18)', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6, borderWidth: 1, borderColor: 'rgba(255,200,0,0.35)' },
-  hintText: { color: '#FFC800', fontWeight: '900', textTransform: 'uppercase', letterSpacing: 0.8, fontSize: 11 },
-  openBtn: { marginTop: 16, backgroundColor: '#FFC800', borderRadius: 14, paddingVertical: 12, alignItems: 'center' },
-  openBtnText: { color: '#0f172a', fontWeight: '900' },
-  swipeCount: { paddingVertical: 12, alignItems: 'center' },
-  undoBar: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 12,
+
+  topBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    backgroundColor: 'rgba(17, 24, 39, 0.98)',
-    borderRadius: 18,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(51, 65, 85, 0.9)',
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xs,
   },
-  undoText: { flex: 1, color: '#e2e8f0', fontWeight: '800' },
-  undoButton: { backgroundColor: '#FFC800', borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8 },
-  undoButtonText: { color: '#0f172a', fontWeight: '900' },
-  undoDismiss: { borderWidth: 1, borderColor: 'rgba(148, 163, 184, 0.35)', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 8 },
-  undoDismissText: { color: '#cbd5e1', fontWeight: '800' },
+  topBarCompact: {
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.xxs,
+  },
+  headerChip: {
+    minHeight: mobileMetrics.headerControlHeight,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  headerChipCompact: {
+    minHeight: 38,
+    paddingHorizontal: spacing.md,
+  },
+  headerChipCompany: {
+    flex: 2,
+    minWidth: 0,
+  },
+  topBarSpacer: {
+    flex: 1,
+  },
+  topBarSpacerCompact: {
+    flex: 1,
+  },
+  headerChipMonth: {
+    flex: 1,
+    minWidth: 0,
+  },
+  headerChipText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontWeight: '600',
+    fontSize: 13,
+    lineHeight: 18,
+    flexShrink: 1,
+  },
+  headerChipTextCompact: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+
+  toolbar: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    paddingHorizontal: spacing.sm,
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
+  toolbarCompact: {
+    paddingTop: spacing.xxs,
+    paddingBottom: spacing.xs,
+    gap: spacing.xs,
+  },
+  toolbarSegmentSlot: { flex: 3, minWidth: 0 },
+  toolbarSegmentControl: { width: '100%' },
+  toolbarIconSlot: { flex: 1, minWidth: 0 },
+  toolbarPillSlot: { flex: 2, minWidth: 0 },
+  iconBtn: {
+    width: 34,
+    height: mobileMetrics.segmentedControlHeight,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconBtnFill: {
+    width: '100%',
+  },
+  iconBtnCompact: {
+    height: mobileMetrics.segmentedControlHeight,
+  },
+  statusPill: {
+    minHeight: mobileMetrics.segmentedControlHeight,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  statusPillFill: {
+    width: '100%',
+  },
+  statusPillCompact: {
+    minHeight: mobileMetrics.segmentedControlHeight,
+    paddingHorizontal: 8,
+    borderRadius: radii.md,
+  },
+  statusPillText: {
+    ...typography.caption,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  statusPillTextCompact: {
+    fontSize: 11,
+    lineHeight: 14,
+  },
+
+  inlineError: {
+    ...typography.caption,
+    color: colors.destructive,
+    marginHorizontal: spacing.lg,
+    marginTop: spacing.sm,
+  },
+
+  swipeRoot: {
+    flex: 1,
+    position: 'relative',
+  },
+  swipeCardArea: {
+    flex: 1,
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: mobileMetrics.actionButtonHeight + 22,
+    gap: spacing.sm,
+  },
+  swipeCardAreaCompact: {
+    paddingHorizontal: spacing.sm,
+    paddingTop: spacing.sm,
+  },
+  swipeCardAreaShort: {
+    paddingBottom: mobileMetrics.actionButtonHeight + 14,
+  },
+  swipeStage: {
+    flex: 1,
+    position: 'relative',
+    borderRadius: radii.lg,
+    overflow: 'hidden',
+  },
+  swipeOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: radii.lg,
+    zIndex: 1,
+  },
+  swipeOverlayApprove: {
+    backgroundColor: 'rgba(0, 201, 80, 0.20)',
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    paddingRight: spacing.xl,
+  },
+  swipeOverlayReject: {
+    backgroundColor: 'rgba(193, 0, 7, 0.20)',
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    paddingLeft: spacing.xl,
+  },
+  swipeOverlaySkip: {
+    backgroundColor: 'rgba(100, 116, 139, 0.20)',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: spacing.xl,
+  },
+  swipeOverlayContext: {
+    backgroundColor: 'rgba(199, 158, 122, 0.20)',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    paddingBottom: spacing.xl,
+  },
+  swipeOverlayBubble: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  swipeOverlayBubbleApprove: { backgroundColor: colors.successStrong },
+  swipeOverlayBubbleReject: { backgroundColor: colors.reject },
+  swipeOverlayBubbleSkip: { backgroundColor: '#64748b' },
+  swipeOverlayBubbleContext: { backgroundColor: colors.primary },
+  swipeCardMotion: {
+    flex: 1,
+    borderRadius: radii.lg,
+    zIndex: 5,
+  },
+  swipeCard: {
+    flex: 1,
+    borderRadius: mobileMetrics.taskCardRadius,
+    borderWidth: 1.5,
+    borderColor: colors.successBorder,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+    shadowColor: '#000',
+    shadowOpacity: 0.06,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2,
+  },
+  swipeTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  ageWrap: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  ageText: { ...typography.caption, color: colors.mutedForeground },
+  swipeTitle: { ...typography.h3, color: colors.foreground, lineHeight: 36 },
+  swipeDivider: { height: 1, backgroundColor: colors.border },
+
+  swipeTypeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    minHeight: 34,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  swipeTypeChipText: { ...typography.bodyStrong, fontWeight: '600' },
+  browserChip: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: radii.sm,
+    backgroundColor: '#eee9ff',
+    minHeight: 28,
+    paddingHorizontal: 10,
+    marginTop: -2,
+  },
+  browserChipText: {
+    ...typography.caption,
+    color: '#6d28d9',
+    fontWeight: '600',
+  },
+  badgesRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    flexWrap: 'wrap',
+    marginTop: 2,
+  },
+  badgeChip: {
+    minHeight: 28,
+    borderRadius: radii.pill,
+    paddingHorizontal: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  badgeChipInfo: {
+    backgroundColor: '#dbeafe',
+  },
+  badgeChipSuccess: {
+    backgroundColor: '#c6f6d5',
+  },
+  badgeChipText: {
+    ...typography.caption,
+    fontWeight: '600',
+  },
+
+  typeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+  },
+  typeChipText: { ...typography.caption, fontWeight: '600' },
+
+  amountRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  amountLabel: { ...typography.h2, color: colors.mutedForeground, fontWeight: '500' },
+  amountValue: { ...typography.h1, color: colors.foreground, fontWeight: '700' },
+
+  dataGrid: { gap: spacing.xs },
+  dataGridRow: { flexDirection: 'row', gap: spacing.xs },
+  dataCell: {
+    flex: 1,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#f6f8fb',
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+  },
+  dataCellGhost: {
+    flex: 1,
+  },
+  dataCellFull: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#f6f8fb',
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+  },
+  dataCellLabel: { ...typography.caption, color: colors.mutedForeground },
+  dataCellValue: { ...typography.bodyStrong, color: colors.foreground, marginTop: 2 },
+  dataCellValueMuted: { ...typography.body, color: colors.mutedForeground, marginTop: 2 },
+
+  swipeBodySpacer: { flex: 1, minHeight: 0 },
+  confidenceSection: {
+    marginHorizontal: -spacing.md,
+    marginBottom: -spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: colors.successBorder,
+    backgroundColor: colors.successHighlight,
+    borderBottomLeftRadius: mobileMetrics.taskCardRadius - 1,
+    borderBottomRightRadius: mobileMetrics.taskCardRadius - 1,
+    gap: spacing.sm,
+  },
+  confidenceFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: spacing.xs },
+  confidenceLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  confidenceText: { ...typography.h2, fontWeight: '700' },
+  confidenceId: { ...typography.caption, color: colors.mutedForeground },
+  confidenceTrack: { height: 11, borderRadius: radii.pill, overflow: 'hidden', backgroundColor: 'rgba(255,255,255,0.65)' },
+  confidenceFill: { height: '100%', borderRadius: radii.pill },
+
+  swipeHintPill: {
+    alignSelf: 'center',
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    paddingHorizontal: spacing.md,
+    minHeight: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: spacing.sm,
+  },
+  swipeHintText: { ...typography.caption, color: colors.warning, fontWeight: '700' },
+  swipeMeta: { ...typography.caption, color: colors.mutedForeground, textAlign: 'center' },
+  swipeActionDock: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+
+  emptyWrap: { flex: 1, paddingHorizontal: spacing.lg, paddingTop: spacing.xl },
+  emptyCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.lg,
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  emptyTitle: { ...typography.bodyStrong, color: colors.foreground },
+  emptyText: { ...typography.body, color: colors.mutedForeground, textAlign: 'center' },
+
+  selectRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xs,
+    flexWrap: 'wrap',
+  },
+  selectBtn: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+  },
+  selectBtnActive: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  selectBtnText: { ...typography.bodyStrong, color: colors.foreground },
+  selectBtnTextActive: { color: colors.foreground, fontWeight: '700' },
+
+  bulkRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  bulkBtn: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bulkApprove: { backgroundColor: colors.successSoft, borderColor: colors.successBorder },
+  bulkReject: { backgroundColor: colors.rejectSoft, borderColor: colors.rejectBorder },
+  bulkBtnText: { ...typography.bodyStrong, fontWeight: '700' },
+
+  listContent: { paddingHorizontal: spacing.lg, paddingTop: spacing.xs, paddingBottom: 96, gap: spacing.sm },
+  listCard: {
+    borderRadius: mobileMetrics.taskCardRadius,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.xs,
+    shadowColor: '#000',
+    shadowOpacity: 0.04,
+    shadowRadius: 2,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 1,
+  },
+  listCardSelected: {
+    borderColor: colors.primary,
+    backgroundColor: colors.accent,
+  },
+  listCardTop: { flexDirection: 'row', justifyContent: 'space-between', gap: spacing.sm },
+  listCardTitle: { ...typography.h3, color: colors.foreground, flex: 1, lineHeight: 40 },
+  listCardPercent: { ...typography.h3, color: colors.mutedForeground, fontWeight: '700' },
+  listCardMeta: { ...typography.body, color: colors.mutedForeground },
+  listConfTrack: {
+    height: 8,
+    borderRadius: radii.pill,
+    overflow: 'hidden',
+    backgroundColor: colors.secondary,
+    marginTop: spacing.xs,
+  },
+  listConfFill: {
+    height: '100%',
+    borderRadius: radii.pill,
+  },
+
+  boardOuter: {
+    paddingLeft: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: 96,
+    gap: spacing.md,
+  },
+  boardCol: {
+    width: 320,
+    gap: spacing.sm,
+    marginRight: spacing.sm,
+  },
+  boardColHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  boardDot: { width: 10, height: 10, borderRadius: 5 },
+  boardColTitle: { ...typography.h3, color: colors.foreground, flex: 1 },
+  boardCountBubble: {
+    minWidth: 28,
+    height: 28,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.xs,
+  },
+  boardCountText: { ...typography.bodyStrong, color: colors.foreground },
+  boardCardsWrap: { gap: spacing.sm, paddingBottom: spacing.xl },
+  boardCard: { gap: spacing.sm },
+  boardCardTitle: { ...typography.h3, color: colors.foreground, lineHeight: 40 },
+  boardCardMeta: { ...typography.caption, color: colors.mutedForeground },
+  boardEmpty: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: spacing.xl,
+  },
+  boardEmptyText: { ...typography.caption, color: colors.mutedForeground },
+
+  sheetBackdrop: { flex: 1, backgroundColor: colors.overlaySoft, justifyContent: 'flex-end' },
+  sheet: {
+    maxHeight: '72%',
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  sheetCompact: { maxHeight: '76%' },
+  sheetShort: { maxHeight: '82%' },
+  sheetSmall: {
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  sheetSmallCompact: { maxHeight: '58%' },
+  sheetSmallShort: { maxHeight: '64%' },
+  sheetLarge: {
+    maxHeight: '86%',
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  sheetLargeCompact: { maxHeight: '90%' },
+  sheetLargeShort: { maxHeight: '92%' },
+  sheetHeader: {
+    minHeight: 72,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    paddingHorizontal: spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sheetHeaderCompact: {
+    minHeight: 64,
+  },
+  sheetHeadingWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  sheetTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  sheetHeaderActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  sheetTitle: { ...typography.h3, color: colors.foreground },
+  sheetSubtitle: { ...typography.caption, color: colors.mutedForeground, marginTop: 2 },
+  sheetClose: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  resetText: { ...typography.bodyStrong, color: colors.foreground },
+  sheetBody: { padding: spacing.md, gap: spacing.sm, paddingBottom: spacing.xxl },
+  sheetBodyCompact: { padding: spacing.sm, paddingBottom: spacing.xl, gap: spacing.xs },
+
+  profileCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+  },
+  profileCardActive: { borderColor: colors.primary, backgroundColor: colors.accent },
+  profileName: { ...typography.h3, color: colors.foreground, lineHeight: 30 },
+  profileIndustry: { ...typography.body, color: colors.mutedForeground },
+  profileEmptyCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.md,
+    gap: spacing.xs,
+  },
+  profileEmptyTitle: { ...typography.bodyStrong, color: colors.foreground },
+  profileEmptyText: { ...typography.caption, color: colors.mutedForeground },
+
+  workspaceBlock: {
+    gap: spacing.sm,
+    marginTop: spacing.xs,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    padding: spacing.md,
+  },
+  workspaceLabel: {
+    ...typography.caption,
+    textTransform: 'uppercase',
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  workspaceRow: { flexDirection: 'row', gap: spacing.sm },
+  workspacePill: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  workspacePillCompact: {
+    minHeight: 38,
+    borderRadius: radii.sm,
+  },
+  workspacePillActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.secondary,
+  },
+  workspacePillText: { ...typography.bodyStrong, color: colors.mutedForeground },
+  workspacePillTextCompact: { fontSize: 12, lineHeight: 16 },
+  workspacePillTextActive: { color: colors.foreground, fontWeight: '700' },
+  workspaceHint: { ...typography.caption, color: colors.mutedForeground },
+
+  monthGrid: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.lg,
+    gap: spacing.sm,
+  },
+  monthGridCompact: {
+    paddingHorizontal: spacing.sm,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.md,
+    gap: spacing.xs,
+  },
+  monthGridRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  monthCell: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  monthCellCompact: {
+    minHeight: 38,
+    borderRadius: radii.sm,
+  },
+  monthCellActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.secondary,
+  },
+  monthCellText: { ...typography.bodyStrong, color: colors.mutedForeground },
+  monthCellTextCompact: { fontSize: 12, lineHeight: 16 },
+  monthCellTextActive: { color: colors.foreground, fontWeight: '700' },
+
+  filterLabel: {
+    ...typography.caption,
+    textTransform: 'uppercase',
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    marginTop: spacing.xs,
+  },
+  filterRowWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  filterPill: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+  },
+  filterPillActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.foreground,
+  },
+  filterPillText: { ...typography.bodyStrong, color: colors.foreground },
+  filterPillTextActive: { color: colors.primaryForeground, fontWeight: '700' },
+
+  filterTypeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 7,
+  },
+  filterTypeChipActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.card,
+  },
+  filterTypeText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '600' },
+  filterTypeTextActive: { color: colors.foreground },
+
+  confidenceItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    padding: spacing.sm,
+  },
+  confidenceItemActive: {
+    borderColor: colors.foreground,
+    backgroundColor: colors.card,
+  },
+  confidenceIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confidenceLabel: { ...typography.bodyStrong, color: colors.foreground },
+  confidenceSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1 },
+
+  sheetFooter: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    padding: spacing.md,
+  },
+  applyBtn: {
+    minHeight: 44,
+    borderRadius: radii.lg,
+    backgroundColor: colors.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  applyBtnText: {
+    ...typography.bodyStrong,
+    color: colors.primaryForeground,
+    fontWeight: '700',
+  },
 });

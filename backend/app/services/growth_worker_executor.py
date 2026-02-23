@@ -38,7 +38,6 @@ from app.models.growth import (
     GrowthTaskType,
     GrowthTaskStatus,
     GrowthTopic,
-    DemandSignal,
     GrowthLead,
 )
 from app.services.trace_logger import ChatTraceLogger
@@ -234,7 +233,7 @@ class GrowthWorkerExecutor:
             .where(
                 and_(
                     GrowthWorkerTask.status == GrowthTaskStatus.LEASED,
-                    GrowthWorkerTask.started_at == None,
+                    GrowthWorkerTask.started_at.is_(None),
                     GrowthWorkerTask.leased_at < leased_start_timeout,
                 )
             )
@@ -280,7 +279,7 @@ class GrowthWorkerExecutor:
                 and_(
                     GrowthWorkerTask.status == GrowthTaskStatus.RUNNING,
                     or_(
-                        GrowthWorkerTask.started_at == None,
+                        GrowthWorkerTask.started_at.is_(None),
                         GrowthWorkerTask.started_at < running_timeout,
                     )
                 )
@@ -454,7 +453,7 @@ class GrowthWorkerExecutor:
                     GROWTH_WORKER_TASKS_FAILED += 1
                     try:
                         await trace.complete(success=False, error=str(e))
-                    except:
+                    except Exception:
                         pass
 
         finally:
@@ -662,6 +661,7 @@ class GrowthWorkerExecutor:
             parse_browser_result,
             parse_and_store_signals,
         )
+        from app.services.exa_search import exa_results_to_signal_payloads, search_exa
         from app.services.growth_prompt_loader import get_prompt_loader
 
         # Get the topic
@@ -683,8 +683,88 @@ class GrowthWorkerExecutor:
         })
 
         # Get the prompt from config or generate one
-        platform = task.platform or task.config.get("platform", "reddit")
-        prompt_text = task.config.get("prompt")
+        task_config = task.config or {}
+        platform = task.platform or task_config.get("platform", "reddit")
+        prompt_text = task_config.get("prompt")
+
+        # Exa-backed web search flow (people/company search), still stored as DemandSignal records.
+        if task_config.get("search_provider") == "exa":
+            keyword = str(task_config.get("keyword") or "").strip()
+            if not keyword:
+                return {"success": False, "error": "No keyword specified for Exa radar task"}
+
+            signal_source = str(task_config.get("signal_source") or platform)
+            exa_category = task_config.get("exa_category")
+            include_domains = task_config.get("include_domains")
+            exclude_domains = task_config.get("exclude_domains")
+            max_results = int(task_config.get("max_results") or 10)
+            search_type = str(task_config.get("search_type") or "auto")
+
+            await trace.log_info("Running web search task", {
+                "provider": "exa",
+                "platform": platform,
+                "signal_source": signal_source,
+                "keyword": keyword,
+                "category": exa_category,
+                "include_domains": include_domains,
+            })
+
+            try:
+                exa_rows = await search_exa(
+                    query=keyword,
+                    category=exa_category,
+                    include_domains=include_domains,
+                    exclude_domains=exclude_domains,
+                    num_results=max_results,
+                    search_type=search_type,
+                )
+            except ValueError as e:
+                await trace.log_error("Exa task configuration error", {"error": str(e)})
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "recoverable": False,
+                }
+            except Exception as e:
+                await trace.log_error("Exa request failed", {"error": str(e)})
+                return {
+                    "success": False,
+                    "error": f"exa_search_failed: {e}",
+                    "recoverable": True,
+                }
+
+            signal_payloads = exa_results_to_signal_payloads(
+                exa_rows,
+                source=signal_source,
+                query=keyword,
+            )
+
+            signals = await parse_and_store_signals(
+                db,
+                topic,
+                signal_source,
+                {"signals": signal_payloads},
+                lookback_window=task_config.get("lookback_window") or getattr(topic, "lookback_window", None),
+            )
+
+            topic.last_run_at = datetime.utcnow()
+            await db.commit()
+
+            await trace.log_info("Web search task stored signals", {
+                "signal_count": len(signals),
+                "result_count": len(exa_rows),
+                "platform": platform,
+                "signal_source": signal_source,
+            })
+
+            return {
+                "success": True,
+                "signals_captured": len(signals),
+                "platform": platform,
+                "topic_name": topic.name,
+                "provider": "exa",
+                "result_count": len(exa_rows),
+            }
 
         if not prompt_text:
             # Generate prompt using the prompt loader
@@ -992,7 +1072,7 @@ class GrowthWorkerExecutor:
         lead.enriched_at = datetime.utcnow()
         await db.commit()
 
-        await trace.log_info(f"Lead enrichment complete", {
+        await trace.log_info("Lead enrichment complete", {
             "sources_enriched": sources_enriched,
             "total_sources": len(prompts),
         })
@@ -1258,6 +1338,19 @@ async def create_radar_scan_tasks(
             return raw
         return "30d"
 
+    def _normalize_people_filters(values: Any) -> List[str]:
+        allowed = {"all", "web_search", "linkedin", "other"}
+        normalized: List[str] = []
+        for raw in _normalize_string_list(values):
+            value = raw.strip().lower().replace(" ", "_")
+            if value in allowed and value not in normalized:
+                normalized.append(value)
+        if not normalized:
+            return ["all"]
+        if "all" in normalized:
+            return ["all"]
+        return normalized
+
     def _lookback_days(lookback_window: str) -> int:
         if lookback_window == "24h":
             return 1
@@ -1296,7 +1389,7 @@ async def create_radar_scan_tasks(
         logger.warning("Skipping radar task creation: %s", payload)
 
     async with get_async_session() as db:
-        query = select(GrowthTopic).where(GrowthTopic.is_active == True)
+        query = select(GrowthTopic).where(GrowthTopic.is_active.is_(True))
         if topic_ids:
             query = query.where(GrowthTopic.id.in_(topic_ids))
 
@@ -1547,6 +1640,70 @@ async def create_radar_scan_tasks(
                                     "use_auth": True,
                                     "keyword": keyword,
                                     "keyword_source": keyword_source,
+                                    "lookback_window": lookback_window,
+                                    "lookback_days": lookback_days,
+                                },
+                            )
+                elif platform == "web_search":
+                    keywords = [k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)]
+                    if not keywords:
+                        _log_task_skip(topic, platform, "missing_keywords")
+                        continue
+
+                    people_filters = _normalize_people_filters(getattr(topic, "people_filters", None))
+                    selected_filters = ["web_search", "linkedin", "other"] if "all" in people_filters else people_filters
+
+                    for keyword in keywords:
+                        if "web_search" in selected_filters:
+                            await _create_task(
+                                topic=topic,
+                                platform="web_search",
+                                prompt_name=f"radar_web_people_{keyword[:20]}",
+                                config={
+                                    "search_provider": "exa",
+                                    "exa_category": "people",
+                                    "signal_source": "web_search",
+                                    "keyword": keyword,
+                                    "people_filter": "web_search",
+                                    "search_type": "auto",
+                                    "max_results": 10,
+                                    "lookback_window": lookback_window,
+                                    "lookback_days": lookback_days,
+                                },
+                            )
+
+                        if "linkedin" in selected_filters:
+                            await _create_task(
+                                topic=topic,
+                                platform="linkedin",
+                                prompt_name=f"radar_web_li_{keyword[:20]}",
+                                config={
+                                    "search_provider": "exa",
+                                    "exa_category": "people",
+                                    "signal_source": "linkedin",
+                                    "keyword": keyword,
+                                    "people_filter": "linkedin",
+                                    "search_type": "auto",
+                                    "include_domains": ["linkedin.com", "www.linkedin.com"],
+                                    "max_results": 10,
+                                    "lookback_window": lookback_window,
+                                    "lookback_days": lookback_days,
+                                },
+                            )
+
+                        if "other" in selected_filters:
+                            await _create_task(
+                                topic=topic,
+                                platform="company",
+                                prompt_name=f"radar_web_company_{keyword[:20]}",
+                                config={
+                                    "search_provider": "exa",
+                                    "exa_category": "company",
+                                    "signal_source": "company",
+                                    "keyword": keyword,
+                                    "people_filter": "other",
+                                    "search_type": "auto",
+                                    "max_results": 10,
                                     "lookback_window": lookback_window,
                                     "lookback_days": lookback_days,
                                 },

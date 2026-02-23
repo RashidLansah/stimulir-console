@@ -151,6 +151,19 @@ Treat GitHub Releases as the canonical source of release notes.
 - Config plugins require dependencies installed before running `eas init`.
 - Avoid mutating EAS-hosted environment variables from CI (race-prone). Patch `eas.json` for the run.
 - Local builds require full Xcode selected via `xcode-select` (not CommandLineTools).
+- `frontend/mobile` requires Node 18+ (use `.nvmrc` with `nvm use`) before running Expo/Metro; Node 12 will fail with syntax errors and surface as “Could not connect to development server”.
+- `frontend/mobile` `npm run ios` now boots Metro first via `scripts/ios-dev.sh` and pins simulator dev-server to `127.0.0.1:8081`.
+
+### iOS Native Parity (Home/Task)
+- Canonical Home screen: `frontend/mobile/src/screens/OpsScreen.tsx` (do not add new behavior to `TasksScreen.tsx`).
+- Home data sources:
+  - Finance/Engineering: paginated `GET /api/v1/tasks/` (with optional `business_profile_id`).
+  - Growth: `GET /api/v1/growth/signals` + `GET /api/v1/growth/leads` (paginated), then map via `src/lib/growth-board-mapper.ts`.
+- Keep parity source-of-truth order: Figma node/screenshot, then mobile web implementation, then `frontend/mobile/PARITY_SPEC.md`.
+- Task detail entity IDs:
+  - `task-id` -> `/api/v1/tasks/{id}`
+  - `growth-signal:{id}` -> growth signal endpoints
+  - `growth-lead:{id}` -> growth lead endpoints
 
 ## Tech Stack Summary
 
@@ -418,6 +431,23 @@ These rules define how to translate Figma designs into code for this project. Fo
 - Match behavior exactly: swipe direction semantics and thresholds, pull-to-refresh, filter sheet behavior, deep-link routing, and loading/empty/error/offline states.
 - Validate each implemented state with side-by-side screenshot checks (Figma vs iOS simulator) before merging.
 - During migration from hybrid shell, gate native rollout by flow and only switch default authenticated routing in `frontend/mobile/src/navigation/RootNavigator.tsx` when that flow reaches parity.
+- Native-first routing contract (current):
+  - Authenticated default screen is `Main` in `frontend/mobile/src/navigation/RootNavigator.tsx`.
+  - `WebApp` remains compiled as debug fallback only, never default.
+  - Native tab stack in `frontend/mobile/src/navigation/MainTabs.tsx` is fixed to `Home`, `Inbox`, `Live`, `More`.
+- Domain and deep-link contract (current):
+  - Shared selected ops domain state lives in `frontend/mobile/src/state/ops-domain.tsx`.
+  - Deep-link parsing lives in `frontend/mobile/src/navigation/domain-routing.ts` (`stimulir://ops/{domain}/...`, `stimulir://task/{id}`, `stimulir://context/{id}`).
+  - Native deep-link execution lives in `frontend/mobile/src/hooks/useNativeDeepLinks.ts`.
+  - WebView fallback deep-link translation lives in `frontend/mobile/src/screens/WebAppScreen.tsx`.
+  - When adding or changing a mobile route, update all of: `navigation/types.ts`, `navigation/domain-routing.ts`, `hooks/useNativeDeepLinks.ts`, and `screens/WebAppScreen.tsx`.
+- Parity fixture + screenshot harness (current):
+  - Set `EXPO_PUBLIC_PARITY_FIXTURES=1` for deterministic mobile fixtures.
+  - Start Metro with `cd frontend/mobile && npm run start:dev` (scripts run `node-preflight` to enforce Node 18+).
+  - Simulator one-command loop: `cd frontend/mobile && npm run ios` (ensures Metro is ready before launching iOS app).
+  - For physical iOS devices on Wi-Fi, prefer `npm run start:dev:lan` so Metro advertises a LAN host instead of loopback.
+  - Capture iOS parity shots with `frontend/mobile/scripts/parity-capture-ios.sh`.
+  - Run pixel diff against Figma exports with `frontend/mobile/scripts/parity-diff.sh`.
 
 ### Desktop Split View Rules
 

@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import { Task, TaskCard } from '@/components/tasks/TaskCard';
-import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
+import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
 import { TaskValidationChatBar } from '@/components/tasks/TaskValidationChatBar';
 import { TaskFilters, TaskFiltersState } from '@/components/tasks/TaskFilters';
 import { SessionReplayViewer, BrowserSession } from '@/components/replay/SessionReplayViewer';
@@ -367,6 +367,124 @@ function matchesOpsDomain(task: Task, opsDomain: OpsDomain): boolean {
   return !isEngineeringTask(task) && !isGrowthTask(task);
 }
 
+function normalizeGrowthEntityType(value: unknown): '' | 'lead' | 'signal' {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw === 'lead' || raw === 'growth_lead' || raw.endsWith('_lead')) return 'lead';
+  if (raw === 'signal' || raw === 'growth_signal' || raw.endsWith('_signal')) return 'signal';
+  if (raw.includes('lead')) return 'lead';
+  if (raw.includes('signal')) return 'signal';
+  return '';
+}
+
+function getGrowthEntityMetadata(task: Task): { entityType: string; entityId: string } {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const taskType = String(task.type || '').trim().toLowerCase();
+  const rawTaskId = String(task.id || '').trim();
+  const colonIndex = rawTaskId.indexOf(':');
+  const prefixedKind = colonIndex > -1 ? rawTaskId.slice(0, colonIndex).trim().toLowerCase() : '';
+  const prefixedId = colonIndex > -1 ? rawTaskId.slice(colonIndex + 1).trim() : '';
+  let fallbackType = '';
+  if (taskType === 'growth_lead' || prefixedKind === 'growth-lead' || prefixedKind === 'growth_lead') {
+    fallbackType = 'lead';
+  } else if (taskType === 'growth_signal' || prefixedKind === 'growth-signal' || prefixedKind === 'growth_signal') {
+    fallbackType = 'signal';
+  }
+
+  const extractedEntityType = normalizeGrowthEntityType(extracted.growth_entity_type);
+  const extractedEntityId = String(extracted.growth_entity_id || '').trim();
+  const rawEntityId =
+    extracted.raw && typeof extracted.raw === 'object'
+      ? String((extracted.raw as Record<string, any>).id || '').trim()
+      : '';
+  return {
+    entityType: extractedEntityType || fallbackType,
+    entityId: extractedEntityId || prefixedId || rawEntityId,
+  };
+}
+
+function buildTaskEditCapabilities(task: Task): TaskEditCapabilities {
+  if (!isGrowthTask(task)) {
+    if (isEngineeringTask(task)) {
+      const engineeringReason = 'Amount and currency are not editable for engineering tasks.';
+      return {
+        amount: { editable: false, reason: engineeringReason },
+        currency: { editable: false, reason: engineeringReason },
+      };
+    }
+    return {};
+  }
+
+  const { entityType } = getGrowthEntityMetadata(task);
+  if (entityType === 'lead') {
+    const leadSpecificReason = 'Growth lead edits use lead-specific fields.';
+    const financeFieldReason = 'This field is not used for growth leads.';
+    return {
+      summary: { editable: false, reason: leadSpecificReason },
+      vendor: { editable: false, reason: leadSpecificReason },
+      description: { editable: false, reason: leadSpecificReason },
+      amount: { editable: false, reason: financeFieldReason },
+      currency: { editable: false, reason: financeFieldReason },
+      category: { editable: false, reason: financeFieldReason },
+      date: { editable: false, reason: financeFieldReason },
+      leadName: { editable: true },
+      leadCompany: { editable: true },
+      leadTitle: { editable: true },
+      leadEmail: { editable: true },
+      leadLinkedinUrl: { editable: true },
+      leadStage: { editable: true },
+      leadNotes: { editable: true },
+      reason: leadSpecificReason,
+    };
+  }
+
+  if (entityType !== 'signal' && !String(task.id).includes(':')) {
+    // Task-backed growth records can use the shared task details patch endpoint.
+    return {};
+  }
+
+  if (entityType === 'signal') {
+    const signalEditReason = 'Growth signal edits support summary, source, and post context.';
+    const readOnlyReason = 'This field is not editable for growth signals.';
+    return {
+      summary: { editable: true },
+      vendor: { editable: true },
+      description: { editable: true },
+      amount: { editable: false, reason: readOnlyReason },
+      currency: { editable: false, reason: readOnlyReason },
+      category: { editable: false, reason: readOnlyReason },
+      date: { editable: false, reason: readOnlyReason },
+      leadName: { editable: false, reason: readOnlyReason },
+      leadCompany: { editable: false, reason: readOnlyReason },
+      leadTitle: { editable: false, reason: readOnlyReason },
+      leadEmail: { editable: false, reason: readOnlyReason },
+      leadLinkedinUrl: { editable: false, reason: readOnlyReason },
+      leadStage: { editable: false, reason: readOnlyReason },
+      leadNotes: { editable: false, reason: readOnlyReason },
+      reason: signalEditReason,
+    };
+  }
+
+  const readOnlyReason = 'This growth card is read-only in task details.';
+  return {
+    summary: { editable: false, reason: readOnlyReason },
+    amount: { editable: false, reason: readOnlyReason },
+    currency: { editable: false, reason: readOnlyReason },
+    vendor: { editable: false, reason: readOnlyReason },
+    category: { editable: false, reason: readOnlyReason },
+    date: { editable: false, reason: readOnlyReason },
+    description: { editable: false, reason: readOnlyReason },
+    leadName: { editable: false, reason: readOnlyReason },
+    leadCompany: { editable: false, reason: readOnlyReason },
+    leadTitle: { editable: false, reason: readOnlyReason },
+    leadEmail: { editable: false, reason: readOnlyReason },
+    leadLinkedinUrl: { editable: false, reason: readOnlyReason },
+    leadStage: { editable: false, reason: readOnlyReason },
+    leadNotes: { editable: false, reason: readOnlyReason },
+    reason: readOnlyReason,
+  };
+}
+
 // Check if a leased task's lease has expired
 function isLeaseExpired(task: Task): boolean {
   if (task.status !== 'leased' || !task.leaseExpiresAt) return false;
@@ -687,11 +805,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       // No right dock in GrowthOps. Select the matching card and open the bottom Context bar.
       if (opsDomain !== 'growth') return;
       const entityId = String(selection.entityId || selection.id || '');
-      const entityType = String(selection.entityType || '');
+      const entityType = normalizeGrowthEntityType(selection.entityType);
       const match =
         allTasks.find((t) => {
           const extracted = (t.extractedData || {}) as Record<string, any>;
-          return String(extracted.growth_entity_type || '') === entityType && String(extracted.growth_entity_id || '') === entityId;
+          return normalizeGrowthEntityType(extracted.growth_entity_type) === entityType && String(extracted.growth_entity_id || '') === entityId;
         }) || null;
       if (match) {
         setSelectedTask(match);
@@ -748,7 +866,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     [activeProfile?.id, addToast, opsDomain]
   );
 
-  const fetchTasks = useCallback(async (isManualRefresh = false) => {
+  const fetchTasks = useCallback(async (isManualRefresh = false): Promise<Task[]> => {
     if (isManualRefresh) setIsRefreshing(true);
     try {
       if (opsDomain === 'growth') {
@@ -781,7 +899,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
         const growthTasks = buildGrowthBoardCards(signals || [], leads || []).map(mapGrowthBoardCardToTask);
         const mappedGrowthTasks = filterTasksByMonth(growthTasks, monthScope);
         setAllTasks(mappedGrowthTasks);
-        return;
+        return mappedGrowthTasks;
       }
 
       // Task API defaults to limit=100. For busy profiles (especially with many growth tasks),
@@ -813,9 +931,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
           ? filterTasksByMonth(sortedTasks, monthScope)
           : sortedTasks;
       setAllTasks(mappedTasks);
+      return mappedTasks;
     } catch (error) {
       console.error("Failed to fetch tasks:", error);
       addToast("Failed to fetch tasks", "error");
+      return [];
     } finally {
       setLoading(false);
       setIsRefreshing(false);
@@ -848,6 +968,14 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
     setTasks(filtered);
   }, [filters, allTasks, viewMode, opsDomain]);
+
+  useEffect(() => {
+    if (!selectedTask) return;
+    const match = allTasks.find((task) => task.id === selectedTask.id);
+    if (match && match !== selectedTask) {
+      setSelectedTask(match);
+    }
+  }, [allTasks, selectedTask]);
 
   const kanbanTasks = useMemo(() => {
     let filtered = [...allTasks];
@@ -1317,12 +1445,133 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     }
   }, [allTasks, selectedTask, addToast, opsDomain]);
 
+  const handleSaveDetails = useCallback(async (task: Task, draft: TaskEditableDraft): Promise<Task | void> => {
+    const asNullable = (value: string): string | null => {
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    };
+    const normalizeSignalSource = (value: string): string | null => {
+      const trimmed = value.trim().toLowerCase();
+      if (!trimmed) return null;
+      const normalized = trimmed.replace(/[\s-]+/g, '_');
+      const aliases: Record<string, string> = {
+        x: 'twitter_x',
+        twitter: 'twitter_x',
+        hn: 'hackernews',
+        product_hunt: 'producthunt',
+      };
+      const resolved = aliases[normalized] || normalized;
+      const allowed = new Set([
+        'reddit',
+        'hackernews',
+        'twitter_x',
+        'linkedin',
+        'web_search',
+        'people',
+        'company',
+        'instagram',
+        'producthunt',
+        'substack',
+        'g2',
+        'manual',
+      ]);
+      return allowed.has(resolved) ? resolved : null;
+    };
+
+    if (isGrowthTask(task)) {
+      const { entityType, entityId } = getGrowthEntityMetadata(task);
+      if (entityType === 'signal') {
+        if (!entityId) {
+          throw new Error('Unsupported growth signal for detail editing.');
+        }
+        const normalizedSource = normalizeSignalSource(draft.vendor || '');
+        if ((draft.vendor || '').trim() && !normalizedSource) {
+          throw new Error('Unsupported signal source. Use values like reddit, linkedin, web_search, or manual.');
+        }
+        const updatePayload: Record<string, unknown> = {
+          title: asNullable(draft.summary),
+          content: asNullable(draft.description),
+        };
+        if (normalizedSource) {
+          updatePayload.source = normalizedSource;
+        }
+        await signalsApi.update(entityId, updatePayload as any);
+
+        const refreshed = await fetchTasks(true);
+        const refreshedSelection = refreshed.find((item) => item.id === task.id);
+        if (refreshedSelection) {
+          setSelectedTask(refreshedSelection);
+        }
+        addToast('Signal details saved', 'success', 2000);
+        return refreshedSelection;
+      }
+      if (entityType === 'lead' && entityId) {
+        const updatePayload: Record<string, unknown> = {
+          name: asNullable(draft.leadName || draft.summary),
+          company_name: asNullable(draft.leadCompany || draft.vendor),
+          job_title: asNullable(draft.leadTitle),
+          email: asNullable(draft.leadEmail),
+          linkedin_url: asNullable(draft.leadLinkedinUrl),
+          notes: asNullable(draft.leadNotes || draft.description),
+        };
+        await leadsApi.update(entityId, updatePayload as any);
+
+        const nextStage = String(draft.leadStage || '').trim().toLowerCase();
+        const currentStage = String(
+          ((task.extractedData || {}) as Record<string, any>).raw?.stage ||
+            ((task.extractedData || {}) as Record<string, any>).growth_stage ||
+            ''
+        )
+          .trim()
+          .toLowerCase();
+        const allowedStages = new Set(['qualified', 'contacted', 'engaged', 'demo', 'converted', 'lost']);
+        if (nextStage && allowedStages.has(nextStage) && nextStage !== currentStage) {
+          await leadsApi.updateStage(entityId, { stage: nextStage as any });
+        }
+
+        const refreshed = await fetchTasks(true);
+        const refreshedSelection = refreshed.find((item) => item.id === task.id);
+        if (refreshedSelection) {
+          setSelectedTask(refreshedSelection);
+        }
+        addToast('Lead details saved', 'success', 2000);
+        return refreshedSelection;
+      }
+
+      // Fallback for task-backed growth cards that do not map to lead/signal entity ids.
+      const hasExternalGrowthPrefix = String(task.id).includes(':');
+      if (hasExternalGrowthPrefix) {
+        throw new Error('This growth card is read-only in task details.');
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      summary: draft.summary,
+      vendor: draft.vendor,
+      category: draft.category,
+      date: draft.date,
+      description: draft.description,
+    };
+    if (!isEngineeringTask(task)) {
+      payload.amount = draft.amount;
+      payload.currency = draft.currency;
+    }
+    const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
+
+    const updatedTask = mapTask(response.data);
+    setAllTasks((prev) => prev.map((item) => (item.id === updatedTask.id ? updatedTask : item)));
+    setTasks((prev) => prev.map((item) => (item.id === updatedTask.id ? updatedTask : item)));
+    setSelectedTask((prev) => (prev?.id === updatedTask.id ? updatedTask : prev));
+    addToast('Task details saved', 'success', 2000);
+    return updatedTask;
+  }, [addToast, fetchTasks]);
+
   const canDropInLane = useCallback((task: Task, targetLane: BoardLane) => {
     if (opsDomain === 'growth') {
       const currentLane = getGrowthPipelineLane(task);
       if (currentLane === targetLane) return false;
       const extracted = (task.extractedData || {}) as Record<string, any>;
-      const entityType = String(extracted.growth_entity_type || '');
+      const entityType = normalizeGrowthEntityType(extracted.growth_entity_type);
       if (entityType === 'signal') {
         // Signal cards are only draggable to Qualified (conversion path).
         return targetLane === 'qualified';
@@ -1352,7 +1601,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (opsDomain === 'growth') {
       const nextLane = targetLane as GrowthPipelineLane;
       const extracted = (task.extractedData || {}) as Record<string, any>;
-      const entityType = String(extracted.growth_entity_type || '');
+      const entityType = normalizeGrowthEntityType(extracted.growth_entity_type);
       const entityId = String(extracted.growth_entity_id || '');
 
       try {
@@ -1498,7 +1747,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (!task) return;
 
     const extracted = (task.extractedData || {}) as Record<string, any>;
-    const entityType = String(extracted.growth_entity_type || '');
+    const entityType = normalizeGrowthEntityType(extracted.growth_entity_type);
     const entityId = String(extracted.growth_entity_id || '');
 
     // Optimistic UI update - remove from lists
@@ -1580,7 +1829,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (opsDomain === 'growth') {
       for (const task of actionTasks) {
         const extracted = (task.extractedData || {}) as Record<string, any>;
-        const entityType = String(extracted.growth_entity_type || '');
+        const entityType = normalizeGrowthEntityType(extracted.growth_entity_type);
         if (entityType === 'signal') {
           await handleLaneDrop(task, 'qualified');
         } else if (entityType === 'lead') {
@@ -1607,7 +1856,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     if (opsDomain === 'growth') {
       for (const task of actionTasks) {
         const extracted = (task.extractedData || {}) as Record<string, any>;
-        const entityType = String(extracted.growth_entity_type || '');
+        const entityType = normalizeGrowthEntityType(extracted.growth_entity_type);
         const entityId = String(extracted.growth_entity_id || '');
         if (entityType === 'signal') {
           try {
@@ -2186,6 +2435,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                 task={selectedTask || currentTask || null}
                 onClose={() => setIsPanelOpen(false)}
                 onStatusChange={handleStatusChange}
+                onSaveDetails={handleSaveDetails}
+                editCapabilities={(selectedTask || currentTask) ? buildTaskEditCapabilities((selectedTask || currentTask) as Task) : undefined}
                 onRequestContext={(task) => {
                   setSelectedTask(task);
                   setIsValidationChatOpen(true);
@@ -2247,6 +2498,8 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   task={selectedTask || currentTask || null}
                   onClose={() => setIsPanelOpen(false)}
                   onStatusChange={handleStatusChange}
+                  onSaveDetails={handleSaveDetails}
+                  editCapabilities={(selectedTask || currentTask) ? buildTaskEditCapabilities((selectedTask || currentTask) as Task) : undefined}
                   onRequestContext={(task) => {
                     setSelectedTask(task);
                     setIsValidationChatOpen(true);

@@ -6,7 +6,7 @@ import { Beaker, Link2, Radar, Terminal, UserPlus, X } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import type { OpsDomain } from '../MobileOpsShell';
 import type { Task } from '@/components/tasks/TaskCard';
-import { TaskDetailPanel } from '@/components/tasks/TaskDetailPanel';
+import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } from '@/components/tasks/TaskDetailPanel';
 import { MobileActionBar } from '../components/MobileActionBar';
 import { useToast } from '@/components/ui/toaster';
 import { useMobileBasePath } from '../MobileNavContext';
@@ -41,6 +41,62 @@ function mapTask(raw: any): Task {
     tags,
     leaseExpiresAt: raw.lease_expires_at,
     leasedBy: raw.leased_by,
+  };
+}
+
+function buildMobileEditCapabilities(
+  kind: 'task' | 'growth-signal' | 'growth-lead',
+  opsDomain: OpsDomain,
+): TaskEditCapabilities {
+  if (kind === 'task') {
+    if (opsDomain === 'engineering') {
+      const engineeringReason = 'Amount and currency are not editable for engineering tasks.';
+      return {
+        amount: { editable: false, reason: engineeringReason },
+        currency: { editable: false, reason: engineeringReason },
+      };
+    }
+    return {};
+  }
+  if (kind === 'growth-lead') {
+    const leadSpecificReason = 'Growth lead edits use lead-specific fields.';
+    const financeFieldReason = 'This field is not used for growth leads.';
+    return {
+      summary: { editable: false, reason: leadSpecificReason },
+      vendor: { editable: false, reason: leadSpecificReason },
+      description: { editable: false, reason: leadSpecificReason },
+      amount: { editable: false, reason: financeFieldReason },
+      currency: { editable: false, reason: financeFieldReason },
+      category: { editable: false, reason: financeFieldReason },
+      date: { editable: false, reason: financeFieldReason },
+      leadName: { editable: true },
+      leadCompany: { editable: true },
+      leadTitle: { editable: true },
+      leadEmail: { editable: true },
+      leadLinkedinUrl: { editable: true },
+      leadStage: { editable: true },
+      leadNotes: { editable: true },
+      reason: leadSpecificReason,
+    };
+  }
+  const signalEditReason = 'Growth signal edits support summary, source, and post context.';
+  const readOnlyReason = 'This field is not editable for growth signals.';
+  return {
+    summary: { editable: true },
+    vendor: { editable: true },
+    description: { editable: true },
+    amount: { editable: false, reason: readOnlyReason },
+    currency: { editable: false, reason: readOnlyReason },
+    category: { editable: false, reason: readOnlyReason },
+    date: { editable: false, reason: readOnlyReason },
+    leadName: { editable: false, reason: readOnlyReason },
+    leadCompany: { editable: false, reason: readOnlyReason },
+    leadTitle: { editable: false, reason: readOnlyReason },
+    leadEmail: { editable: false, reason: readOnlyReason },
+    leadLinkedinUrl: { editable: false, reason: readOnlyReason },
+    leadStage: { editable: false, reason: readOnlyReason },
+    leadNotes: { editable: false, reason: readOnlyReason },
+    reason: signalEditReason,
   };
 }
 
@@ -170,6 +226,111 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
       setTask((prev) => (prev ? { ...prev, status: old } : prev));
       addToast('Failed to update task', 'error');
     }
+  };
+
+  const saveDetails = async (_sourceTask: Task, draft: TaskEditableDraft): Promise<Task | void> => {
+    if (!task) return;
+    const asNullable = (value: string): string | null => {
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    };
+    const normalizeSignalSource = (value: string): string | null => {
+      const trimmed = value.trim().toLowerCase();
+      if (!trimmed) return null;
+      const normalized = trimmed.replace(/[\s-]+/g, '_');
+      const aliases: Record<string, string> = {
+        x: 'twitter_x',
+        twitter: 'twitter_x',
+        hn: 'hackernews',
+        product_hunt: 'producthunt',
+      };
+      const resolved = aliases[normalized] || normalized;
+      const allowed = new Set([
+        'reddit',
+        'hackernews',
+        'twitter_x',
+        'linkedin',
+        'web_search',
+        'people',
+        'company',
+        'instagram',
+        'producthunt',
+        'substack',
+        'g2',
+        'manual',
+      ]);
+      return allowed.has(resolved) ? resolved : null;
+    };
+
+    if (entity.kind === 'task') {
+      const payload: Record<string, unknown> = {
+        summary: draft.summary,
+        vendor: draft.vendor,
+        category: draft.category,
+        date: draft.date,
+        description: draft.description,
+      };
+      if (opsDomain !== 'engineering') {
+        payload.amount = draft.amount;
+        payload.currency = draft.currency;
+      }
+      const response = await apiClient.patch(`/api/v1/tasks/${task.id}/details`, payload);
+      const updated = mapTask(response.data);
+      setTask(updated);
+      addToast('Task details saved', 'success', 1800);
+      return updated;
+    }
+
+    if (entity.kind === 'growth-lead') {
+      await leadsApi.update(entity.id, {
+        name: asNullable(draft.leadName || draft.summary),
+        company_name: asNullable(draft.leadCompany || draft.vendor),
+        job_title: asNullable(draft.leadTitle),
+        email: asNullable(draft.leadEmail),
+        linkedin_url: asNullable(draft.leadLinkedinUrl),
+        notes: asNullable(draft.leadNotes || draft.description),
+      } as any);
+      const nextStage = String(draft.leadStage || '').trim().toLowerCase();
+      const currentStage = String(
+        ((task.extractedData || {}) as Record<string, any>).raw?.stage ||
+          ((task.extractedData || {}) as Record<string, any>).growth_stage ||
+          ''
+      )
+        .trim()
+        .toLowerCase();
+      const allowedStages = new Set(['qualified', 'contacted', 'engaged', 'demo', 'converted', 'lost']);
+      if (nextStage && allowedStages.has(nextStage) && nextStage !== currentStage) {
+        await leadsApi.updateStage(entity.id, { stage: nextStage as any });
+      }
+      const lead = await leadsApi.get(entity.id);
+      const card = mapLeadToGrowthBoardCard(lead);
+      const updated = mapGrowthBoardCardToTask(card);
+      setTask(updated);
+      addToast('Lead details saved', 'success', 1800);
+      return updated;
+    }
+
+    if (entity.kind === 'growth-signal') {
+      const normalizedSource = normalizeSignalSource(draft.vendor || '');
+      if ((draft.vendor || '').trim() && !normalizedSource) {
+        throw new Error('Unsupported signal source. Use values like reddit, linkedin, web_search, or manual.');
+      }
+      const updatePayload: Record<string, unknown> = {
+        title: asNullable(draft.summary),
+        content: asNullable(draft.description),
+      };
+      if (normalizedSource) {
+        updatePayload.source = normalizedSource;
+      }
+      const signal = await signalsApi.update(entity.id, updatePayload as any);
+      const card = mapSignalToGrowthBoardCard(signal);
+      const updated = mapGrowthBoardCardToTask(card);
+      setTask(updated);
+      addToast('Signal details saved', 'success', 1800);
+      return updated;
+    }
+
+    throw new Error('Unsupported growth card for detail editing.');
   };
 
   const [askText, setAskText] = useState('');
@@ -360,6 +521,8 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
               if (!task || id !== task.id) return;
               await updateStatus(status as Task['status']);
             }}
+            onSaveDetails={saveDetails}
+            editCapabilities={buildMobileEditCapabilities(entity.kind, opsDomain)}
             onDelete={undefined}
           />
         )}

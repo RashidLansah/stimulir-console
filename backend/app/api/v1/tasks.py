@@ -12,6 +12,7 @@ from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
 from datetime import datetime
 from uuid import UUID
+import math
 
 from app.services import durable_sessions as ds
 from app.services.continuation import build_continuation_context
@@ -89,6 +90,25 @@ class TaskUpdate(BaseModel):
             return v
         return None
 
+
+class TaskDetailsUpdate(BaseModel):
+    summary: Optional[str] = None
+    amount: Optional[float] = None
+    currency: Optional[str] = None
+    vendor: Optional[str] = None
+    category: Optional[str] = None
+    date: Optional[str] = None
+    description: Optional[str] = None
+
+    @field_validator('amount')
+    @classmethod
+    def validate_amount(cls, v):
+        if v is None:
+            return None
+        if not math.isfinite(v):
+            raise ValueError("amount must be a finite number")
+        return v
+
 class TaskOut(TaskBase):
     id: UUID
     created_at: datetime
@@ -123,6 +143,15 @@ class TaskContinuationOut(BaseModel):
     last_actor: Optional[str] = None
     next_recommended_action: str
     deep_link_path: str
+
+
+def _normalize_optional_string(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if trimmed == "":
+        return None
+    return trimmed
 
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
@@ -342,7 +371,8 @@ async def update_task(
         pass
 
     # Trigger bookkeeper worker on high-confidence approval
-    if (db_task.status == TaskStatus.APPROVED.value and
+    if (previous_status != TaskStatus.APPROVED.value and
+        db_task.status == TaskStatus.APPROVED.value and
         db_task.confidence_score is not None and
         db_task.confidence_score >= 50 and
         db_task.task_type in (TaskType.INVOICE.value, TaskType.EXPENSE.value, TaskType.RECONCILIATION.value)):
@@ -397,6 +427,62 @@ async def update_task(
     # if db_task.business_profile_id:
     #     await broadcast_task_updated(str(db_task.business_profile_id), task_to_dict(db_task))
 
+    return db_task
+
+
+@router.patch("/{task_id}/details", response_model=TaskOut)
+async def patch_task_details(
+    task_id: UUID,
+    details_update: TaskDetailsUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    db_task = result.scalars().first()
+    if db_task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    # Keep identical authorization semantics to task status updates.
+    if db_task.business_profile_id:
+        role = await rbac.get_user_role_in_profile(db_task.business_profile_id, current_user, db)
+        if not role:
+            raise HTTPException(status_code=403, detail="Permission denied")
+
+    if db_task.status in {TaskStatus.LEASED.value, TaskStatus.BOOKKEEPING.value}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task details cannot be edited while status is '{db_task.status}'",
+        )
+
+    update_data = details_update.model_dump(exclude_unset=True)
+
+    if "summary" in update_data:
+        db_task.summary = _normalize_optional_string(update_data.get("summary"))
+
+    extracted = dict(db_task.extracted_data) if isinstance(db_task.extracted_data, dict) else {}
+
+    if "amount" in update_data:
+        amount_value = update_data.get("amount")
+        if amount_value is None:
+            extracted.pop("amount", None)
+        else:
+            extracted["amount"] = amount_value
+
+    for field in ("currency", "vendor", "category", "date", "description"):
+        if field not in update_data:
+            continue
+        normalized = _normalize_optional_string(update_data.get(field))
+        if field == "currency" and normalized is not None:
+            normalized = normalized.upper()
+        if normalized is None:
+            extracted.pop(field, None)
+        else:
+            extracted[field] = normalized
+
+    db_task.extracted_data = extracted
+
+    await db.commit()
+    await db.refresh(db_task)
     return db_task
 
 

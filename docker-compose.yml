@@ -153,6 +153,7 @@ services:
       - SECRET_KEY=${SECRET_KEY:-}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - EXA_API_KEY=${EXA_API_KEY:-}
       - HYBRIE_API_URL=http://hybrie:8080
       - HYBRIE_ENDPOINT=http://hybrie:8080
       # OAuth-based MCP integrations (Pattern A). Values are hydrated on the host
@@ -251,6 +252,7 @@ services:
       - SECRET_KEY=${SECRET_KEY:-}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - EXA_API_KEY=${EXA_API_KEY:-}
       - AWS_REGION=${AWS_REGION:-eu-west-2}
       - AWS_SES_FROM_EMAIL=${AWS_SES_FROM_EMAIL:-hello@stimulir.com}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
@@ -294,6 +296,7 @@ services:
       - SECRET_KEY=${SECRET_KEY:-}
       - NANGO_SECRET_KEY=${NANGO_SECRET_KEY:-}
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
+      - EXA_API_KEY=${EXA_API_KEY:-}
       - CONSOLE_PUBLIC_ORIGIN=${CONSOLE_PUBLIC_ORIGIN:-}
       - INTEGRATION_ENCRYPTION_KEY=${INTEGRATION_ENCRYPTION_KEY:-}
       - USE_AWS_SECRETS_MANAGER=false

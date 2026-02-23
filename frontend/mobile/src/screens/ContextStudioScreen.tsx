@@ -28,7 +28,10 @@ import {
 } from '../lib/api';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useProfiles } from '../state/profile';
+import { monthScopeKey, useMonthScope } from '../state/month-scope';
 import type { PinnedItem } from '../types/pinned';
+import { toDomainTag } from '../navigation/domain-routing';
+import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 
 type R = RouteProp<RootStackParamList, 'ContextStudio'>;
 
@@ -45,8 +48,10 @@ function makeId(prefix: string) {
 
 export function ContextStudioScreen() {
   const route = useRoute<R>();
-  const { taskId } = route.params;
+  const { taskId, opsDomain } = route.params;
   const { selectedProfileId } = useProfiles();
+  const { monthScope } = useMonthScope();
+  const monthKey = useMemo(() => monthScopeKey(monthScope), [monthScope]);
 
   const [loadingTask, setLoadingTask] = useState(true);
   const [task, setTask] = useState<Task | null>(null);
@@ -66,7 +71,9 @@ export function ContextStudioScreen() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [domain, setDomain] = useState<'finance_ops' | 'engineering_ops' | 'growth_ops'>('finance_ops');
+  const [domain, setDomain] = useState<'finance_ops' | 'engineering_ops' | 'growth_ops'>(() =>
+    toDomainTag(opsDomain || 'finance')
+  );
 
   const [pinnedItems, setPinnedItems] = useState<PinnedItem[]>([]);
   const [openPinned, setOpenPinned] = useState<PinnedItem | null>(null);
@@ -78,13 +85,13 @@ export function ContextStudioScreen() {
 
   const storageKey = useMemo(() => {
     const profile = selectedProfileId || 'all';
-    return `stimulir:context_studio_v1:${profile}:${taskId}:${domain}`;
-  }, [domain, selectedProfileId, taskId]);
+    return `stimulir:context_studio_v1:${profile}:${taskId}:${domain}:${monthKey}`;
+  }, [domain, monthKey, selectedProfileId, taskId]);
 
   const pinnedKey = useMemo(() => {
     const profile = selectedProfileId || 'all';
-    return `stimulir:pinned_items_v1:${profile}:${taskId}:${domain}`;
-  }, [domain, selectedProfileId, taskId]);
+    return `stimulir:pinned_items_v1:${profile}:${taskId}:${domain}:${monthKey}`;
+  }, [domain, monthKey, selectedProfileId, taskId]);
 
   const pinnedSummary = useMemo(() => {
     if (!task) return '';
@@ -94,6 +101,12 @@ export function ContextStudioScreen() {
   const loadTask = useCallback(async () => {
     setTaskError(null);
     try {
+      if (fixturesEnabled) {
+        const seeded = getFixtureTaskById(taskId, opsDomain || 'finance');
+        setTask(seeded);
+        if (!seeded) setTaskError('Fixture task not found');
+        return;
+      }
       const found = await fetchTaskById(taskId);
       setTask(found);
     } catch (err: any) {
@@ -101,7 +114,9 @@ export function ContextStudioScreen() {
       try {
         const rows = selectedProfileId
           ? await fetchTasksForProfile(selectedProfileId)
-          : await fetchTasks();
+          : opsDomain === 'growth'
+            ? await fetchTasks()
+            : [];
         const found = rows.find((t) => t.id === taskId) || null;
         setTask(found);
         if (!found) setTaskError('Task not found in current feed (try refreshing Tasks, then reopen).');
@@ -192,6 +207,8 @@ export function ContextStudioScreen() {
       return next;
     });
 
+    if (fixturesEnabled) return;
+
     try {
       const continuation = await fetchTaskContinuation(task.id);
       const contItem: PinnedItem = {
@@ -223,6 +240,10 @@ export function ContextStudioScreen() {
   const send = useCallback(async () => {
     const text = input.trim();
     if (!text || sending) return;
+    if (domain === 'engineering_ops' && !selectedProfileId) {
+      setError('Select a business profile before starting engineering chat.');
+      return;
+    }
 
     setSending(true);
     setError(null);
@@ -239,6 +260,21 @@ export function ContextStudioScreen() {
     });
 
     try {
+      if (fixturesEnabled) {
+        const response = `Fixture mode (${domain}): use task metadata + pinned notes to decide next action.`;
+        setMessages((cur) => {
+          const next = cur.map((m) =>
+            m.id === assistantId
+              ? { ...m, content: response, artifacts: [] }
+              : m
+          );
+          void persistConversation(next);
+          return next;
+        });
+        requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
+        return;
+      }
+
       const payloadMessages: SimpleChatMessage[] = [...messages, userMsg].map((m) => ({
         role: m.role,
         content: m.content,
@@ -253,7 +289,10 @@ export function ContextStudioScreen() {
               domain,
               pinnedTask: task || { id: taskId },
               pinnedSummary,
+              business_profile_id: selectedProfileId,
               businessProfileId: selectedProfileId,
+              month_key: monthKey,
+              monthKey,
               platform: 'mobile',
               pinnedItems,
             },
@@ -296,7 +335,7 @@ export function ContextStudioScreen() {
     } finally {
       setSending(false);
     }
-  }, [domain, input, messages, persistConversation, pinnedItems, pinnedSummary, selectedProfileId, sending, task, taskId]);
+  }, [domain, input, messages, monthKey, persistConversation, pinnedItems, pinnedSummary, selectedProfileId, sending, task, taskId]);
 
   return (
     <SafeAreaView style={styles.safe}>

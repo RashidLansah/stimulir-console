@@ -60,6 +60,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/supabase"], null),
     try(module.secrets_manager.secret_arns["backend/nango"], null),
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
+    try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
   ])
@@ -129,6 +130,9 @@ locals {
       environment = merge(local.runtime_env_base, {
         APP_ROLE = "api"
       })
+      secrets = {
+        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+      }
     }
     "stimulir-worker-research" = {
       image         = "${try(module.ecr.repository_urls["stimulir-worker-research"], "")}:${var.image_tag}"
@@ -156,6 +160,9 @@ locals {
       environment = merge(local.runtime_env_base, {
         APP_ROLE = "worker-growth"
       })
+      secrets = {
+        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+      }
     }
     "stimulir-scheduler" = {
       image         = "${try(module.ecr.repository_urls["stimulir-scheduler"], "")}:${var.image_tag}"
@@ -860,6 +867,7 @@ module "secrets_manager" {
     "backend/nango",
     # Do not manage legacy provider secrets.
     "backend/hybrie",
+    "backend/growth",
     "backend/notification",
     "backend/accounting",
     "backend/doccli",
@@ -867,6 +875,9 @@ module "secrets_manager" {
     "apple/signing",
   ]
   secret_values = {
+    "backend/growth" = {
+      EXA_API_KEY = "REPLACE_ME"
+    }
     "backend/accounting" = {
       ACCOUNTINGCLI_INTERNAL_API_KEY     = "REPLACE_ME"
       ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
