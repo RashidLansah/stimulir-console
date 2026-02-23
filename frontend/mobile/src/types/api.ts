@@ -12,6 +12,164 @@ export interface Task {
   deep_link_path?: string;
 }
 
+export interface GrowthSignal {
+  id: string;
+  business_profile_id?: string | null;
+  title?: string | null;
+  content?: string | null;
+  source?: string | null;
+  source_url?: string | null;
+  source_id?: string | null;
+  author?: string | null;
+  stage?: string | null;
+  dismissed?: boolean;
+  lead_id?: string | null;
+  confidence_score?: number | null;
+  urgency_score?: number | null;
+  icp_match_score?: number | null;
+  relevance_score?: number | null;
+  fit_score?: number | null;
+  score?: number | null;
+  num_comments?: number | null;
+  comments?: Array<Record<string, unknown>> | null;
+  captured_at?: string | null;
+  created_at?: string | null;
+  posted_ago?: string | null;
+  fetched_data?: Record<string, unknown> | null;
+  engagement?: Record<string, unknown> | null;
+}
+
+export interface GrowthLead {
+  id: string;
+  business_profile_id?: string | null;
+  name?: string | null;
+  company_name?: string | null;
+  company_domain?: string | null;
+  company_url?: string | null;
+  title?: string | null;
+  job_title?: string | null;
+  email?: string | null;
+  linkedin_url?: string | null;
+  twitter_handle?: string | null;
+  stage?: string | null;
+  notes?: string | null;
+  tags?: string[] | null;
+  deal_value?: number | null;
+  icp_score?: number | null;
+  enrichment_data?: Record<string, unknown> | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  converted_at?: string | null;
+  closed_at?: string | null;
+}
+
+export interface GrowthProject {
+  id: string;
+  name: string;
+  description?: string | null;
+  color?: string | null;
+  icon?: string | null;
+  is_active?: boolean;
+  is_default?: boolean;
+  topic_count?: number;
+  signal_count?: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GrowthTopic {
+  id: string;
+  project_id?: string | null;
+  name: string;
+  description?: string | null;
+  platform?: string | null;
+  keywords?: string[];
+  subreddits?: string[];
+  hn_tags?: string[];
+  twitter_hashtags?: string[];
+  linkedin_keywords?: string[];
+  people_filters?: string[];
+  linkedin_groups?: Array<Record<string, unknown>>;
+  substack_publications?: string[];
+  is_active?: boolean;
+  lookback_window?: string;
+  signal_count?: number;
+  last_run_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GrowthExperiment {
+  id: string;
+  name: string;
+  hypothesis?: string | null;
+  description?: string | null;
+  status: string;
+  progress?: number | null;
+  config?: Record<string, unknown>;
+  results?: Record<string, unknown>;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface GrowthPlaybook {
+  id: string;
+  name: string;
+  description?: string | null;
+  icp_id?: string | null;
+  icp_name?: string | null;
+  positioning_statement?: string | null;
+  tagline?: string | null;
+  value_props?: Array<Record<string, unknown>>;
+  objection_handlers?: Record<string, unknown>;
+  proof_points?: Array<Record<string, unknown>>;
+  discovery_questions?: string[];
+  status?: string;
+  version?: number;
+  notion_page_id?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface IntegrationProvider {
+  key: string;
+  display_name: string;
+  logo: string;
+  available: boolean;
+  scopes: string[];
+  source?: 'nango' | 'tool_accounting' | string;
+}
+
+export interface IntegrationConnection {
+  id: string;
+  business_profile_id: string;
+  provider: string;
+  connection_id: string;
+  tenant_id?: string | null;
+  tenant_name?: string | null;
+  status: 'active' | 'expired' | 'error' | 'disconnected' | string;
+  error_message?: string | null;
+  connected_at?: string | null;
+  last_sync_at?: string | null;
+  sync_frequency?: string | null;
+  enabled_syncs?: string[];
+  source?: 'nango' | 'tool_accounting' | string;
+}
+
+export type EngineeringIntegrationProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
+
+export interface EngineeringIntegrationConfig {
+  provider: EngineeringIntegrationProvider;
+  enabled: boolean;
+  auth_type: string;
+  has_token: boolean;
+  config: Record<string, unknown>;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  updated_at?: string | null;
+}
+
 export interface NotificationItem {
   id: string;
   title: string;
@@ -28,4 +186,89 @@ export interface BusinessProfile {
   id: string;
   name: string;
   industry?: string | null;
+  metadata?: {
+    size?: string | null;
+    location?: string | null;
+    [key: string]: unknown;
+  };
+  vendor_patterns?: Record<string, unknown>;
+  approval_workflows?: Record<string, unknown>;
+  entity_mappings?: Record<string, unknown>;
+  context_patterns?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
+  version?: number;
+  task_count?: number;
+  approved_count?: number;
+  rejected_count?: number;
+  integration?: {
+    provider: string;
+    status: 'active' | 'expired' | 'error' | 'disconnected' | 'pending' | string;
+    tenant_name?: string | null;
+    last_sync_at?: string | null;
+  } | null;
+}
+
+export interface BusinessProfileMember {
+  id: string;
+  email: string;
+  full_name?: string | null;
+  avatar_url?: string | null;
+  role: string;
+  joined_at: string;
+}
+
+export interface BusinessProfileStats {
+  total_tasks: number;
+  pending_tasks: number;
+  approved_tasks: number;
+  rejected_tasks: number;
+  needs_context_tasks: number;
+  avg_confidence: number;
+  top_vendors: Array<{ name: string; count: number }>;
+  top_categories: Array<{ name: string; count: number }>;
+  verification_rate: number;
+}
+
+export interface TaskExecutionFlowStep {
+  step_number: number;
+  task?: string;
+  label: string;
+  outcome?: string;
+  source?: string;
+  timestamp?: string | null;
+  details?: Record<string, unknown>;
+}
+
+export interface TaskExecutionTimelineStep {
+  step_number: number;
+  action: string;
+  success?: boolean;
+  duration_ms?: number;
+  timestamp?: string | null;
+  url?: string;
+  error?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface TaskExecutionDetail {
+  task_id: string;
+  task_type?: string;
+  summary?: string;
+  status?: string;
+  execution_mode?: string | null;
+  confidence_score?: number;
+  leased_by?: string | null;
+  timeline_state?: string;
+  timeline_source?: 'browser_execution' | 'execution_timeline' | 'durable_events' | 'none' | string;
+  timeline_event_count?: number;
+  timeline_missing_reason?: string | null;
+  flow_steps?: TaskExecutionFlowStep[];
+  customer_flow_steps?: TaskExecutionFlowStep[];
+  execution_timeline?: TaskExecutionTimelineStep[] | null;
+  auth_state?: 'authenticated' | 'unauthenticated' | 'unknown' | string;
+  reauth_handoff_required?: boolean;
+  auth_policy?: string;
+  auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
+  fork_created_by?: string | null;
 }

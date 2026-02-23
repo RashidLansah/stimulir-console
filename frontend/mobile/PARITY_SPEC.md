@@ -1,104 +1,137 @@
-# Native Parity Spec (Mobile)
+# Native Mobile Parity Spec (iOS)
 
-Goal: ship a fully native iOS app that matches the responsive mobile web UI 1:1.
+This spec defines exact parity requirements between native iOS and mobile webview for Home + Task Detail.
 
-Principles
-- Web mobile UI is the source of truth.
-- Prefer exact layout + spacing + typography over "native conventions" until parity is achieved.
-- Data + behavior must match existing backend endpoints; do not invent new backend contracts.
+Source-of-truth order:
+1. Figma node/screenshot
+2. Mobile web implementation
+3. This parity spec
 
-## Global UI Contracts
+## Figma references
+- Home swipe reference: `s2OqGmLO88YY6Te0xOVvSp`, node `0:279`
+- Business/workspace sheet: node `73:365`
+- Mobile shell baseline page: `0:1`
 
-State inputs
-- Business profile (active company)
-- Month scope (YYYY-MM)
-- Ops domain: finance | engineering | growth
+## Domain API Source Matrix
 
-Global components
-- Top header with:
-  - Business selector
-  - Month selector
-  - View mode segmented control: Swipe | List | Board
-  - Filter button
-  - Refresh button
-  - Status pills (domain-specific)
-- Bottom tab bar: Task | Inbox | Live | More
+| Domain | Home Data Source | Detail Source | Mutations |
+|---|---|---|---|
+| Finance | `GET /api/v1/tasks/` (paginated via `skip/limit`, optional `business_profile_id`) | `GET /api/v1/tasks/{id}` | `PUT /api/v1/tasks/{id}` |
+| Engineering | `GET /api/v1/tasks/` (paginated via `skip/limit`, optional `business_profile_id`) | `GET /api/v1/tasks/{id}` | `PUT /api/v1/tasks/{id}` |
+| Growth | `GET /api/v1/growth/signals` + `GET /api/v1/growth/leads` (paginated) | `GET /api/v1/growth/signals/{id}` or `GET /api/v1/growth/leads/{id}` | signal: `POST /signals/{id}/qualify`, `POST /signals/{id}/dismiss`; lead: `POST /leads/{id}/stage`, `POST /leads/{id}/unqualify` |
 
-Interactions
-- Swipe actions (home):
-  - Left: Reject
-  - Right: Approve
-  - Up: Skip
-  - Down: Context
-- Pull-to-refresh: refresh current view
-- Filters: modal sheet (chips + confidence ranges) -> apply updates list + counts
+Notes:
+- Home must not use `limit=100` truncation.
+- Finance applies month scoping; engineering and growth do not.
 
-Edge states
-- Empty: friendly empty state matching web copy and spacing
-- Loading: skeleton/spinner consistent with web
-- Error: inline banner + retry
-- Offline: explicit offline state
+## Lane/Status Mapping
 
-## Screen 1: Tasks Home (Swipe/List/Board)
+### Finance
+| Lane | Task status/tags |
+|---|---|
+| leased | `status=leased` |
+| pending | `status=pending` |
+| needs_context | `status=needs_context` or tags `needs_context`/`needs_reauth` |
+| failed | `status=failed` |
+| approved | `status=approved` or `status=completed` |
+| rejected | `status=rejected` |
 
-Route
-- Native screen: Home/Tasks
+### Engineering
+| Lane | Task status/tags |
+|---|---|
+| backlog | pending |
+| executing | leased |
+| blocked | needs_context |
+| completed | approved/completed |
+| failed | failed |
 
-Key UI pieces
-- Swipe card (TaskCard)
-- Action bar: Reject | Skip | Context | Approve
-- List mode: stacked TaskCard rows
-- Board mode: lanes (domain-specific)
+### Growth
+| Lane | Source mapping |
+|---|---|
+| signals | signals stage=`signal` (not dismissed) |
+| qualified | lead stage=`qualified` |
+| contacted | lead stage=`contacted` |
+| engaged | lead stage=`engaged` |
+| demo | lead stage=`demo`/`proposal`/`negotiation` |
+| converted | lead stage=`converted`/`closed_won` |
+| lost | lead stage=`lost`/`closed_lost` |
 
-Acceptance criteria
-- Visual parity for:
-  - card border/radius/shadow
-  - chips/tags styling
-  - confidence bar style
-  - spacing between header, card, action bar, tabs
-- Swipe feels consistent across entire card (no dead zones)
+## Home Parity Checklist
 
-## Screen 2: Task Detail
+### Header and controls
+- Business button opens business/workspace sheet (Figma `73:365`)
+- Month button opens month sheet
+- Filter button opens filter sheet
+- Refresh re-fetches active domain source
+- Header stat pills update filters only (do not force view mode)
 
-Route
-- Native screen: Task Detail for a selected card
+### View modes
+- Finance default view = `swipe`
+- Engineering default view = `board`
+- Growth default view = `board`
+- List mode supports Select / Select all + bulk actions
+- Swipe interactions: left reject, right approve, up skip, down context
 
-Key UI pieces
-- Task summary header
-- Context preview (if present)
-- Extracted data grid
-- Actions: approve/reject/needs_context/skip
+### Board lanes
+- Lane order and labels match domain tables above
+- Lane counts match active filtered dataset
 
-Acceptance criteria
-- Can approve/reject from detail.
-- Handles growth entity ids:
-  - growth-signal:<uuid>
-  - growth-lead:<uuid>
+### Filters
+- Status section
+- Type section
+- Confidence section
+- Reset restores: `status=[]`, `type=[]`, `confidence=[0,100]`
 
-## Screen 3: Inbox
+## Task Detail Parity Checklist
 
-Route
-- Native screen: Inbox
+### Data and loading
+- Plain task IDs load via `/api/v1/tasks/{id}`
+- `growth-signal:{id}` loads signal endpoint
+- `growth-lead:{id}` loads lead endpoint
+- Malformed IDs fail gracefully (no crash)
 
-Key UI pieces
-- Tabs: Chats | Notifications
-- Search
-- Thread cards
+### Actions
+- Task approve/reject uses task status update API
+- Growth signal approve -> qualify; reject -> dismiss
+- Growth lead approve -> converted stage; reject -> unqualify
 
-Acceptance criteria
-- Thread open -> Chat
-- Notifications open -> correct deep link
+### UI structure
+- Keep top navigation bar (Back, title)
+- Keep ask bar + tools sheet
+- Keep confidence block and extracted data hierarchy consistent with Figma mobile visual order
 
-## Screen 4: Chat / Artifacts
+## Screenshot Baseline Manifest
 
-Route
-- Native screen: Chat thread
+Naming convention:
+- `home-{domain}-{mode}-{state}-{device}.png`
+- `task-detail-{domain}-{entity}-{state}-{device}.png`
+- `sheet-{name}-{domain}-{device}.png`
 
-Key UI pieces
-- Messages list
-- Composer
-- Artifacts button + artifact overlay
+Examples:
+- `home-finance-swipe-pending-iphone15.png`
+- `home-engineering-board-backlog-iphone15.png`
+- `home-growth-list-signals-iphone15.png`
+- `task-detail-growth-growth-signal-default-iphone15.png`
+- `sheet-business-finance-iphone15.png`
+- `sheet-filter-finance-iphone15.png`
 
-Acceptance criteria
-- Artifact overlay behavior matches web.
-- Streaming when available; fallback when not.
+## Verification Commands
+
+```bash
+cd frontend/mobile
+npm run typecheck
+
+EXPO_PUBLIC_PARITY_FIXTURES=1 npm run ios
+npm run parity:capture:ios -- ./parity-artifacts/ios
+npm run parity:diff -- ./parity-artifacts/figma ./parity-artifacts/ios ./parity-artifacts/diff
+```
+
+## Release Gates
+
+1. Home/Task flows verified for finance, engineering, growth.
+2. No `limit=100` truncation path in Home loading.
+3. Screenshot diff under approved threshold for baseline set.
+4. Deep links remain stable:
+   - `stimulir://ops/{domain}`
+   - `stimulir://task/{id}`
+   - `stimulir://context/{id}`

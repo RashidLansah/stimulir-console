@@ -1,14 +1,31 @@
-export type RootStackParamList = {
-  WebApp: undefined;
-  // Legacy native screens kept for now (not linked from UI)
-  SignIn: undefined;
-  Main: undefined;
-  TaskDetail: { taskId: string };
-  ContextStudio: { taskId: string };
+import type { NavigatorScreenParams } from '@react-navigation/native';
+
+import type { OpsDomain } from '../lib/ops-domain';
+
+export type MoreStackParamList = {
+  MoreHome: { opsDomain?: OpsDomain } | undefined;
+  ManageProfiles: { openCreate?: boolean } | undefined;
 };
 
 export type MainTabParamList = {
-  Tasks: undefined;
-  Inbox: undefined;
-  Settings: undefined;
+  Home: { opsDomain?: OpsDomain } | undefined;
+  Inbox: { opsDomain?: OpsDomain } | undefined;
+  Live: { opsDomain?: OpsDomain } | undefined;
+  More: NavigatorScreenParams<MoreStackParamList> | undefined;
+};
+
+export type RootStackParamList = {
+  SignIn: undefined;
+  Main: NavigatorScreenParams<MainTabParamList> | undefined;
+  TaskDetail: { taskId: string; opsDomain?: OpsDomain; focusAsk?: boolean };
+  ContextStudio: { taskId: string; opsDomain?: OpsDomain };
+  ChatThreadNew: {
+    opsDomain: OpsDomain;
+    taskId?: string;
+    taskIds?: string[];
+    prompt?: string;
+    title?: string;
+  };
+  ChatThreadSession: { opsDomain: OpsDomain; sessionId: string; title?: string };
+  WebApp: { url?: string } | undefined;
 };

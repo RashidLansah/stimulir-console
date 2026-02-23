@@ -208,6 +208,7 @@ jobs:
           require_secret_version "${REPO_PREFIX}/backend/supabase"
           require_secret_version "${REPO_PREFIX}/backend/nango"
           require_secret_version "${REPO_PREFIX}/backend/hybrie"
+          require_secret_version "${REPO_PREFIX}/backend/growth"
           require_secret_version "${REPO_PREFIX}/backend/notification"
 
       - name: Roll ECS services to immutable image tag

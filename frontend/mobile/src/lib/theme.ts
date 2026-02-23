@@ -1,33 +1,97 @@
-// Shared theme tokens for the Expo mobile shell.
-// Keep this aligned with the web "finance-ops-theme" (frontend/desktop/src/index.css).
+// Shared native tokens for iOS parity work.
+// Keep these aligned with web mobile shell + Figma variants.
 
 export const colors = {
-  // Web: --background: 30 25% 98%
-  background: '#fbfaf8',
-  // Web: --foreground: 222.2 84% 4.9%
-  foreground: '#0f172a',
-
-  // Web: --card: 0 0% 100%
+  // Core surfaces
+  background: '#fafafa',
+  foreground: '#020817',
   card: '#ffffff',
-  // Web: --border: 30 10% 90%
-  border: '#e8e1d9',
+  border: '#e2e8f0',
+  borderSoft: '#e6e6e6',
+  secondary: '#f6f2ee',
+  secondarySoft: 'rgba(241,245,249,0.3)',
+  cardSoft: 'rgba(241,245,249,0.2)',
+  cardMuted: '#f5f5f5',
+  mutedForeground: '#64748b',
+  mutedForegroundSoft: 'rgba(117,117,117,0.7)',
 
-  // Web: --secondary / --muted: 30 18% 96%
-  secondary: '#f5f1ec',
-  mutedForeground: '#6b7280',
-
-  // Web: --primary: 28 41% 63% (brand tan)
-  primary: '#c9a07a',
+  // Brand
+  primary: '#c79e7a',
   primaryForeground: '#ffffff',
-  // Web: --accent: 28 30% 95%
-  accent: '#f7efe6',
+  accent: '#f6f2ee',
+
+  // Task action tones
+  success: '#008236',
+  successStrong: '#00c950',
+  successSoft: '#ecfdf5',
+  successHighlight: '#dcfce7',
+  successBorder: '#a4f4cf',
+  warning: '#894b00',
+  warningSoft: '#fef9c2',
+  warningBorder: '#fff085',
+  info: '#0f172a',
+  infoSoft: '#f6f2ee',
+  infoBorder: 'rgba(15,23,42,0.2)',
+  reject: '#c10007',
+  rejectSoft: '#fef2f2',
+  rejectBorder: '#ffc9c9',
 
   destructive: '#dc2626',
   destructiveSoft: 'rgba(220, 38, 38, 0.10)',
+  overlaySoft: 'rgba(0,0,0,0.2)',
+  overlay: 'rgba(2,8,23,0.45)',
 } as const;
 
-// Auth screens intentionally match the web login page (lighter, cooler neutrals)
-// rather than the in-app ops shell theme.
+export const spacing = {
+  xxs: 2,
+  xs: 4,
+  sm: 8,
+  md: 12,
+  lg: 16,
+  xl: 20,
+  xxl: 24,
+} as const;
+
+export const radii = {
+  xs: 8,
+  sm: 12,
+  md: 12,
+  lg: 16,
+  xl: 24,
+  pill: 999,
+} as const;
+
+export const typography = {
+  h1: { fontSize: 30, lineHeight: 36, fontWeight: '700' as const },
+  h2: { fontSize: 24, lineHeight: 32, fontWeight: '700' as const },
+  h3: { fontSize: 20, lineHeight: 28, fontWeight: '600' as const },
+  body: { fontSize: 14, lineHeight: 20, fontWeight: '500' as const },
+  bodyStrong: { fontSize: 14, lineHeight: 20, fontWeight: '600' as const },
+  caption: { fontSize: 12, lineHeight: 16, fontWeight: '600' as const },
+  mono: { fontSize: 12, lineHeight: 16, fontWeight: '400' as const },
+} as const;
+
+export const elevation = {
+  card: {
+    shadowColor: '#000',
+    shadowOpacity: 0.1,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 1,
+  },
+} as const;
+
+export const mobileMetrics = {
+  headerControlHeight: 42,
+  segmentedControlHeight: 40,
+  segmentedIconButtonWidth: 36,
+  statusPillHeight: 34,
+  taskCardRadius: 16,
+  actionButtonHeight: 72,
+  bottomTabsHeight: 74,
+} as const;
+
+// Auth screens intentionally use cooler neutrals than the in-app ops shell.
 export const authColors = {
   pageBg: '#f1f5f9',
   card: '#ffffff',
@@ -40,11 +104,4 @@ export const authColors = {
   link: '#0f172a',
   danger: '#dc2626',
   dangerSoft: 'rgba(220, 38, 38, 0.08)',
-} as const;
-
-export const radii = {
-  sm: 10,
-  md: 14,
-  lg: 18,
-  xl: 22,
 } as const;

@@ -15,22 +15,18 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 
 import type { NotificationItem } from '../types/api';
 import { fetchNotifications, markNotificationRead, openNotification } from '../lib/api';
+import { fixturesEnabled, getFixtureNotifications } from '../lib/parity-fixtures';
 import type { RootStackParamList } from '../navigation/types';
+import { useProfiles } from '../state/profile';
+import { useOpsDomain } from '../state/ops-domain';
+import { parseServerDeepLinkPath } from '../navigation/domain-routing';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
-function extractTaskId(deepLinkPath: string): string | null {
-  const m = String(deepLinkPath || '').match(/\/context\/([0-9a-fA-F-]{36})/);
-  return m ? m[1] : null;
-}
-
-function shouldOpenContext(deepLinkPath: string): boolean {
-  const p = String(deepLinkPath || '').toLowerCase();
-  return p.includes('/context/');
-}
-
 export function NotificationsScreen() {
   const navigation = useNavigation<Nav>();
+  const { selectedProfileId } = useProfiles();
+  const { opsDomain } = useOpsDomain();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,12 +35,19 @@ export function NotificationsScreen() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const rows = await fetchNotifications();
+      if (fixturesEnabled) {
+        setItems(getFixtureNotifications(opsDomain));
+        return;
+      }
+      const rows = await fetchNotifications({
+        businessProfileId: selectedProfileId || undefined,
+        limit: 30,
+      });
       setItems(rows);
     } catch (err: any) {
       setError(err?.message || 'Failed to load notifications');
     }
-  }, []);
+  }, [opsDomain, selectedProfileId]);
 
   useEffect(() => {
     (async () => {
@@ -84,21 +87,40 @@ export function NotificationsScreen() {
               style={[styles.card, item.is_read ? styles.cardRead : null]}
               onPress={async () => {
                 try {
-                  const res = await openNotification(item.id);
-                  const taskId = extractTaskId(res.deep_link_path) || item.task_id || null;
-                  if (taskId) {
-                    if (shouldOpenContext(res.deep_link_path)) {
-                      navigation.navigate('ContextStudio', { taskId });
-                    } else {
-                      navigation.navigate('TaskDetail', { taskId });
+                  if (fixturesEnabled) {
+                    if (item.task_id) {
+                      navigation.navigate('TaskDetail', { taskId: item.task_id, opsDomain });
                     }
+                    setItems((cur) => cur.map((n) => (n.id === item.id ? { ...n, is_read: true } : n)));
+                    return;
+                  }
+                  const res = await openNotification(item.id);
+                  const parsed = parseServerDeepLinkPath(res.deep_link_path);
+                  if (parsed?.kind === 'task') {
+                    navigation.navigate('TaskDetail', {
+                      taskId: parsed.taskId,
+                      opsDomain: parsed.opsDomain,
+                    });
+                  } else if (parsed?.kind === 'context') {
+                    navigation.navigate('TaskDetail', {
+                      taskId: parsed.taskId,
+                      opsDomain: parsed.opsDomain,
+                      focusAsk: true,
+                    });
+                  } else if (item.task_id) {
+                    navigation.navigate('TaskDetail', {
+                      taskId: item.task_id,
+                      opsDomain,
+                    });
                   }
                 } catch {
                   // ignore
                 } finally {
                   if (!item.is_read) {
                     try {
-                      await markNotificationRead(item.id);
+                      if (!fixturesEnabled) {
+                        await markNotificationRead(item.id);
+                      }
                       setItems((cur) => cur.map((n) => (n.id === item.id ? { ...n, is_read: true } : n)));
                     } catch {
                       // ignore

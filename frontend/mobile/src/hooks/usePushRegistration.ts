@@ -2,7 +2,10 @@ import { useEffect, useState } from 'react';
 import * as Device from 'expo-device';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { registerNotificationEndpoint } from '../lib/api';
+
+const SELECTED_PROFILE_STORAGE_KEY = 'stimulir:selected_business_profile_id';
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -39,11 +42,13 @@ export function usePushRegistration(enabled: boolean) {
         const tokenResult = await Notifications.getDevicePushTokenAsync();
         const token = tokenResult.data;
         const environment = (Constants.expoConfig?.extra?.eas?.projectId ? 'production' : 'sandbox') as 'sandbox' | 'production';
+        const selectedBusinessProfileId = await AsyncStorage.getItem(SELECTED_PROFILE_STORAGE_KEY).catch(() => null);
 
         await registerNotificationEndpoint({
           token,
           platform: 'ios',
           environment,
+          businessProfileId: selectedBusinessProfileId || undefined,
         });
 
         if (!cancelled) {

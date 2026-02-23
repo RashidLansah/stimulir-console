@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X } from 'lucide-react';
+import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
@@ -9,7 +9,7 @@ import type { OpsDomain } from '../MobileOpsShell';
 import { MobileSegmentedControl } from '../components/MobileSegmentedControl';
 import { MobileFilterSheet } from '../components/MobileFilterSheet';
 import { MobileActionBar } from '../components/MobileActionBar';
-import { useMobileTasks, type MobileViewMode, MOBILE_FINANCE_LANES } from '../hooks/useMobileTasks';
+import { useMobileTasks, type MobileViewMode } from '../hooks/useMobileTasks';
 import { useMobileBasePath } from '../MobileNavContext';
 import { SwipeArea } from '@/components/tasks/SwipeArea';
 import type { Task } from '@/components/tasks/TaskCard';
@@ -40,14 +40,17 @@ function toMini(task: Task) {
 export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
-  const { activeProfile } = useBusiness();
+  const { activeProfile, profiles, setActiveProfile } = useBusiness();
   const monthScope = useScopeStore((s) => s.monthScope);
+  const setMonthScope = useScopeStore((s) => s.setMonthScope);
 
   const [viewMode, setViewMode] = useState<MobileViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectionMode, setSelectionMode] = useState(false);
   const [growthMoveOpen, setGrowthMoveOpen] = useState(false);
+  const [businessOpen, setBusinessOpen] = useState(false);
+  const [monthOpen, setMonthOpen] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const ignoreNextClickRef = useRef(false);
 
@@ -230,7 +233,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
         <div className="flex items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => navigate(`${basePath}/more?section=business`)}
+            onClick={() => setBusinessOpen(true)}
             className="min-w-0 inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground shadow-sm"
           >
             <span className="truncate">{headerTitle}</span>
@@ -239,7 +242,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
 
           <button
             type="button"
-            onClick={() => navigate(`${basePath}/more?section=month`)}
+            onClick={() => setMonthOpen(true)}
             className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm font-semibold text-foreground shadow-sm"
           >
             {monthLabel(monthKey)}
@@ -596,6 +599,181 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
         value={filters}
         onChange={setFilters}
       />
+
+      {/* Business popover sheet */}
+      <AnimatePresence>
+        {businessOpen ? (
+          <>
+            <motion.div
+              key="business-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-50 bg-black/20"
+              onClick={() => setBusinessOpen(false)}
+            />
+            <motion.div
+              key="business-sheet"
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+              className="fixed inset-x-0 bottom-0 z-[60] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
+            >
+              <div className="flex items-center justify-between border-b border-border px-4 py-4">
+                <div className="flex items-center gap-2">
+                  <Building2 className="h-4 w-4 text-muted-foreground" />
+                  <div>
+                    <div className="text-sm font-bold">Business</div>
+                    <div className="text-xs text-muted-foreground">Switch company and workspace</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBusinessOpen(false)}
+                  className="rounded-xl border border-border bg-card p-2 hover:bg-secondary/60"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="max-h-[65dvh] overflow-y-auto px-3 py-3 space-y-2">
+                {profiles.map((p) => {
+                  const isActive = activeProfile?.id === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveProfile(p);
+                        setBusinessOpen(false);
+                      }}
+                      className={cn(
+                        'w-full rounded-xl border px-3 py-2.5 text-left transition-colors',
+                        isActive
+                          ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]'
+                          : 'border-border bg-card hover:bg-secondary/60'
+                      )}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold">{p.name || 'Business'}</div>
+                          <div className="truncate text-xs text-muted-foreground">{p.industry || 'Profile'}</div>
+                        </div>
+                        {isActive ? <Check className="h-4 w-4 text-primary shrink-0" /> : null}
+                      </div>
+                    </button>
+                  );
+                })}
+
+                <div className="rounded-2xl border border-border bg-secondary/20 p-3">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                    Ops workspace
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    {([
+                      ['finance', 'Finance'],
+                      ['engineering', 'Engineering'],
+                      ['growth', 'Growth'],
+                    ] as Array<[OpsDomain, string]>).map(([id, label]) => {
+                      const active = opsDomain === id;
+                      const rootPrefix = basePath.startsWith('/mobile/') ? '/mobile' : '/ops';
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => {
+                            setBusinessOpen(false);
+                            navigate(`${rootPrefix}/${id}`);
+                          }}
+                          className={cn(
+                            'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',
+                            active
+                              ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
+                              : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
+                          )}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-2 text-[11px] text-muted-foreground">
+                    Workspace is part of the company switcher.
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          </>
+        ) : null}
+      </AnimatePresence>
+
+      {/* Month picker sheet */}
+      <AnimatePresence>
+        {monthOpen ? (
+          <>
+            <motion.div
+              key="month-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-50 bg-black/20"
+              onClick={() => setMonthOpen(false)}
+            />
+            <motion.div
+              key="month-sheet"
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+              className="fixed inset-x-0 bottom-0 z-[60] overflow-hidden rounded-t-3xl border border-border bg-card shadow-2xl pb-[calc(env(safe-area-inset-bottom)+12px)]"
+            >
+              <div className="flex items-center justify-between border-b border-border px-4 py-4">
+                <div>
+                  <div className="text-sm font-bold">Month</div>
+                  <div className="text-xs text-muted-foreground">{monthLabel(monthKey)}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMonthOpen(false)}
+                  className="rounded-xl border border-border bg-card p-2 hover:bg-secondary/60"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="px-3 py-3">
+                <div className="grid grid-cols-3 gap-2">
+                  {Array.from({ length: 12 }).map((_, idx) => {
+                    const m = idx + 1;
+                    const d = new Date(monthScope.year, idx, 1);
+                    const label = d.toLocaleString(undefined, { month: 'short' });
+                    const active = monthScope.month === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setMonthScope({ year: monthScope.year, month: m });
+                          setMonthOpen(false);
+                        }}
+                        className={cn(
+                          'rounded-xl border px-2 py-3 text-xs font-bold transition-colors',
+                          active
+                            ? 'border-primary/25 bg-[hsl(var(--accent,28_30%_95%))] text-foreground'
+                            : 'border-border bg-card hover:bg-secondary/60 text-muted-foreground'
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </motion.div>
+          </>
+        ) : null}
+      </AnimatePresence>
     </div>
   );
 }

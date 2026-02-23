@@ -21,3 +21,9 @@ export const SUPABASE_URL = normalizeEnv(process.env.EXPO_PUBLIC_SUPABASE_URL)
 export const SUPABASE_ANON_KEY = normalizeEnv(process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY)
   || normalizeEnv((Constants.expoConfig?.extra as any)?.supabaseAnonKey)
   || '';
+
+export const ENABLE_PARITY_FIXTURES = (() => {
+  const v = normalizeEnv(process.env.EXPO_PUBLIC_PARITY_FIXTURES)
+    || normalizeEnv((Constants.expoConfig?.extra as any)?.parityFixtures);
+  return v === '1' || v.toLowerCase() === 'true';
+})();

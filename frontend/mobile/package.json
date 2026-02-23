@@ -4,13 +4,20 @@
   "private": true,
   "main": "node_modules/expo/AppEntry.js",
   "scripts": {
-    "start": "expo start",
-    "start:dev": "expo start --dev-client",
-    "ios": "node ./scripts/ios-preflight.js && expo run:ios",
-    "android": "expo run:android",
+    "start": "node ./scripts/node-preflight.js && expo start --host localhost --port 8081",
+    "start:dev": "node ./scripts/node-preflight.js && expo start --dev-client --host localhost --port 8081",
+    "start:dev:lan": "node ./scripts/node-preflight.js && expo start --dev-client --host lan --port 8081 -c",
+    "ios": "node ./scripts/node-preflight.js && node ./scripts/ios-preflight.js && bash ./scripts/ios-dev.sh",
+    "android": "node ./scripts/node-preflight.js && expo run:android",
+    "typecheck": "tsc --noEmit",
+    "parity:capture:ios": "bash ./scripts/parity-capture-ios.sh",
+    "parity:diff": "bash ./scripts/parity-diff.sh",
     "build:ios": "eas build --platform ios --profile production",
     "submit:ios": "eas submit --platform ios --profile production",
     "postinstall": "patch-package"
+  },
+  "engines": {
+    "node": ">=18"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.1.2",

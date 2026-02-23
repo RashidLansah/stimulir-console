@@ -130,6 +130,9 @@ locals {
       environment = merge(local.runtime_env_base, {
         APP_ROLE = "api"
       })
+      secrets = {
+        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+      }
     }
     "stimulir-worker-research" = {
       image         = "${try(module.ecr.repository_urls["stimulir-worker-research"], "")}:${var.image_tag}"
@@ -157,6 +160,9 @@ locals {
       environment = merge(local.runtime_env_base, {
         APP_ROLE = "worker-growth"
       })
+      secrets = {
+        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+      }
     }
     "stimulir-scheduler" = {
       image         = "${try(module.ecr.repository_urls["stimulir-scheduler"], "")}:${var.image_tag}"

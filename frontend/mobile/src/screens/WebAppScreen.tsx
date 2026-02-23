@@ -38,44 +38,69 @@ function safeJoinUrl(baseUrl: string, path: string): string {
 function mapDeepLinkToConsolePath(url: string): string | null {
   try {
     const u = new URL(url);
-    // Example: stimulir://context/123 -> host=context, pathname=/123
-    const host = (u.host || '').replace(/^\/+/, '');
-    const path = (u.pathname || '').replace(/^\/+/, '');
-    const joined = [host, path].filter(Boolean).join('/');
+    const host = (u.host || '').replace(/^\/+/, '').trim();
+    const pathParts = String(u.pathname || '')
+      .replace(/^\/+/, '')
+      .split('/')
+      .filter(Boolean);
+    const parts = [host, ...pathParts];
+    const domainFromQuery = String(u.searchParams.get('domain') || '').toLowerCase().trim();
+    const normalizedDomain = domainFromQuery === 'engineering' || domainFromQuery === 'growth' ? domainFromQuery : 'finance';
+
+    // Contract: stimulir://ops/{domain}/...
+    if (parts[0] === 'ops') {
+      const domain = parts[1] === 'engineering' || parts[1] === 'growth' ? parts[1] : 'finance';
+      const route = parts[2] || '';
+      const targetId = parts[3] || '';
+      const q = new URLSearchParams(u.searchParams);
+
+      if (!route) return `mobile/${domain}${u.search || ''}${u.hash || ''}`;
+      if (route === 'context' && targetId) {
+        q.set('ask', '1');
+        const qs = q.toString();
+        return `mobile/${domain}/task/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+      }
+      if (route === 'task' && targetId) {
+        const qs = q.toString();
+        return `mobile/${domain}/task/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+      }
+      if (route === 'inbox' && targetId) {
+        if (targetId === 'new') return `mobile/${domain}/inbox/new${u.search || ''}${u.hash || ''}`;
+        return `mobile/${domain}/inbox/${encodeURIComponent(targetId)}${u.search || ''}${u.hash || ''}`;
+      }
+      if (route === 'live') return `mobile/${domain}/live${u.search || ''}${u.hash || ''}`;
+      if (route === 'more') return `mobile/${domain}/more${u.search || ''}${u.hash || ''}`;
+      return `mobile/${domain}/${route}${u.search || ''}${u.hash || ''}`;
+    }
+
+    // Contract: stimulir://context/{id}
+    if (parts[0] === 'context') {
+      const taskId = parts[1] || '';
+      if (!taskId) return null;
+      const q = new URLSearchParams(u.searchParams);
+      q.set('ask', '1');
+      const qs = q.toString();
+      return `mobile/${normalizedDomain}/task/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+    }
+
+    // Contract: stimulir://task/{id}
+    if (parts[0] === 'task') {
+      const taskId = parts[1] || '';
+      if (!taskId) return null;
+      const qs = u.search ? u.search : '';
+      return `mobile/${normalizedDomain}/task/${encodeURIComponent(taskId)}${qs}${u.hash || ''}`;
+    }
+
+    const joined = parts.filter(Boolean).join('/');
+    if (!joined) return null;
     const suffix = `${joined}${u.search || ''}${u.hash || ''}`;
 
-    if (!suffix) return null;
-
-    // Normalize ops deep links into the app-mode shell for consistency.
-    // e.g. stimulir://ops/finance/more -> /mobile/finance/more
-    if (suffix.startsWith('ops/')) {
-      return `mobile/${suffix.slice('ops/'.length)}`;
-    }
-
-    // Convenience: map "context/<taskId>" into the mobile task detail with ask mode.
-    // (Context Studio is a desktop-first route.)
-    if (host === 'context') {
-      const taskId = path.split('/')[0] || '';
-      if (!taskId) return null;
-      const qs = new URLSearchParams(u.searchParams);
-      qs.set('ask', '1');
-      const q = qs.toString();
-      return `mobile/finance/task/${encodeURIComponent(taskId)}${q ? `?${q}` : ''}${u.hash || ''}`;
-    }
-
-    if (host === 'task') {
-      const taskId = path.split('/')[0] || '';
-      if (!taskId) return null;
-      return `mobile/finance/task/${encodeURIComponent(taskId)}${u.search || ''}${u.hash || ''}`;
-    }
-
     // If the deep link already points at a full route, keep it.
-    const first = suffix.split(/[/?#]/)[0] || '';
+    const first = joined.split(/[/?#]/)[0] || '';
     const passthrough = new Set(['mobile', 'ops', 'context', 'login', 'profiles', 'admin', 'auth']);
     if (passthrough.has(first)) return suffix;
 
     // Default: route into app-mode finance shell.
-    // You can expand this to remember last-used opsDomain later.
     return `mobile/finance/${suffix}`;
   } catch {
     return null;
