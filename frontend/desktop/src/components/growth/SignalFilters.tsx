@@ -23,6 +23,9 @@ const STATUS_OPTIONS = [
 ];
 
 const PLATFORM_OPTIONS = [
+  { value: 'web_search', label: 'Web Search', icon: '🌐', color: 'bg-white text-sky-700 border-sky-300' },
+  { value: 'people', label: 'People', icon: '👤', color: 'bg-white text-violet-700 border-violet-300' },
+  { value: 'company', label: 'Company', icon: '🏢', color: 'bg-white text-emerald-700 border-emerald-300' },
   { value: 'reddit', label: 'Reddit', icon: '🟠', color: 'bg-white text-orange-700 border-orange-300' },
   { value: 'linkedin', label: 'LinkedIn', icon: '🔵', color: 'bg-white text-blue-700 border-blue-300' },
   { value: 'twitter_x', label: 'Twitter/X', icon: '⚫', color: 'bg-white text-slate-700 border-slate-300' },

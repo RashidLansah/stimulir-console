@@ -14,7 +14,7 @@ All operations are traced via context types:
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from uuid import UUID
 
@@ -714,8 +714,20 @@ async def parse_and_store_signals(
             # Build source URL if not provided
             source_url = signal_data.get("source_url") or _build_source_url(source, source_id)
 
-            # Parse the posted_ago timestamp
-            captured_at = _parse_posted_ago(signal_data.get("posted_ago"))
+            # Parse timestamps. Prefer an explicit captured_at ISO timestamp if provided.
+            captured_at: Optional[datetime] = None
+            captured_at_raw = signal_data.get("captured_at")
+            if isinstance(captured_at_raw, str) and captured_at_raw.strip():
+                try:
+                    captured_at = datetime.fromisoformat(captured_at_raw.replace("Z", "+00:00"))
+                    if captured_at.tzinfo is not None:
+                        # DB column stores naive UTC timestamps.
+                        captured_at = captured_at.astimezone(timezone.utc).replace(tzinfo=None)
+                except Exception:
+                    captured_at = None
+
+            if not captured_at:
+                captured_at = _parse_posted_ago(signal_data.get("posted_ago"))
             if not captured_at:
                 captured_at = datetime.utcnow()  # Fallback to now
 

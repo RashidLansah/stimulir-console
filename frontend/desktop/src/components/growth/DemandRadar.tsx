@@ -54,6 +54,7 @@ import type { GrowthProject, GrowthTopic, DemandSignal } from '@/lib/types/growt
 // Platform configuration with SVG icons
 const PLATFORMS = [
   { id: 'all', label: 'All Platforms', icon: null, emoji: '🌐', requiresAuth: false },
+  { id: 'web_search', label: 'Web Search', icon: null, emoji: '🌐', requiresAuth: false },
   { id: 'reddit', label: 'Reddit', icon: '/icons/reddit.svg', emoji: '🔴', requiresAuth: false },
   { id: 'linkedin', label: 'LinkedIn', icon: '/icons/linkedin.svg', emoji: '🔵', requiresAuth: true },
   { id: 'twitter', label: 'Twitter/X', icon: '/icons/twitter.svg', emoji: '🐦', requiresAuth: true },
@@ -70,11 +71,29 @@ const LOOKBACK_OPTIONS = [
   { value: '30d', label: 'Last 30 days' },
 ] as const;
 
+const PEOPLE_FILTER_OPTIONS = [
+  { value: 'all', label: 'All' },
+  { value: 'web_search', label: 'Web Search' },
+  { value: 'linkedin', label: 'LinkedIn' },
+  { value: 'other', label: 'Other' },
+] as const;
+
+const DEFAULT_TOPIC_FORM_STATE = {
+  name: '',
+  platform: '' as string,  // reddit, linkedin, web_search, twitter, hackernews, etc.
+  keywords: '',
+  subreddits: '',
+  twitter_hashtags: '',
+  linkedin_keywords: '',
+  people_filters: ['all'] as string[],
+  lookback_window: '30d' as '24h' | '3d' | '7d' | '30d',
+};
+
 // Platform icon component for filter buttons
 function PlatformFilterIcon({ platform }: { platform: typeof PLATFORMS[number] }) {
   const [imgError, setImgError] = React.useState(false);
 
-  if (platform.id === 'all') {
+  if (platform.id === 'all' || platform.id === 'web_search') {
     return <Globe className="h-3.5 w-3.5" />;
   }
 
@@ -122,15 +141,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const { addToast } = useToast();
 
   // New topic form state
-  const [newTopic, setNewTopic] = useState({
-    name: '',
-    platform: '' as string,  // reddit, linkedin, twitter, hackernews, etc.
-    keywords: '',
-    subreddits: '',
-    twitter_hashtags: '',
-    linkedin_keywords: '',
-    lookback_window: '30d' as '24h' | '3d' | '7d' | '30d',
-  });
+  const [newTopic, setNewTopic] = useState(DEFAULT_TOPIC_FORM_STATE);
 
   // Topic edit mode
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
@@ -427,6 +438,31 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     }
   };
 
+  const togglePeopleFilter = (filterValue: string) => {
+    setNewTopic((prev) => {
+      const current = new Set(prev.people_filters || ['all']);
+
+      if (filterValue === 'all') {
+        return { ...prev, people_filters: ['all'] };
+      }
+
+      // Remove "all" when selecting specific filters.
+      current.delete('all');
+
+      if (current.has(filterValue)) {
+        current.delete(filterValue);
+      } else {
+        current.add(filterValue);
+      }
+
+      const next = Array.from(current);
+      return {
+        ...prev,
+        people_filters: next.length > 0 ? next : ['all'],
+      };
+    });
+  };
+
   const handleRunRadar = async () => {
     // Double-check browser status before running
     if (!browserStatus?.running) {
@@ -560,8 +596,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       return;
     }
 
-    // Check browser status
-    if (!browserStatus?.running) {
+    const usesBrowserSearch = selectedPlatform !== 'web_search';
+
+    // Browser-only platforms require the browser service.
+    if (usesBrowserSearch && !browserStatus?.running) {
       addToast('Browser agent is not running. Start it with: ./scripts/start.sh growth', 'error');
       return;
     }
@@ -586,7 +624,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       const request: PlatformSearchRequest = {
         platform,
         keywords,
-        use_auth: hasAuth,
+        use_auth: usesBrowserSearch ? hasAuth : false,
         max_results: 15,
       };
 
@@ -600,9 +638,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         request.hashtags = newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean);
       }
 
-      const result = await radarApi.searchPlatform(request);
+      await radarApi.searchPlatform(request);
       addToast(
-        `${platformConfig?.icon} Search started on ${platformConfig?.label}. Results will appear below.`,
+        `Search started on ${platformConfig?.label}. Results will appear below.`,
         'success'
       );
 
@@ -651,11 +689,12 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+        people_filters: newTopic.people_filters,
         lookback_window: newTopic.lookback_window,
       });
       addToast('Topic created successfully', 'success');
       setShowTopicForm(false);
-      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
+      setNewTopic({ ...DEFAULT_TOPIC_FORM_STATE });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
       fetchTopics(selectedProject || undefined);
@@ -674,6 +713,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       subreddits: (topic.subreddits || []).join(', '),
       twitter_hashtags: (topic.twitter_hashtags || []).join(', '),
       linkedin_keywords: (topic.linkedin_keywords || []).join(', '),
+      people_filters: topic.people_filters && topic.people_filters.length > 0 ? topic.people_filters : ['all'],
       lookback_window: (topic.lookback_window || '30d') as '24h' | '3d' | '7d' | '30d',
     });
     setEditingTopicId(topic.id);
@@ -705,6 +745,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
         subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
         twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
         linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+        people_filters: newTopic.people_filters,
         lookback_window: newTopic.lookback_window,
       });
 
@@ -718,6 +759,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               subreddits: newTopic.subreddits.split(',').map(s => s.trim()).filter(Boolean),
               twitter_hashtags: newTopic.twitter_hashtags.split(',').map(h => h.trim()).filter(Boolean),
               linkedin_keywords: newTopic.linkedin_keywords.split(',').map(k => k.trim()).filter(Boolean),
+              people_filters: newTopic.people_filters,
               lookback_window: newTopic.lookback_window,
             }
           : t
@@ -726,7 +768,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       addToast('Topic updated successfully', 'success');
       setShowTopicForm(false);
       setEditingTopicId(null);
-      setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
+      setNewTopic({ ...DEFAULT_TOPIC_FORM_STATE });
       setDiscoveredSubreddits([]);
       setSelectedSuggestions(new Set());
     } catch (err: any) {
@@ -743,7 +785,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   const handleCancelTopicForm = () => {
     setShowTopicForm(false);
     setEditingTopicId(null);
-    setNewTopic({ name: '', platform: '', keywords: '', subreddits: '', twitter_hashtags: '', linkedin_keywords: '', lookback_window: '30d' });
+    setNewTopic({ ...DEFAULT_TOPIC_FORM_STATE });
     setDiscoveredSubreddits([]);
     setSelectedSuggestions(new Set());
     setShowSubredditDiscovery(false);
@@ -950,6 +992,10 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   useEffect(() => {
     const keywords = newTopic.keywords.split(',').map(k => k.trim()).filter(Boolean);
 
+    if (newTopic.platform !== 'reddit') {
+      return;
+    }
+
     // Only auto-suggest if we have 2+ keywords and no subreddits yet
     if (keywords.length < 2 || newTopic.subreddits.trim().length > 0) {
       return;
@@ -974,7 +1020,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     }, 1000); // 1 second debounce
 
     return () => clearTimeout(timeoutId);
-  }, [newTopic.keywords]);
+  }, [newTopic.keywords, newTopic.platform, newTopic.subreddits]);
 
   const handleQualifySignal = async (signalId: string) => {
     try {
@@ -1107,6 +1153,9 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
       twitter: 'twitter_x',
       twitter_x: 'twitter_x',
       x: 'twitter_x',
+      web_search: 'web_search',
+      people: 'people',
+      company: 'company',
       hackernews: 'hackernews',
       hacker_news: 'hackernews',
       instagram: 'instagram',
@@ -1157,7 +1206,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
     // Enforce selected platform tab as an additional filter.
     if (selectedPlatform !== 'all') {
       const normalizedPlatform = normalizeSignalPlatform(signal.source);
-      if (normalizedPlatform !== platformFilterValue) return false;
+      if (selectedPlatform === 'web_search') {
+        if (!['web_search', 'people', 'company'].includes(normalizedPlatform)) return false;
+      } else if (normalizedPlatform !== platformFilterValue) {
+        return false;
+      }
     }
 
     return true;
@@ -1192,6 +1245,7 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
   }
 
   const browserReady = browserStatus?.running === true;
+  const selectedPlatformRequiresBrowser = selectedPlatform !== 'all' && selectedPlatform !== 'web_search';
 
   return (
     <div className={cn("space-y-6", compact && "space-y-4")}>
@@ -1392,7 +1446,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                 type="text"
                 value={directSearchKeywords}
                 onChange={(e) => setDirectSearchKeywords(e.target.value)}
-                placeholder={`Search ${PLATFORMS.find(p => p.id === selectedPlatform)?.label} for keywords (comma-separated)...`}
+                placeholder={
+                  selectedPlatform === 'web_search'
+                    ? `Search ${PLATFORMS.find(p => p.id === selectedPlatform)?.label} for people/company queries (comma-separated)...`
+                    : `Search ${PLATFORMS.find(p => p.id === selectedPlatform)?.label} for keywords (comma-separated)...`
+                }
                 className={cn(
                   "w-full pl-10 pr-4 bg-secondary rounded-lg focus:outline-none focus:ring-2 focus:ring-primary",
                   compact ? "py-2 text-sm" : "py-2.5"
@@ -1402,11 +1460,11 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             </div>
             <button
               onClick={handleDirectSearch}
-              disabled={isSearching || !browserReady || !directSearchKeywords.trim()}
+              disabled={isSearching || (selectedPlatformRequiresBrowser && !browserReady) || !directSearchKeywords.trim()}
                 className={cn(
                   "flex items-center gap-2 rounded-lg font-medium transition-colors",
                   compact ? "w-full justify-center px-3 py-2 text-sm" : "px-4 py-2.5",
-                  isSearching || !browserReady || !directSearchKeywords.trim()
+                  isSearching || (selectedPlatformRequiresBrowser && !browserReady) || !directSearchKeywords.trim()
                     ? "bg-secondary text-muted-foreground cursor-not-allowed"
                     : "bg-gradient-to-r from-orange-500 to-amber-500 text-white hover:from-orange-600 hover:to-amber-600"
               )}
@@ -1625,7 +1683,18 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
                     key={platform.id}
                     onClick={() => {
                       if (editingTopicId) return; // Locked when editing
-                      setNewTopic({ ...newTopic, platform: platform.id });
+                      setNewTopic({
+                        ...newTopic,
+                        platform: platform.id,
+                        people_filters: platform.id === 'web_search'
+                          ? (newTopic.people_filters?.length ? newTopic.people_filters : ['all'])
+                          : ['all'],
+                      });
+                      if (platform.id === 'web_search') {
+                        setShowSubredditDiscovery(false);
+                        setDiscoveredSubreddits([]);
+                        setSelectedSuggestions(new Set());
+                      }
                       // Auto-set discovery method based on platform
                       if (platform.id === 'linkedin') {
                         setDiscoveryMethod('linkedin-graph');
@@ -1664,11 +1733,40 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
             />
             <input
               type="text"
-              placeholder="Keywords (comma-separated)"
+              placeholder={newTopic.platform === 'web_search'
+                ? "People/company queries (comma-separated)"
+                : "Keywords (comma-separated)"}
               value={newTopic.keywords}
               onChange={(e) => setNewTopic({ ...newTopic, keywords: e.target.value })}
               className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
+
+            {newTopic.platform === 'web_search' && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  People Source Filters
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {PEOPLE_FILTER_OPTIONS.map((option) => {
+                    const selected = (newTopic.people_filters || ['all']).includes(option.value);
+                    return (
+                      <button
+                        key={option.value}
+                        onClick={() => togglePeopleFilter(option.value)}
+                        className={cn(
+                          "px-3 py-1.5 rounded-lg text-xs border transition-colors",
+                          selected
+                            ? "bg-primary text-primary-foreground border-primary"
+                            : "bg-background border-border hover:border-primary/50"
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-muted-foreground">Lookback Window</label>
@@ -1690,6 +1788,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               </select>
             </div>
 
+            {newTopic.platform !== 'web_search' && (
+              <>
             {/* Discovery Method Toggle */}
             <div className={cn('p-2 bg-secondary/50 rounded-lg', compact ? 'space-y-2' : 'flex items-center gap-2')}>
               <span className="text-xs text-muted-foreground">Discovery:</span>
@@ -2001,6 +2101,8 @@ export function DemandRadar({ onSelectSignal, compact = false }: DemandRadarProp
               onChange={(e) => setNewTopic({ ...newTopic, twitter_hashtags: e.target.value })}
               className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
+              </>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 onClick={handleCancelTopicForm}

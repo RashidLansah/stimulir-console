@@ -60,6 +60,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/supabase"], null),
     try(module.secrets_manager.secret_arns["backend/nango"], null),
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
+    try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
   ])
@@ -851,6 +852,7 @@ module "secrets_manager" {
     "backend/nango",
     # Do not manage legacy provider secrets.
     "backend/hybrie",
+    "backend/growth",
     "backend/notification",
     "backend/accounting",
     "backend/doccli",
@@ -858,6 +860,9 @@ module "secrets_manager" {
     "apple/signing",
   ]
   secret_values = {
+    "backend/growth" = {
+      EXA_API_KEY = "REPLACE_ME"
+    }
     "backend/accounting" = {
       ACCOUNTINGCLI_INTERNAL_API_KEY     = "REPLACE_ME"
       ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"

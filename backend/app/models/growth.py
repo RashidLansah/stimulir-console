@@ -28,6 +28,9 @@ class SignalSource(str, enum.Enum):
     HACKERNEWS = "hackernews"
     TWITTER_X = "twitter_x"
     LINKEDIN = "linkedin"
+    WEB_SEARCH = "web_search"
+    PEOPLE = "people"
+    COMPANY = "company"
     INSTAGRAM = "instagram"
     PRODUCTHUNT = "producthunt"
     SUBSTACK = "substack"
@@ -176,7 +179,7 @@ class GrowthTopic(Base):
     description = Column(Text, nullable=True)
 
     # Platform this topic targets (required)
-    platform = Column(String, nullable=True)  # reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
+    platform = Column(String, nullable=True)  # reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt, substack
 
     # Search configuration
     keywords = Column(JSONB, default=[])  # ["month-end close", "reconciliation nightmare"]
@@ -184,6 +187,7 @@ class GrowthTopic(Base):
     hn_tags = Column(JSONB, default=[])  # ["Ask HN", "Show HN"]
     twitter_hashtags = Column(JSONB, default=[])  # ["#fintech", "#accounting"]
     linkedin_keywords = Column(JSONB, default=[])
+    people_filters = Column(JSONB, default=[])  # ["all", "web_search", "linkedin", "other"]
     linkedin_groups = Column(JSONB, default=[])  # [{"name": "Accounting Professionals", "url": "..."}]
     substack_publications = Column(JSONB, default=[])  # ["fintech-weekly", "cfo-insights"]
 

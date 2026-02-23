@@ -58,6 +58,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/supabase"], null),
     try(module.secrets_manager.secret_arns["backend/nango"], null),
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
+    try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
   ])
   choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
@@ -742,10 +743,16 @@ module "secrets_manager" {
     "backend/nango",
     # Do not manage legacy provider secrets.
     "backend/hybrie",
+    "backend/growth",
     "backend/notification",
     "frontend/public",
     "apple/signing",
   ]
+  secret_values = {
+    "backend/growth" = {
+      EXA_API_KEY = "REPLACE_ME"
+    }
+  }
   tags = local.tags
 }
 
