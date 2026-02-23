@@ -47,10 +47,223 @@ const formatExtractedValue = (value: any) => {
   }
 };
 
+export interface TaskEditableDraft {
+  summary: string;
+  amount: number | null;
+  currency: string;
+  vendor: string;
+  category: string;
+  date: string;
+  description: string;
+  leadName: string;
+  leadCompany: string;
+  leadTitle: string;
+  leadEmail: string;
+  leadLinkedinUrl: string;
+  leadStage: string;
+  leadNotes: string;
+}
+
+export type TaskEditableField = keyof TaskEditableDraft;
+
+export interface TaskEditFieldCapability {
+  editable: boolean;
+  reason?: string;
+}
+
+export interface TaskEditCapabilities {
+  summary?: TaskEditFieldCapability;
+  amount?: TaskEditFieldCapability;
+  currency?: TaskEditFieldCapability;
+  vendor?: TaskEditFieldCapability;
+  category?: TaskEditFieldCapability;
+  date?: TaskEditFieldCapability;
+  description?: TaskEditFieldCapability;
+  leadName?: TaskEditFieldCapability;
+  leadCompany?: TaskEditFieldCapability;
+  leadTitle?: TaskEditFieldCapability;
+  leadEmail?: TaskEditFieldCapability;
+  leadLinkedinUrl?: TaskEditFieldCapability;
+  leadStage?: TaskEditFieldCapability;
+  leadNotes?: TaskEditFieldCapability;
+  reason?: string;
+}
+
+const EDITABLE_DETAIL_FIELDS: TaskEditableField[] = [
+  'summary',
+  'amount',
+  'currency',
+  'vendor',
+  'category',
+  'date',
+  'description',
+  'leadName',
+  'leadCompany',
+  'leadTitle',
+  'leadEmail',
+  'leadLinkedinUrl',
+  'leadStage',
+  'leadNotes',
+];
+
+const GROWTH_LEAD_STAGE_OPTIONS = ['qualified', 'contacted', 'engaged', 'demo', 'converted', 'lost'] as const;
+
+type TaskDetailsWorkspace = 'finance' | 'engineering' | 'growth-lead' | 'growth-signal' | 'growth-other';
+
+function getTaskDetailsWorkspace(task: Task): TaskDetailsWorkspace {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const rawDomain = String(extracted.ops_domain || extracted.domain || '').toLowerCase().trim();
+  const taskType = String(task.type || '').toLowerCase().trim();
+  const taskId = String(task.id || '').trim().toLowerCase();
+  const idPrefix = taskId.includes(':') ? taskId.slice(0, taskId.indexOf(':')) : '';
+  const growthEntityType = String(extracted.growth_entity_type || '').toLowerCase().trim();
+
+  if (
+    growthEntityType === 'lead' ||
+    taskType === 'growth_lead' ||
+    idPrefix === 'growth-lead' ||
+    idPrefix === 'growth_lead'
+  ) return 'growth-lead';
+  if (
+    growthEntityType === 'signal' ||
+    taskType === 'growth_signal' ||
+    idPrefix === 'growth-signal' ||
+    idPrefix === 'growth_signal'
+  ) return 'growth-signal';
+  if (rawDomain === 'growth_ops' || taskType.startsWith('growth_')) return 'growth-other';
+  if (rawDomain === 'engineering_ops' || taskType.startsWith('engineering_') || taskType === 'developer_task') {
+    return 'engineering';
+  }
+  return 'finance';
+}
+
+function getGrowthLeadRaw(task: Task): Record<string, any> | null {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const entityType = String(extracted.growth_entity_type || '').toLowerCase().trim();
+  const taskType = String(task.type || '').toLowerCase().trim();
+  const taskId = String(task.id || '').trim().toLowerCase();
+  const idPrefix = taskId.includes(':') ? taskId.slice(0, taskId.indexOf(':')) : '';
+  if (entityType !== 'lead' && taskType !== 'growth_lead' && idPrefix !== 'growth-lead' && idPrefix !== 'growth_lead') {
+    return null;
+  }
+  const raw = extracted.raw;
+  if (!raw || typeof raw !== 'object') return null;
+  return raw as Record<string, any>;
+}
+
+function buildDraftFromTask(task: Task): TaskEditableDraft {
+  const extracted = (task.extractedData || {}) as Record<string, any>;
+  const workspace = getTaskDetailsWorkspace(task);
+  const rawLead = workspace === 'growth-lead' ? getGrowthLeadRaw(task) : null;
+  const leadName = typeof rawLead?.name === 'string' ? rawLead.name : '';
+  const leadCompany = typeof rawLead?.company_name === 'string' ? rawLead.company_name : '';
+  const leadTitle = typeof rawLead?.title === 'string' ? rawLead.title : '';
+  const leadEmail = typeof rawLead?.email === 'string' ? rawLead.email : '';
+  const leadLinkedinUrl = typeof rawLead?.linkedin_url === 'string' ? rawLead.linkedin_url : '';
+  const leadStage = typeof rawLead?.stage === 'string'
+    ? rawLead.stage
+    : (typeof extracted.growth_stage === 'string' ? extracted.growth_stage : '');
+  const leadNotes = typeof rawLead?.notes === 'string' ? rawLead.notes : '';
+
+  const summary = workspace === 'growth-lead'
+    ? (leadName || task.summary || '')
+    : (task.summary || '');
+  const vendor = workspace === 'growth-lead'
+    ? (leadCompany || (typeof extracted.vendor === 'string' ? extracted.vendor : ''))
+    : (typeof extracted.vendor === 'string' ? extracted.vendor : '');
+  const description = workspace === 'growth-lead'
+    ? (leadNotes || (typeof extracted.description === 'string' ? extracted.description : ''))
+    : (typeof extracted.description === 'string' ? extracted.description : '');
+  const category = workspace === 'growth-lead'
+    ? (leadStage || (typeof extracted.category === 'string' ? extracted.category : ''))
+    : (typeof extracted.category === 'string' ? extracted.category : '');
+
+  return {
+    summary,
+    amount: typeof task.amount === 'number' && Number.isFinite(task.amount) ? task.amount : null,
+    currency: typeof task.currency === 'string' ? task.currency : (typeof extracted.currency === 'string' ? extracted.currency : ''),
+    vendor,
+    category,
+    date: typeof extracted.date === 'string' ? extracted.date : '',
+    description,
+    leadName,
+    leadCompany,
+    leadTitle,
+    leadEmail,
+    leadLinkedinUrl,
+    leadStage,
+    leadNotes,
+  };
+}
+
+function getFieldCapability(
+  capabilities: TaskEditCapabilities | undefined,
+  field: TaskEditableField,
+): TaskEditFieldCapability {
+  return capabilities?.[field] ?? { editable: true };
+}
+
+interface TaskEditFormState {
+  summary: string;
+  amount: string;
+  currency: string;
+  vendor: string;
+  category: string;
+  date: string;
+  description: string;
+  leadName: string;
+  leadCompany: string;
+  leadTitle: string;
+  leadEmail: string;
+  leadLinkedinUrl: string;
+  leadStage: string;
+  leadNotes: string;
+}
+
+function buildFormFromTask(task: Task): TaskEditFormState {
+  const draft = buildDraftFromTask(task);
+  return {
+    ...draft,
+    amount: draft.amount === null ? '' : String(draft.amount),
+  };
+}
+
+function buildDraftFromForm(form: TaskEditFormState): { draft: TaskEditableDraft | null; error?: string } {
+  const rawAmount = form.amount.trim();
+  let amount: number | null = null;
+  if (rawAmount !== '') {
+    const parsed = Number(rawAmount);
+    if (!Number.isFinite(parsed)) {
+      return { draft: null, error: 'Amount must be a valid number.' };
+    }
+    amount = parsed;
+  }
+  return {
+    draft: {
+      summary: form.summary,
+      amount,
+      currency: form.currency,
+      vendor: form.vendor,
+      category: form.category,
+      date: form.date,
+      description: form.description,
+      leadName: form.leadName,
+      leadCompany: form.leadCompany,
+      leadTitle: form.leadTitle,
+      leadEmail: form.leadEmail,
+      leadLinkedinUrl: form.leadLinkedinUrl,
+      leadStage: form.leadStage,
+      leadNotes: form.leadNotes,
+    },
+  };
+}
+
 interface TaskDetailPanelProps {
   task: Task | null;
   onClose: () => void;
   onStatusChange?: (taskId: string, newStatus: string) => void;
+  onSaveDetails?: (task: Task, draft: TaskEditableDraft) => Promise<Task | void>;
+  editCapabilities?: TaskEditCapabilities;
   onRequestContext?: (task: Task) => void;
   onDelete?: (taskId: string) => void;
   onCancelContextRequest?: (taskId: string) => void;
@@ -146,6 +359,8 @@ export function TaskDetailPanel({
   task,
   onClose,
   onStatusChange,
+  onSaveDetails,
+  editCapabilities,
   onDelete,
   variant = 'panel',
   headerActions,
@@ -160,24 +375,45 @@ export function TaskDetailPanel({
   const [takeoverError, setTakeoverError] = useState<string | null>(null);
   const [managedAuthOpen, setManagedAuthOpen] = useState(false);
   const [managedAuthUrl, setManagedAuthUrl] = useState<string | null>(null);
+  const [isEditingDetails, setIsEditingDetails] = useState(false);
+  const [isSavingDetails, setIsSavingDetails] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [detailForm, setDetailForm] = useState<TaskEditFormState | null>(task ? buildFormFromTask(task) : null);
 
   useEffect(() => {
     // Reset managed-auth UI when switching tasks.
     setManagedAuthOpen(false);
     setManagedAuthUrl(null);
   }, [task?.id]);
+
+  useEffect(() => {
+    if (!task) {
+      setDetailForm(null);
+      setIsEditingDetails(false);
+      setDetailsError(null);
+      return;
+    }
+    setDetailForm(buildFormFromTask(task));
+    setIsEditingDetails(false);
+    setDetailsError(null);
+  }, [task?.id]);
+
+  useEffect(() => {
+    if (!task || isEditingDetails) return;
+    setDetailForm(buildFormFromTask(task));
+  }, [isEditingDetails, task]);
   const confidenceValue = typeof task?.confidence === 'number' && Number.isFinite(task.confidence)
     ? task.confidence
     : null;
   const confidenceColor = getConfidenceColor(confidenceValue);
   const extracted = (task?.extractedData || {}) as Record<string, any>;
+  const detailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
   const isGrowthTask =
-    String(extracted.domain || '').toLowerCase() === 'growth_ops' ||
-    String(task?.type || '').startsWith('growth_');
-  const isEngineeringTask =
-    String(extracted.ops_domain || extracted.domain || '').toLowerCase().trim() === 'engineering_ops' ||
-    String(task?.type || '').toLowerCase().startsWith('engineering_') ||
-    String(task?.type || '').toLowerCase() === 'developer_task';
+    detailsWorkspace === 'growth-lead' ||
+    detailsWorkspace === 'growth-signal' ||
+    detailsWorkspace === 'growth-other';
+  const isGrowthLeadTask = detailsWorkspace === 'growth-lead';
+  const isEngineeringTask = detailsWorkspace === 'engineering';
   const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
   const growthPostContent = extracted.post_content || extracted.raw?.content || null;
   const growthComments: Array<{ author?: string; text?: string; score?: number; posted_ago?: string }> = Array.isArray(extracted.post_comments)
@@ -200,19 +436,24 @@ export function TaskDetailPanel({
     extracted.comments_count ??
     extracted.raw?.num_comments ??
     (growthComments.length > 0 ? growthComments.length : null);
+  const shouldFetchExecutionDetail =
+    Boolean(task) && !isGrowthTask && !String(task?.id || '').includes(':');
 
   // Fetch execution details when task changes
   useEffect(() => {
-    if (task) {
+    if (task && shouldFetchExecutionDetail) {
       fetchExecutionDetail();
       setExecutionFlowCollapsed(false);
       setTakeoverMessage(null);
       setTakeoverError(null);
+      return;
     }
-  }, [task?.id]);
+    setExecutionDetail(null);
+    setLoadingExecution(false);
+  }, [shouldFetchExecutionDetail, task?.id]);
 
   const fetchExecutionDetail = async (): Promise<ExecutionDetailResponse | null> => {
-    if (!task || !session?.access_token) return null;
+    if (!task || !session?.access_token || !shouldFetchExecutionDetail) return null;
     setLoadingExecution(true);
     try {
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -276,6 +517,63 @@ export function TaskDetailPanel({
   const bookkeeperGate =
     (executionDetail?.completion_gate as any) ||
     String((task?.extractedData as any)?.bookkeeper_completion_gate || '');
+  const detailsFieldCapabilities = EDITABLE_DETAIL_FIELDS.reduce((acc, field) => {
+    acc[field] = getFieldCapability(editCapabilities, field);
+    return acc;
+  }, {} as Record<TaskEditableField, TaskEditFieldCapability>);
+  const hasEditableDetailsField = EDITABLE_DETAIL_FIELDS.some((field) => detailsFieldCapabilities[field].editable);
+  const detailsReadOnlyReason =
+    editCapabilities?.reason ||
+    EDITABLE_DETAIL_FIELDS.map((field) => detailsFieldCapabilities[field].reason).find((reason) => !!reason) ||
+    null;
+  const showAmountSection =
+    detailsWorkspace === 'finance' &&
+    (typeof task?.amount === 'number' || (isEditingDetails && detailForm));
+
+  const handleDetailsFieldChange = (field: keyof TaskEditFormState, value: string) => {
+    setDetailForm((prev) => (prev ? { ...prev, [field]: value } : prev));
+  };
+
+  const startEditDetails = () => {
+    if (!task || !onSaveDetails || !hasEditableDetailsField) return;
+    setDetailForm(buildFormFromTask(task));
+    setDetailsError(null);
+    setIsEditingDetails(true);
+  };
+
+  const cancelEditDetails = () => {
+    if (!task) return;
+    setDetailForm(buildFormFromTask(task));
+    setDetailsError(null);
+    setIsEditingDetails(false);
+  };
+
+  const saveDetails = async () => {
+    if (!task || !onSaveDetails || !detailForm) return;
+    const parsed = buildDraftFromForm(detailForm);
+    if (!parsed.draft) {
+      setDetailsError(parsed.error || 'Invalid detail values');
+      return;
+    }
+
+    setIsSavingDetails(true);
+    setDetailsError(null);
+    try {
+      const maybeUpdated = await onSaveDetails(task, parsed.draft);
+      if (maybeUpdated) {
+        setDetailForm(buildFormFromTask(maybeUpdated));
+      }
+      setIsEditingDetails(false);
+    } catch (error) {
+      const message =
+        error && typeof error === 'object' && 'message' in error
+          ? String((error as any).message)
+          : 'Failed to save task details.';
+      setDetailsError(message);
+    } finally {
+      setIsSavingDetails(false);
+    }
+  };
 
   const runTakeoverAction = async (action: 'start' | 'complete') => {
     // The worker may set reauth flags before the BrowserContextRequest row is created.
@@ -386,6 +684,46 @@ export function TaskDetailPanel({
                   <Trash2 className="w-5 h-5" />
                 </button>
               )}
+              {onSaveDetails && isEditingDetails && (
+                <>
+                  <button
+                    type="button"
+                    onClick={saveDetails}
+                    disabled={isSavingDetails}
+                    className={cn(
+                      "rounded-lg px-3 py-2 text-xs font-semibold border border-green-300 bg-green-100 text-green-800 hover:bg-green-200",
+                      isSavingDetails && "opacity-60 cursor-not-allowed"
+                    )}
+                  >
+                    {isSavingDetails ? 'Saving...' : 'Save'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cancelEditDetails}
+                    disabled={isSavingDetails}
+                    className={cn(
+                      "rounded-lg px-3 py-2 text-xs font-semibold border border-border bg-secondary/40 text-foreground hover:bg-secondary/60",
+                      isSavingDetails && "opacity-60 cursor-not-allowed"
+                    )}
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+              {onSaveDetails && !isEditingDetails && (
+                <button
+                  type="button"
+                  onClick={startEditDetails}
+                  disabled={isSavingDetails || !hasEditableDetailsField}
+                  title={!hasEditableDetailsField ? detailsReadOnlyReason || 'Editing is not supported for this task.' : 'Edit details'}
+                  className={cn(
+                    "rounded-lg px-3 py-2 text-xs font-semibold border transition-colors border-border bg-secondary/40 text-foreground hover:bg-secondary/60",
+                    (isSavingDetails || !hasEditableDetailsField) && "opacity-60 cursor-not-allowed hover:bg-inherit"
+                  )}
+                >
+                  Edit Details
+                </button>
+              )}
               {headerActions}
 
               {variant === 'panel' ? (
@@ -408,7 +746,30 @@ export function TaskDetailPanel({
           >
             {/* Summary */}
             <div>
-              <h3 className="text-xl font-semibold text-foreground mb-2">{task.summary}</h3>
+              {!isEditingDetails && (
+                <h3 className="text-xl font-semibold text-foreground mb-2">{task.summary}</h3>
+              )}
+              {isEditingDetails && detailForm && (
+                <label className="mb-2 block space-y-1">
+                  <span className="text-xs text-muted-foreground">
+                    {isGrowthLeadTask ? 'Lead Name' : 'Summary'}
+                  </span>
+                  <input
+                    type="text"
+                    aria-label={isGrowthLeadTask ? 'Lead Name' : 'Summary'}
+                    value={isGrowthLeadTask ? detailForm.leadName : detailForm.summary}
+                    onChange={(event) =>
+                      handleDetailsFieldChange(isGrowthLeadTask ? 'leadName' : 'summary', event.target.value)
+                    }
+                    disabled={isSavingDetails || !(isGrowthLeadTask ? detailsFieldCapabilities.leadName.editable : detailsFieldCapabilities.summary.editable)}
+                    title={isGrowthLeadTask ? detailsFieldCapabilities.leadName.reason : detailsFieldCapabilities.summary.reason}
+                    className={cn(
+                      "w-full rounded-md border border-border bg-card px-3 py-2 text-base text-foreground outline-none",
+                      (isSavingDetails || !(isGrowthLeadTask ? detailsFieldCapabilities.leadName.editable : detailsFieldCapabilities.summary.editable)) && "opacity-70 cursor-not-allowed"
+                    )}
+                  />
+                </label>
+              )}
               <div className="flex items-center gap-3 text-sm text-muted-foreground">
                 <span className={cn("px-2 py-1 rounded-full text-xs font-medium capitalize", getStatusColor(task.status))}>
                   {task.status.replace('_', ' ')}
@@ -428,14 +789,60 @@ export function TaskDetailPanel({
                 </span>
               </div>
             </div>
+            {detailsError && (
+              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {detailsError}
+              </div>
+            )}
+            {onSaveDetails && !isEditingDetails && !hasEditableDetailsField && (
+              <div className="text-xs text-muted-foreground">
+                {detailsReadOnlyReason || 'This task is read-only.'}
+              </div>
+            )}
 
             {/* Amount */}
-            {task.amount && (
+            {showAmountSection && (
               <div className="bg-secondary/50 rounded-xl p-4">
                 <p className="text-sm text-muted-foreground mb-1">Amount</p>
-                <p className="text-3xl font-bold text-foreground">
-                  {formatCurrency(task.amount, task.currency)}
-                </p>
+                {!isEditingDetails && typeof task.amount === 'number' ? (
+                  <p className="text-3xl font-bold text-foreground">
+                    {formatCurrency(task.amount, task.currency)}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Amount</span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label="Amount"
+                        value={detailForm?.amount ?? ''}
+                        onChange={(event) => handleDetailsFieldChange('amount', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.amount.editable}
+                        title={detailsFieldCapabilities.amount.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.amount.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Currency</span>
+                      <input
+                        type="text"
+                        aria-label="Currency"
+                        value={detailForm?.currency ?? ''}
+                        onChange={(event) => handleDetailsFieldChange('currency', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.currency.editable}
+                        title={detailsFieldCapabilities.currency.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.currency.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
             )}
 
@@ -594,7 +1001,7 @@ export function TaskDetailPanel({
               </div>
             )}
 
-            {isGrowthTask && (
+            {isGrowthTask && !isGrowthLeadTask && (
               <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-4">
                 <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
                   Growth Signal Context
@@ -645,6 +1052,152 @@ export function TaskDetailPanel({
                           <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">{comment.text || ''}</p>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isGrowthLeadTask && detailForm && (
+              <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-4">
+                <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+                  Lead Details
+                </h4>
+                {isEditingDetails ? (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Company</span>
+                      <input
+                        type="text"
+                        aria-label="Company"
+                        value={detailForm.leadCompany}
+                        onChange={(event) => handleDetailsFieldChange('leadCompany', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadCompany.editable}
+                        title={detailsFieldCapabilities.leadCompany.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.leadCompany.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Title</span>
+                      <input
+                        type="text"
+                        aria-label="Lead Title"
+                        value={detailForm.leadTitle}
+                        onChange={(event) => handleDetailsFieldChange('leadTitle', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadTitle.editable}
+                        title={detailsFieldCapabilities.leadTitle.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.leadTitle.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Email</span>
+                      <input
+                        type="email"
+                        aria-label="Lead Email"
+                        value={detailForm.leadEmail}
+                        onChange={(event) => handleDetailsFieldChange('leadEmail', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadEmail.editable}
+                        title={detailsFieldCapabilities.leadEmail.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.leadEmail.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-muted-foreground">Stage</span>
+                      <select
+                        aria-label="Lead Stage"
+                        value={detailForm.leadStage || 'qualified'}
+                        onChange={(event) => handleDetailsFieldChange('leadStage', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadStage.editable}
+                        title={detailsFieldCapabilities.leadStage.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.leadStage.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      >
+                        {GROWTH_LEAD_STAGE_OPTIONS.map((stage) => (
+                          <option key={stage} value={stage}>
+                            {stage.charAt(0).toUpperCase() + stage.slice(1)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="text-xs text-muted-foreground">LinkedIn URL</span>
+                      <input
+                        type="url"
+                        aria-label="Lead LinkedIn URL"
+                        value={detailForm.leadLinkedinUrl}
+                        onChange={(event) => handleDetailsFieldChange('leadLinkedinUrl', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadLinkedinUrl.editable}
+                        title={detailsFieldCapabilities.leadLinkedinUrl.reason}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                          (isSavingDetails || !detailsFieldCapabilities.leadLinkedinUrl.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="text-xs text-muted-foreground">Notes</span>
+                      <textarea
+                        aria-label="Lead Notes"
+                        value={detailForm.leadNotes}
+                        onChange={(event) => handleDetailsFieldChange('leadNotes', event.target.value)}
+                        disabled={isSavingDetails || !detailsFieldCapabilities.leadNotes.editable}
+                        title={detailsFieldCapabilities.leadNotes.reason}
+                        rows={4}
+                        className={cn(
+                          "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none resize-y",
+                          (isSavingDetails || !detailsFieldCapabilities.leadNotes.editable) && "opacity-70 cursor-not-allowed"
+                        )}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="bg-secondary/30 rounded-xl overflow-hidden">
+                    <div className="flex items-center justify-between px-4 py-3">
+                      <span className="text-sm text-muted-foreground">Company</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] truncate">
+                        {detailForm.leadCompany || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                      <span className="text-sm text-muted-foreground">Title</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] truncate">
+                        {detailForm.leadTitle || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                      <span className="text-sm text-muted-foreground">Email</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] truncate">
+                        {detailForm.leadEmail || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                      <span className="text-sm text-muted-foreground">Stage</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] truncate">
+                        {detailForm.leadStage || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                      <span className="text-sm text-muted-foreground">LinkedIn URL</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] truncate">
+                        {detailForm.leadLinkedinUrl || '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-start justify-between px-4 py-3 border-t border-border/50">
+                      <span className="text-sm text-muted-foreground">Notes</span>
+                      <span className="text-sm font-medium text-foreground text-right max-w-[60%] whitespace-pre-wrap">
+                        {detailForm.leadNotes || '—'}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -742,7 +1295,73 @@ export function TaskDetailPanel({
                       </div>
                     )}
                   </div>
-                  {description && (
+                  {isEditingDetails && detailForm && (
+                    <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="space-y-1">
+                          <span className="text-xs text-muted-foreground">Issue</span>
+                          <input
+                            type="text"
+                            aria-label="Issue"
+                            value={detailForm.vendor}
+                            onChange={(event) => handleDetailsFieldChange('vendor', event.target.value)}
+                            disabled={isSavingDetails || !detailsFieldCapabilities.vendor.editable}
+                            title={detailsFieldCapabilities.vendor.reason}
+                            className={cn(
+                              "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                              (isSavingDetails || !detailsFieldCapabilities.vendor.editable) && "opacity-70 cursor-not-allowed"
+                            )}
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="text-xs text-muted-foreground">State</span>
+                          <input
+                            type="text"
+                            aria-label="State"
+                            value={detailForm.category}
+                            onChange={(event) => handleDetailsFieldChange('category', event.target.value)}
+                            disabled={isSavingDetails || !detailsFieldCapabilities.category.editable}
+                            title={detailsFieldCapabilities.category.reason}
+                            className={cn(
+                              "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                              (isSavingDetails || !detailsFieldCapabilities.category.editable) && "opacity-70 cursor-not-allowed"
+                            )}
+                          />
+                        </label>
+                        <label className="space-y-1 sm:col-span-2">
+                          <span className="text-xs text-muted-foreground">Updated</span>
+                          <input
+                            type="text"
+                            aria-label="Updated"
+                            value={detailForm.date}
+                            onChange={(event) => handleDetailsFieldChange('date', event.target.value)}
+                            disabled={isSavingDetails || !detailsFieldCapabilities.date.editable}
+                            title={detailsFieldCapabilities.date.reason}
+                            className={cn(
+                              "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none",
+                              (isSavingDetails || !detailsFieldCapabilities.date.editable) && "opacity-70 cursor-not-allowed"
+                            )}
+                          />
+                        </label>
+                        <label className="space-y-1 sm:col-span-2">
+                          <span className="text-xs text-muted-foreground">Description</span>
+                          <textarea
+                            aria-label="Description"
+                            value={detailForm.description}
+                            onChange={(event) => handleDetailsFieldChange('description', event.target.value)}
+                            disabled={isSavingDetails || !detailsFieldCapabilities.description.editable}
+                            title={detailsFieldCapabilities.description.reason}
+                            rows={3}
+                            className={cn(
+                              "w-full rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground outline-none resize-y",
+                              (isSavingDetails || !detailsFieldCapabilities.description.editable) && "opacity-70 cursor-not-allowed"
+                            )}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                  {description && !isEditingDetails && (
                     <div className="rounded-xl border border-border bg-secondary/20 p-4">
                       <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-2">Description</p>
                       <p className="text-sm text-foreground whitespace-pre-wrap line-clamp-8">{description}</p>
@@ -764,44 +1383,173 @@ export function TaskDetailPanel({
             })()}
 
             {/* Extracted Data — generic flat list for non-engineering tasks */}
-            {!isEngineeringTask && task.extractedData && Object.keys(task.extractedData).length > 0 && (
-              <div>
-                <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                  Extracted Data
-                </h4>
-                <div className="bg-secondary/30 rounded-xl overflow-hidden">
-                  {Object.entries(task.extractedData).map(([key, value], index) => (
-                    <div
-                      key={key}
-                      className={cn(
-                        "flex items-center justify-between px-4 py-3",
-                        index > 0 && "border-t border-border/50"
-                      )}
-                    >
-                      <div className="flex items-center gap-3">
-                        {getFieldIcon(key)}
-                        <span className="text-sm text-muted-foreground capitalize">{key.replace('_', ' ')}</span>
-                      </div>
-                      <span
-                        className={cn(
-                          "text-sm font-medium text-foreground text-right max-w-[60%] truncate",
-                          typeof value === 'object' && value !== null && "font-mono text-xs"
+            {!isEngineeringTask && !isGrowthLeadTask && ((task.extractedData && Object.keys(task.extractedData).length > 0) || (isEditingDetails && detailForm)) && (() => {
+              const extractedEntries = Object.entries(task.extractedData || {});
+              const coreFields = isGrowthTask
+                ? new Set(['vendor', 'description'])
+                : new Set(['vendor', 'category', 'date', 'description']);
+              const nonCoreEntries = extractedEntries.filter(([key]) => !coreFields.has(String(key).toLowerCase()));
+
+              return (
+                <div>
+                  <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                    Extracted Data
+                  </h4>
+                  <div className="bg-secondary/30 rounded-xl overflow-hidden">
+                    {isEditingDetails && detailForm ? (
+                      <>
+                        {isGrowthTask ? (
+                          <>
+                            <div className="flex items-center justify-between px-4 py-3">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('vendor')}
+                                <span className="text-sm text-muted-foreground">Source</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Source"
+                                value={detailForm.vendor}
+                                onChange={(event) => handleDetailsFieldChange('vendor', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.vendor.editable}
+                                title={detailsFieldCapabilities.vendor.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.vendor.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-start justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3 pt-1.5">
+                                {getFieldIcon('description')}
+                                <span className="text-sm text-muted-foreground">
+                                  {detailsWorkspace === 'growth-signal' ? 'Post Context' : 'Description'}
+                                </span>
+                              </div>
+                              <textarea
+                                aria-label={detailsWorkspace === 'growth-signal' ? 'Post Context' : 'Description'}
+                                value={detailForm.description}
+                                onChange={(event) => handleDetailsFieldChange('description', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.description.editable}
+                                title={detailsFieldCapabilities.description.reason}
+                                rows={3}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none resize-y",
+                                  (isSavingDetails || !detailsFieldCapabilities.description.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex items-center justify-between px-4 py-3">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('vendor')}
+                                <span className="text-sm text-muted-foreground">Vendor</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Vendor"
+                                value={detailForm.vendor}
+                                onChange={(event) => handleDetailsFieldChange('vendor', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.vendor.editable}
+                                title={detailsFieldCapabilities.vendor.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.vendor.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('category')}
+                                <span className="text-sm text-muted-foreground">Category</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Category"
+                                value={detailForm.category}
+                                onChange={(event) => handleDetailsFieldChange('category', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.category.editable}
+                                title={detailsFieldCapabilities.category.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.category.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3">
+                                {getFieldIcon('date')}
+                                <span className="text-sm text-muted-foreground">Date</span>
+                              </div>
+                              <input
+                                type="text"
+                                aria-label="Date"
+                                value={detailForm.date}
+                                onChange={(event) => handleDetailsFieldChange('date', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.date.editable}
+                                title={detailsFieldCapabilities.date.reason}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none",
+                                  (isSavingDetails || !detailsFieldCapabilities.date.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                            <div className="flex items-start justify-between px-4 py-3 border-t border-border/50">
+                              <div className="flex items-center gap-3 pt-1.5">
+                                {getFieldIcon('description')}
+                                <span className="text-sm text-muted-foreground">Description</span>
+                              </div>
+                              <textarea
+                                aria-label="Description"
+                                value={detailForm.description}
+                                onChange={(event) => handleDetailsFieldChange('description', event.target.value)}
+                                disabled={isSavingDetails || !detailsFieldCapabilities.description.editable}
+                                title={detailsFieldCapabilities.description.reason}
+                                rows={3}
+                                className={cn(
+                                  "w-64 max-w-[60%] rounded-md border border-border bg-card px-2 py-1.5 text-sm text-foreground outline-none resize-y",
+                                  (isSavingDetails || !detailsFieldCapabilities.description.editable) && "opacity-70 cursor-not-allowed"
+                                )}
+                              />
+                            </div>
+                          </>
                         )}
-                        title={(() => {
-                          try {
-                            return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
-                          } catch {
-                            return String(value);
-                          }
-                        })()}
+                      </>
+                    ) : null}
+                    {(isEditingDetails ? nonCoreEntries : extractedEntries).map(([key, value], index) => (
+                      <div
+                        key={key}
+                        className={cn(
+                          "flex items-center justify-between px-4 py-3",
+                          (isEditingDetails || index > 0) && "border-t border-border/50"
+                        )}
                       >
-                        {formatExtractedValue(value)}
-                      </span>
-                    </div>
-                  ))}
+                        <div className="flex items-center gap-3">
+                          {getFieldIcon(key)}
+                          <span className="text-sm text-muted-foreground capitalize">{key.replace('_', ' ')}</span>
+                        </div>
+                        <span
+                          className={cn(
+                            "text-sm font-medium text-foreground text-right max-w-[60%] truncate",
+                            typeof value === 'object' && value !== null && "font-mono text-xs"
+                          )}
+                          title={(() => {
+                            try {
+                              return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+                            } catch {
+                              return String(value);
+                            }
+                          })()}
+                        >
+                          {formatExtractedValue(value)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Execution Timeline - For research and bookkeeping workers */}
             {showExecutionFlowSection ? (
@@ -1015,7 +1763,11 @@ export function TaskDetailPanel({
                   {task.status !== 'approved' && (
                     <button
                       onClick={() => onStatusChange(task.id, 'approved')}
-                      className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-green-100 hover:bg-green-200 text-green-700 rounded-xl font-medium transition-colors"
+                      disabled={isSavingDetails}
+                      className={cn(
+                        "flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-green-100 hover:bg-green-200 text-green-700 rounded-xl font-medium transition-colors",
+                        isSavingDetails && "opacity-60 cursor-not-allowed hover:bg-green-100"
+                      )}
                     >
                       <Check className="w-5 h-5" />
                       Approve
@@ -1024,7 +1776,11 @@ export function TaskDetailPanel({
                   {task.status !== 'rejected' && (
                     <button
                       onClick={() => onStatusChange(task.id, 'rejected')}
-                      className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-red-100 hover:bg-red-200 text-red-700 rounded-xl font-medium transition-colors"
+                      disabled={isSavingDetails}
+                      className={cn(
+                        "flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-red-100 hover:bg-red-200 text-red-700 rounded-xl font-medium transition-colors",
+                        isSavingDetails && "opacity-60 cursor-not-allowed hover:bg-red-100"
+                      )}
                     >
                       <X className="w-5 h-5" />
                       Reject
@@ -1033,7 +1789,11 @@ export function TaskDetailPanel({
                 </div>
                 <button
                   onClick={() => onStatusChange(task.id, 'pending')}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-secondary hover:bg-secondary/80 text-foreground rounded-lg text-sm font-medium transition-colors"
+                  disabled={isSavingDetails}
+                  className={cn(
+                    "w-full flex items-center justify-center gap-2 px-4 py-2 bg-secondary hover:bg-secondary/80 text-foreground rounded-lg text-sm font-medium transition-colors",
+                    isSavingDetails && "opacity-60 cursor-not-allowed hover:bg-secondary"
+                  )}
                 >
                   <RotateCcw className="w-4 h-4" />
                   Re-queue for Review
@@ -1050,14 +1810,22 @@ export function TaskDetailPanel({
                 <div className="flex gap-2">
                   <button
                     onClick={() => onStatusChange(task.id, 'approved')}
-                    className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-green-500 hover:bg-green-600 text-white rounded-xl font-medium transition-colors"
+                    disabled={isSavingDetails}
+                    className={cn(
+                      "flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-green-500 hover:bg-green-600 text-white rounded-xl font-medium transition-colors",
+                      isSavingDetails && "opacity-60 cursor-not-allowed hover:bg-green-500"
+                    )}
                   >
                     <Check className="w-5 h-5" />
                     Approve
                   </button>
                   <button
                     onClick={() => onStatusChange(task.id, 'rejected')}
-                    className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-red-500 hover:bg-red-600 text-white rounded-xl font-medium transition-colors"
+                    disabled={isSavingDetails}
+                    className={cn(
+                      "flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-red-500 hover:bg-red-600 text-white rounded-xl font-medium transition-colors",
+                      isSavingDetails && "opacity-60 cursor-not-allowed hover:bg-red-500"
+                    )}
                   >
                     <X className="w-5 h-5" />
                     Reject

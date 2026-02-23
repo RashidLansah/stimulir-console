@@ -12,7 +12,7 @@ export function parseMobileEntityId(raw: string): MobileEntityRef {
 
   const prefix = v.slice(0, idx);
   const rest = v.slice(idx + 1);
-  if (prefix === 'growth-signal') return { kind: 'growth-signal', id: rest };
-  if (prefix === 'growth-lead') return { kind: 'growth-lead', id: rest };
+  if (prefix === 'growth-signal' || prefix === 'growth_signal') return { kind: 'growth-signal', id: rest };
+  if (prefix === 'growth-lead' || prefix === 'growth_lead') return { kind: 'growth-lead', id: rest };
   return { kind: 'task', id: v };
 }

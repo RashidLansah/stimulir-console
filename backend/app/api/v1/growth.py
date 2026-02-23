@@ -86,6 +86,7 @@ def build_topic_response(db_topic, signal_count: int = 0) -> dict:
         "hn_tags": db_topic.hn_tags or [],
         "twitter_hashtags": db_topic.twitter_hashtags or [],
         "linkedin_keywords": db_topic.linkedin_keywords or [],
+        "people_filters": db_topic.people_filters or [],
         "linkedin_groups": db_topic.linkedin_groups or [],
         "substack_publications": db_topic.substack_publications or [],
         "is_active": db_topic.is_active,
@@ -98,6 +99,7 @@ def build_topic_response(db_topic, signal_count: int = 0) -> dict:
 
 
 ALLOWED_LOOKBACK_WINDOWS = {"24h", "3d", "7d", "30d"}
+ALLOWED_PEOPLE_FILTERS = {"all", "web_search", "linkedin", "other"}
 
 
 def normalize_lookback_window(value: Optional[str]) -> str:
@@ -110,6 +112,30 @@ def normalize_lookback_window(value: Optional[str]) -> str:
             detail=f"Invalid lookback_window '{value}'. Allowed: 24h, 3d, 7d, 30d",
         )
     return raw
+
+
+def normalize_people_filters(values: Optional[List[str]], *, default_all: bool = False) -> List[str]:
+    if values is None:
+        return ["all"] if default_all else []
+
+    cleaned: List[str] = []
+    for raw in values:
+        value = str(raw or "").strip().lower().replace(" ", "_")
+        if not value:
+            continue
+        if value not in ALLOWED_PEOPLE_FILTERS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid people filter '{raw}'. Allowed: all, web_search, linkedin, other",
+            )
+        if value not in cleaned:
+            cleaned.append(value)
+
+    if not cleaned:
+        return ["all"] if default_all else []
+    if "all" in cleaned:
+        return ["all"]
+    return cleaned
 
 
 def build_lead_response(db_lead, icp_name: Optional[str] = None) -> dict:
@@ -179,13 +205,14 @@ class ProjectResponse(BaseModel):
 class TopicCreate(BaseModel):
     project_id: Optional[UUID] = None
     name: str
-    platform: str  # Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
+    platform: str  # Required: reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt, substack
     description: Optional[str] = None
     keywords: List[str] = []
     subreddits: List[str] = []
     hn_tags: List[str] = []
     twitter_hashtags: List[str] = []
     linkedin_keywords: List[str] = []
+    people_filters: List[str] = []
     linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool = True
@@ -201,6 +228,7 @@ class TopicUpdate(BaseModel):
     hn_tags: Optional[List[str]] = None
     twitter_hashtags: Optional[List[str]] = None
     linkedin_keywords: Optional[List[str]] = None
+    people_filters: Optional[List[str]] = None
     linkedin_groups: Optional[List[dict]] = None
     substack_publications: Optional[List[str]] = None
     is_active: Optional[bool] = None
@@ -211,12 +239,13 @@ class TopicResponse(BaseModel):
     project_id: Optional[UUID]
     name: str
     description: Optional[str]
-    platform: Optional[str] = None  # reddit, linkedin, twitter, hackernews, etc.
+    platform: Optional[str] = None  # reddit, linkedin, web_search, twitter, hackernews, etc.
     keywords: List[str]
     subreddits: List[str]
     hn_tags: List[str]
     twitter_hashtags: List[str]
     linkedin_keywords: List[str]
+    people_filters: List[str] = []
     linkedin_groups: List[dict] = []
     substack_publications: List[str] = []
     is_active: bool
@@ -237,7 +266,7 @@ class RadarRunRequest(BaseModel):
 
 class PlatformSearchRequest(BaseModel):
     """Request for direct platform search without pre-defined topics."""
-    platform: str = Field(..., description="Platform to search: reddit, linkedin, twitter, hackernews, instagram, producthunt")
+    platform: str = Field(..., description="Platform to search: reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt")
     keywords: List[str] = Field(..., description="Keywords to search for")
     subreddits: Optional[List[str]] = Field(None, description="Subreddits to search (Reddit only)")
     hashtags: Optional[List[str]] = Field(None, description="Hashtags to include (Twitter/Instagram)")
@@ -263,6 +292,17 @@ class SignalCreate(BaseModel):
     author: Optional[str] = None
     pain_points: List[str] = []
     buying_triggers: List[str] = []
+
+
+class SignalUpdate(BaseModel):
+    source: Optional[str] = None
+    source_url: Optional[str] = None
+    title: Optional[str] = None
+    content: Optional[str] = None
+    author: Optional[str] = None
+    stage: Optional[str] = None
+    pain_points: Optional[List[str]] = None
+    buying_triggers: Optional[List[str]] = None
 
 class CommentResponse(BaseModel):
     author: str
@@ -1211,6 +1251,10 @@ async def create_topic(
     """Create a new growth topic."""
     payload = topic.model_dump()
     payload["lookback_window"] = normalize_lookback_window(payload.get("lookback_window"))
+    payload["people_filters"] = normalize_people_filters(
+        payload.get("people_filters"),
+        default_all=payload.get("platform") == "web_search",
+    )
     db_topic = GrowthTopic(**payload)
     db.add(db_topic)
     await db.commit()
@@ -1227,16 +1271,24 @@ async def update_topic(
 ):
     """Update a growth topic."""
     try:
-        logger.info(f"Updating topic {topic_id} with data: {topic.model_dump(exclude_unset=True)}")
+        update_data = topic.model_dump(exclude_unset=True)
+        logger.info(f"Updating topic {topic_id} with data: {update_data}")
 
         result = await db.execute(select(GrowthTopic).where(GrowthTopic.id == topic_id))
         db_topic = result.scalar_one_or_none()
         if not db_topic:
             raise HTTPException(status_code=404, detail="Topic not found")
 
-        for field, value in topic.model_dump(exclude_unset=True).items():
+        next_platform = update_data.get("platform", db_topic.platform)
+
+        for field, value in update_data.items():
             if field == "lookback_window":
                 value = normalize_lookback_window(value)
+            if field == "people_filters":
+                value = normalize_people_filters(
+                    value,
+                    default_all=next_platform == "web_search",
+                )
             setattr(db_topic, field, value)
 
         db_topic.updated_at = datetime.utcnow()
@@ -1378,6 +1430,7 @@ async def search_platform_direct(
 
     Supported platforms:
     - reddit: Search subreddits for keywords
+    - web_search: Search people + companies from the web index
     - linkedin: Search LinkedIn posts/content (auth recommended)
     - twitter: Search Twitter/X (auth recommended)
     - hackernews: Search HN stories and comments
@@ -1389,7 +1442,7 @@ async def search_platform_direct(
     from app.services.growth_worker import execute_growth_browser_task, parse_browser_result
     from app.services.growth_prompt_loader import get_prompt_loader
 
-    valid_platforms = ['reddit', 'linkedin', 'twitter', 'hackernews', 'instagram', 'producthunt']
+    valid_platforms = ['reddit', 'linkedin', 'web_search', 'twitter', 'hackernews', 'instagram', 'producthunt']
     if request.platform not in valid_platforms:
         raise HTTPException(
             status_code=400,
@@ -1402,13 +1455,43 @@ async def search_platform_direct(
     async def run_search():
         from app.models.growth import DemandSignal
         from app.core.database import get_async_session
+        from app.services.exa_search import exa_results_to_signal_payloads, search_exa
 
         results = []
 
         for keyword in request.keywords[:5]:  # Limit to 5 keywords
             prompt = None
 
-            if request.platform == 'reddit':
+            if request.platform == 'web_search':
+                try:
+                    people_results = await search_exa(
+                        query=keyword,
+                        category="people",
+                        num_results=request.max_results,
+                        search_type="auto",
+                    )
+                    company_results = await search_exa(
+                        query=keyword,
+                        category="company",
+                        num_results=max(5, min(request.max_results, 15)),
+                        search_type="auto",
+                    )
+                    people_signals = exa_results_to_signal_payloads(
+                        people_results,
+                        source="web_search",
+                        query=keyword,
+                    )
+                    company_signals = exa_results_to_signal_payloads(
+                        company_results,
+                        source="company",
+                        query=keyword,
+                    )
+                    results.append({"signals": people_signals + company_signals})
+                except Exception as e:
+                    logger.error("Web search failed for keyword '%s': %s", keyword, e)
+                    results.append({"error": f"web_search_failed:{e}"})
+
+            elif request.platform == 'reddit':
                 # Use subreddits if provided, otherwise search all
                 if request.subreddits:
                     for subreddit in request.subreddits[:3]:
@@ -1512,14 +1595,18 @@ async def search_platform_direct(
 
                 for signal_data in signal_list[:request.max_results]:
                     try:
+                        signal_source = signal_data.get("source") or request.platform
                         signal = DemandSignal(
-                            source=request.platform,
+                            source=signal_source,
                             source_url=signal_data.get("source_url"),
                             source_id=signal_data.get("source_id"),
                             title=signal_data.get("title"),
                             content=signal_data.get("content"),
                             author=signal_data.get("author"),
                             author_profile_url=signal_data.get("author_profile_url"),
+                            author_title=signal_data.get("author_title"),
+                            author_company=signal_data.get("author_company"),
+                            author_bio=signal_data.get("author_bio"),
                             pain_points=signal_data.get("pain_points", []),
                             buying_triggers=signal_data.get("buying_triggers", []),
                             sentiment=signal_data.get("sentiment"),
@@ -1981,6 +2068,71 @@ async def create_signal(
     await db.commit()
     await db.refresh(db_signal)
     return db_signal
+
+
+@router.put("/signals/{signal_id}", response_model=SignalResponse)
+async def update_signal(
+    signal_id: UUID,
+    signal: SignalUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(superadmin_only),
+):
+    """Update editable signal fields."""
+    result = await db.execute(select(DemandSignal).where(DemandSignal.id == signal_id))
+    db_signal = result.scalar_one_or_none()
+    if not db_signal:
+        raise HTTPException(status_code=404, detail="Signal not found")
+
+    payload = signal.model_dump(exclude_unset=True)
+
+    if "source" in payload and payload["source"] is not None:
+        normalized_source = str(payload["source"]).strip().lower().replace("-", "_").replace(" ", "_")
+        source_aliases = {
+            "twitter": "twitter_x",
+            "x": "twitter_x",
+            "hn": "hackernews",
+            "product_hunt": "producthunt",
+        }
+        normalized_source = source_aliases.get(normalized_source, normalized_source)
+        valid_sources = {item.value for item in SignalSource}
+        if normalized_source not in valid_sources:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid source '{payload['source']}'. Allowed: {', '.join(sorted(valid_sources))}",
+            )
+        db_signal.source = normalized_source
+
+    if "stage" in payload and payload["stage"] is not None:
+        normalized_stage = str(payload["stage"]).strip().lower()
+        if normalized_stage == "signals":
+            normalized_stage = PipelineStage.SIGNAL.value
+        # Signal stage transitions should use qualify/unqualify endpoints.
+        if normalized_stage not in {PipelineStage.SIGNAL.value}:
+            raise HTTPException(
+                status_code=422,
+                detail="Signal stage can only be set to 'signal' via this endpoint. Use qualify/unqualify actions for pipeline transitions.",
+            )
+        db_signal.stage = normalized_stage
+
+    for key in ("title", "content", "source_url", "author"):
+        if key in payload:
+            value = payload[key]
+            if value is None:
+                setattr(db_signal, key, None)
+            else:
+                trimmed = str(value).strip()
+                setattr(db_signal, key, trimmed or None)
+
+    if "pain_points" in payload and payload["pain_points"] is not None:
+        db_signal.pain_points = [str(item).strip() for item in payload["pain_points"] if str(item).strip()]
+    if "buying_triggers" in payload and payload["buying_triggers"] is not None:
+        db_signal.buying_triggers = [str(item).strip() for item in payload["buying_triggers"] if str(item).strip()]
+
+    db_signal.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(db_signal)
+
+    return await get_signal(signal_id=signal_id, db=db, current_user=current_user)
 
 
 @router.post("/signals/{signal_id}/qualify", response_model=LeadResponse)

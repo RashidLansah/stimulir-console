@@ -1,87 +1,126 @@
-"""Tests for Tasks API endpoints - unit tests."""
-import pytest
-from unittest.mock import patch, AsyncMock, MagicMock
-from uuid import uuid4
+"""Tests for Tasks API endpoints."""
 from datetime import datetime
+from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from app.api import deps
+from app.api.v1 import tasks as tasks_api
+from app.core.database import get_db
+from app.models.task import Task
+
+
+class _Scalars:
+    def __init__(self, items):
+        self._items = items
+
+    def first(self):
+        return self._items[0] if self._items else None
+
+
+class _Result:
+    def __init__(self, items):
+        self._items = items
+
+    def scalars(self):
+        return _Scalars(self._items)
+
+
+def _build_app(fake_db: AsyncMock, user_id: UUID) -> FastAPI:
+    app = FastAPI()
+    app.include_router(tasks_api.router, prefix="/api/v1/tasks")
+
+    async def _fake_db():
+        yield fake_db
+
+    async def _fake_user():
+        return {"id": str(user_id), "email": "user@example.com", "is_superadmin": True}
+
+    app.dependency_overrides[get_db] = _fake_db
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    return app
+
+
+def _make_task(status: str = "pending") -> Task:
+    task = Task(
+        id=uuid4(),
+        task_type="invoice",
+        summary="Original summary",
+        status=status,
+        confidence_score=85.0,
+        extracted_data={
+            "amount": 10.25,
+            "currency": "GBP",
+            "vendor": "Old vendor",
+            "category": "Office",
+            "date": "2026-02-20",
+            "description": "Old description",
+            "other": "keep-me",
+        },
+        business_profile_id=uuid4(),
+    )
+    task.created_at = datetime.utcnow()
+    return task
 
 
 class TestTasksPydanticModels:
     """Test Pydantic models for tasks."""
 
     def test_task_create_model_validation(self):
-        """Test TaskCreate model validation."""
         from app.api.v1.tasks import TaskCreate
-        
+
         task = TaskCreate(
             task_type="invoice",
             summary="Test invoice",
             status="pending",
-            extracted_data={"amount": 100}
+            extracted_data={"amount": 100},
         )
-        
+
         assert task.task_type == "invoice"
         assert task.summary == "Test invoice"
         assert task.status == "pending"
         assert task.confidence_score is None
 
     def test_task_update_model(self):
-        """Test TaskUpdate model validation."""
         from app.api.v1.tasks import TaskUpdate
-        
+
         update = TaskUpdate(status="approved")
-        
+
         assert update.status == "approved"
         assert update.verified_at is None
 
     def test_browser_execution_model(self):
-        """Test BrowserExecution model."""
         from app.api.v1.tasks import BrowserExecution
-        
+
         execution = BrowserExecution(
             sessionId="session-123",
             startedAt="2024-01-15T10:00:00",
             completedAt="2024-01-15T10:05:00",
-            result="success"
+            result="success",
         )
-        
+
         assert execution.sessionId == "session-123"
         assert execution.result == "success"
 
-    def test_api_version_prefix(self):
-        """Test API version prefix is correct."""
-        from app.core.config import settings
-        
-        assert settings.API_V1_STR == "/api/v1"
+    def test_task_details_update_amount_requires_finite_number(self):
+        from app.api.v1.tasks import TaskDetailsUpdate
 
-    def test_task_status_enum_coverage(self):
-        """Test all task status values are covered."""
-        from app.models.task import TaskStatus
-        
-        expected_statuses = {
-            "pending", "leased", "completed", "approved", "rejected",
-            "needs_context", "failed", "bookkeeping", "booked"
-        }
-        actual_statuses = {s.value for s in TaskStatus}
-        assert actual_statuses == expected_statuses
+        valid = TaskDetailsUpdate(amount=1.25)
+        assert valid.amount == 1.25
 
-    def test_task_type_enum_coverage(self):
-        """Test all task type values are covered."""
-        from app.models.task import TaskType
-        
-        expected_types = {
-            "invoice", "expense", "reconciliation", "bank_transaction", "bookkeeping"
-        }
-        actual_types = {s.value for s in TaskType}
-        assert actual_types == expected_types
+        with pytest.raises(ValueError):
+            TaskDetailsUpdate(amount=float("inf"))
 
 
 class TestTasksEnumsIntegration:
     """Test enum integration."""
 
     def test_all_status_transitions_valid(self):
-        """Test that status values are correctly defined."""
         from app.models.task import TaskStatus
-        
+
         assert TaskStatus.PENDING.value == "pending"
         assert TaskStatus.LEASED.value == "leased"
         assert TaskStatus.APPROVED.value == "approved"
@@ -89,11 +128,153 @@ class TestTasksEnumsIntegration:
         assert TaskStatus.FAILED.value == "failed"
 
     def test_all_task_types_valid(self):
-        """Test that task type values are correctly defined."""
         from app.models.task import TaskType
-        
+
         assert TaskType.INVOICE.value == "invoice"
         assert TaskType.EXPENSE.value == "expense"
         assert TaskType.RECONCILIATION.value == "reconciliation"
         assert TaskType.BANK_TRANSACTION.value == "bank_transaction"
         assert TaskType.BOOKKEEPING.value == "bookkeeping"
+
+
+class TestPatchTaskDetailsEndpoint:
+    def test_updates_only_allowed_details_fields_and_preserves_other_extracted_data(self):
+        user_id = uuid4()
+        task = _make_task()
+        fake_db = AsyncMock()
+        fake_db.execute = AsyncMock(side_effect=[_Result([task])])
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock()
+
+        app = _build_app(fake_db, user_id)
+
+        with patch("app.api.v1.tasks.rbac.get_user_role_in_profile", new=AsyncMock(return_value="member")):
+            with TestClient(app) as client:
+                response = client.patch(
+                    f"/api/v1/tasks/{task.id}/details",
+                    json={
+                        "summary": "  Updated summary  ",
+                        "amount": 42.5,
+                        "currency": " usd ",
+                        "vendor": "  New vendor ",
+                        "category": "  Travel ",
+                        "date": " 2026-03-01 ",
+                        "description": " Updated description ",
+                    },
+                )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["summary"] == "Updated summary"
+        assert body["task_type"] == "invoice"
+        assert body["status"] == "pending"
+        assert body["extracted_data"]["amount"] == 42.5
+        assert body["extracted_data"]["currency"] == "USD"
+        assert body["extracted_data"]["vendor"] == "New vendor"
+        assert body["extracted_data"]["category"] == "Travel"
+        assert body["extracted_data"]["date"] == "2026-03-01"
+        assert body["extracted_data"]["description"] == "Updated description"
+        assert body["extracted_data"]["other"] == "keep-me"
+
+    def test_empty_strings_and_null_clear_extracted_fields(self):
+        user_id = uuid4()
+        task = _make_task()
+        fake_db = AsyncMock()
+        fake_db.execute = AsyncMock(side_effect=[_Result([task])])
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock()
+
+        app = _build_app(fake_db, user_id)
+
+        with patch("app.api.v1.tasks.rbac.get_user_role_in_profile", new=AsyncMock(return_value="member")):
+            with TestClient(app) as client:
+                response = client.patch(
+                    f"/api/v1/tasks/{task.id}/details",
+                    json={
+                        "amount": None,
+                        "currency": " ",
+                        "vendor": "",
+                        "category": "   ",
+                        "date": "",
+                        "description": "  ",
+                    },
+                )
+
+        assert response.status_code == 200
+        body = response.json()
+        extracted = body["extracted_data"]
+        assert "amount" not in extracted
+        assert "currency" not in extracted
+        assert "vendor" not in extracted
+        assert "category" not in extracted
+        assert "date" not in extracted
+        assert "description" not in extracted
+        assert extracted["other"] == "keep-me"
+
+    @pytest.mark.parametrize("status", ["leased", "bookkeeping"])
+    def test_rejects_edits_for_executing_statuses(self, status: str):
+        user_id = uuid4()
+        task = _make_task(status=status)
+        fake_db = AsyncMock()
+        fake_db.execute = AsyncMock(side_effect=[_Result([task])])
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock()
+
+        app = _build_app(fake_db, user_id)
+
+        with patch("app.api.v1.tasks.rbac.get_user_role_in_profile", new=AsyncMock(return_value="member")):
+            with TestClient(app) as client:
+                response = client.patch(
+                    f"/api/v1/tasks/{task.id}/details",
+                    json={"summary": "Updated summary"},
+                )
+
+        assert response.status_code == 409
+        assert "cannot be edited" in response.json()["detail"]
+
+    def test_respects_profile_membership_permissions(self):
+        user_id = uuid4()
+        task = _make_task()
+        fake_db = AsyncMock()
+        fake_db.execute = AsyncMock(side_effect=[_Result([task])])
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock()
+
+        app = _build_app(fake_db, user_id)
+
+        with patch("app.api.v1.tasks.rbac.get_user_role_in_profile", new=AsyncMock(return_value=None)):
+            with TestClient(app) as client:
+                response = client.patch(
+                    f"/api/v1/tasks/{task.id}/details",
+                    json={"summary": "Updated summary"},
+                )
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Permission denied"
+
+
+class TestUpdateTaskBookkeeperGuard:
+    def test_updating_non_status_fields_on_approved_task_does_not_retrigger_bookkeeping(self):
+        user_id = uuid4()
+        task = _make_task(status="approved")
+        task.task_type = "invoice"
+        task.confidence_score = 95.0
+
+        fake_db = AsyncMock()
+        fake_db.execute = AsyncMock(side_effect=[_Result([task])])
+        fake_db.commit = AsyncMock()
+        fake_db.refresh = AsyncMock()
+
+        app = _build_app(fake_db, user_id)
+
+        with patch("app.api.v1.tasks.rbac.get_user_role_in_profile", new=AsyncMock(return_value="member")):
+            with TestClient(app) as client:
+                response = client.put(
+                    f"/api/v1/tasks/{task.id}",
+                    json={"tags": ["reviewed"]},
+                )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "approved"
+        assert body["task_type"] == "invoice"

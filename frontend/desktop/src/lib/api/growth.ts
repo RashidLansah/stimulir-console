@@ -13,6 +13,7 @@ import type {
   TopicUpdate,
   DemandSignal,
   SignalCreate,
+  SignalUpdate,
   GrowthICP,
   ICPCreate,
   ICPUpdate,
@@ -166,7 +167,7 @@ export const topicsApi = {
 // =============================================================================
 
 export interface PlatformSearchRequest {
-  platform: 'reddit' | 'linkedin' | 'twitter' | 'hackernews' | 'instagram' | 'producthunt' | 'substack';
+  platform: 'reddit' | 'linkedin' | 'web_search' | 'twitter' | 'hackernews' | 'instagram' | 'producthunt' | 'substack';
   keywords: string[];
   subreddits?: string[];
   hashtags?: string[];
@@ -543,6 +544,11 @@ export const signalsApi = {
 
   create: async (data: SignalCreate): Promise<DemandSignal> => {
     const res = await apiClient.post(`${GROWTH_BASE}/signals`, data);
+    return res.data;
+  },
+
+  update: async (id: string, data: SignalUpdate): Promise<DemandSignal> => {
+    const res = await apiClient.put(`${GROWTH_BASE}/signals/${id}`, data);
     return res.data;
   },
 

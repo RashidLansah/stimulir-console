@@ -12,6 +12,9 @@ export type SignalSource =
   | 'hackernews'
   | 'twitter_x'
   | 'linkedin'
+  | 'web_search'
+  | 'people'
+  | 'company'
   | 'instagram'
   | 'producthunt'
   | 'substack'
@@ -102,12 +105,13 @@ export interface GrowthTopic {
   project_id?: string;
   name: string;
   description?: string;
-  platform?: string;  // reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
+  platform?: string;  // reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt, substack
   keywords: string[];
   subreddits: string[];
   hn_tags: string[];
   twitter_hashtags: string[];
   linkedin_keywords: string[];
+  people_filters?: string[];
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
@@ -121,13 +125,14 @@ export interface GrowthTopic {
 export interface TopicCreate {
   project_id?: string;
   name: string;
-  platform: string;  // Required: reddit, linkedin, twitter, hackernews, instagram, producthunt, substack
+  platform: string;  // Required: reddit, linkedin, web_search, twitter, hackernews, instagram, producthunt, substack
   description?: string;
   keywords?: string[];
   subreddits?: string[];
   hn_tags?: string[];
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
+  people_filters?: string[];
   linkedin_groups?: Array<{ name: string; url?: string; members?: number }>;
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
@@ -143,6 +148,7 @@ export interface TopicUpdate {
   hn_tags?: string[];
   twitter_hashtags?: string[];
   linkedin_keywords?: string[];
+  people_filters?: string[];
   substack_publications?: string[];
   lookback_window?: '24h' | '3d' | '7d' | '30d';
   is_active?: boolean;
@@ -206,6 +212,17 @@ export interface SignalCreate {
   author?: string;
   title?: string;
   content?: string;
+  pain_points?: string[];
+  buying_triggers?: string[];
+}
+
+export interface SignalUpdate {
+  source?: SignalSource | string;
+  source_url?: string;
+  author?: string;
+  title?: string;
+  content?: string;
+  stage?: PipelineStage;
   pain_points?: string[];
   buying_triggers?: string[];
 }
