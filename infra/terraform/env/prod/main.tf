@@ -35,6 +35,7 @@ locals {
   bookkeeper_browser_internal_url = "http://stimulir-bookkeeper-browser-service.${local.service_discovery_namespace}:8888"
   research_browser_internal_url   = "http://stimulir-research-browser-service.${local.service_discovery_namespace}:8888"
   agent_auth_internal_url         = "http://stimulir-agent-auth-service.${local.service_discovery_namespace}:8888"
+  mailcli_internal_url            = "http://stimulir-mailcli.${local.service_discovery_namespace}:8000"
   accountingcli_internal_url      = "http://stimulir-accountingcli.${local.service_discovery_namespace}:8000"
   doccli_internal_url             = "http://stimulir-doccli.${local.service_discovery_namespace}:8000"
 
@@ -62,6 +63,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/hybrie"], null),
     try(module.secrets_manager.secret_arns["backend/growth"], null),
     try(module.secrets_manager.secret_arns["backend/notification"], null),
+    try(module.secrets_manager.secret_arns["backend/mail"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
   ])
   choreo_image_effective     = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
@@ -91,6 +93,7 @@ locals {
     RESEARCH_BROWSER_SERVICE_URL                  = local.research_browser_internal_url
     AGENT_AUTH_SERVICE_URL                        = local.agent_auth_internal_url
     AGENT_AUTH_PUBLIC_URL                         = local.agent_auth_public_url
+    MAILCLI_URL                                   = local.mailcli_internal_url
     ACCOUNTINGCLI_URL                             = local.accountingcli_internal_url
     DOCCLI_URL                                    = local.doccli_internal_url
     NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK = "true"
@@ -185,6 +188,41 @@ locals {
       })
       secrets = {
         SANDBOX_AGENT_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
+      }
+    }
+    "stimulir-mailcli" = {
+      image         = var.mailcli_api_image
+      cpu           = 1024
+      memory        = 2048
+      port          = 8000
+      desired_count = var.mailcli_api_desired_count
+      environment = {
+        BACKEND_INTERNAL_UPLOAD_URL = "${local.api_internal_url}/api/v1/internal/media/upload"
+        BACKEND_PUBLIC_ORIGIN       = var.enable_custom_domains ? "https://${local.api_domain}" : "http://${module.alb.alb_dns_name}"
+      }
+      secrets = {
+        MAILCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_TOKEN_ENCRYPTION_KEY::"
+        MAILCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
+        GMAIL_CLIENT_ID              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_ID::"
+        GMAIL_CLIENT_SECRET          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_SECRET::"
+        GMAIL_SCOPE                  = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SCOPE::"
+        GMAIL_AUTHORIZATION_URL      = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_AUTHORIZATION_URL::"
+        GMAIL_TOKEN_URL              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_TOKEN_URL::"
+        GMAIL_BASE_URL               = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_BASE_URL::"
+        GMAIL_SUBSCRIPTION_TOPIC     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SUBSCRIPTION_TOPIC::"
+        MICROSOFT_CLIENT_ID          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_ID::"
+        MICROSOFT_CLIENT_SECRET      = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_SECRET::"
+        MICROSOFT_SCOPE              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_SCOPE::"
+        MICROSOFT_AUTHORIZATION_URL  = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_AUTHORIZATION_URL::"
+        MICROSOFT_TOKEN_URL          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_TOKEN_URL::"
+        MICROSOFT_BASE_URL           = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_BASE_URL::"
+        MICROSOFT_CLIENT_STATE       = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_STATE::"
+        AWS_SES_REGION               = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_REGION::"
+        AWS_SES_S3_BUCKET_NAME       = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_S3_BUCKET_NAME::"
+        AWS_SES_ACCESS_KEY_ID        = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_ACCESS_KEY_ID::"
+        AWS_SES_SECRET_ACCESS_KEY    = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_SECRET_ACCESS_KEY::"
+        EMAIL_FORWARD_PREFIX         = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_PREFIX::"
+        EMAIL_FORWARD_DOMAIN         = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_DOMAIN::"
       }
     }
     "stimulir-accountingcli" = {
@@ -869,6 +907,7 @@ module "secrets_manager" {
     "backend/hybrie",
     "backend/growth",
     "backend/notification",
+    "backend/mail",
     "backend/accounting",
     "backend/doccli",
     "frontend/public",
@@ -877,6 +916,29 @@ module "secrets_manager" {
   secret_values = {
     "backend/growth" = {
       EXA_API_KEY = "REPLACE_ME"
+    }
+    "backend/mail" = {
+      MAILCLI_TOKEN_ENCRYPTION_KEY = "REPLACE_ME_BASE64_32_BYTE_FERNET_KEY"
+      GMAIL_CLIENT_ID              = "REPLACE_ME"
+      GMAIL_CLIENT_SECRET          = "REPLACE_ME"
+      GMAIL_SCOPE                  = "https://www.googleapis.com/auth/gmail.readonly"
+      GMAIL_AUTHORIZATION_URL      = "https://accounts.google.com/o/oauth2/v2/auth"
+      GMAIL_TOKEN_URL              = "https://oauth2.googleapis.com/token"
+      GMAIL_BASE_URL               = "https://gmail.googleapis.com"
+      GMAIL_SUBSCRIPTION_TOPIC     = ""
+      MICROSOFT_CLIENT_ID          = "REPLACE_ME"
+      MICROSOFT_CLIENT_SECRET      = "REPLACE_ME"
+      MICROSOFT_SCOPE              = "User.Read Mail.Read offline_access"
+      MICROSOFT_AUTHORIZATION_URL  = "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"
+      MICROSOFT_TOKEN_URL          = "https://login.microsoftonline.com/organizations/oauth2/v2.0/token"
+      MICROSOFT_BASE_URL           = "https://graph.microsoft.com"
+      MICROSOFT_CLIENT_STATE       = ""
+      AWS_SES_REGION               = "eu-west-2"
+      AWS_SES_S3_BUCKET_NAME       = "REPLACE_ME"
+      AWS_SES_ACCESS_KEY_ID        = "REPLACE_ME"
+      AWS_SES_SECRET_ACCESS_KEY    = "REPLACE_ME"
+      EMAIL_FORWARD_PREFIX         = "documents"
+      EMAIL_FORWARD_DOMAIN         = "REPLACE_ME"
     }
     "backend/accounting" = {
       ACCOUNTINGCLI_INTERNAL_API_KEY     = "REPLACE_ME"

@@ -93,6 +93,11 @@ variable "doccli_worker_image" {
   default = "ghcr.io/tosi-n/doccli:v0.1.1-worker"
 }
 
+variable "mailcli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/mailcli:v0.1.2"
+}
+
 variable "environment" {
   type    = string
   default = "prod"
@@ -204,6 +209,11 @@ variable "doccli_api_desired_count" {
 }
 
 variable "doccli_worker_desired_count" {
+  type    = number
+  default = 2
+}
+
+variable "mailcli_api_desired_count" {
   type    = number
   default = 2
 }

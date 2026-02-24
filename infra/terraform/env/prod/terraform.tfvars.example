@@ -20,6 +20,8 @@ image_tag = "latest"
 choreo_image = ""
 # Optional override for Agent-Ping daemon image (full image URI)
 agent_ping_image = ""
+# Optional override for MailCLI image (full image URI)
+mailcli_api_image = "ghcr.io/tosi-n/mailcli:v0.1.2"
 
 # Optional explicit namespace (defaults to "<environment>.stimulir.internal")
 service_discovery_namespace = ""
@@ -38,6 +40,7 @@ growth_browser_service_desired_count     = 1
 agent_browser_service_desired_count      = 1
 bookkeeper_browser_service_desired_count = 1
 research_browser_service_desired_count   = 1
+mailcli_api_desired_count                = 2
 
 # Runtime toggles
 enable_choreo               = true

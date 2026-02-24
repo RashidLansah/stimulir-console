@@ -393,6 +393,36 @@ start_choreo() {
     return 1
 }
 
+# Start MailCLI service (internal mail OAuth + mailbox ingestion tool-service)
+start_mailcli() {
+    log_section "MailCLI Service"
+    log_info "Starting mailcli service..."
+    cd "$PROJECT_ROOT"
+
+    export MAILCLI_URL MAILCLI_INTERNAL_API_KEY MAILCLI_TOKEN_ENCRYPTION_KEY BACKEND_PUBLIC_ORIGIN
+    export GMAIL_CLIENT_ID GMAIL_CLIENT_SECRET GMAIL_SCOPE GMAIL_AUTHORIZATION_URL GMAIL_TOKEN_URL GMAIL_BASE_URL GMAIL_SUBSCRIPTION_TOPIC
+    export MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET MICROSOFT_SCOPE MICROSOFT_AUTHORIZATION_URL MICROSOFT_TOKEN_URL MICROSOFT_BASE_URL MICROSOFT_CLIENT_STATE
+    export AWS_SES_REGION AWS_SES_S3_BUCKET_NAME AWS_SES_ACCESS_KEY_ID AWS_SES_SECRET_ACCESS_KEY EMAIL_FORWARD_PREFIX EMAIL_FORWARD_DOMAIN
+
+    docker-compose up -d mailcli
+
+    log_info "Waiting for mailcli to be ready..."
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if docker-compose exec -T mailcli curl -fsS "http://127.0.0.1:8000/health" > /dev/null 2>&1; then
+            log_success "mailcli is ready (internal: http://mailcli:8000)"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+
+    log_error "mailcli failed to start within 60 seconds"
+    log_info "Check logs with: docker-compose logs mailcli"
+    return 1
+}
+
 # Start Sandbox Agent server for EngineeringOps developer worker
 start_sandbox_agent() {
     log_section "Sandbox Agent (EngineeringOps)"
@@ -799,6 +829,13 @@ show_status() {
         echo -e "  Backend API:          ${RED}✗ Not running${NC}"
     fi
 
+    # MailCLI status (internal service; no host port publish)
+    if docker-compose ps --status running mailcli 2>/dev/null | grep -q "mailcli"; then
+        echo -e "  MailCLI Service:      ${GREEN}✓ Running${NC} (internal: http://mailcli:8000)"
+    else
+        echo -e "  MailCLI Service:      ${YELLOW}○ Not running${NC} (start with: $0 mail)"
+    fi
+
     # Frontend status
     if curl -s "http://${FRONTEND_HOST}:${FRONTEND_PORT}/" > /dev/null 2>&1; then
         echo -e "  Frontend (Vite):      ${GREEN}✓ Running${NC} (http://${FRONTEND_HOST}:${FRONTEND_PORT})"
@@ -905,6 +942,7 @@ usage() {
     echo "  research      Start research browser service (bank transaction research)"
     echo "  oasis         Start oasis simulation service"
     echo "  backend       Start only backend API"
+    echo "  mail          Start only mailcli service"
     echo "  frontend      Start only frontend dev server"
     echo ""
     echo "Examples:"
@@ -932,6 +970,7 @@ main() {
             require_backend_secrets
             start_hybrie
             start_choreo
+            start_mailcli
             start_sandbox_agent
             start_bookkeeper_browser_service
             start_research_browser_service
@@ -953,6 +992,7 @@ main() {
             require_backend_secrets
             start_hybrie
             start_choreo
+            start_mailcli
             start_sandbox_agent
             start_bookkeeper_browser_service
             start_research_browser_service
@@ -1042,6 +1082,12 @@ main() {
             load_env
             require_backend_secrets
             start_backend
+            show_status
+            ;;
+        mail)
+            check_docker
+            load_env
+            start_mailcli
             show_status
             ;;
         frontend)

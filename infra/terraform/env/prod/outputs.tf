@@ -82,6 +82,7 @@ output "internal_service_urls" {
     sandbox_agent = local.sandbox_agent_internal_url
     choreo        = local.choreo_internal_url
     agent_ping    = local.agent_ping_internal_url
+    mailcli       = local.mailcli_internal_url
     accountingcli = local.accountingcli_internal_url
     doccli        = local.doccli_internal_url
   }
@@ -97,4 +98,8 @@ output "sns_apns_platform_application_arn" {
 
 output "secrets_manager_secret_arns" {
   value = module.secrets_manager.secret_arns
+}
+
+output "mail_secret_arn" {
+  value = try(module.secrets_manager.secret_arns["backend/mail"], null)
 }

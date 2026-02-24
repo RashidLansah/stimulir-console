@@ -187,7 +187,7 @@ services:
       - CHOREO_ENABLED=true
       # Tool-services (internal executors)
       - MAILCLI_URL=${MAILCLI_URL:-http://mailcli:8000}
-      - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
+      - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-}
       - ACCOUNTINGCLI_URL=${ACCOUNTINGCLI_URL:-http://accountingcli:8000}
       - ACCOUNTINGCLI_INTERNAL_API_KEY=${ACCOUNTINGCLI_INTERNAL_API_KEY:-accountingcli-dev-token}
       - DOCCLI_URL=${DOCCLI_URL:-http://doccli:8000}
@@ -532,42 +532,43 @@ services:
     networks:
       - stimulir-network
 
-  # Tool-services (mailcli/accountingcli/doccli) are intentionally disabled in this repo for now.
-  #
-  # mailcli:
-  #   build:
-  #     context: ../mailcli
-  #     dockerfile: service/Dockerfile
-  #   environment:
-  #     - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-mailcli-dev-token}
-  #     - MAILCLI_TOKEN_ENCRYPTION_KEY=${MAILCLI_TOKEN_ENCRYPTION_KEY:-iu6SKclrmwsvh1jwTF-QYK4ahkFGu9lKe-_RpHhm3E4=}
-  #     - MAILCLI_DATABASE_URL=sqlite+aiosqlite:////data/mailcli.db
-  #     - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
-  #     - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
-  #     - GMAIL_CLIENT_ID=${GMAIL_CLIENT_ID:-}
-  #     - GMAIL_CLIENT_SECRET=${GMAIL_CLIENT_SECRET:-}
-  #     - GMAIL_SCOPE=${GMAIL_SCOPE:-https://www.googleapis.com/auth/gmail.readonly}
-  #     - GMAIL_AUTHORIZATION_URL=${GMAIL_AUTHORIZATION_URL:-https://accounts.google.com/o/oauth2/v2/auth}
-  #     - GMAIL_TOKEN_URL=${GMAIL_TOKEN_URL:-https://oauth2.googleapis.com/token}
-  #     - GMAIL_BASE_URL=${GMAIL_BASE_URL:-https://gmail.googleapis.com}
-  #     - GMAIL_SUBSCRIPTION_TOPIC=${GMAIL_SUBSCRIPTION_TOPIC:-}
-  #     - MICROSOFT_CLIENT_ID=${MICROSOFT_CLIENT_ID:-}
-  #     - MICROSOFT_CLIENT_SECRET=${MICROSOFT_CLIENT_SECRET:-}
-  #     - MICROSOFT_SCOPE=${MICROSOFT_SCOPE:-User.Read Mail.Read offline_access}
-  #     - MICROSOFT_AUTHORIZATION_URL=${MICROSOFT_AUTHORIZATION_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize}
-  #     - MICROSOFT_TOKEN_URL=${MICROSOFT_TOKEN_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/token}
-  #     - MICROSOFT_BASE_URL=${MICROSOFT_BASE_URL:-https://graph.microsoft.com}
-  #     - MICROSOFT_CLIENT_STATE=${MICROSOFT_CLIENT_STATE:-}
-  #     - AWS_SES_REGION=${AWS_SES_REGION:-}
-  #     - AWS_SES_S3_BUCKET_NAME=${AWS_SES_S3_BUCKET_NAME:-}
-  #     - AWS_SES_ACCESS_KEY_ID=${AWS_SES_ACCESS_KEY_ID:-}
-  #     - AWS_SES_SECRET_ACCESS_KEY=${AWS_SES_SECRET_ACCESS_KEY:-}
-  #     - EMAIL_FORWARD_PREFIX=${EMAIL_FORWARD_PREFIX:-documents}
-  #     - EMAIL_FORWARD_DOMAIN=${EMAIL_FORWARD_DOMAIN:-}
-  #   volumes:
-  #     - mailcli-data:/data
-  #   networks:
-  #     - stimulir-network
+  # Tool-services
+  mailcli:
+    build:
+      context: ../mailcli
+      dockerfile: service/Dockerfile
+    environment:
+      - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-}
+      - MAILCLI_TOKEN_ENCRYPTION_KEY=${MAILCLI_TOKEN_ENCRYPTION_KEY:-iu6SKclrmwsvh1jwTF-QYK4ahkFGu9lKe-_RpHhm3E4=}
+      - MAILCLI_DATABASE_URL=sqlite+aiosqlite:////data/mailcli.db
+      - BACKEND_INTERNAL_UPLOAD_URL=http://backend:8000/api/v1/internal/media/upload
+      - BACKEND_PUBLIC_ORIGIN=${BACKEND_PUBLIC_ORIGIN:-http://localhost:8000}
+      - GMAIL_CLIENT_ID=${GMAIL_CLIENT_ID:-}
+      - GMAIL_CLIENT_SECRET=${GMAIL_CLIENT_SECRET:-}
+      - GMAIL_SCOPE=${GMAIL_SCOPE:-https://www.googleapis.com/auth/gmail.readonly}
+      - GMAIL_AUTHORIZATION_URL=${GMAIL_AUTHORIZATION_URL:-https://accounts.google.com/o/oauth2/v2/auth}
+      - GMAIL_TOKEN_URL=${GMAIL_TOKEN_URL:-https://oauth2.googleapis.com/token}
+      - GMAIL_BASE_URL=${GMAIL_BASE_URL:-https://gmail.googleapis.com}
+      - GMAIL_SUBSCRIPTION_TOPIC=${GMAIL_SUBSCRIPTION_TOPIC:-}
+      - MICROSOFT_CLIENT_ID=${MICROSOFT_CLIENT_ID:-}
+      - MICROSOFT_CLIENT_SECRET=${MICROSOFT_CLIENT_SECRET:-}
+      - MICROSOFT_SCOPE=${MICROSOFT_SCOPE:-User.Read Mail.Read offline_access}
+      - MICROSOFT_AUTHORIZATION_URL=${MICROSOFT_AUTHORIZATION_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize}
+      - MICROSOFT_TOKEN_URL=${MICROSOFT_TOKEN_URL:-https://login.microsoftonline.com/organizations/oauth2/v2.0/token}
+      - MICROSOFT_BASE_URL=${MICROSOFT_BASE_URL:-https://graph.microsoft.com}
+      - MICROSOFT_CLIENT_STATE=${MICROSOFT_CLIENT_STATE:-}
+      - AWS_SES_REGION=${AWS_SES_REGION:-}
+      - AWS_SES_S3_BUCKET_NAME=${AWS_SES_S3_BUCKET_NAME:-}
+      - AWS_SES_ACCESS_KEY_ID=${AWS_SES_ACCESS_KEY_ID:-}
+      - AWS_SES_SECRET_ACCESS_KEY=${AWS_SES_SECRET_ACCESS_KEY:-}
+      - EMAIL_FORWARD_PREFIX=${EMAIL_FORWARD_PREFIX:-documents}
+      - EMAIL_FORWARD_DOMAIN=${EMAIL_FORWARD_DOMAIN:-}
+    volumes:
+      - mailcli-data:/data
+    networks:
+      - stimulir-network
+
+  # accountingcli/doccli are still optional here and can be enabled per environment.
   #
   # accountingcli:
   #   build:
@@ -725,6 +726,6 @@ volumes:
   choreo-data:
   agent-ping-data:
   sandbox-agent-data:
-  # mailcli-data:
+  mailcli-data:
   # accountingcli-data:
   # doccli-data:
