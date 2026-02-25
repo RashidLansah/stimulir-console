@@ -7,6 +7,7 @@ Each research task becomes a durable function with checkpointed steps.
 Flow:
 1. bank_transaction.created event → triggers research function
 2. Research function executes durable steps:
+   - step.run("ingestion", ...) - Mail/accounting/document context pass
    - step.run("browser-research", ...) - Browser automation
    - step.run("aggregate-results", ...) - Aggregate research
    - step.run("compute-confidence", ...) - Calculate confidence
@@ -20,6 +21,8 @@ from typing import Any, Dict, Optional
 from uuid import UUID
 import uuid
 
+import httpx
+
 from app.services.choreo_runtime import choreo
 
 from app.core.config import settings
@@ -27,6 +30,7 @@ from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
+from app.services.finance_ingestion import run_ingestion_for_task
 from app.services import durable_sessions as ds
 from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueRuntime, RunOutcome
 # Outbox removed - using direct Choreo event sending
@@ -42,9 +46,11 @@ LEASE_HEARTBEAT_SECONDS = 30
 # Confidence is stored on a 0–100 scale across the app (see tasks.py, seed data, UI).
 # Tasks below this threshold are queued for research.
 LOW_CONFIDENCE_THRESHOLD = 50
+AUTH_WALL_BLOCK_REASONS = {"waf_block", "login_wall", "policy_login_blocked", "mfa_required"}
 
 STEP_TIMEOUTS = {
     "load-task": 30,
+    "ingestion": 120,
     "browser-research": 480,  # 8 minutes
     "validate-and-retry": 480,  # Same as browser-research - it's doing a full browser run
     "capture-recording": 30,
@@ -129,6 +135,45 @@ def sanitize_for_json(
     return _sanitize(value, 0)
 
 
+def _now_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def _get_auth_mode() -> str:
+    mode = str(getattr(settings, "BOOKKEEPER_AUTH_MODE", "session_only") or "session_only").strip().lower()
+    if mode not in {"session_only", "controlled_login"}:
+        return "session_only"
+    return mode
+
+
+def _compute_auth_profile_state(
+    *,
+    probe_authenticated: bool,
+    probe_blocked_reason: Optional[str],
+    probe_error: Optional[str],
+) -> str:
+    if probe_authenticated:
+        return "healthy"
+    if probe_blocked_reason in {"waf_block", "policy_login_blocked"}:
+        return "blocked"
+    if probe_error:
+        return "unknown"
+    return "stale"
+
+
+def _resolve_reauth_requested_at(existing_data: Dict[str, Any]) -> str:
+    cooldown_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600))
+    existing_value = existing_data.get("reauth_requested_at")
+    if isinstance(existing_value, str):
+        try:
+            existing_dt = datetime.fromisoformat(existing_value)
+            if (datetime.utcnow() - existing_dt).total_seconds() < cooldown_seconds:
+                return existing_value
+        except ValueError:
+            pass
+    return _now_iso()
+
+
 async def _run_step(step, step_id: str, func, *, timeout: Optional[float] = None) -> Any:
     """Run a Choreo step and sanitize the output before persistence."""
     async def _wrapped():
@@ -138,6 +183,28 @@ async def _run_step(step, step_id: str, func, *, timeout: Optional[float] = None
         return sanitize_for_json(result)
 
     return await step.run(step_id, _wrapped, timeout=timeout)
+
+
+async def _run_ingestion_step(task_id: str, business_profile_id: Optional[str]) -> Dict[str, Any]:
+    profile_id = str(business_profile_id or "").strip()
+    if not profile_id:
+        return {
+            "status": "skipped",
+            "skip_research": False,
+            "confidence_score": 0.0,
+            "invoice_found": False,
+            "invoice_extracted": False,
+            "aggregated_result": None,
+            "result_meta": {},
+        }
+
+    async with get_async_session() as db:
+        result = await run_ingestion_for_task(
+            db,
+            task_id=task_id,
+            business_profile_id=profile_id,
+        )
+    return result if isinstance(result, dict) else {"status": "invalid_response", "skip_research": False}
 
 
 _trace_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
@@ -234,6 +301,64 @@ def _is_step_persistence_error(exc: Exception) -> bool:
     )
 
 PLANNED_RESEARCH_STEPS = ["gmail_invoice_search", "gmail_context_search", "calendar_event_search"]
+
+
+def _merge_ingestion_aggregation(
+    aggregated: Dict[str, Any],
+    ingestion_aggregated: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not isinstance(aggregated, dict):
+        aggregated = {}
+    if not isinstance(ingestion_aggregated, dict):
+        return aggregated
+
+    merged = dict(aggregated)
+    merged["invoice_found"] = bool(aggregated.get("invoice_found") or ingestion_aggregated.get("invoice_found"))
+    merged["context_found"] = bool(aggregated.get("context_found") or ingestion_aggregated.get("context_found"))
+    merged["calendar_event_found"] = bool(aggregated.get("calendar_event_found") or ingestion_aggregated.get("calendar_event_found"))
+
+    if not merged.get("invoice_details") and ingestion_aggregated.get("invoice_details"):
+        merged["invoice_details"] = ingestion_aggregated.get("invoice_details")
+    if not merged.get("context_details") and ingestion_aggregated.get("context_details"):
+        merged["context_details"] = ingestion_aggregated.get("context_details")
+
+    merged_tags = set()
+    for tag in aggregated.get("suggested_tags") or []:
+        if isinstance(tag, str):
+            merged_tags.add(tag)
+    for tag in ingestion_aggregated.get("suggested_tags") or []:
+        if isinstance(tag, str):
+            merged_tags.add(tag)
+    if merged_tags:
+        merged["suggested_tags"] = sorted(merged_tags)
+
+    try:
+        research_conf = float(aggregated.get("overall_confidence") or aggregated.get("confidence") or 0.0)
+    except Exception:
+        research_conf = 0.0
+    try:
+        ingestion_conf = float(
+            ingestion_aggregated.get("overall_confidence")
+            or ingestion_aggregated.get("confidence")
+            or 0.0
+        )
+    except Exception:
+        ingestion_conf = 0.0
+
+    boosted = max(research_conf, ingestion_conf)
+    if research_conf > 0 and ingestion_conf > 0:
+        boosted = max(boosted, min(0.98, research_conf + 0.05))
+    merged["overall_confidence"] = round(max(0.0, min(1.0, boosted)), 2)
+
+    if not merged.get("match_quality") and ingestion_aggregated.get("match_quality"):
+        merged["match_quality"] = ingestion_aggregated.get("match_quality")
+    if not merged.get("match_reason") and ingestion_aggregated.get("match_reason"):
+        merged["match_reason"] = ingestion_aggregated.get("match_reason")
+    if not merged.get("candidate_amounts") and ingestion_aggregated.get("candidate_amounts"):
+        merged["candidate_amounts"] = ingestion_aggregated.get("candidate_amounts")
+
+    merged["source"] = "research_plus_ingestion"
+    return merged
 
 
 async def _emit_per_step_traces(
@@ -386,7 +511,97 @@ async def research_bank_transaction(ctx, step):
             "attempt": task_data.get("attempt_count", 1),
         })
 
-        # Step 2: Execute browser research
+        # Step 2: Ingestion agent lane (mailcli/accountingcli/doccli context)
+        current_step = "ingestion"
+        ingestion_result = await _run_step(
+            step,
+            current_step,
+            lambda: _run_ingestion_step(task_id, business_profile_id),
+            timeout=STEP_TIMEOUTS["ingestion"],
+        )
+        if not isinstance(ingestion_result, dict):
+            ingestion_result = {}
+        ingestion_meta = ingestion_result.get("result_meta") if isinstance(ingestion_result.get("result_meta"), dict) else {}
+        ingestion_aggregated = ingestion_result.get("aggregated_result") if isinstance(ingestion_result.get("aggregated_result"), dict) else None
+        ingestion_confidence = float(ingestion_result.get("confidence_score") or 0.0)
+        ingestion_invoice_found = bool(ingestion_result.get("invoice_found"))
+        ingestion_invoice_extracted = bool(ingestion_result.get("invoice_extracted"))
+        skip_research = bool(ingestion_result.get("skip_research"))
+        if isinstance(ingestion_result.get("task_extracted_data"), dict):
+            task_data["extracted_data"] = ingestion_result["task_extracted_data"]
+            task_data["amount"] = (task_data["extracted_data"] or {}).get("amount", task_data.get("amount"))
+            task_data["category"] = (task_data["extracted_data"] or {}).get("category", task_data.get("category"))
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
+            "step_name": "ingestion",
+            "skipped": False,
+            "result": {
+                "status": ingestion_result.get("status"),
+                "invoice_found": ingestion_invoice_found,
+                "invoice_extracted": ingestion_invoice_extracted,
+                "skip_research": skip_research,
+                "confidence": ingestion_confidence,
+            },
+        })
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED, {
+            "confidence": ingestion_confidence,
+            "invoice_found": ingestion_invoice_found,
+            "source": "ingestion_agent",
+        })
+
+        # If ingestion found + extracted a strong invoice signal, bypass browser research.
+        if skip_research:
+            aggregated_from_ingestion = ingestion_aggregated
+            if not isinstance(aggregated_from_ingestion, dict):
+                aggregated_from_ingestion = {
+                    "overall_confidence": ingestion_confidence,
+                    "invoice_found": ingestion_invoice_found,
+                    "context_found": bool((ingestion_meta.get("accounting") or {}).get("matched")) if isinstance(ingestion_meta.get("accounting"), dict) else False,
+                    "calendar_event_found": False,
+                    "invoice_details": (task_data.get("extracted_data") or {}).get("invoice_details") if isinstance(task_data.get("extracted_data"), dict) else None,
+                    "context_details": None,
+                    "event_details": None,
+                    "suggested_tags": ["invoice_found", "auto_matched"],
+                    "all_results": [],
+                    "match_quality": "exact",
+                    "match_reason": "ingestion_skip_research",
+                    "candidate_amounts": [],
+                    "source": "ingestion_agent",
+                }
+            current_step = "finish-research"
+            await _run_step(
+                step,
+                current_step,
+                lambda: _finish_and_graduate(
+                    task_id,
+                    aggregated_from_ingestion,
+                    ingestion_confidence,
+                    {},
+                    business_profile_id,
+                ),
+                timeout=STEP_TIMEOUTS["finish-research"],
+            )
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.GRADUATION_COMPLETED, {
+                "confidence": ingestion_confidence,
+                "outcome": "graduated",
+                "source": "ingestion_agent",
+                "skip_research": True,
+            })
+            logger.info(
+                "Task %s graduated directly from ingestion (confidence=%.2f, invoice_extracted=%s)",
+                task_id,
+                ingestion_confidence,
+                ingestion_invoice_extracted,
+            )
+            return {
+                "task_id": task_id,
+                "outcome": "graduated",
+                "source": "ingestion_agent",
+                "confidence": ingestion_confidence,
+                "skipped_research": True,
+                "steps_completed": step.get_completed_steps(),
+            }
+
+        # Step 3: Execute browser research
         await _emit_trace(task_id, ds.DurableSessionEventTypes.BROWSER_EXECUTION_STARTED, {
             "step": "browser-research",
         })
@@ -426,9 +641,15 @@ async def research_bank_transaction(ctx, step):
         # Policy: retry once with refreshed context, then terminalize as needs_context.
         if isinstance(research_result, dict) and research_result.get("needs_reauth"):
             reauth_reason = str(research_result.get("error") or research_result.get("reason") or "auth_failure")
+            reauth_blocked_reason = (
+                str(research_result.get("blocked_reason") or "").strip().lower()
+                if isinstance(research_result.get("blocked_reason"), str)
+                else None
+            )
             terminalized = await _handle_auth_wall_retry_policy(
                 task_id=task_id,
                 reason=reauth_reason,
+                blocked_reason=reauth_blocked_reason,
                 attempt_count=task_data.get("attempt_count"),
                 run_id=getattr(ctx, "run_id", None),
             )
@@ -475,7 +696,7 @@ async def research_bank_transaction(ctx, step):
             timeout=STEP_TIMEOUTS["validate-and-retry"],
         )
 
-        # Step 3: Capture recording URL (if available)
+        # Step 4: Capture recording URL (if available)
         current_step = "capture-recording"
         recording_data = await _run_step(
             step,
@@ -484,7 +705,7 @@ async def research_bank_transaction(ctx, step):
             timeout=STEP_TIMEOUTS["capture-recording"],
         )
 
-        # Step 4: Aggregate research results
+        # Step 5: Aggregate research results
         current_step = "aggregate-results"
         aggregated = await _run_step(
             step,
@@ -492,6 +713,8 @@ async def research_bank_transaction(ctx, step):
             lambda: _aggregate_results(task_data, research_result),
             timeout=STEP_TIMEOUTS["aggregate-results"],
         )
+        if ingestion_aggregated:
+            aggregated = _merge_ingestion_aggregation(aggregated, ingestion_aggregated)
 
         # Trace: EXTRACTION_COMPUTED (matches legacy _finish_research)
         await _emit_trace(task_id, ds.DurableSessionEventTypes.EXTRACTION_COMPUTED, {
@@ -502,7 +725,7 @@ async def research_bank_transaction(ctx, step):
         # STEP_FAILED is never emitted here — only on total execution failure (line 321)
         await _emit_per_step_traces(task_id, research_result, aggregated)
 
-        # Step 5: Compute confidence score
+        # Step 6: Compute confidence score
         current_step = "compute-confidence"
         confidence = await _run_step(
             step,
@@ -535,7 +758,7 @@ async def research_bank_transaction(ctx, step):
             "history_count": len(research_result.get("history") or []),
         })
 
-        # Step 6: Store browserExecution artifacts for timeline (like legacy worker)
+        # Step 7: Store browserExecution artifacts for timeline (like legacy worker)
         current_step = "store-artifacts"
         await _run_step(
             step,
@@ -546,7 +769,7 @@ async def research_bank_transaction(ctx, step):
             timeout=STEP_TIMEOUTS["store-artifacts"],
         )
 
-        # Step 7: Graduate or return to pending based on output quality.
+        # Step 8: Graduate or return to pending based on output quality.
         #
         # Legacy contract: bank_transaction tasks always graduate IF they produced
         # valid output. But legacy hard-fails tasks that produce invalid output
@@ -997,6 +1220,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     "local_storage": [],
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
+                    "context_age_seconds": int(age_seconds),
                 }
         if stored and stored.refresh_requested:
             logger.info(f"Task {task_id}: stored context needs refresh ({stored.refresh_reason})")
@@ -1145,6 +1369,119 @@ async def _mark_stored_context_needs_refresh(
             logger.info(f"Marked stored context for {business_profile_id} as needing refresh: {reason}")
 
 
+def _extract_local_storage_from_origins(origins: Any) -> list[dict[str, Any]]:
+    """Convert Playwright storage_state origins into browser_use local_storage format."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(origins, list):
+        return out
+
+    for origin_entry in origins:
+        if not isinstance(origin_entry, dict):
+            continue
+        origin = str(origin_entry.get("origin") or "").strip()
+        if not origin:
+            continue
+        kv: dict[str, Any] = {}
+        for item in origin_entry.get("localStorage") or []:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("name")
+            if key is None:
+                continue
+            kv[str(key)] = str(item.get("value") or "")
+        out.append({"origin": origin, "data": kv})
+    return out
+
+
+def _build_origins_from_local_storage(local_storage: Any) -> list[dict[str, Any]]:
+    """Convert browser_use local_storage format into Playwright storage_state origins."""
+    origins: list[dict[str, Any]] = []
+    if not isinstance(local_storage, list):
+        return origins
+
+    for entry in local_storage:
+        if not isinstance(entry, dict):
+            continue
+        origin = str(entry.get("origin") or "").strip()
+        if not origin:
+            continue
+        data = entry.get("data") or {}
+        if not isinstance(data, dict):
+            continue
+        ls_items: list[dict[str, str]] = []
+        for k, v in data.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            ls_items.append({"name": key, "value": str(v or "")})
+        origins.append({"origin": origin, "localStorage": ls_items})
+    return origins
+
+
+async def _probe_research_auth_state(
+    *,
+    task_id: Optional[str],
+    storage_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """LLM-free auth probe against research-browser-service /probe-auth."""
+    service_url = str(getattr(settings, "RESEARCH_BROWSER_SERVICE_URL", "") or "").strip()
+    if not service_url:
+        return {
+            "authenticated": False,
+            "blocked_reason": None,
+            "final_url": None,
+            "message": "research_browser_service_unconfigured",
+        }
+
+    timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.post(
+                f"{service_url.rstrip('/')}/probe-auth",
+                json={
+                    "provider": "google",
+                    "task_id": task_id,
+                    "storage_state": storage_state,
+                },
+            )
+            resp.raise_for_status()
+            payload = resp.json() if resp.content else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            return {
+                "authenticated": bool(payload.get("authenticated")),
+                "blocked_reason": payload.get("blocked_reason"),
+                "final_url": payload.get("final_url"),
+                "message": payload.get("message"),
+            }
+    except Exception as exc:
+        logger.warning("Task %s: research auth probe failed: %s", task_id, exc)
+        return {
+            "authenticated": False,
+            "blocked_reason": None,
+            "final_url": None,
+            "message": str(exc),
+        }
+
+
+async def _persist_task_auth_diagnostics(
+    task_id: str,
+    diagnostics: Dict[str, Any],
+) -> None:
+    """Persist additive auth diagnostics for execution detail surfaces."""
+    from sqlalchemy import select
+
+    async with get_async_session() as db:
+        res = await db.execute(select(Task).where(Task.id == UUID(task_id)))
+        task = res.scalar_one_or_none()
+        if not task:
+            return
+        existing = dict(task.extracted_data) if isinstance(task.extracted_data, dict) else {}
+        existing.update(diagnostics)
+        task.extracted_data = existing
+        await db.commit()
+
+
 async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]:
     """
     Execute browser-based research for the task using dedicated research-browser-service.
@@ -1158,18 +1495,220 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     task_id = task_data.get("id")
     extracted_data = task_data.get("extracted_data", {})
     business_profile_id = task_data.get("business_profile_id")
+    auth_mode = _get_auth_mode()
+    auth_handoff_source = "cookies_only"
+    takeover_storage_state_used = False
+    takeover_origins: list[dict[str, Any]] = []
+    context_freshness_seconds: Optional[int] = None
 
-    # Use pre-fetched browser context from _load_task (saves DB session)
+    # Prefer one-shot takeover storage_state when available/fresh.
+    takeover_storage_state = extracted_data.get("research_takeover_storage_state") if isinstance(extracted_data, dict) else None
+    takeover_storage_state_at = extracted_data.get("research_takeover_storage_state_at") if isinstance(extracted_data, dict) else None
+
     browser_ctx = task_data.get("_browser_ctx")
-    if not browser_ctx:
-        # Fallback: fetch from DB (shouldn't happen normally)
-        browser_ctx = await _get_browser_context(task_data)
-    cookies = browser_ctx.get("cookies", [])
-    local_storage = browser_ctx.get("local_storage", [])
-    extension_context = browser_ctx.get("extension_context", {})
+    cookies: list[dict[str, Any]] = []
+    local_storage: list[dict[str, Any]] = []
+    extension_context: dict[str, Any] = {}
+
+    if isinstance(takeover_storage_state, dict):
+        takeover_fresh = True
+        if isinstance(takeover_storage_state_at, str) and takeover_storage_state_at:
+            try:
+                takeover_age_s = (datetime.utcnow() - datetime.fromisoformat(takeover_storage_state_at)).total_seconds()
+                takeover_ttl_s = int(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TTL_SECONDS", 300) or 300)
+                takeover_fresh = takeover_age_s <= max(30, takeover_ttl_s)
+            except (TypeError, ValueError):
+                takeover_fresh = True
+        if takeover_fresh:
+            raw_cookies = takeover_storage_state.get("cookies")
+            raw_origins = takeover_storage_state.get("origins")
+            if isinstance(raw_cookies, list):
+                cookies = [dict(c) for c in raw_cookies if isinstance(c, dict)]
+            local_storage = _extract_local_storage_from_origins(raw_origins)
+            if isinstance(raw_origins, list):
+                takeover_origins = [dict(o) for o in raw_origins if isinstance(o, dict)]
+            if cookies:
+                auth_handoff_source = "storage_state"
+                takeover_storage_state_used = True
+                logger.info(
+                    "Task %s: using one-shot research takeover storage_state (%s cookies, %s origins)",
+                    task_id,
+                    len(cookies),
+                    len(raw_origins) if isinstance(raw_origins, list) else 0,
+                )
+
+    if not cookies:
+        # Use pre-fetched browser context from _load_task (saves DB session)
+        if not browser_ctx:
+            # Fallback: fetch from DB (shouldn't happen normally)
+            browser_ctx = await _get_browser_context(task_data)
+        cookies = browser_ctx.get("cookies", [])
+        local_storage = browser_ctx.get("local_storage", [])
+        extension_context = browser_ctx.get("extension_context", {})
+        freshness_raw = browser_ctx.get("context_age_seconds")
+        if isinstance(freshness_raw, (int, float)):
+            context_freshness_seconds = int(freshness_raw)
 
     if not cookies:
         logger.warning(f"Task {task_id}: no auth cookies available — browser research may fail")
+
+    reauth_requested_at = _resolve_reauth_requested_at(extracted_data if isinstance(extracted_data, dict) else {})
+    auth_probe_at: Optional[str] = None
+    auth_probe_final_url: Optional[str] = None
+    auth_probe_blocked_reason: Optional[str] = None
+    auth_probe_message: Optional[str] = None
+    auth_state = "unknown"
+    auth_profile_state = "unknown"
+    requires_handoff = False
+
+    # Mirror bookkeeper auth lifecycle: deterministic auth probe before browser-use execution.
+    probe_origins = takeover_origins or _build_origins_from_local_storage(local_storage)
+    storage_state_for_probe = {
+        "cookies": cookies if isinstance(cookies, list) else [],
+        "origins": probe_origins if isinstance(probe_origins, list) else [],
+    }
+    if cookies:
+        skip_probe = False
+        pt_takeover_at = (
+            extracted_data.get("takeover_completed_at")
+            if isinstance(extracted_data, dict)
+            else None
+        )
+        if isinstance(pt_takeover_at, str) and pt_takeover_at and auth_handoff_source == "storage_state":
+            try:
+                grace_s = int(getattr(settings, "BOOKKEEPER_POST_TAKEOVER_GRACE_SECONDS", 90) or 90)
+                since_takeover = (datetime.utcnow() - datetime.fromisoformat(pt_takeover_at)).total_seconds()
+                if since_takeover <= grace_s:
+                    skip_probe = True
+                    auth_state = "authenticated"
+                    auth_profile_state = "unknown"
+                    await _emit_trace(
+                        task_id,
+                        ds.DurableSessionEventTypes.AUTH_PREFLIGHT_OK,
+                        {
+                            "auth_state": auth_state,
+                            "auth_mode": auth_mode,
+                            "probe_final_url": None,
+                            "post_takeover_skip": True,
+                            "seconds_since_takeover": round(since_takeover, 1),
+                        },
+                    )
+            except (TypeError, ValueError):
+                pass
+
+        if not skip_probe:
+            probe = await _probe_research_auth_state(
+                task_id=str(task_id) if task_id else None,
+                storage_state=storage_state_for_probe,
+            )
+            auth_probe_at = _now_iso()
+            auth_probe_final_url = str(probe.get("final_url") or "").strip() or None
+            auth_probe_blocked_reason = str(probe.get("blocked_reason") or "").strip() or None
+            auth_probe_message = str(probe.get("message") or "").strip() or None
+            probe_authenticated = bool(probe.get("authenticated"))
+            auth_profile_state = _compute_auth_profile_state(
+                probe_authenticated=probe_authenticated,
+                probe_blocked_reason=auth_probe_blocked_reason,
+                probe_error=auth_probe_message if not probe_authenticated else None,
+            )
+
+            if probe_authenticated:
+                auth_state = "authenticated"
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PREFLIGHT_OK,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "probe_final_url": auth_probe_final_url,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+            elif auth_probe_blocked_reason in AUTH_WALL_BLOCK_REASONS:
+                auth_state = "unauthenticated"
+                requires_handoff = True
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PROBE_UNAUTHENTICATED,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "blocked_reason": auth_probe_blocked_reason,
+                        "probe_final_url": auth_probe_final_url,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+            else:
+                auth_state = "unknown" if auth_probe_message else "unauthenticated"
+                await _emit_trace(
+                    task_id,
+                    ds.DurableSessionEventTypes.AUTH_PREFLIGHT_FAILED,
+                    {
+                        "auth_state": auth_state,
+                        "auth_mode": auth_mode,
+                        "probe_message": auth_probe_message,
+                        "probe_final_url": auth_probe_final_url,
+                        "auth_profile_state": auth_profile_state,
+                    },
+                )
+
+    diagnostics: Dict[str, Any] = {
+        "auth_state": auth_state,
+        "auth_policy": auth_mode,
+        "auth_profile_state": auth_profile_state,
+        "research_auth_handoff_source": auth_handoff_source,
+    }
+    if isinstance(context_freshness_seconds, int):
+        diagnostics["context_freshness_seconds"] = context_freshness_seconds
+    if isinstance(auth_probe_final_url, str) and auth_probe_final_url:
+        diagnostics["auth_probe_final_url"] = auth_probe_final_url
+    if isinstance(auth_probe_at, str) and auth_probe_at:
+        diagnostics["auth_probe_at"] = auth_probe_at
+    if auth_probe_at:
+        diagnostics["auth_state_probe"] = {
+            "authenticated": auth_state == "authenticated",
+            "final_url": auth_probe_final_url,
+            "blocked_reason": auth_probe_blocked_reason,
+            "message": auth_probe_message,
+            "ts": auth_probe_at,
+        }
+    if isinstance(browser_ctx, dict) and browser_ctx.get("context_request_id"):
+        diagnostics["browser_context_request_id"] = str(browser_ctx.get("context_request_id"))
+    if requires_handoff:
+        diagnostics["reauth_requested_at"] = reauth_requested_at
+        diagnostics["reauth_handoff_required"] = True
+        diagnostics["blocked_reason"] = auth_probe_blocked_reason or "login_wall"
+    elif auth_state == "authenticated":
+        diagnostics["reauth_handoff_required"] = False
+        diagnostics["blocked_reason"] = None
+    if task_id:
+        await _persist_task_auth_diagnostics(str(task_id), diagnostics)
+    if isinstance(extracted_data, dict):
+        extracted_data.update(diagnostics)
+        task_data["extracted_data"] = extracted_data
+
+    if requires_handoff:
+        if business_profile_id:
+            await _mark_stored_context_needs_refresh(
+                business_profile_id,
+                reason=f"auth_preflight: {(auth_probe_blocked_reason or 'login_wall')[:200]}",
+            )
+        return {
+            "success": False,
+            "needs_reauth": True,
+            "reason": "auth_preflight_blocked",
+            "error": "Authentication required for Gmail/Calendar context. Manual takeover is required.",
+            "blocked_reason": auth_probe_blocked_reason or "login_wall",
+            "auth_state": "unauthenticated",
+            "context_freshness_seconds": context_freshness_seconds,
+            "reauth_handoff_required": True,
+            "auth_policy": auth_mode,
+            "auth_probe_final_url": auth_probe_final_url,
+            "auth_probe_at": auth_probe_at or reauth_requested_at,
+            "auth_profile_state": auth_profile_state,
+            "reauth_requested_at": reauth_requested_at,
+            "research_auth_handoff_source": auth_handoff_source,
+        }
 
     # Use pre-fetched prompts from _load_task (saves DB session)
     prompts = task_data.get("_prompts")
@@ -1233,6 +1772,21 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             attempt_count=task_data.get("attempt_count", 1),
             browser_service_url=settings.RESEARCH_BROWSER_SERVICE_URL or None,
         )
+        if isinstance(result, dict):
+            result.setdefault("auth_state", auth_state)
+            result.setdefault("auth_policy", auth_mode)
+            result.setdefault("auth_profile_state", auth_profile_state)
+            if auth_probe_final_url:
+                result.setdefault("auth_probe_final_url", auth_probe_final_url)
+            if auth_probe_at:
+                result.setdefault("auth_probe_at", auth_probe_at)
+            if isinstance(context_freshness_seconds, int):
+                result.setdefault("context_freshness_seconds", context_freshness_seconds)
+            result.setdefault("research_auth_handoff_source", auth_handoff_source)
+            if result.get("needs_reauth"):
+                result.setdefault("blocked_reason", auth_probe_blocked_reason or "login_wall")
+                result.setdefault("reauth_handoff_required", True)
+                result.setdefault("reauth_requested_at", reauth_requested_at)
         # Check for auth failure in result (detect_auth_failure_in_result sets needs_reauth
         # in _execute_remote, but we also need to mark stored context for refresh here)
         if result and result.get("needs_reauth") and business_profile_id:
@@ -1264,6 +1818,27 @@ Look for pricing pages or invoices that match {currency} {amount}."""
 
             reason = (result or {}).get("reason") or (result or {}).get("message") or "agent stopped"
             raise RuntimeError(f"Browser research failed for task {task_id}: {reason}")
+        if (
+            isinstance(result, dict)
+            and result.get("success")
+            and takeover_storage_state_used
+            and isinstance(extracted_data, dict)
+        ):
+            try:
+                from sqlalchemy import select
+
+                async with get_async_session() as db:
+                    task_res = await db.execute(select(Task).where(Task.id == UUID(str(task_id))))
+                    task = task_res.scalar_one_or_none()
+                    if task and isinstance(task.extracted_data, dict):
+                        updated = dict(task.extracted_data)
+                        updated.pop("research_takeover_storage_state", None)
+                        updated.pop("research_takeover_storage_state_at", None)
+                        updated["research_auth_handoff_source"] = "storage_state"
+                        task.extracted_data = updated
+                        await db.commit()
+            except Exception:
+                logger.exception("Task %s: failed to clear one-shot research takeover storage_state", task_id)
         return result
     except RuntimeError:
         raise
@@ -1346,7 +1921,7 @@ async def _validate_and_retry_output(
     raw_output = research_result.get("output") if research_result else None
 
     if _validate_output(raw_output):
-        logger.info(f"Output validation passed — structured JSON with step keys")
+        logger.info("Output validation passed — structured JSON with step keys")
         return research_result
 
     logger.warning(
@@ -1885,10 +2460,15 @@ async def _finish_and_graduate(
             "reauth_reason",
             "reauth_detected_at",
             "last_reauth_attempt_count",
+            "blocked_reason",
+            "needs_context_reason",
         ):
             existing_data.pop(key, None)
         existing_data["research_results"] = aggregated
         existing_data["research_completed_at"] = datetime.utcnow().isoformat()
+        existing_data["auth_state"] = "authenticated"
+        existing_data["auth_profile_state"] = "healthy"
+        existing_data["reauth_handoff_required"] = False
         task.extracted_data = existing_data
         task.confidence_score = confidence
 
@@ -1950,6 +2530,9 @@ async def _update_task(
             existing_data = task.extracted_data or {}
             existing_data["research_results"] = aggregated
             existing_data["research_completed_at"] = datetime.utcnow().isoformat()
+            existing_data["auth_state"] = "authenticated"
+            existing_data["auth_profile_state"] = "healthy"
+            existing_data["reauth_handoff_required"] = False
             task.extracted_data = existing_data
             task.confidence_score = confidence
 
@@ -2131,12 +2714,16 @@ async def _handle_auth_wall_retry_policy(
     task_id: str,
     *,
     reason: str,
+    blocked_reason: Optional[str],
     attempt_count: Optional[int],
     run_id: Optional[Any],
 ) -> bool:
     """Retry once on auth-wall, then mark task as explicit reauth-needed."""
     async with get_async_session() as db:
-        from sqlalchemy import select
+        from sqlalchemy import select, and_
+        from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+        from app.services.browser_context_rules import get_required_domains, get_required_storage_types
+        from app.services.crypto import ContextCrypto
         result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
         task = result.scalar_one_or_none()
         if not task:
@@ -2158,9 +2745,27 @@ async def _handle_auth_wall_retry_policy(
 
         retry_exhausted = retry_count >= 2
         if retry_exhausted:
+            classified_blocked_reason = "login_wall"
+            if isinstance(blocked_reason, str):
+                normalized = blocked_reason.strip().lower()
+                if normalized in AUTH_WALL_BLOCK_REASONS:
+                    classified_blocked_reason = normalized
+            reason_lower = str(reason or "").lower()
+            if any(token in reason_lower for token in ("captcha", "akamai", "access denied", "waf", "challenge")):
+                classified_blocked_reason = "waf_block"
             existing_data["auth_blocked"] = True
             existing_data["reauth_required"] = True
             existing_data["auth_reauth_retry_exhausted"] = True
+            existing_data["reauth_handoff_required"] = True
+            existing_data["auth_state"] = "unauthenticated"
+            existing_data["auth_profile_state"] = "blocked"
+            existing_data["blocked_reason"] = classified_blocked_reason
+            existing_data["auth_policy"] = _get_auth_mode()
+            existing_data["reauth_requested_at"] = _resolve_reauth_requested_at(existing_data)
+            existing_data["needs_context_reason"] = (
+                "Session refresh required to access Gmail/Calendar context. "
+                "Start takeover to refresh your session."
+            )
             task.status = TaskStatus.NEEDS_CONTEXT.value
             task.lease_id = None
             task.leased_by = None
@@ -2175,6 +2780,60 @@ async def _handle_auth_wall_retry_policy(
             if "needs_reauth" not in tags:
                 tags.append("needs_reauth")
             task.tags = tags
+
+            # Ensure a BrowserContextRequest anchor exists so takeover CTA is actionable.
+            browser_context_request_id = None
+            try:
+                ttl_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600) or 600)
+                expires_at = now + timedelta(seconds=max(300, ttl_seconds))
+
+                req_res = await db.execute(
+                    select(BrowserContextRequest)
+                    .where(
+                        and_(
+                            BrowserContextRequest.task_id == task.id,
+                            BrowserContextRequest.business_profile_id == task.business_profile_id,
+                        )
+                    )
+                    .order_by(BrowserContextRequest.created_at.desc())
+                    .limit(1)
+                )
+                req = req_res.scalar_one_or_none()
+                if req:
+                    req.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
+                    req.expires_at = expires_at
+                    meta = dict(req.context_metadata or {})
+                    meta["blocked_reason"] = classified_blocked_reason
+                    meta["reauth_requested_at"] = now.isoformat()
+                    req.context_metadata = meta
+                    browser_context_request_id = req.id
+                else:
+                    crypto = ContextCrypto()
+                    domains = get_required_domains(task) or [".google.com", "mail.google.com", "calendar.google.com"]
+                    storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
+                    req = BrowserContextRequest(
+                        task_id=task.id,
+                        business_profile_id=task.business_profile_id,
+                        domains=domains,
+                        storage_types=storage_types,
+                        public_key=crypto.public_key,
+                        private_key_encrypted=crypto.encrypted_private_key,
+                        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+                        expires_at=expires_at,
+                        context_metadata={
+                            "blocked_reason": classified_blocked_reason,
+                            "reauth_requested_at": now.isoformat(),
+                            "created_by": CHOREO_WORKER_ID,
+                        },
+                    )
+                    db.add(req)
+                    await db.flush()
+                    browser_context_request_id = req.id
+            except Exception:
+                logger.exception("Task %s: failed to ensure BrowserContextRequest for research takeover", task_id)
+
+            if browser_context_request_id:
+                existing_data["browser_context_request_id"] = str(browser_context_request_id)
 
         task.extracted_data = existing_data
         await db.commit()
@@ -2309,7 +2968,7 @@ async def _notify_reconciliation_ready(reconciliation_id: str) -> None:
                 notification_type=NotificationType.TASK_NEEDS_REVIEW.value,
                 priority=NotificationPriority.NORMAL.value,
                 title="Reconciliation Ready",
-                message=f"Bank transaction research complete. Ready for review.",
+                message="Bank transaction research complete. Ready for review.",
                 data={"task_id": str(task.id)},
             )
 

@@ -31,6 +31,17 @@ def _is_xero_authenticated(final_url: str | None) -> bool:
     return False
 
 
+def _is_google_authenticated(final_url: str | None) -> bool:
+    if not final_url:
+        return False
+    url = final_url.lower()
+    if "accounts.google.com" in url:
+        return False
+    if "mail.google.com" in url or "calendar.google.com" in url:
+        return True
+    return False
+
+
 def _detect_blocked_reason(final_url: str | None, page_html: str | None) -> Optional[str]:
     url = (final_url or "").lower()
     html = (page_html or "").lower()
@@ -64,6 +75,40 @@ def _detect_blocked_reason(final_url: str | None, page_html: str | None) -> Opti
     ):
         return "waf_block"
     return None
+
+
+def _detect_google_blocked_reason(final_url: str | None, page_html: str | None) -> Optional[str]:
+    url = (final_url or "").lower()
+    html = (page_html or "").lower()
+
+    if "accounts.google.com" in url:
+        if (
+            "/challenge/" in url
+            or "/v3/signin/challenge" in url
+            or "two-step verification" in html
+            or "verify it’s you" in html
+            or "confirm it’s you" in html
+        ):
+            return "mfa_required"
+        if "wrong password" in html or "couldn’t sign you in" in html or "couldn't sign you in" in html:
+            return "invalid_credentials"
+        return "login_wall"
+
+    if (
+        "access denied" in html
+        or "captcha" in html
+        or "unusual traffic" in html
+        or "try again later" in html
+        or "challenge" in html
+    ):
+        return "waf_block"
+    return None
+
+
+def _provider_entry_url(provider: str) -> str:
+    if provider == "google":
+        return "https://mail.google.com/mail/u/0/#inbox"
+    return "https://go.xero.com/"
 
 
 @dataclass
@@ -202,6 +247,46 @@ async def _create_xero_session(business_profile_id: str, cookies: Optional[list[
     )
 
 
+async def _create_google_session(business_profile_id: str, cookies: Optional[list[dict[str, Any]]]) -> AuthSession:
+    pw = await _get_playwright()
+    browser = await pw.chromium.launch(
+        headless=False,
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--window-size=1280,800",
+        ],
+    )
+    context = await browser.new_context(viewport={"width": 1280, "height": 800})
+    if cookies:
+        try:
+            await context.add_cookies(cookies)
+        except Exception:
+            pass
+    page = await context.new_page()
+    entry_url = _provider_entry_url("google")
+    try:
+        await page.goto(entry_url, wait_until="domcontentloaded")
+    except TypeError:
+        await page.goto(entry_url)
+    await asyncio.sleep(1.0)
+
+    now = _utcnow()
+    session_id = str(uuid.uuid4())
+    return AuthSession(
+        session_id=session_id,
+        provider="google",
+        business_profile_id=business_profile_id,
+        created_at=now,
+        expires_at=now + timedelta(seconds=SESSION_TTL_SECONDS),
+        browser=browser,
+        context=context,
+        page=page,
+    )
+
+
 def _viewer_url_for_session(session_id: str) -> str:
     return f"{PUBLIC_BASE_URL}/sessions/{session_id}"
 
@@ -223,6 +308,30 @@ async def _xero_auth_snapshot(sess: AuthSession) -> tuple[Optional[str], Optiona
     blocked = _detect_blocked_reason(final_url, page_html)
     authenticated = _is_xero_authenticated(final_url) and blocked is None
     return final_url, page_html, blocked, authenticated
+
+
+async def _google_auth_snapshot(sess: AuthSession) -> tuple[Optional[str], Optional[str], Optional[str], bool]:
+    final_url: Optional[str]
+    try:
+        final_url = sess.page.url
+    except Exception:
+        final_url = None
+
+    page_html: Optional[str]
+    try:
+        page_html = await sess.page.content()
+    except Exception:
+        page_html = None
+
+    blocked = _detect_google_blocked_reason(final_url, page_html)
+    authenticated = _is_google_authenticated(final_url) and blocked is None
+    return final_url, page_html, blocked, authenticated
+
+
+async def _auth_snapshot(sess: AuthSession) -> tuple[Optional[str], Optional[str], Optional[str], bool]:
+    if sess.provider == "google":
+        return await _google_auth_snapshot(sess)
+    return await _xero_auth_snapshot(sess)
 
 
 async def _xero_extract_mfa_hint(sess: AuthSession) -> Optional[str]:
@@ -258,11 +367,14 @@ async def health() -> dict:
 @app.post("/sessions", response_model=SessionCreateResponse)
 async def create_session(req: SessionCreateRequest) -> SessionCreateResponse:
     provider = (req.provider or "").lower()
-    if provider != "xero":
+    if provider not in {"xero", "google"}:
         raise HTTPException(status_code=400, detail="unsupported provider")
 
     async with _lock:
-        sess = await _create_xero_session(req.business_profile_id, req.cookies)
+        if provider == "google":
+            sess = await _create_google_session(req.business_profile_id, req.cookies)
+        else:
+            sess = await _create_xero_session(req.business_profile_id, req.cookies)
         _sessions[sess.session_id] = sess
         return SessionCreateResponse(
             session_id=sess.session_id,
@@ -279,7 +391,7 @@ async def session_status(session_id: str) -> SessionStatusResponse:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
 
-    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+    final_url, page_html, blocked, authenticated = await _auth_snapshot(sess)
     return SessionStatusResponse(
         session_id=session_id,
         provider=sess.provider,
@@ -297,7 +409,7 @@ async def complete_session(session_id: str) -> SessionCompleteResponse:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
 
-    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+    final_url, page_html, blocked, authenticated = await _auth_snapshot(sess)
 
     cookies: list[dict[str, Any]] = []
     try:
@@ -323,7 +435,7 @@ async def complete_session(session_id: str) -> SessionCompleteResponse:
 
     return SessionCompleteResponse(
         session_id=session_id,
-        provider="xero",
+        provider=sess.provider,
         authenticated=authenticated,
         final_url=final_url,
         blocked_reason=blocked,
@@ -1088,6 +1200,130 @@ def _render_takeover_page_v2(session_id: str) -> str:
     return html.replace("__SESSION_ID_JSON__", session_id_json).replace("__NOVNC_PORT__", port_str)
 
 
+def _render_takeover_page_google(session_id: str) -> str:
+    """Minimal provider-specific takeover UI for Google sessions."""
+    session_id_json = json.dumps(session_id)
+    port_str = str(NOVNC_PUBLIC_PORT)
+
+    html = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <title>Stimulir Managed Auth</title>
+    <style>
+      html, body { height: 100%; margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background: #fff; color: #0b1220; }
+      .wrap { display: flex; flex-direction: column; height: 100%; }
+      .top { display:flex; align-items:center; justify-content:space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid rgba(15,23,42,0.12); background: rgba(255,255,255,0.95); }
+      .title { font-weight: 700; }
+      .sub { font-size: 12px; color: #6b7280; }
+      .actions { display:flex; gap: 8px; flex-wrap: wrap; }
+      .btn { border: 1px solid rgba(15,23,42,0.14); background: #fff; border-radius: 10px; padding: 9px 12px; cursor: pointer; font-weight: 600; }
+      .btn.primary { border-color: rgba(201,160,122,0.45); background: rgba(201,160,122,0.14); }
+      .main { flex: 1; display: grid; grid-template-columns: 360px 1fr; gap: 12px; padding: 12px; }
+      .card { border: 1px solid rgba(15,23,42,0.12); border-radius: 12px; overflow: hidden; background: #fff; }
+      .card .hd { padding: 10px 12px; border-bottom: 1px solid rgba(15,23,42,0.10); font-weight: 700; }
+      .card .bd { padding: 12px; font-size: 13px; color: #111827; }
+      .status { margin-top: 10px; font-size: 12px; color: #6b7280; }
+      iframe { width: 100%; height: calc(100vh - 108px); border: 0; background: #0b1220; }
+      @media (max-width: 980px) {
+        .main { grid-template-columns: 1fr; }
+        iframe { height: 65vh; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="top">
+        <div>
+          <div class="title">Stimulir Managed Auth</div>
+          <div class="sub">Provider: Google</div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btnRefresh">Refresh status</button>
+          <button class="btn primary" id="btnDone">Snapshot session</button>
+        </div>
+      </div>
+      <div class="main">
+        <div class="card">
+          <div class="hd">Takeover steps</div>
+          <div class="bd">
+            1. Sign in to your Google account in the remote browser.<br/>
+            2. Open Gmail/Calendar to confirm the authenticated session.<br/>
+            3. Click <strong>Snapshot session</strong>.<br/>
+            4. Return to Stimulir and click <strong>Resume Automation</strong>.
+            <div class="status" id="status">Status: loading…</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="hd">Remote browser</div>
+          <iframe id="vncFrame"></iframe>
+        </div>
+      </div>
+    </div>
+    <script>
+      const sessionId = __SESSION_ID_JSON__;
+      const NOVNC_PORT = __NOVNC_PORT__;
+      const statusEl = document.getElementById('status');
+      const vnc = document.getElementById('vncFrame');
+      const baseHost = window.location.hostname;
+
+      function ensureRemoteOpen() {
+        if (vnc.src) return;
+        const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+        vnc.src = `${proto}//${baseHost}:${NOVNC_PORT}/vnc.html?autoconnect=true&reconnect=true&resize=remote&path=websockify&host=${baseHost}&port=${NOVNC_PORT}`;
+      }
+
+      async function refreshStatus() {
+        try {
+          const resp = await fetch(`/sessions/${sessionId}/status`, { headers: { 'accept': 'application/json' } });
+          if (!resp.ok) {
+            statusEl.textContent = `Status: error (${resp.status})`;
+            return;
+          }
+          const data = await resp.json();
+          if (data.authenticated) {
+            statusEl.textContent = 'Status: authenticated';
+          } else {
+            statusEl.textContent = data.blocked_reason
+              ? `Status: unauthenticated (${data.blocked_reason})`
+              : 'Status: unauthenticated';
+          }
+        } catch (e) {
+          statusEl.textContent = 'Status: error (' + String(e) + ')';
+        }
+      }
+
+      async function complete() {
+        try {
+          statusEl.textContent = 'Completing…';
+          const resp = await fetch(`/sessions/${sessionId}/complete`, { method: 'POST' });
+          const data = await resp.json();
+          if (!resp.ok) {
+            statusEl.textContent = `Complete failed: ${data?.detail || resp.status}`;
+            return;
+          }
+          if (data.authenticated) {
+            statusEl.textContent = 'Completed: authenticated. Return to Stimulir and click Resume Automation.';
+          } else {
+            statusEl.textContent = `Completed: still unauthenticated (${data.blocked_reason || 'unknown'}).`;
+          }
+        } catch (e) {
+          statusEl.textContent = 'Complete failed: ' + String(e);
+        }
+      }
+
+      document.getElementById('btnRefresh').addEventListener('click', refreshStatus);
+      document.getElementById('btnDone').addEventListener('click', complete);
+      ensureRemoteOpen();
+      refreshStatus();
+      setInterval(refreshStatus, 5000);
+    </script>
+  </body>
+</html>"""
+    return html.replace("__SESSION_ID_JSON__", session_id_json).replace("__NOVNC_PORT__", port_str)
+
+
 @app.get("/debug/novnc")
 async def debug_novnc() -> JSONResponse:
     """Return useful runtime diagnostics for debugging blank/reset noVNC views."""
@@ -1124,6 +1360,8 @@ async def session_view(session_id: str) -> str:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    if sess.provider == "google":
+        return _render_takeover_page_google(session_id)
     return _render_takeover_page_v2(session_id)
 
 
@@ -1149,6 +1387,8 @@ async def assisted_login(session_id: str, req: AssistedLoginRequest) -> Assisted
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    if sess.provider != "xero":
+        raise HTTPException(status_code=400, detail="assisted-login is only supported for xero sessions")
 
     # Force to login page for deterministic selectors.
     try:
@@ -1217,6 +1457,8 @@ async def assisted_mfa(session_id: str, req: AssistedMfaRequest) -> AssistedLogi
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    if sess.provider != "xero":
+        raise HTTPException(status_code=400, detail="assisted-mfa is only supported for xero sessions")
 
     code_loc = sess.page.locator(
         "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
@@ -1326,6 +1568,8 @@ async def open_xero_login(session_id: str) -> dict:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    if sess.provider != "xero":
+        raise HTTPException(status_code=400, detail="open-xero-login is only supported for xero sessions")
 
     try:
         await sess.page.goto("https://login.xero.com/identity/user/login", wait_until="domcontentloaded")

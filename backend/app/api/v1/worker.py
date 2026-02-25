@@ -17,6 +17,7 @@ from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
+from app.models.finance_documents import IngestionRun
 from pydantic import BaseModel
 from typing import Optional, Literal, AsyncGenerator
 from datetime import datetime, timedelta
@@ -1203,6 +1204,7 @@ class ExecutionDetailResponse(BaseModel):
     completion_gate: Literal["browser_verification", "json", "evidence", "none"] = "none"
     completion_gate_reason: Optional[str] = None
     bookkeeper_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
+    research_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
     lease_age_seconds: Optional[int] = None
     last_durable_event_at: Optional[str] = None
     stalled: bool = False
@@ -1844,7 +1846,7 @@ async def get_execution_detail(
         not browser_context_request_id
         and task.business_profile_id
         and (reauth_handoff_required or auth_state == "unauthenticated")
-        and (task.task_type in {"bookkeeping", "reconciliation"})
+        and (task.task_type in {"bookkeeping", "reconciliation", "bank_transaction"})
     ):
         try:
             from app.services.crypto import ContextCrypto
@@ -1854,7 +1856,7 @@ async def get_execution_detail(
             ttl_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600) or 600)
             expires_at = now + timedelta(seconds=max(300, ttl_seconds))
             crypto = ContextCrypto()
-            domains = get_required_domains(task) or [".xero.com", "login.xero.com", "go.xero.com"]
+            domains = get_required_domains(task) or [".google.com", "mail.google.com", "calendar.google.com"]
             storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
 
             req = BrowserContextRequest(
@@ -1930,6 +1932,7 @@ async def get_execution_detail(
     completion_gate: Literal["browser_verification", "json", "evidence", "none"] = "none"
     completion_gate_reason = None
     bookkeeper_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
+    research_auth_handoff_source: Optional[Literal["cookies_only", "storage_state"]] = None
     if isinstance(extracted_data, dict):
         if isinstance(extracted_data.get("bookkeeper_evidence_summary"), dict):
             bookkeeper_evidence = extracted_data.get("bookkeeper_evidence_summary")
@@ -1940,6 +1943,9 @@ async def get_execution_detail(
         handoff_raw = str(extracted_data.get("bookkeeper_auth_handoff_source") or "").strip().lower()
         if handoff_raw in {"cookies_only", "storage_state"}:
             bookkeeper_auth_handoff_source = handoff_raw  # type: ignore[assignment]
+        research_handoff_raw = str(extracted_data.get("research_auth_handoff_source") or "").strip().lower()
+        if research_handoff_raw in {"cookies_only", "storage_state"}:
+            research_auth_handoff_source = research_handoff_raw  # type: ignore[assignment]
 
     # Lease/stall diagnostics (additive, safe for non-bookkeeper tasks).
     now = datetime.utcnow()
@@ -2015,6 +2021,7 @@ async def get_execution_detail(
         completion_gate=completion_gate,
         completion_gate_reason=str(completion_gate_reason) if completion_gate_reason else None,
         bookkeeper_auth_handoff_source=bookkeeper_auth_handoff_source,
+        research_auth_handoff_source=research_auth_handoff_source,
         lease_age_seconds=lease_age_seconds,
         last_durable_event_at=last_event_at.isoformat() if last_event_at else None,
         stalled=stalled,
@@ -2376,6 +2383,131 @@ class BookkeeperStatusResponse(BaseModel):
     worker_running: bool
     worker_last_heartbeat: Optional[str]
     worker_last_error: Optional[str]
+
+
+class IngestionStatusResponse(BaseModel):
+    """Response model for ingestion worker status."""
+    orchestrator: Literal["choreo", "legacy"]
+    tasks_queued: int
+    tasks_executing: int
+    tasks_ingested: int
+    tasks_failed: int
+    currently_executing: Optional[dict]
+    worker_running: bool
+    worker_last_heartbeat: Optional[str]
+    worker_last_error: Optional[str]
+
+
+@router.get("/ingestion/status", response_model=IngestionStatusResponse)
+async def get_ingestion_status(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user)
+):
+    """Get ingestion worker status for a business profile."""
+    role = await rbac.get_user_role_in_profile(business_profile_id, current_user, db)
+    if not role:
+        raise HTTPException(status_code=403, detail="Not a member of this business profile")
+
+    orchestrator: Literal["choreo", "legacy"] = "legacy"
+    worker_running = False
+    worker_last_heartbeat: Optional[str] = None
+    worker_last_error: Optional[str] = None
+
+    if settings.CHOREO_ENABLED:
+        orchestrator = "choreo"
+        from app.services import choreo_worker
+        worker_running = bool(choreo_worker.CHOREO_WORKER_RUNNING)
+        worker_last_heartbeat = choreo_worker.CHOREO_WORKER_HEARTBEAT.isoformat() if choreo_worker.CHOREO_WORKER_HEARTBEAT else None
+        worker_last_error = choreo_worker.CHOREO_WORKER_LAST_ERROR
+
+        if not _role_includes(settings.APP_ROLE, "worker-research"):
+            choreo_ok, choreo_error = await _probe_http_health(settings.CHOREO_SERVER_URL)
+            worker_running = choreo_ok
+            if choreo_ok and worker_last_heartbeat is None:
+                worker_last_heartbeat = datetime.utcnow().isoformat()
+            if choreo_ok:
+                worker_last_error = None
+            if not choreo_ok and not worker_last_error:
+                worker_last_error = choreo_error
+    else:
+        orchestrator = "legacy"
+        # Finance ingestion currently executes on the shared worker stack.
+        # Keep legacy mode visible without introducing a separate worker loop.
+        worker_running = False
+
+    # Queued ingestion work mirrors queued finance lane tasks in Choreo:
+    # bank_transaction rows staged as LEASED with no active lease.
+    queued_result = await db.execute(
+        select(func.count(Task.id)).where(
+            and_(
+                Task.business_profile_id == business_profile_id,
+                Task.task_type == TaskType.BANK_TRANSACTION.value,
+                Task.status == TaskStatus.LEASED.value,
+                Task.lease_id.is_(None),
+                Task.confidence_score < LOW_CONFIDENCE_THRESHOLD,
+                Task.deleted_at.is_(None),
+            )
+        )
+    )
+    tasks_queued = queued_result.scalar() or 0
+
+    executing_result = await db.execute(
+        select(func.count(IngestionRun.id)).where(
+            and_(
+                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.status == "running",
+            )
+        )
+    )
+    tasks_executing = executing_result.scalar() or 0
+
+    ingested_result = await db.execute(
+        select(func.count(IngestionRun.id)).where(
+            and_(
+                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.status == "completed",
+            )
+        )
+    )
+    tasks_ingested = ingested_result.scalar() or 0
+
+    failed_result = await db.execute(
+        select(func.count(IngestionRun.id)).where(
+            and_(
+                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.status.in_(["failed", "no_match"]),
+            )
+        )
+    )
+    tasks_failed = failed_result.scalar() or 0
+
+    current_result = await db.execute(
+        select(IngestionRun).where(
+            and_(
+                IngestionRun.business_profile_id == business_profile_id,
+                IngestionRun.status == "running",
+            )
+        ).order_by(IngestionRun.started_at.desc()).limit(1)
+    )
+    current_run = current_result.scalar_one_or_none()
+
+    return IngestionStatusResponse(
+        orchestrator=orchestrator,
+        tasks_queued=tasks_queued,
+        tasks_executing=tasks_executing,
+        tasks_ingested=tasks_ingested,
+        tasks_failed=tasks_failed,
+        currently_executing={
+            "id": str(current_run.id),
+            "task_id": str(current_run.task_id),
+            "started_at": current_run.started_at.isoformat() if current_run.started_at else None,
+            "attempt": int(current_run.attempt or 0),
+        } if current_run else None,
+        worker_running=worker_running,
+        worker_last_heartbeat=worker_last_heartbeat,
+        worker_last_error=worker_last_error,
+    )
 
 
 @router.get("/bookkeeper/status", response_model=BookkeeperStatusResponse)
