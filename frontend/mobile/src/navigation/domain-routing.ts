@@ -29,9 +29,55 @@ function normalizeUrlPathParts(u: URL): string[] {
   return [host, ...path.split('/').filter(Boolean)];
 }
 
+function parseMobilePathToDeepLink(path: string, search: string): ParsedDeepLink | null {
+  const parts = String(path || '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean);
+  if (parts[0] !== 'mobile') return null;
+
+  const domain = normalizeOpsDomain(parts[1] || 'finance');
+  const section = parts[2] || '';
+  if (!section) return { kind: 'ops-home', opsDomain: domain };
+  if (section === 'inbox' && !parts[3]) return { kind: 'ops-inbox', opsDomain: domain };
+  if (section === 'inbox' && parts[3] === 'new') return { kind: 'ops-inbox-new', opsDomain: domain };
+  if (section === 'inbox' && parts[3]) {
+    return { kind: 'ops-inbox-session', opsDomain: domain, sessionId: decodeURIComponent(parts[3]) };
+  }
+  if (section === 'live') return { kind: 'ops-live', opsDomain: domain };
+  if (section === 'more') return { kind: 'ops-more', opsDomain: domain };
+  if (section === 'task' && parts[3]) {
+    const q = new URLSearchParams(search.replace(/^\?/, ''));
+    const taskId = decodeURIComponent(parts[3]);
+    if (q.get('ask') === '1') return { kind: 'context', taskId, opsDomain: domain };
+    return { kind: 'task', taskId, opsDomain: domain };
+  }
+  return { kind: 'ops-home', opsDomain: domain };
+}
+
 export function parseServerDeepLinkPath(path: string): ParsedDeepLink | null {
   const clean = String(path || '').trim();
   if (!clean) return null;
+
+  if (clean.startsWith('stimulir://')) return parseDeepLink(clean);
+
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    try {
+      const u = new URL(clean);
+      const mobile = parseMobilePathToDeepLink(u.pathname || '/', u.search || '');
+      if (mobile) return mobile;
+      return parseServerDeepLinkPath(`${u.pathname || '/'}${u.search || ''}`);
+    } catch {
+      return null;
+    }
+  }
+
+  const queryIndex = clean.indexOf('?');
+  const rawPath = queryIndex >= 0 ? clean.slice(0, queryIndex) : clean;
+  const search = queryIndex >= 0 ? clean.slice(queryIndex) : '';
+  const mobile = parseMobilePathToDeepLink(rawPath, search);
+  if (mobile) return mobile;
+
   const normalized = clean.startsWith('/') ? clean : `/${clean}`;
   return parseDeepLink(`stimulir://${normalized.replace(/^\/+/, '')}`);
 }

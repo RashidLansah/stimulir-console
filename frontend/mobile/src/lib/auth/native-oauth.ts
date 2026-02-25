@@ -1,5 +1,4 @@
 import * as WebBrowser from 'expo-web-browser';
-import { Linking } from 'react-native';
 import { supabase } from '../supabase';
 
 WebBrowser.maybeCompleteAuthSession();
@@ -113,11 +112,6 @@ export async function handleAuthCallbackUrl(url: string): Promise<boolean> {
 }
 
 export async function openMagicLinkInboxHint(): Promise<void> {
-  // Optional helper: open a mail client.
-  // Keep best-effort only; not all devices have a mail app configured.
-  try {
-    await Linking.openURL('message:');
-  } catch {
-    // ignore
-  }
+  // Strict native lock-down: do not hand off to external apps.
+  return;
 }

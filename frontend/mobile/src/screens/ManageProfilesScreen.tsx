@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Linking,
   Alert,
   Modal,
   Pressable,
@@ -12,26 +11,30 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as WebBrowser from 'expo-web-browser';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import Svg, { Path } from 'react-native-svg';
+import Svg, { Path, Rect } from 'react-native-svg';
 import { SvgUri } from 'react-native-svg';
 
 import {
   addBusinessProfileMember,
   connectIntegration,
   createBusinessProfile,
+  disconnectMailOAuth,
   disconnectIntegration,
   fetchEngineeringIntegrations,
   fetchIntegrationProviders,
   fetchIntegrations,
+  fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
   removeBusinessProfileMember,
   resyncIntegration,
   startEngineeringOAuth,
   syncEngineeringLinear,
+  startMailOAuth,
   type BusinessProfileMutation,
   updateBusinessProfile,
   updateEngineeringIntegration,
@@ -88,8 +91,13 @@ const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | '
 ];
 
 type McpProvider = EngineeringIntegrationProvider;
-type MailPreviewProvider = 'gmail' | 'outlook';
+type MailProvider = 'gmail' | 'outlook';
 type AccountingPreviewProvider = 'quickbooks' | 'free_agent';
+
+interface MailOAuthStatus {
+  status: string;
+  connected_email?: string | null;
+}
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
@@ -98,9 +106,9 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   sage: { blurb: 'Accounts and ledger sync' },
 };
 
-const MAIL_PREVIEW_META: Record<MailPreviewProvider, { label: string; blurb: string }> = {
-  gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
-  outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
+const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
+  gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
+  outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
 
 const ACCOUNTING_PREVIEW_PROVIDER_SET = new Set<AccountingPreviewProvider>(['quickbooks', 'free_agent']);
@@ -119,6 +127,14 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
   sage: 'https://console.stimulir.com/assets/integrations/sage.svg',
 };
+
+async function openInAppAuthUrl(url: string): Promise<void> {
+  const target = String(url || '').trim();
+  if (!target) throw new Error('Missing OAuth URL');
+  await WebBrowser.openBrowserAsync(target, {
+    controlsColor: colors.primary,
+  });
+}
 
 export function ManageProfilesScreen() {
   const navigation = useNavigation<Navigation>();
@@ -378,6 +394,11 @@ function BusinessProfileEditorModal({
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
   const [connectingIntegration, setConnectingIntegration] = useState(false);
+  const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
+  const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
+    gmail: { status: 'not_connected', connected_email: null },
+    outlook: { status: 'not_connected', connected_email: null },
+  });
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, EngineeringIntegrationConfig>>({
@@ -445,6 +466,11 @@ function BusinessProfileEditorModal({
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
     setConnectingIntegration(false);
+    setConnectingMailProvider(null);
+    setMailStatuses({
+      gmail: { status: 'not_connected', connected_email: null },
+      outlook: { status: 'not_connected', connected_email: null },
+    });
     setSyncingLinear(false);
     setLoadingMcpIntegrations(false);
   }, [visible]);
@@ -580,9 +606,41 @@ function BusinessProfileEditorModal({
     }
   };
 
+  const loadMailIntegrationData = async () => {
+    if (!profile?.id || fixturesEnabled) {
+      setMailStatuses({
+        gmail: { status: 'not_connected', connected_email: null },
+        outlook: { status: 'not_connected', connected_email: null },
+      });
+      return;
+    }
+    try {
+      const [gmail, outlook] = await Promise.all([
+        fetchMailOAuthStatus({ provider: 'gmail', businessProfileId: profile.id }),
+        fetchMailOAuthStatus({ provider: 'outlook', businessProfileId: profile.id }),
+      ]);
+      setMailStatuses({
+        gmail: {
+          status: String(gmail?.status || 'not_connected'),
+          connected_email: gmail?.connected_email ?? null,
+        },
+        outlook: {
+          status: String(outlook?.status || 'not_connected'),
+          connected_email: outlook?.connected_email ?? null,
+        },
+      });
+    } catch (error) {
+      setMailStatuses({
+        gmail: { status: 'not_connected', connected_email: null },
+        outlook: { status: 'not_connected', connected_email: null },
+      });
+    }
+  };
+
   useEffect(() => {
     if (!visible || isCreating || activeTab !== 'integrations' || !profile?.id) return;
     void loadIntegrationData();
+    void loadMailIntegrationData();
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
 
@@ -632,7 +690,7 @@ function BusinessProfileEditorModal({
         businessProfileId: profile.id,
         redirectUri: 'https://console.stimulir.com/integrations/callback',
       });
-      await Linking.openURL(result.auth_url);
+      await openInAppAuthUrl(result.auth_url);
       Alert.alert(
         'Continue after OAuth',
         'After completing provider OAuth in the browser, return here and tap Verify.'
@@ -644,6 +702,79 @@ function BusinessProfileEditorModal({
     } finally {
       setConnectingIntegration(false);
     }
+  };
+
+  const connectMailProvider = async (provider: MailProvider) => {
+    if (!profile?.id) return;
+    if (fixturesEnabled) {
+      Alert.alert('Fixture mode', 'Provider OAuth is disabled in fixture mode.');
+      return;
+    }
+
+    setConnectingMailProvider(provider);
+    try {
+      const result = await startMailOAuth({
+        provider,
+        businessProfileId: profile.id,
+        referrerUrl: 'https://console.stimulir.com/profiles',
+      });
+      const authUrl = (result as any)?.authorization_url || (result as any)?.auth_url;
+      if (!authUrl) {
+        Alert.alert('Connect failed', `No auth URL returned for ${MAIL_PROVIDER_META[provider].label}`);
+        return;
+      }
+      await openInAppAuthUrl(String(authUrl));
+      Alert.alert(
+        'Continue after OAuth',
+        `Complete ${MAIL_PROVIDER_META[provider].label} OAuth in the browser, then return to the app.`
+      );
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Failed to start connection';
+      Alert.alert('Connect failed', message);
+    } finally {
+      setConnectingMailProvider(null);
+    }
+  };
+
+  const disconnectMailProvider = async (provider: MailProvider) => {
+    if (!profile?.id) return;
+    if (fixturesEnabled) {
+      setMailStatuses((prev) => ({
+        ...prev,
+        [provider]: { status: 'not_connected', connected_email: null },
+      }));
+      return;
+    }
+
+    Alert.alert(
+      'Disconnect mail integration',
+      `This will disconnect ${MAIL_PROVIDER_META[provider].label} for this business.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Disconnect',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setConnectingMailProvider(provider);
+              try {
+                await disconnectMailOAuth({
+                  provider,
+                  businessProfileId: profile.id,
+                });
+                await loadMailIntegrationData();
+                Alert.alert('Disconnected', `${MAIL_PROVIDER_META[provider].label} disconnected.`);
+              } catch (error: any) {
+                const message = typeof error?.message === 'string' ? error.message : 'Disconnect failed';
+                Alert.alert('Disconnect failed', message);
+              } finally {
+                setConnectingMailProvider(null);
+              }
+            })();
+          },
+        },
+      ]
+    );
   };
 
   const verifyAccountingProvider = async (providerKey: string) => {
@@ -754,7 +885,7 @@ function BusinessProfileEditorModal({
     if (!profile?.id || fixturesEnabled) return;
     try {
       const start = await startEngineeringOAuth({ businessProfileId: profile.id, provider });
-      await Linking.openURL(start.auth_url);
+      await openInAppAuthUrl(start.auth_url);
       Alert.alert('Continue after OAuth', 'After OAuth completes, return here and tap Verify.');
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Failed to start OAuth';
@@ -1222,43 +1353,98 @@ function BusinessProfileEditorModal({
                 </View>
 
                 <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Mail Integrations (Preview)</Text>
+                  <Text style={styles.inlineSectionTitle}>Mail Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    Gmail and Outlook are visible now and will be enabled after the `mailcli` rollout.
+                    Gmail is enabled via mailcli. Outlook remains in preview.
                   </Text>
 
                   <View style={styles.integrationCardsStack}>
-                    {(['gmail', 'outlook'] as const).map((providerKey) => (
-                      <View key={providerKey} style={[styles.integrationProviderCard, styles.integrationProviderCardPreview]}>
-                        <View style={styles.integrationProviderTopRow}>
-                          <View style={styles.integrationLogoWrap}>
-                            <ProviderLogo provider={providerKey} />
-                          </View>
-                          <View style={styles.integrationProviderMain}>
-                            <View style={styles.integrationProviderTitleRow}>
-                              <Text style={styles.integrationProviderName}>{MAIL_PREVIEW_META[providerKey].label}</Text>
-                              <View style={[styles.integrationStatusDot, { backgroundColor: colors.mutedForeground }]} />
-                              <View style={styles.integrationPreviewBadge}>
-                                <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
-                              </View>
+                    {(['gmail', 'outlook'] as const).map((providerKey) => {
+                      const meta = MAIL_PROVIDER_META[providerKey];
+                      const isPreview = meta.preview;
+                      const mailStatus = mailStatuses[providerKey] || { status: 'not_connected', connected_email: null };
+                      const isConnected = !isPreview && mailStatus.status === 'connected';
+                      const isConnectingMail = connectingMailProvider === providerKey;
+                      return (
+                        <View
+                          key={providerKey}
+                          style={[
+                            styles.integrationProviderCard,
+                            isPreview ? styles.integrationProviderCardPreview : null,
+                          ]}
+                        >
+                          <View style={styles.integrationProviderTopRow}>
+                            <View style={styles.integrationLogoWrap}>
+                              <ProviderLogo provider={providerKey} />
                             </View>
-                            <Text style={styles.integrationProviderBlurb}>{MAIL_PREVIEW_META[providerKey].blurb}</Text>
+                            <View style={styles.integrationProviderMain}>
+                              <View style={styles.integrationProviderTitleRow}>
+                                <Text style={styles.integrationProviderName}>{meta.label}</Text>
+                                <View
+                                  style={[
+                                    styles.integrationStatusDot,
+                                    {
+                                      backgroundColor: isPreview
+                                        ? colors.mutedForeground
+                                        : isConnected
+                                          ? colors.success
+                                          : colors.mutedForeground,
+                                    },
+                                  ]}
+                                />
+                                {isPreview ? (
+                                  <View style={styles.integrationPreviewBadge}>
+                                    <Text style={styles.integrationPreviewBadgeText}>Preview</Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                              <Text style={styles.integrationProviderBlurb}>{meta.blurb}</Text>
+                            </View>
+                          </View>
+
+                          <View style={styles.integrationChipRow}>
+                            <IntegrationChip label="mail" />
+                            <IntegrationChip label="source: mailcli" />
+                            <IntegrationChip label={isPreview ? 'Coming soon' : isConnected ? 'Connected' : 'Not connected'} />
+                          </View>
+                          {!isPreview && mailStatus.connected_email ? (
+                            <View style={styles.integrationMetaRow}>
+                              <Icon name="clock" size={12} color={colors.mutedForeground} />
+                              <Text style={styles.integrationMetaText}>{mailStatus.connected_email}</Text>
+                            </View>
+                          ) : null}
+
+                          <View style={styles.integrationActionsWrap}>
+                            {isPreview ? (
+                              <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
+                                <Text style={styles.integrationActionDisabledText}>Connect</Text>
+                              </TouchableOpacity>
+                            ) : isConnected ? (
+                              <TouchableOpacity
+                                style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
+                                onPress={() => void disconnectMailProvider(providerKey)}
+                                disabled={Boolean(connectingMailProvider)}
+                              >
+                                <Icon name="link-off" size={13} color={colors.mutedForeground} />
+                                <Text style={styles.integrationActionGhostText}>
+                                  {isConnectingMail ? 'Disconnecting…' : 'Disconnect'}
+                                </Text>
+                              </TouchableOpacity>
+                            ) : (
+                              <TouchableOpacity
+                                style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
+                                onPress={() => void connectMailProvider(providerKey)}
+                                disabled={Boolean(connectingMailProvider)}
+                              >
+                                <Text style={styles.integrationActionPrimaryText}>
+                                  {isConnectingMail ? 'Connecting…' : 'Connect'}
+                                </Text>
+                              </TouchableOpacity>
+                            )}
                           </View>
                         </View>
-
-                        <View style={styles.integrationChipRow}>
-                          <IntegrationChip label="mail" />
-                          <IntegrationChip label="source: mailcli" />
-                          <IntegrationChip label="Coming soon" />
-                        </View>
-
-                        <View style={styles.integrationActionsWrap}>
-                          <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
-                            <Text style={styles.integrationActionDisabledText}>Connect</Text>
-                          </TouchableOpacity>
-                        </View>
-                      </View>
-                    ))}
+                      );
+                    })}
                   </View>
                 </View>
 
@@ -1645,6 +1831,24 @@ function ProviderLogo({ provider }: { provider: string }) {
   const [errored, setErrored] = useState(false);
   const uri = PROVIDER_LOGO_URI[provider];
   const fallback = provider.replace(/[_-]/g, ' ').slice(0, 2).toUpperCase();
+
+  if (provider === 'outlook') {
+    return (
+      <View style={styles.integrationLogoInner}>
+        <Svg width="100%" height="100%" viewBox="0 0 24 24">
+          <Rect x="2" y="4" width="20" height="16" rx="2.8" fill="#0A64AD" />
+          <Rect x="2" y="4" width="7.5" height="16" rx="2.8" fill="#064A8C" />
+          <Rect x="10" y="8" width="10" height="8" rx="1.4" fill="#1B75D0" />
+          <Path d="M10.8 9.1L15 12.1l4.2-3" fill="none" stroke="#FFFFFF" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+          <Path d="M10.8 15.1l2.7-2 1.5 1.1 1.5-1.1 2.7 2" fill="none" stroke="#FFFFFF" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+          <Path
+            d="M6.1 8.2c1.5 0 2.7 1.2 2.7 3s-1.2 3-2.7 3-2.7-1.2-2.7-3 1.2-3 2.7-3Zm0 1.3c-.8 0-1.4.7-1.4 1.7s.6 1.7 1.4 1.7 1.4-.7 1.4-1.7-.6-1.7-1.4-1.7Z"
+            fill="#FFFFFF"
+          />
+        </Svg>
+      </View>
+    );
+  }
 
   if (!uri || errored) {
     return <Text style={styles.integrationLogoFallback}>{fallback}</Text>;
