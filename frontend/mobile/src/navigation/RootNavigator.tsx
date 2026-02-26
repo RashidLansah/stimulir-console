@@ -7,7 +7,6 @@ import { SignInScreen } from '../screens/SignInScreen';
 import { MainTabs } from './MainTabs';
 import { TaskDetailScreen } from '../screens/TaskDetailScreen';
 import { LoadingScreen } from '../screens/LoadingScreen';
-import { ContextStudioScreen } from '../screens/ContextStudioScreen';
 import { WebAppScreen } from '../screens/WebAppScreen';
 import { ChatThreadScreen } from '../screens/ChatThreadScreen';
 
@@ -32,11 +31,6 @@ export function RootNavigator() {
         name="TaskDetail"
         component={TaskDetailScreen}
         options={{ headerShown: false }}
-      />
-      <Stack.Screen
-        name="ContextStudio"
-        component={ContextStudioScreen}
-        options={{ headerShown: true, title: 'Context Studio' }}
       />
       <Stack.Screen name="ChatThreadNew" component={ChatThreadScreen} options={{ headerShown: false }} />
       <Stack.Screen name="ChatThreadSession" component={ChatThreadScreen} options={{ headerShown: false }} />
