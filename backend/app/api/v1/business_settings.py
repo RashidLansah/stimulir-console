@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Literal
 from uuid import UUID
 from datetime import datetime
 
@@ -17,7 +17,7 @@ from app.core.database import get_db
 from app.api import deps
 from app.models.business_settings import BusinessSettings, get_default_settings
 from app.models.task import BusinessProfile
-from app.models.user import ProfileMember
+from app.models.user import ProfileMember, UserRole
 
 router = APIRouter()
 
@@ -77,6 +77,18 @@ class AutomationSettingsIn(BaseModel):
     require_human_review: bool = True
 
 
+class AuditSettingsIn(BaseModel):
+    """Per-domain audit mode settings."""
+    finance_mode: Literal["timeline", "retro_video"] = "timeline"
+    growth_mode: Literal["timeline", "retro_video"] = "timeline"
+
+
+class AuditSettingsOut(BaseModel):
+    """Per-domain audit mode output."""
+    finance_mode: Literal["timeline", "retro_video"]
+    growth_mode: Literal["timeline", "retro_video"]
+
+
 class BusinessSettingsIn(BaseModel):
     """Full business settings input for create/update"""
     firewall: Optional[FirewallSettingsIn] = None
@@ -84,18 +96,19 @@ class BusinessSettingsIn(BaseModel):
     llm_providers: Optional[Dict[str, LLMProviderConfig]] = None
     agent_models: Optional[Dict[str, AgentModelConfig]] = None
     automation: Optional[AutomationSettingsIn] = None
+    audit: Optional[AuditSettingsIn] = None
 
 
 class BusinessSettingsOut(BaseModel):
     """Business settings output"""
     id: UUID
     business_profile_id: UUID
-    
+
     # Firewall
     firewall_enabled: bool
     firewall_allow_list: List[str]
     firewall_deny_list: List[str]
-    
+
     # Agent
     agent_max_steps: int
     agent_max_actions_per_step: int
@@ -106,16 +119,21 @@ class BusinessSettingsOut(BaseModel):
     agent_display_highlights: bool
     agent_min_wait_page_load: int
     agent_replay_historical_tasks: bool
-    
+
     # LLM
     llm_providers: Dict[str, Any]
     agent_models: Dict[str, Any]
-    
+
     # Automation
     auto_approve_threshold: float
     auto_reject_threshold: float
     require_human_review: bool
-    
+
+    # Audit modes
+    audit_mode_finance: Literal["timeline", "retro_video"]
+    audit_mode_growth: Literal["timeline", "retro_video"]
+    audit: AuditSettingsOut
+
     # Meta
     created_at: datetime
     updated_at: datetime
@@ -131,21 +149,24 @@ class ExtensionSettingsOut(BaseModel):
     """
     business_profile_id: str
     business_name: str
-    
+
     # Firewall (matches extension's FirewallConfig)
     firewall: Dict[str, Any]
-    
+
     # General settings (matches extension's GeneralSettingsConfig)
     general: Dict[str, Any]
-    
+
     # LLM providers (matches extension's LLMKeyRecord)
     llm_providers: Dict[str, Any]
-    
+
     # Agent models (matches extension's AgentModelRecord)
     agent_models: Dict[str, Any]
-    
+
     # Automation thresholds
     automation: Dict[str, Any]
+
+    # Audit preferences by domain
+    audit: Dict[str, Any]
 
 
 # ============================================
@@ -153,8 +174,8 @@ class ExtensionSettingsOut(BaseModel):
 # ============================================
 
 async def check_business_access(
-    db: AsyncSession, 
-    business_profile_id: UUID, 
+    db: AsyncSession,
+    business_profile_id: UUID,
     user_id: str
 ) -> BusinessProfile:
     """Verify user has access to the business profile"""
@@ -163,33 +184,77 @@ async def check_business_access(
         select(BusinessProfile).where(BusinessProfile.id == business_profile_id)
     )
     profile = result.scalar_one_or_none()
-    
+
     if not profile:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Business profile not found"
         )
-    
+
     # Check membership
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to this business profile",
+        )
+
     member_result = await db.execute(
         select(ProfileMember).where(
             ProfileMember.profile_id == business_profile_id,
-            ProfileMember.user_id == user_id
+            ProfileMember.user_id == user_uuid
         )
     )
     member = member_result.scalar_one_or_none()
-    
+
     if not member:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You don't have access to this business profile"
         )
-    
+
     return profile
 
 
+async def check_business_editor_access(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    user_id: str,
+) -> ProfileMember:
+    """Verify user can edit business settings (owner/accountant)."""
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to this business profile",
+        )
+
+    member_result = await db.execute(
+        select(ProfileMember).where(
+            ProfileMember.profile_id == business_profile_id,
+            ProfileMember.user_id == user_uuid
+        )
+    )
+    member = member_result.scalar_one_or_none()
+
+    if not member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to this business profile"
+        )
+
+    if member.role not in {UserRole.OWNER.value, UserRole.ACCOUNTANT.value}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owner/accountant can change audit mode",
+        )
+    return member
+
+
 async def get_or_create_settings(
-    db: AsyncSession, 
+    db: AsyncSession,
     business_profile_id: UUID
 ) -> BusinessSettings:
     """Get existing settings or create default ones"""
@@ -199,7 +264,7 @@ async def get_or_create_settings(
         )
     )
     settings = result.scalar_one_or_none()
-    
+
     if not settings:
         # Create default settings
         defaults = get_default_settings()
@@ -222,13 +287,51 @@ async def get_or_create_settings(
             auto_approve_threshold=defaults["auto_approve_threshold"],
             auto_reject_threshold=defaults["auto_reject_threshold"],
             require_human_review=defaults["require_human_review"],
+            audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
+            audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
             worker_queue_paused=defaults["worker_queue_paused"],
         )
         db.add(settings)
         await db.commit()
         await db.refresh(settings)
-    
+
     return settings
+
+
+def serialize_audit_settings(settings: BusinessSettings) -> AuditSettingsOut:
+    return AuditSettingsOut(
+        finance_mode=str(settings.audit_mode_finance or "timeline"),  # type: ignore[arg-type]
+        growth_mode=str(settings.audit_mode_growth or "timeline"),  # type: ignore[arg-type]
+    )
+
+
+def serialize_business_settings(settings: BusinessSettings) -> BusinessSettingsOut:
+    return BusinessSettingsOut(
+        id=settings.id,
+        business_profile_id=settings.business_profile_id,
+        firewall_enabled=bool(settings.firewall_enabled),
+        firewall_allow_list=list(settings.firewall_allow_list or []),
+        firewall_deny_list=list(settings.firewall_deny_list or []),
+        agent_max_steps=int(settings.agent_max_steps or 100),
+        agent_max_actions_per_step=int(settings.agent_max_actions_per_step or 5),
+        agent_max_failures=int(settings.agent_max_failures or 3),
+        agent_use_vision=bool(settings.agent_use_vision),
+        agent_use_vision_for_planner=bool(settings.agent_use_vision_for_planner),
+        agent_planning_interval=int(settings.agent_planning_interval or 3),
+        agent_display_highlights=bool(settings.agent_display_highlights),
+        agent_min_wait_page_load=int(settings.agent_min_wait_page_load or 250),
+        agent_replay_historical_tasks=bool(settings.agent_replay_historical_tasks),
+        llm_providers=dict(settings.llm_providers or {}),
+        agent_models=dict(settings.agent_models or {}),
+        auto_approve_threshold=float(settings.auto_approve_threshold or 0.95),
+        auto_reject_threshold=float(settings.auto_reject_threshold or 0.1),
+        require_human_review=bool(settings.require_human_review),
+        audit_mode_finance=str(settings.audit_mode_finance or "timeline"),  # type: ignore[arg-type]
+        audit_mode_growth=str(settings.audit_mode_growth or "timeline"),  # type: ignore[arg-type]
+        audit=serialize_audit_settings(settings),
+        created_at=settings.created_at,
+        updated_at=settings.updated_at,
+    )
 
 
 # ============================================
@@ -247,7 +350,37 @@ async def get_business_settings(
     """
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    return settings
+    return serialize_business_settings(settings)
+
+
+@router.get("/{business_profile_id}/audit", response_model=AuditSettingsOut)
+async def get_business_audit_settings(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Get per-domain audit mode settings for a business profile."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    return serialize_audit_settings(settings)
+
+
+@router.put("/{business_profile_id}/audit", response_model=AuditSettingsOut)
+async def update_business_audit_settings(
+    business_profile_id: UUID,
+    audit_in: AuditSettingsIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Update per-domain audit mode settings. Owner/accountant only."""
+    await check_business_access(db, business_profile_id, current_user["id"])
+    await check_business_editor_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    settings.audit_mode_finance = audit_in.finance_mode
+    settings.audit_mode_growth = audit_in.growth_mode
+    await db.commit()
+    await db.refresh(settings)
+    return serialize_audit_settings(settings)
 
 
 @router.get("/{business_profile_id}/extension", response_model=ExtensionSettingsOut)
@@ -262,7 +395,7 @@ async def get_extension_settings(
     """
     profile = await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     return ExtensionSettingsOut(
         business_profile_id=str(business_profile_id),
         business_name=profile.name,
@@ -288,7 +421,11 @@ async def get_extension_settings(
             "autoApproveThreshold": settings.auto_approve_threshold,
             "autoRejectThreshold": settings.auto_reject_threshold,
             "requireHumanReview": settings.require_human_review,
-        }
+        },
+        audit={
+            "financeMode": str(settings.audit_mode_finance or "timeline"),
+            "growthMode": str(settings.audit_mode_growth or "timeline"),
+        },
     )
 
 
@@ -305,13 +442,13 @@ async def update_business_settings(
     """
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     # Update firewall settings
     if settings_in.firewall:
         settings.firewall_enabled = settings_in.firewall.enabled
         settings.firewall_allow_list = settings_in.firewall.allow_list
         settings.firewall_deny_list = settings_in.firewall.deny_list
-    
+
     # Update agent settings
     if settings_in.agent:
         settings.agent_max_steps = settings_in.agent.max_steps
@@ -323,29 +460,32 @@ async def update_business_settings(
         settings.agent_display_highlights = settings_in.agent.display_highlights
         settings.agent_min_wait_page_load = settings_in.agent.min_wait_page_load
         settings.agent_replay_historical_tasks = settings_in.agent.replay_historical_tasks
-    
+
     # Update LLM providers
     if settings_in.llm_providers:
         settings.llm_providers = {
             k: v.model_dump() for k, v in settings_in.llm_providers.items()
         }
-    
+
     # Update agent models
     if settings_in.agent_models:
         settings.agent_models = {
             k: v.model_dump() for k, v in settings_in.agent_models.items()
         }
-    
+
     # Update automation settings
     if settings_in.automation:
         settings.auto_approve_threshold = settings_in.automation.auto_approve_threshold
         settings.auto_reject_threshold = settings_in.automation.auto_reject_threshold
         settings.require_human_review = settings_in.automation.require_human_review
-    
+    if settings_in.audit:
+        settings.audit_mode_finance = settings_in.audit.finance_mode
+        settings.audit_mode_growth = settings_in.audit.growth_mode
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.put("/{business_profile_id}/firewall", response_model=BusinessSettingsOut)
@@ -358,15 +498,15 @@ async def update_firewall_settings(
     """Update only firewall settings for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     settings.firewall_enabled = firewall.enabled
     settings.firewall_allow_list = firewall.allow_list
     settings.firewall_deny_list = firewall.deny_list
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.post("/{business_profile_id}/firewall/allow", response_model=BusinessSettingsOut)
@@ -379,21 +519,21 @@ async def add_to_firewall_allow_list(
     """Add a URL/domain to the firewall allow list."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     normalized = url.strip().lower().replace("https://", "").replace("http://", "")
-    
+
     # Remove from deny list if present
     if normalized in settings.firewall_deny_list:
         settings.firewall_deny_list = [u for u in settings.firewall_deny_list if u != normalized]
-    
+
     # Add to allow list if not already present
     if normalized not in settings.firewall_allow_list:
         settings.firewall_allow_list = settings.firewall_allow_list + [normalized]
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.delete("/{business_profile_id}/firewall/allow", response_model=BusinessSettingsOut)
@@ -406,14 +546,14 @@ async def remove_from_firewall_allow_list(
     """Remove a URL/domain from the firewall allow list."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     normalized = url.strip().lower().replace("https://", "").replace("http://", "")
     settings.firewall_allow_list = [u for u in settings.firewall_allow_list if u != normalized]
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.post("/{business_profile_id}/firewall/deny", response_model=BusinessSettingsOut)
@@ -426,21 +566,21 @@ async def add_to_firewall_deny_list(
     """Add a URL/domain to the firewall deny list."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     normalized = url.strip().lower().replace("https://", "").replace("http://", "")
-    
+
     # Remove from allow list if present
     if normalized in settings.firewall_allow_list:
         settings.firewall_allow_list = [u for u in settings.firewall_allow_list if u != normalized]
-    
+
     # Add to deny list if not already present
     if normalized not in settings.firewall_deny_list:
         settings.firewall_deny_list = settings.firewall_deny_list + [normalized]
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.delete("/{business_profile_id}/firewall/deny", response_model=BusinessSettingsOut)
@@ -453,14 +593,14 @@ async def remove_from_firewall_deny_list(
     """Remove a URL/domain from the firewall deny list."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     normalized = url.strip().lower().replace("https://", "").replace("http://", "")
     settings.firewall_deny_list = [u for u in settings.firewall_deny_list if u != normalized]
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.put("/{business_profile_id}/agent", response_model=BusinessSettingsOut)
@@ -473,7 +613,7 @@ async def update_agent_settings(
     """Update only agent settings for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     settings.agent_max_steps = agent.max_steps
     settings.agent_max_actions_per_step = agent.max_actions_per_step
     settings.agent_max_failures = agent.max_failures
@@ -483,11 +623,11 @@ async def update_agent_settings(
     settings.agent_display_highlights = agent.display_highlights
     settings.agent_min_wait_page_load = agent.min_wait_page_load
     settings.agent_replay_historical_tasks = agent.replay_historical_tasks
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.put("/{business_profile_id}/llm-providers", response_model=BusinessSettingsOut)
@@ -500,13 +640,13 @@ async def update_llm_providers(
     """Update LLM provider configurations for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     settings.llm_providers = {k: v.model_dump() for k, v in providers.items()}
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.put("/{business_profile_id}/agent-models", response_model=BusinessSettingsOut)
@@ -519,13 +659,13 @@ async def update_agent_models(
     """Update agent model selections for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
     settings = await get_or_create_settings(db, business_profile_id)
-    
+
     settings.agent_models = {k: v.model_dump() for k, v in models.items()}
-    
+
     await db.commit()
     await db.refresh(settings)
-    
-    return settings
+
+    return serialize_business_settings(settings)
 
 
 @router.post("/{business_profile_id}/reset", response_model=BusinessSettingsOut)
@@ -536,7 +676,7 @@ async def reset_to_defaults(
 ):
     """Reset all settings to defaults for a business profile."""
     await check_business_access(db, business_profile_id, current_user["id"])
-    
+
     # Delete existing settings
     result = await db.execute(
         select(BusinessSettings).where(
@@ -547,8 +687,8 @@ async def reset_to_defaults(
     if existing:
         await db.delete(existing)
         await db.commit()
-    
+
     # Create fresh default settings
     settings = await get_or_create_settings(db, business_profile_id)
-    
-    return settings
+
+    return serialize_business_settings(settings)

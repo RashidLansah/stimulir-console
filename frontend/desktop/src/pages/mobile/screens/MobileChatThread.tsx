@@ -14,6 +14,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { parseMobileEntityId } from '../lib/entity-id';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
+import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 
 type Mode = 'new' | 'session';
 
@@ -21,8 +22,8 @@ function domainTag(opsDomain: OpsDomain): string {
   return opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
 }
 
-function transportTag(opsDomain: OpsDomain): 'finance' | 'growth' {
-  return opsDomain === 'growth' ? 'growth' : 'finance';
+function transportTag(opsDomain: OpsDomain): 'finance' | 'engineering' | 'growth' {
+  return opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : 'finance';
 }
 
 export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mode: Mode }) {
@@ -196,6 +197,17 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
         ? `mobile:task-list:${taskIds.join(',')}:${monthKey}`
         : `mobile:task:${taskId}:${monthKey}`
       : `mobile:workspace:${domainTag(opsDomain)}:${activeProfile?.id || 'global'}:${monthKey}`;
+  const artifactCount = useContextStudioStore(
+    useCallback((s) => s.getArtifactsForScope(scopeKey).length, [scopeKey])
+  );
+  const latestArtifactId = useContextStudioStore(
+    useCallback((s) => s.getArtifactsForScope(scopeKey)[0]?.id || null, [scopeKey])
+  );
+  const openArtifact = useContextStudioStore((s) => s.openArtifact);
+  const openLatestArtifact = useCallback(() => {
+    if (!latestArtifactId) return;
+    openArtifact(latestArtifactId);
+  }, [latestArtifactId, openArtifact]);
 
 
   return (
@@ -214,7 +226,17 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             <div className="text-sm font-bold text-foreground">{threadType === 'task' ? 'AI Chat' : 'AI Chat'}</div>
             <div className="truncate text-xs text-muted-foreground">{scopedTitle} · {monthKey}</div>
           </div>
-          <div className="w-[88px]" />
+          {artifactCount > 0 ? (
+            <button
+              type="button"
+              onClick={openLatestArtifact}
+              className="rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground shadow-sm hover:bg-secondary/60"
+            >
+              Artifacts ({artifactCount})
+            </button>
+          ) : (
+            <div className="w-[116px]" />
+          )}
         </div>
       </header>
 
@@ -224,7 +246,6 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             scopeKey,
             title: threadType === 'task' ? 'Task chat' : 'Workspace chat',
             subtitle: `${scopedTitle} · ${monthKey}`,
-            onExit: () => navigate(-1),
           }}
           chat={{
             transport: transportTag(opsDomain),
@@ -265,7 +286,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
                 }
               : undefined
           }
-          layout={{ variant: 'dock', defaultMode: 'chat_only' }}
+          layout={{ variant: 'dock', defaultMode: 'chat_only', showHeader: false }}
         />
       </div>
     </div>

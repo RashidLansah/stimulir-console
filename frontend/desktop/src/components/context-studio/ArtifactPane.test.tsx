@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ArtifactPane, ArtifactFullscreen } from './ArtifactPane';
 import type { ArtifactRecord } from '@/lib/types/artifacts';
 
@@ -151,6 +151,53 @@ describe('ArtifactPane', () => {
       const { container } = render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} />);
       const header = container.querySelector('[class*="chat-surface"]');
       expect(header).toBeTruthy();
+    });
+  });
+
+  describe('artifact actions', () => {
+    it('copies source content from copy menu', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+
+      render(<ArtifactPane artifact={makeArtifact({ content: '# Export me' })} {...defaultProps} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Copy artifact content' }));
+      fireEvent.click(screen.getByText('Copy source'));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith('# Export me');
+      });
+    });
+
+    it('downloads artifact content from download menu', () => {
+      const createObjectURL = vi.fn().mockReturnValue('blob:artifact');
+      const revokeObjectURL = vi.fn();
+      const originalCreateObjectURL = URL.createObjectURL;
+      const originalRevokeObjectURL = URL.revokeObjectURL;
+      (URL as any).createObjectURL = createObjectURL;
+      (URL as any).revokeObjectURL = revokeObjectURL;
+
+      try {
+        render(<ArtifactPane artifact={makeArtifact({ content: '# Download me' })} {...defaultProps} />);
+        fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
+        fireEvent.click(screen.getByText('Download as .md'));
+        expect(createObjectURL).toHaveBeenCalled();
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:artifact');
+      } finally {
+        (URL as any).createObjectURL = originalCreateObjectURL;
+        (URL as any).revokeObjectURL = originalRevokeObjectURL;
+      }
+    });
+
+    it('publishes artifact through callback', async () => {
+      const onPublish = vi.fn().mockResolvedValue(undefined);
+      render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} onPublish={onPublish} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Publish artifact' }));
+      await waitFor(() => {
+        expect(onPublish).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

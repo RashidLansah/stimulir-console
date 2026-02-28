@@ -392,7 +392,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           onExit: handleExitStudio,
         }}
         chat={{
-          transport: opsDomain === 'growth' ? 'growth' : 'finance',
+          transport: opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : 'finance',
           sessionId: sessionRef || undefined,
           onSessionCreated: (sessionId) => {
             const next = new URLSearchParams(searchParams);
@@ -411,6 +411,8 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
             contextKey,
             taskCount: frozenContext?.taskCount ?? (taskId && taskId !== 'unknown-task' ? 1 : 0),
             businessProfileId: activeProfile?.id,
+            businessProfileName: activeProfile?.name,
+            businessIndustry: activeProfile?.industry,
             toolsIntended,
             contextPack: frozenContext || undefined,
           },

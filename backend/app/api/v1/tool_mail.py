@@ -14,6 +14,7 @@ from app.api import deps
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.task import Task, TaskStatus, TaskType
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -25,6 +26,24 @@ def _internal_headers() -> dict[str, str]:
     return {"X-Internal-API-Key": settings.MAILCLI_INTERNAL_API_KEY}
 
 
+def _mailcli_error_detail(exc: httpx.HTTPStatusError) -> str:
+    resp = exc.response
+    if resp is None:
+        return str(exc)
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()
+    except Exception:
+        pass
+    body = (resp.text or "").strip()
+    if body:
+        return body[:512]
+    return str(exc)
+
+
 async def _mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
     base = settings.MAILCLI_URL.rstrip("/")
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -34,7 +53,27 @@ async def _mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[st
             params=params,
             json=json_body,
         )
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else 502
+            raise HTTPException(status_code=status, detail=_mailcli_error_detail(exc)) from exc
+        return resp.json()
+
+
+async def _mailcli_get(path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = settings.MAILCLI_URL.rstrip("/")
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.get(
+            f"{base}{path}",
+            headers=_internal_headers(),
+            params=params,
+        )
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else 502
+            raise HTTPException(status_code=status, detail=_mailcli_error_detail(exc)) from exc
         return resp.json()
 
 
@@ -80,6 +119,49 @@ async def outlook_authorize_url(
     return out
 
 
+@router.get("/oauth/{provider}/status")
+async def oauth_status(
+    provider: str,
+    business_profile_id: str,
+    current_user: dict = Depends(deps.get_current_user),
+):
+    _ = current_user
+    if provider not in {"gmail", "outlook"}:
+        raise HTTPException(status_code=400, detail="provider must be gmail|outlook")
+    if not business_profile_id:
+        raise HTTPException(status_code=400, detail="business_profile_id required")
+
+    out = await _mailcli_get(
+        f"/internal/oauth/{provider}/status",
+        params={"business_profile_id": business_profile_id},
+    )
+    return {
+        "status": str(out.get("status") or "not_connected"),
+        "connected_email": out.get("connected_email"),
+    }
+
+
+@router.post("/oauth/{provider}/disconnect")
+async def oauth_disconnect(
+    provider: str,
+    payload: dict[str, Any],
+    current_user: dict = Depends(deps.get_current_user),
+):
+    if provider not in {"gmail", "outlook"}:
+        raise HTTPException(status_code=400, detail="provider must be gmail|outlook")
+    business_profile_id = payload.get("business_profile_id")
+    if not business_profile_id:
+        raise HTTPException(status_code=400, detail="business_profile_id required")
+    out = await _mailcli_post(
+        f"/internal/oauth/{provider}/disconnect",
+        json_body={
+            "business_profile_id": business_profile_id,
+            "user_id": current_user["id"],
+        },
+    )
+    return {"disconnected": bool(out.get("disconnected", True))}
+
+
 @router.get("/oauth/callback/gmail")
 async def gmail_callback(request: Request):
     callback_url = str(request.url)
@@ -107,6 +189,7 @@ async def _create_tasks_for_attachments(
         bp_uuid = UUID(business_profile_id)
     except Exception:
         bp_uuid = None  # type: ignore[assignment]
+    audit_mode_preference = await resolve_audit_mode_for_new_task(db, bp_uuid, "finance")
 
     for a in attachments:
         url = a.get("url")
@@ -118,6 +201,7 @@ async def _create_tasks_for_attachments(
             summary=f"Incoming document from {provider}: {filename or 'attachment'}",
             status=TaskStatus.PENDING.value,
             business_profile_id=bp_uuid,
+            audit_mode_preference=audit_mode_preference,
             extracted_data={
                 "source": "mailcli",
                 "provider": provider,

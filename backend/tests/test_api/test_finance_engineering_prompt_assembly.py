@@ -1,0 +1,149 @@
+"""Unit tests for finance/engineering prompt assembly behavior."""
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.api.v1.finance_chat import _build_finance_assembled_prompt
+from app.api.v1.engineering_chat import _build_engineering_assembled_prompt
+from app.services.persona_router import PersonaSelection
+
+
+@pytest.mark.asyncio
+async def test_finance_prompt_assembly_includes_engagement_contract_and_context(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\n...</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_finance_assembled_prompt(
+        db=AsyncMock(),
+        context={
+            "domain": "finance_ops",
+            "operation_type": "month_end_close",
+            "month_key": "2026-02",
+            "thread_type": "task_thread",
+            "tools_intended": ["ledger", "reconciliation"],
+        },
+        require_artifact=True,
+        preferred_artifact_type="text/html",
+        visualization_required=True,
+        persona_selection=PersonaSelection(
+            mode="close_controller",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+    )
+
+    assert prompt.startswith("<stimulir_prompt>")
+    assert "<engagement_contract>" in prompt
+    assert "stance line in natural operator language" in prompt
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["domain"] == "finance_ops"
+    assert kwargs["variables"]["tool_tags"] == "ledger, reconciliation"
+    assert kwargs["variables"]["workspace_domain"] == "finance_ops"
+    assert kwargs["runtime_context"]["tool_tags"] == "ledger, reconciliation"
+
+
+@pytest.mark.asyncio
+async def test_finance_prompt_assembly_fails_fast_when_assembly_errors(monkeypatch):
+    assemble_mock = AsyncMock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+    with pytest.raises(RuntimeError, match="boom"):
+        await _build_finance_assembled_prompt(
+            db=AsyncMock(),
+            context={},
+            require_artifact=False,
+            preferred_artifact_type="text/markdown",
+            visualization_required=False,
+            persona_selection=PersonaSelection(
+                mode="close_controller",
+                focus="focus",
+                goal="goal",
+                selection_reason="reason",
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_finance_prompt_assembly_fails_fast_when_assembly_is_empty(monkeypatch):
+    assemble_mock = AsyncMock(return_value="   ")
+    monkeypatch.setattr("app.api.v1.finance_chat.assemble_prompt", assemble_mock)
+    with pytest.raises(RuntimeError, match="empty finance base prompt"):
+        await _build_finance_assembled_prompt(
+            db=AsyncMock(),
+            context={},
+            require_artifact=False,
+            preferred_artifact_type="text/markdown",
+            visualization_required=False,
+            persona_selection=PersonaSelection(
+                mode="close_controller",
+                focus="focus",
+                goal="goal",
+                selection_reason="reason",
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_engineering_prompt_assembly_uses_tool_tags(monkeypatch):
+    assemble_mock = AsyncMock(return_value="<stimulir_prompt>\neng\n</stimulir_prompt>")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+
+    prompt = await _build_engineering_assembled_prompt(
+        db=AsyncMock(),
+        business_profile_id="bp-123",
+        context={
+            "operation_type": "project_tracking",
+            "month_key": "2026-02",
+            "thread_type": "task_thread",
+            "tools_intended": ["github", "linear"],
+        },
+        persona_selection=PersonaSelection(
+            mode="delivery_architect",
+            focus="focus",
+            goal="goal",
+            selection_reason="reason",
+        ),
+    )
+
+    assert prompt.startswith("<stimulir_prompt>")
+    kwargs = assemble_mock.await_args.kwargs
+    assert kwargs["domain"] == "engineering_ops"
+    assert kwargs["variables"]["tool_tags"] == "github, linear"
+    assert kwargs["variables"]["workspace_domain"] == "engineering_ops"
+    assert kwargs["runtime_context"]["tool_tags"] == "github, linear"
+
+
+@pytest.mark.asyncio
+async def test_engineering_prompt_assembly_fails_fast_when_assembly_errors(monkeypatch):
+    assemble_mock = AsyncMock(side_effect=RuntimeError("assembly failed"))
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+    with pytest.raises(RuntimeError, match="assembly failed"):
+        await _build_engineering_assembled_prompt(
+            db=AsyncMock(),
+            business_profile_id="bp-123",
+            context={},
+            persona_selection=PersonaSelection(
+                mode="delivery_architect",
+                focus="focus",
+                goal="goal",
+                selection_reason="reason",
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_engineering_prompt_assembly_fails_fast_when_assembly_is_empty(monkeypatch):
+    assemble_mock = AsyncMock(return_value="")
+    monkeypatch.setattr("app.api.v1.engineering_chat.assemble_prompt", assemble_mock)
+    with pytest.raises(RuntimeError, match="empty engineering base prompt"):
+        await _build_engineering_assembled_prompt(
+            db=AsyncMock(),
+            business_profile_id="bp-123",
+            context={},
+            persona_selection=PersonaSelection(
+                mode="delivery_architect",
+                focus="focus",
+                goal="goal",
+                selection_reason="reason",
+            ),
+        )

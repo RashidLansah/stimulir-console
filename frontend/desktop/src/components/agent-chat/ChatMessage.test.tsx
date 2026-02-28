@@ -68,27 +68,67 @@ describe('ChatMessage', () => {
       const inner = container.querySelector('.max-w-3xl');
       expect(inner).toBeTruthy();
     });
+
+    it('renders thinking block before message content when both are present', () => {
+      const { container } = render(
+        <ChatMessage
+          message={makeMessage({ content: 'Body text', thinking: 'Analyzing context' })}
+        />
+      );
+      const thinking = screen.getByTestId('thinking-block');
+      const prose = container.querySelector('.chat-prose');
+      expect(prose).toBeTruthy();
+      expect(
+        Boolean(thinking.compareDocumentPosition(prose as Node) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ).toBe(true);
+    });
   });
 
   describe('streaming state', () => {
-    it('shows Thinking indicator when streaming', () => {
+    it('does not show hardcoded Thinking indicator when streaming', () => {
       render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
-      expect(screen.getByText('Thinking')).toBeTruthy();
+      expect(screen.queryByText('Thinking')).toBeNull();
     });
 
-    it('shows animated pulse dot when streaming', () => {
-      const { container } = render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
-      const dot = container.querySelector('.animate-pulse.rounded-full');
-      expect(dot).toBeTruthy();
+    it('does not render fallback ellipsis placeholder', () => {
+      render(<ChatMessage message={makeMessage({ status: 'streaming', content: '' })} isStreaming />);
+      expect(screen.queryByText('...')).toBeNull();
     });
 
-    it('shows streaming cursor when streaming with content', () => {
+    it('still does not render ellipsis when thinking content exists', () => {
+      render(<ChatMessage message={makeMessage({ status: 'streaming', content: '', thinking: 'Analyzing' })} isStreaming />);
+      expect(screen.queryByText('...')).toBeNull();
+    });
+
+    it('does not render legacy inline cursor or icon while streaming', () => {
       const { container } = render(
         <ChatMessage message={makeMessage({ content: 'partial', status: 'streaming' })} isStreaming />
       );
-      // Cursor is a narrow animated span with rounded-full and animate-pulse classes
+      // Ensure legacy pulse cursor is gone.
       const cursor = container.querySelector('span.animate-pulse.rounded-full');
-      expect(cursor).toBeTruthy();
+      expect(cursor).toBeNull();
+      // Inline stream activity icon was removed; progress is shown by the activity row.
+      expect(screen.queryByTestId('stream-activity-icon')).toBeNull();
+    });
+
+    it('keeps reasoning anchored above content and shows activity below content', () => {
+      const { container } = render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            content: 'Partial response',
+            thinking: 'Reasoning...',
+            activity: 'Retrieving Data',
+          })}
+          isStreaming
+        />
+      );
+      const thinking = screen.getByTestId('thinking-block');
+      const prose = container.querySelector('.chat-prose');
+      const activity = screen.getByText('Retrieving Data...');
+      expect(prose).toBeTruthy();
+      expect(Boolean(thinking.compareDocumentPosition(prose as Node) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      expect(Boolean((prose as Node).compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     });
   });
 
@@ -117,6 +157,11 @@ describe('ChatMessage', () => {
       expect(screen.getByText('Copy')).toBeTruthy();
     });
 
+    it('renders copy button for user messages', () => {
+      render(<ChatMessage message={makeMessage({ role: 'user', content: 'User note' })} />);
+      expect(screen.getByText('Copy')).toBeTruthy();
+    });
+
     it('does not render actions while streaming', () => {
       render(<ChatMessage message={makeMessage({ status: 'streaming' })} isStreaming />);
       expect(screen.queryByText('Copy')).toBeNull();
@@ -128,6 +173,14 @@ describe('ChatMessage', () => {
       render(<ChatMessage message={makeMessage({ content: 'Copy me' })} />);
       fireEvent.click(screen.getByText('Copy'));
       expect(writeText).toHaveBeenCalledWith('Copy me');
+    });
+
+    it('handles copy button click for user messages', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      render(<ChatMessage message={makeMessage({ role: 'user', content: 'Copy user text' })} />);
+      fireEvent.click(screen.getByText('Copy'));
+      expect(writeText).toHaveBeenCalledWith('Copy user text');
     });
   });
 
@@ -213,6 +266,18 @@ describe('ChatMessage', () => {
       const content = `<antArtifact identifier="a" title="Art" type="text/markdown">x</antArtifact>`;
       render(<ChatMessage message={makeMessage({ content })} onOpenArtifact={vi.fn()} />);
       expect(screen.getByText('Artifact ready. Open from the card below.')).toBeTruthy();
+    });
+
+    it('renders artifact card while artifact is still streaming', () => {
+      const content = `<antArtifact identifier="generated-artifact" title="Generated artifact" type="text/html"></antArtifact>`;
+      render(
+        <ChatMessage
+          message={makeMessage({ content, status: 'streaming', activity: 'Generating Artifact' })}
+          isStreaming
+          onOpenArtifact={vi.fn()}
+        />
+      );
+      expect(screen.getByText('Generated artifact')).toBeTruthy();
     });
   });
 

@@ -13,6 +13,12 @@ from app.services.inference.router import (
     InferenceRequest,
     get_inference_router,
 )
+from app.services.llm_runtime import (
+    RuntimeCompletionRequest,
+    RuntimeStreamRequest,
+    get_runtime_adapter,
+    to_legacy_stream_chunk,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,11 +26,10 @@ logger = logging.getLogger(__name__)
 # HybrIE configuration
 # =============================================================================
 
-# Context Studio relies on streaming content. "Thinking"/reasoning models can emit long
-# reasoning-only streams that never produce `delta.content`, resulting in empty chat
-# streams and poor UX. Prefer an instruct model that streams visible content directly.
-HYBRIE_MODEL = "moonshotai/Kimi-K2-Instruct"
+# Context Studio chat default model.
+HYBRIE_MODEL = "MiniMaxAI/MiniMax-M2.1"
 HYBRIE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
+DEFAULT_MAX_OUTPUT_TOKENS = 32_000
 
 
 # =============================================================================
@@ -35,12 +40,12 @@ class GrowthLLMClient:
     """
     LLM client for Growth Engine content generation.
     Uses HybrIE unified inference endpoint via shared router.
-    
+
     Supports two models:
-    - Default (Kimi K2 Instruct): General chat and artifact generation with reliable streaming
+    - Default (Kimi K2.5): General chat and artifact generation
     - Vision (Qwen2.5-VL): Image understanding and multimodal tasks
     """
-    
+
     def __init__(
         self,
         model: str = HYBRIE_MODEL,
@@ -50,6 +55,7 @@ class GrowthLLMClient:
         self.model = model
         self.vision_model = vision_model
         self.provider_hint = provider_hint
+        self._runtime = get_runtime_adapter()
         self._router = get_inference_router()
 
     @staticmethod
@@ -71,26 +77,26 @@ class GrowthLLMClient:
         return content
 
     def is_configured(self) -> bool:
-        return self._router.has_configured_provider()
-    
+        return self._runtime.is_configured()
+
     async def generate(
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
         response_format: Optional[str] = None,  # "json" for JSON mode
     ) -> Dict[str, Any]:
         """
         Generate content using the LLM.
-        
+
         Args:
             prompt: The user prompt
             system_prompt: Optional system prompt for context
             temperature: Sampling temperature (0-1)
-            max_tokens: Maximum tokens to generate
+            max_tokens: Max output token cap (default 32000; set None to use provider default)
             response_format: Set to "json" for JSON mode
-            
+
         Returns:
             Dict with 'success', 'content', and optionally 'error'
         """
@@ -98,38 +104,36 @@ class GrowthLLMClient:
             return {
                 "success": False,
                 "error": "no_api_key",
-                "message": "HybrIE is not configured. Set HYBRIE_API_URL and HYBRIE_API_KEY.",
+                "message": (
+                    "LLM runtime is not configured. Ensure runtime adapter dependencies and "
+                    "HybrIE credentials are available."
+                ),
             }
-
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        request = InferenceRequest(
-            messages=messages,
-            model_hint=self.model,
-            provider_hint=self.provider_hint,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            response_format=response_format,
+        response = await self._runtime.complete(
+            RuntimeCompletionRequest(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                model=self.model,
+                provider_hint=self.provider_hint,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                response_format=response_format,
+            )
         )
-
-        response = await self._router.chat(request)
 
         if not response.success:
             return {
                 "success": False,
                 "error": "api_error",
-                "message": response.raw_error or "API request failed",
-                "details": response.raw_error,
+                "message": response.error or "API request failed",
+                "details": response.error,
                 "provider": response.provider,
                 "model": response.model,
             }
 
-        content = response.text
+        content = response.content
         if response_format == "json":
-            content = self._try_parse_json(response.text)
+            content = self._try_parse_json(response.content)
 
         return {
             "success": True,
@@ -179,7 +183,7 @@ class GrowthLLMClient:
     ) -> Dict[str, Any]:
         """
         Analyze an image using the vision model (Qwen2.5-VL).
-        
+
         Args:
             prompt: The user prompt describing what to analyze
             image_url: URL of the image to analyze
@@ -187,7 +191,7 @@ class GrowthLLMClient:
             system_prompt: Optional system prompt for context
             temperature: Sampling temperature (0-1)
             max_tokens: Maximum tokens to generate
-            
+
         Returns:
             Dict with 'success', 'content', and optionally 'error'
         """
@@ -197,18 +201,18 @@ class GrowthLLMClient:
                 "error": "no_api_key",
                 "message": "HybrIE is not configured.",
             }
-        
+
         if not image_url and not image_base64:
             return {
                 "success": False,
                 "error": "no_image",
                 "message": "Either image_url or image_base64 must be provided.",
             }
-        
+
         # Build the content array with text and image
         content = []
         content.append({"type": "text", "text": prompt})
-        
+
         if image_url:
             content.append({
                 "type": "image_url",
@@ -224,17 +228,17 @@ class GrowthLLMClient:
                 media_type = "image/gif"
             else:
                 media_type = "image/jpeg"
-            
+
             content.append({
                 "type": "image_url",
                 "image_url": {"url": f"data:{media_type};base64,{image_base64}"}
             })
-        
+
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": content})
-        
+
         request = InferenceRequest(
             messages=messages,
             model_hint=self.vision_model,
@@ -269,45 +273,43 @@ class GrowthLLMClient:
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
     ):
         """
         Generate content using the LLM with streaming.
-        
+
         Yields chunks of text as they're generated.
-        
+
         Args:
             prompt: The user prompt
             system_prompt: Optional system prompt for context
             temperature: Sampling temperature (0-1)
-            max_tokens: Maximum tokens to generate
-            
+            max_tokens: Max output token cap (default 32000; set None to use provider default)
+
         Yields:
             Dict with 'type' (content/done/error) and 'content' or 'error'
         """
         if not self.is_configured():
             yield {
                 "type": "error",
-                "error": "HybrIE is not configured. Set HYBRIE_API_URL and HYBRIE_API_KEY.",
+                "error": (
+                    "LLM runtime is not configured. Ensure runtime adapter dependencies and "
+                    "HybrIE credentials are available."
+                ),
             }
             return
-        
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-        
-        request = InferenceRequest(
-            messages=messages,
-            model_hint=self.model,
+
+        request = RuntimeStreamRequest(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=self.model,
             provider_hint=self.provider_hint,
             max_tokens=max_tokens,
             temperature=temperature,
-            stream=True,
         )
 
-        async for chunk in self._router.chat_stream(request):
-            yield chunk
+        async for event in self._runtime.stream(request):
+            yield to_legacy_stream_chunk(event)
 
 
 # =============================================================================
@@ -342,16 +344,16 @@ Always output valid JSON when asked for structured content."""
 
 
 def get_cold_email_prompt(
-    playbook_context: Dict[str, Any], 
+    playbook_context: Dict[str, Any],
     user_context: Optional[str] = None,
     lead_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate prompt for cold email artifact, optionally personalized for a specific lead."""
-    
+
     # Build lead personalization section if provided
     lead_section = ""
     personalization_note = "Use personalization placeholders: {{first_name}}, {{company}}, {{pain_point}}, {{sender_name}}"
-    
+
     if lead_context:
         lead_section = f"""
 **Target Lead (personalize for this specific person):**
@@ -368,7 +370,7 @@ IMPORTANT: Write the emails directly to {lead_context.get('name', 'this person')
 Replace placeholders with actual values from the lead context above.
 """
         personalization_note = "Use the lead's actual name, company, and context - do NOT use generic placeholders"
-    
+
     return f"""Create a high-converting cold email sequence for the following ICP and playbook:
 
 **ICP/Playbook Details:**
@@ -410,16 +412,16 @@ Return as JSON with this structure:
 
 
 def get_linkedin_message_prompt(
-    playbook_context: Dict[str, Any], 
+    playbook_context: Dict[str, Any],
     user_context: Optional[str] = None,
     lead_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate prompt for LinkedIn outreach sequence, optionally personalized for a specific lead."""
-    
+
     # Build lead personalization section if provided
     lead_section = ""
     personalization_note = "Use placeholders: {{first_name}}, {{company}}, {{mutual_connection}}"
-    
+
     if lead_context:
         lead_section = f"""
 **Target Lead (personalize for this specific person):**
@@ -435,7 +437,7 @@ IMPORTANT: Write the messages directly to {lead_context.get('name', 'this person
 Use their actual name, company, and any relevant signals. Make it feel personal, not templated.
 """
         personalization_note = "Use the lead's actual name and context - make it feel personal"
-    
+
     return f"""Create a LinkedIn outreach sequence for the following ICP:
 
 **ICP/Playbook Details:**
@@ -792,22 +794,22 @@ async def generate_artifact_with_llm(
 ) -> Dict[str, Any]:
     """
     Generate artifact content using LLM.
-    
+
     Args:
         artifact_type: Type of artifact (cold_email, linkedin_message, etc.)
         playbook_context: Dict with playbook/ICP data
         user_context: Optional additional context from user
         lead_context: Optional lead personalization data (name, company, title, signals)
         llm_client: Optional LLM client (uses singleton if not provided)
-        
+
     Returns:
         Dict with generated content or error
     """
     client = llm_client or get_growth_llm()
-    
+
     # Get the prompt generator for this artifact type
     prompt_fn = ARTIFACT_PROMPTS.get(artifact_type)
-    
+
     if not prompt_fn:
         # Fallback to generic prompt
         lead_section = ""
@@ -831,7 +833,7 @@ async def generate_artifact_with_llm(
 Return as structured JSON appropriate for a {artifact_type}."""
     else:
         prompt = prompt_fn(playbook_context, user_context, lead_context)
-    
+
     # Generate with LLM
     result = await client.generate(
         prompt=prompt,
@@ -840,10 +842,10 @@ Return as structured JSON appropriate for a {artifact_type}."""
         max_tokens=4096,
         response_format="json",
     )
-    
+
     if not result["success"]:
         return result
-    
+
     return {
         "success": True,
         "artifact_type": artifact_type,
@@ -872,18 +874,18 @@ async def simulate_persona_response(
 ) -> Dict[str, Any]:
     """
     Simulate how a buyer persona would respond to content.
-    
+
     Args:
         persona: Persona details (name, title, pain_points, goals, etc.)
         content: The content to evaluate
         content_type: Type of content (email, linkedin_message, etc.)
         platform: Platform context (linkedin, email, twitter)
-        
+
     Returns:
         Dict with simulated response
     """
     client = llm_client or get_growth_llm()
-    
+
     prompt = f"""You are {persona.get('name', 'a buyer persona')} with the following profile:
 
 **Your Role:**
@@ -933,10 +935,10 @@ Return as JSON:
         max_tokens=1024,
         response_format="json",
     )
-    
+
     if not result["success"]:
         return result
-    
+
     return {
         "success": True,
         "persona_name": persona.get("name"),

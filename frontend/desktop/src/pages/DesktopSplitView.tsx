@@ -91,6 +91,7 @@ type KanbanStatus = 'pending' | 'needs_context' | 'approved' | 'rejected' | 'lea
 type BoardLane = KanbanStatus | GrowthPipelineLane;
 type OpsDomain = 'finance' | 'engineering' | 'growth';
 type ContextDomain = 'finance_ops' | 'engineering_ops' | 'growth_ops';
+const FINANCE_DEFAULT_LIST_STATUSES = new Set(['pending', 'approved', 'rejected', 'needs_context']);
 
 interface KanbanLaneConfig {
   id: BoardLane;
@@ -772,6 +773,17 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, [allTasks]);
 
   useEffect(() => {
+    if (viewMode !== 'list') return;
+    setSelectedTaskIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visibleSet = new Set(tasks.map((task) => task.id));
+      const next = new Set(Array.from(prev).filter((id) => visibleSet.has(id)));
+      if (next.size === prev.size) return prev;
+      return next;
+    });
+  }, [tasks, viewMode]);
+
+  useEffect(() => {
     if (viewMode !== 'list' && selectedTaskIds.size > 0) {
       setSelectedTaskIds(new Set());
       setLastSelectedTaskId(null);
@@ -953,8 +965,10 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
     } else if (viewMode === 'swipe') {
       // Default: only show pending tasks when no filter is active (swipe mode)
       filtered = filtered.filter(t => t.status === 'pending');
+    } else if (viewMode === 'list' && opsDomain === 'finance') {
+      // Default Finance list to actionable statuses to avoid mixing completed history into active review queues.
+      filtered = filtered.filter((task) => FINANCE_DEFAULT_LIST_STATUSES.has(getFilterStatus(task, opsDomain)));
     }
-    // List view with no status filter shows all tasks
 
     if (filters.type.length > 0) {
       filtered = filtered.filter(t => filters.type.includes(t.type));
@@ -1198,6 +1212,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   useEffect(() => {
     fetchTasks(true);
   }, [monthScope.month, monthScope.year, fetchTasks]);
+
+  useEffect(() => {
+    setSelectedTaskIds(new Set());
+    setLastSelectedTaskId(null);
+  }, [monthScope.month, monthScope.year]);
 
   // Stale lease detection: check for expired leases and refetch individually
   useEffect(() => {

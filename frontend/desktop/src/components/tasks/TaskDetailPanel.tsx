@@ -295,6 +295,7 @@ const formatCurrency = (amount: number, currency: string = 'GBP') => {
 
 interface ExecutionDetailResponse {
   leased_by?: string | null;
+  confidence_score?: number | null;
   timeline: Array<{
     type: string;
     timestamp?: string;
@@ -353,6 +354,39 @@ interface ExecutionDetailResponse {
   completion_gate?: 'browser_verification' | 'json' | 'evidence' | 'none';
   completion_gate_reason?: string | null;
   fork_created_by?: string | null;
+  audit_mode_preference?: 'timeline' | 'retro_video';
+  audit_mode_effective?: 'timeline' | 'retro_video';
+  audit_fallback_applied?: boolean;
+  audit_fallback_reason?: string | null;
+  audit_domain?: 'finance' | 'growth' | 'engineering' | 'unknown';
+  audit_videos?: Array<{
+    worker: string;
+    stage: string;
+    url?: string | null;
+    duration_seconds?: number | null;
+    available: boolean;
+  }>;
+  worker_flows?: Array<{
+    worker: string;
+    worker_label: string;
+    source?: string;
+    flow_steps?: Array<{
+      step_number: number;
+      task: string;
+      label: string;
+      outcome: string;
+      source: string;
+      timestamp?: string | null;
+      details?: Record<string, unknown>;
+    }>;
+    videos?: Array<{
+      worker: string;
+      stage: string;
+      url?: string | null;
+      duration_seconds?: number | null;
+      available: boolean;
+    }>;
+  }>;
 }
 
 export function TaskDetailPanel({
@@ -437,7 +471,7 @@ export function TaskDetailPanel({
     extracted.raw?.num_comments ??
     (growthComments.length > 0 ? growthComments.length : null);
   const shouldFetchExecutionDetail =
-    Boolean(task) && !isGrowthTask && !String(task?.id || '').includes(':');
+    Boolean(task) && !String(task?.id || '').includes(':');
 
   // Fetch execution details when task changes
   useEffect(() => {
@@ -479,32 +513,56 @@ export function TaskDetailPanel({
     return null;
   };
 
+  const sourceLabelForWorker = (workerLabel: string, source?: string | null): string | null => {
+    const normalized = String(source || '').toLowerCase();
+    if (normalized === 'durable_events') return `Source: ${workerLabel} (durable trace)`;
+    if (normalized === 'execution_timeline') return `Source: ${workerLabel} (execution timeline)`;
+    if (normalized === 'browser_execution') return `Source: ${workerLabel} (browser execution)`;
+    if (normalized === 'ingestion') return `Source: ${workerLabel} (ingestion pipeline)`;
+    return null;
+  };
+  const workerFlowSections = (executionDetail?.worker_flows || []).filter((section) => {
+    const sectionSteps = section?.flow_steps || [];
+    const sectionVideos = section?.videos || [];
+    return sectionSteps.length > 0 || sectionVideos.length > 0;
+  });
   const hasExecutionTimeline =
     !!(executionDetail?.timeline && executionDetail.timeline.length > 0) ||
     !!(executionDetail?.execution_timeline && executionDetail.execution_timeline.length > 0) ||
     !!(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) ||
     !!(executionDetail?.flow_steps && executionDetail.flow_steps.length > 0) ||
+    workerFlowSections.length > 0 ||
     !!((executionDetail?.timeline_event_count || 0) > 0);
+  const auditModeEffective = executionDetail?.audit_mode_effective || 'timeline';
+  const auditModePreference = executionDetail?.audit_mode_preference || 'timeline';
+  const auditVideos = (executionDetail?.audit_videos || []).filter((video) => video.available && !!video.url);
+  const hasRetroAuditVideo = auditVideos.length > 0;
+  const showVideoFirstAudit = auditModeEffective === 'retro_video' && hasRetroAuditVideo;
+  const showAuditFallbackBadge = !!executionDetail?.audit_fallback_applied;
   const isWaitingForFirstStep = executionDetail?.timeline_state === 'waiting_for_first_step';
   const showExecutionFlowSection =
     loadingExecution ||
     hasExecutionTimeline ||
     isWaitingForFirstStep ||
-    executionDetail?.timeline_source === 'durable_events';
+    executionDetail?.timeline_source === 'durable_events' ||
+    showVideoFirstAudit ||
+    showAuditFallbackBadge;
   const executionFlowWorkerLabel =
-    task?.type === 'bookkeeping' ||
-    (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper') ||
-    (executionDetail?.fork_created_by || '').toLowerCase().includes('bookkeeper')
-      ? 'Bookkeeper Worker'
-      : 'Research Worker';
+    workerFlowSections.length > 1
+      ? 'Multi Worker'
+      : workerFlowSections.length === 1
+        ? (workerFlowSections[0].worker_label || 'Worker')
+        : executionDetail?.audit_domain === 'growth'
+          ? 'Growth Worker'
+          : task?.type === 'bookkeeping' ||
+        (executionDetail?.leased_by || '').toLowerCase().includes('bookkeeper') ||
+        (executionDetail?.fork_created_by || '').toLowerCase().includes('bookkeeper')
+          ? 'Bookkeeper Worker'
+          : 'Research Worker';
   const timelineSourceLabel =
-    executionDetail?.timeline_source === 'durable_events'
-      ? `Source: ${executionFlowWorkerLabel} (durable trace)`
-      : executionDetail?.timeline_source === 'execution_timeline'
-        ? `Source: ${executionFlowWorkerLabel} (execution timeline)`
-        : executionDetail?.timeline_source === 'browser_execution'
-          ? `Source: ${executionFlowWorkerLabel} (browser execution)`
-          : null;
+    workerFlowSections.length > 0
+      ? null
+      : sourceLabelForWorker(executionFlowWorkerLabel, executionDetail?.timeline_source);
   const authState = executionDetail?.auth_state || 'unknown';
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
   const authPolicy = executionDetail?.auth_policy || 'session_only';
@@ -1587,75 +1645,219 @@ export function TaskDetailPanel({
                       </div>
                     ) : (
                       <>
+                        {showAuditFallbackBadge && (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                            Retro video unavailable, showing timeline.
+                            {executionDetail?.audit_fallback_reason ? ` (${executionDetail.audit_fallback_reason})` : ''}
+                          </div>
+                        )}
+
                         {isWaitingForFirstStep && (
                           <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-700">
                             Research started. First execution step will appear once browser actions are persisted.
                           </div>
                         )}
 
-                        {/* Concise normalized flow steps (preferred UI abstraction) */}
-                        {executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0 && (
-                          <div className="space-y-2 max-h-80 overflow-y-auto">
-                            {executionDetail.customer_flow_steps.map((step, index) => (
-                              <div
-                                key={`${step.step_number}-${index}-customer`}
-                                className={cn(
-                                  "flex gap-3 p-2 rounded-lg text-xs border",
-                                  step.outcome === 'error'
-                                    ? "bg-red-50 border-red-200"
-                                    : step.outcome === 'start'
-                                      ? "bg-blue-50 border-blue-200"
-                                      : "bg-secondary/30 border-border"
-                                )}
-                              >
-                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
-                                  {step.step_number}
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="font-medium text-foreground truncate">{step.label}</p>
-                                  {step.details && typeof step.details.summary === 'string' && (
-                                    <p className="text-[10px] text-muted-foreground truncate">{step.details.summary}</p>
+                        {workerFlowSections.length > 0 ? (
+                          <div className="space-y-3">
+                            {workerFlowSections.map((section, sectionIndex) => {
+                              const sectionSteps = section.flow_steps || [];
+                              const sectionVideos = (section.videos || []).filter((video) => video.available && !!video.url);
+                              const sectionSourceLabel = sourceLabelForWorker(
+                                section.worker_label || executionFlowWorkerLabel,
+                                section.source
+                              );
+                              return (
+                                <div key={`${section.worker}-${sectionIndex}`} className="space-y-2 rounded-lg border border-border bg-secondary/20 p-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                                      {section.worker_label || section.worker.replace(/_/g, ' ')}
+                                    </p>
+                                    {sectionSourceLabel && (
+                                      <span className="text-[10px] text-muted-foreground">{sectionSourceLabel}</span>
+                                    )}
+                                  </div>
+
+                                  {showVideoFirstAudit && sectionVideos.length > 0 && (
+                                    <div className="space-y-2">
+                                      <div className="flex items-center justify-between">
+                                        <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                                          Retro Audit Videos
+                                        </p>
+                                        <span className="text-[11px] text-muted-foreground">
+                                          Preferred mode: {auditModePreference.replace('_', ' ')}
+                                        </span>
+                                      </div>
+                                      <div className="space-y-2">
+                                        {sectionVideos.map((video, index) => (
+                                          <a
+                                            key={`${video.stage}-${index}`}
+                                            href={video.url || '#'}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="flex items-center justify-between rounded-md border border-border bg-card px-3 py-2 text-xs hover:bg-secondary/40"
+                                          >
+                                            <div className="min-w-0">
+                                              <p className="font-medium text-foreground truncate">
+                                                {video.worker.replace(/_/g, ' ')} · {video.stage.replace(/_/g, ' ')}
+                                              </p>
+                                              {typeof video.duration_seconds === 'number' && (
+                                                <p className="text-[11px] text-muted-foreground">
+                                                  {Math.floor(video.duration_seconds / 60)}:
+                                                  {Math.floor(video.duration_seconds % 60).toString().padStart(2, '0')}
+                                                </p>
+                                              )}
+                                            </div>
+                                            <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                                          </a>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {sectionSteps.length > 0 && (
+                                    <div className="space-y-2 max-h-80 overflow-y-auto">
+                                      {sectionSteps.map((step, index) => (
+                                        <div
+                                          key={`${section.worker}-${step.step_number}-${index}-flow`}
+                                          className={cn(
+                                            "flex gap-3 p-2 rounded-lg text-xs border",
+                                            step.outcome === 'error'
+                                              ? "bg-red-50 border-red-200"
+                                              : step.outcome === 'start'
+                                                ? "bg-blue-50 border-blue-200"
+                                                : "bg-secondary/30 border-border"
+                                          )}
+                                        >
+                                          <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                            {step.step_number}
+                                          </div>
+                                          <div className="flex-1 min-w-0">
+                                            <p className="font-medium text-foreground truncate">{step.label}</p>
+                                            <p className="text-[10px] text-muted-foreground">{step.task}</p>
+                                          </div>
+                                          {step.timestamp && (
+                                            <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                              {new Date(step.timestamp).toLocaleTimeString()}
+                                            </span>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
                                   )}
                                 </div>
-                                {step.timestamp && (
-                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
-                                    {new Date(step.timestamp).toLocaleTimeString()}
-                                  </span>
-                                )}
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
+                        ) : (
+                          <>
+                            {showVideoFirstAudit && (
+                              <div className="space-y-2 rounded-lg border border-border bg-secondary/30 p-3">
+                                <div className="flex items-center justify-between">
+                                  <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                                    Retro Audit Videos
+                                  </p>
+                                  <span className="text-[11px] text-muted-foreground">
+                                    Preferred mode: {auditModePreference.replace('_', ' ')}
+                                  </span>
+                                </div>
+                                <div className="space-y-2">
+                                  {auditVideos.map((video, index) => (
+                                    <a
+                                      key={`${video.stage}-${index}`}
+                                      href={video.url || '#'}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="flex items-center justify-between rounded-md border border-border bg-card px-3 py-2 text-xs hover:bg-secondary/40"
+                                    >
+                                      <div className="min-w-0">
+                                        <p className="font-medium text-foreground truncate">
+                                          {video.worker.replace('_', ' ')} · {video.stage.replace('_', ' ')}
+                                        </p>
+                                        {typeof video.duration_seconds === 'number' && (
+                                          <p className="text-[11px] text-muted-foreground">
+                                            {Math.floor(video.duration_seconds / 60)}:
+                                            {Math.floor(video.duration_seconds % 60).toString().padStart(2, '0')}
+                                          </p>
+                                        )}
+                                      </div>
+                                      <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                                    </a>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Agent action steps (primary timeline view) */}
+                            {executionDetail?.flow_steps && executionDetail.flow_steps.length > 0 && (
+                              <div className="space-y-2 max-h-80 overflow-y-auto">
+                                {executionDetail.flow_steps.map((step, index) => (
+                                  <div
+                                    key={`${step.step_number}-${index}-flow`}
+                                    className={cn(
+                                      "flex gap-3 p-2 rounded-lg text-xs border",
+                                      step.outcome === 'error'
+                                        ? "bg-red-50 border-red-200"
+                                        : step.outcome === 'start'
+                                          ? "bg-blue-50 border-blue-200"
+                                          : "bg-secondary/30 border-border"
+                                    )}
+                                  >
+                                    <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                      {step.step_number}
+                                    </div>
+                                    <div className="flex-1 min-w-0">
+                                      <p className="font-medium text-foreground truncate">{step.label}</p>
+                                      <p className="text-[10px] text-muted-foreground">{step.task}</p>
+                                    </div>
+                                    {step.timestamp && (
+                                      <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                        {new Date(step.timestamp).toLocaleTimeString()}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
                         )}
 
-                        {/* Legacy normalized flow steps fallback */}
-                        {executionDetail?.flow_steps && executionDetail.flow_steps.length > 0 && !(executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0) && (
-                          <div className="space-y-2 max-h-80 overflow-y-auto">
-                            {executionDetail.flow_steps.map((step, index) => (
-                              <div
-                                key={`${step.step_number}-${index}`}
-                                className={cn(
-                                  "flex gap-3 p-2 rounded-lg text-xs border",
-                                  step.outcome === 'error'
-                                    ? "bg-red-50 border-red-200"
-                                    : step.outcome === 'start'
-                                      ? "bg-blue-50 border-blue-200"
-                                      : "bg-secondary/30 border-border"
-                                )}
-                              >
-                                <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
-                                  {step.step_number}
+                        {/* Business milestones (secondary summary timeline) */}
+                        {executionDetail?.customer_flow_steps && executionDetail.customer_flow_steps.length > 0 && (
+                          <div className="space-y-2 rounded-lg border border-border bg-secondary/20 p-2">
+                            <p className="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                              Business Milestones
+                            </p>
+                            <div className="space-y-2 max-h-64 overflow-y-auto">
+                              {executionDetail.customer_flow_steps.map((step, index) => (
+                                <div
+                                  key={`${step.step_number}-${index}-customer`}
+                                  className={cn(
+                                    "flex gap-3 p-2 rounded-lg text-xs border",
+                                    step.outcome === 'error'
+                                      ? "bg-red-50 border-red-200"
+                                      : step.outcome === 'start'
+                                        ? "bg-blue-50 border-blue-200"
+                                        : "bg-secondary/30 border-border"
+                                  )}
+                                >
+                                  <div className="flex-shrink-0 w-5 h-5 rounded-full bg-card border border-border flex items-center justify-center text-[10px]">
+                                    {step.step_number}
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <p className="font-medium text-foreground truncate">{step.label}</p>
+                                    {step.details && typeof step.details.summary === 'string' && (
+                                      <p className="text-[10px] text-muted-foreground truncate">{step.details.summary}</p>
+                                    )}
+                                  </div>
+                                  {step.timestamp && (
+                                    <span className="text-[10px] text-muted-foreground flex-shrink-0">
+                                      {new Date(step.timestamp).toLocaleTimeString()}
+                                    </span>
+                                  )}
                                 </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="font-medium text-foreground truncate">{step.label}</p>
-                                  <p className="text-[10px] text-muted-foreground">{step.task}</p>
-                                </div>
-                                {step.timestamp && (
-                                  <span className="text-[10px] text-muted-foreground flex-shrink-0">
-                                    {new Date(step.timestamp).toLocaleTimeString()}
-                                  </span>
-                                )}
-                              </div>
-                            ))}
+                              ))}
+                            </div>
                           </div>
                         )}
 

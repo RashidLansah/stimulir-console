@@ -74,7 +74,7 @@ interface BusinessIntegration {
   last_sync_at: string | null;
 }
 const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent']);
-const PREVIEW_PROVIDER_SET = new Set(['gmail', 'outlook', 'quickbooks', 'free_agent']);
+const PREVIEW_PROVIDER_SET = new Set(['outlook', 'quickbooks', 'free_agent']);
 
 interface BusinessSummary {
   id: string;

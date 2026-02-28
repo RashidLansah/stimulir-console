@@ -12,33 +12,81 @@ interface ContextStudioStore {
   setSplitRatio: (ratio: number) => void;
   setPinnedTrayCollapsed: (collapsed: boolean) => void;
   upsertArtifact: (scopeKey: string, artifact: ArtifactRecord) => void;
+  clearArtifactsForScope: (scopeKey: string) => void;
   openArtifact: (artifactId: string) => void;
   closeArtifact: () => void;
   getArtifactsForScope: (scopeKey: string) => ArtifactRecord[];
   getOpenArtifactForScope: (scopeKey: string) => ArtifactRecord | null;
 }
 
-const STORAGE_KEY = 'stimulir_context_studio_state_v1';
-const MAX_ARTIFACTS_PER_SCOPE = 10;
-const MAX_ARTIFACT_CONTENT_CHARS = 200_000;
+const STORAGE_KEY = 'stimulir_context_studio_state_v2';
+const MAX_ARTIFACT_HISTORY_PER_ITEM = 8;
 const EMPTY_ARTIFACTS: ArtifactRecord[] = [];
+const CANONICAL_ARTIFACT_CACHE = new WeakMap<ArtifactRecord[], ArtifactRecord[]>();
 
 function clampSplitRatio(value: number): number {
   return Math.min(0.78, Math.max(0.22, value));
 }
 
-function trimArtifactsByScope(input: Record<string, ArtifactRecord[]>): Record<string, ArtifactRecord[]> {
-  const out: Record<string, ArtifactRecord[]> = {};
-  for (const [scopeKey, artifacts] of Object.entries(input || {})) {
-    const trimmed = (artifacts || []).slice(0, MAX_ARTIFACTS_PER_SCOPE).map((a) => {
-      const content = typeof a.content === 'string' ? a.content : String(a.content ?? '');
-      return content.length > MAX_ARTIFACT_CONTENT_CHARS
-        ? { ...a, content: content.slice(0, MAX_ARTIFACT_CONTENT_CHARS) }
-        : a;
-    });
-    if (trimmed.length) out[scopeKey] = trimmed;
+function artifactTimestamp(record: ArtifactRecord): number {
+  const updated = Date.parse(String(record.updatedAt || ''));
+  if (Number.isFinite(updated)) return updated;
+  const created = Date.parse(String(record.createdAt || ''));
+  return Number.isFinite(created) ? created : 0;
+}
+
+function isGeneratedPlaceholder(record: ArtifactRecord): boolean {
+  const id = String(record.id || '').trim().toLowerCase();
+  const title = String(record.title || '').trim().toLowerCase();
+  const contentLen = String(record.content || '').trim().length;
+  const placeholderId = id.endsWith(':generated-artifact') || id === 'generated-artifact';
+  const placeholderTitle = !title || title === 'generated artifact';
+  return (placeholderId || placeholderTitle) && contentLen === 0;
+}
+
+function dedupeArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
+  if (!records.length) return EMPTY_ARTIFACTS;
+
+  const realBySource = new Set(
+    records
+      .filter((record) => !isGeneratedPlaceholder(record) && Boolean(record.sourceMessageId))
+      .map((record) => String(record.sourceMessageId))
+  );
+  const filtered = records.filter((record) => {
+    if (!isGeneratedPlaceholder(record)) return true;
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    if (sourceMessageId && realBySource.has(sourceMessageId)) return false;
+    return false;
+  });
+  if (!filtered.length) return EMPTY_ARTIFACTS;
+
+  const byBody = new Map<string, ArtifactRecord>();
+  for (const record of filtered) {
+    const content = String(record.content || '').trim();
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    const dedupeKey = content
+      ? `${record.type}|${content}`
+      : `${record.type}|${record.id}|${sourceMessageId || 'nosource'}`;
+    const existing = byBody.get(dedupeKey);
+    if (!existing) {
+      byBody.set(dedupeKey, record);
+      continue;
+    }
+    const existingScore = Number(existing.version || 0) * 1_000_000 + artifactTimestamp(existing);
+    const candidateScore = Number(record.version || 0) * 1_000_000 + artifactTimestamp(record);
+    if (candidateScore >= existingScore) byBody.set(dedupeKey, record);
   }
-  return out;
+
+  return Array.from(byBody.values()).sort((a, b) => artifactTimestamp(b) - artifactTimestamp(a));
+}
+
+function canonicalizeArtifactRecords(records: ArtifactRecord[]): ArtifactRecord[] {
+  if (!records.length) return EMPTY_ARTIFACTS;
+  const cached = CANONICAL_ARTIFACT_CACHE.get(records);
+  if (cached) return cached;
+  const canonical = dedupeArtifacts(records);
+  CANONICAL_ARTIFACT_CACHE.set(records, canonical);
+  return canonical;
 }
 
 export const useContextStudioStore = create<ContextStudioStore>()(
@@ -55,15 +103,61 @@ export const useContextStudioStore = create<ContextStudioStore>()(
       upsertArtifact: (scopeKey, artifact) =>
         set((state) => {
           const existing = state.artifactsByScope[scopeKey] || [];
-          const next = existing.some((a) => a.id === artifact.id)
-            ? existing.map((a) => (a.id === artifact.id ? artifact : a))
-            : [artifact, ...existing];
+          const idx = existing.findIndex((a) => a.id === artifact.id);
+          let next: ArtifactRecord[];
+
+          if (idx >= 0) {
+            const previous = existing[idx];
+            const hasVersionChange = previous.version !== artifact.version;
+            const hasMeaningfulChange =
+              hasVersionChange ||
+              previous.content !== artifact.content ||
+              previous.type !== artifact.type ||
+              previous.title !== artifact.title;
+
+            let mergedHistory = previous.history ? [...previous.history] : [];
+            if (hasVersionChange) {
+              const alreadyCaptured = mergedHistory.some((snapshot) => snapshot.version === previous.version);
+              if (!alreadyCaptured) {
+                mergedHistory.push({
+                  version: previous.version,
+                  title: previous.title,
+                  type: previous.type,
+                  content: previous.content,
+                  updatedAt: previous.updatedAt,
+                });
+              }
+            }
+
+            if (mergedHistory.length > MAX_ARTIFACT_HISTORY_PER_ITEM) {
+              mergedHistory = mergedHistory.slice(-MAX_ARTIFACT_HISTORY_PER_ITEM);
+            }
+
+            const merged: ArtifactRecord = {
+              ...artifact,
+              history: mergedHistory.length ? mergedHistory : undefined,
+            };
+
+            next = [...existing];
+            next[idx] = merged;
+          } else {
+            next = [artifact, ...existing];
+          }
+          const canonical = dedupeArtifacts(next);
+
           return {
             artifactsByScope: {
               ...state.artifactsByScope,
-              [scopeKey]: next,
+              [scopeKey]: canonical,
             },
           };
+        }),
+      clearArtifactsForScope: (scopeKey) =>
+        set((state) => {
+          if (!state.artifactsByScope[scopeKey]) return state;
+          const next = { ...state.artifactsByScope };
+          delete next[scopeKey];
+          return { artifactsByScope: next };
         }),
       openArtifact: (openArtifactId) =>
         set({
@@ -77,7 +171,10 @@ export const useContextStudioStore = create<ContextStudioStore>()(
         }),
       // IMPORTANT: must return a stable reference when empty. React will warn and can
       // infinite-loop if getSnapshot returns a new array each call (e.g. `|| []`).
-      getArtifactsForScope: (scopeKey) => get().artifactsByScope[scopeKey] || EMPTY_ARTIFACTS,
+      getArtifactsForScope: (scopeKey) => {
+        const records = get().artifactsByScope[scopeKey] || EMPTY_ARTIFACTS;
+        return canonicalizeArtifactRecords(records);
+      },
       getOpenArtifactForScope: (scopeKey) => {
         const state = get();
         if (!state.openArtifactId) return null;
@@ -90,7 +187,6 @@ export const useContextStudioStore = create<ContextStudioStore>()(
       partialize: (state) => ({
         splitRatio: clampSplitRatio(state.splitRatio),
         pinnedTrayCollapsed: state.pinnedTrayCollapsed,
-        artifactsByScope: trimArtifactsByScope(state.artifactsByScope),
       }),
     }
   )

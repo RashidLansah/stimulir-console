@@ -43,6 +43,7 @@ from app.models.integration import (
 )
 from app.models.task import BusinessProfile, Task, SourceStatus, TaskStatus, TaskType
 from app.models.user import ProfileMember
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 
@@ -71,6 +72,11 @@ PROVIDER_DEFS: dict[str, dict[str, Any]] = {
         "display_name": "Sage",
         "logo": "/assets/integrations/sage.svg",
         "scopes": [],
+    },
+    "meta": {
+        "display_name": "Meta Ads",
+        "logo": "/assets/integrations/meta.svg",
+        "scopes": ["ads_read", "ads_management", "business_management"],
     },
 }
 
@@ -178,6 +184,11 @@ async def _create_tasks_from_tool_bank_transactions(
     transactions: list[dict[str, Any]],
 ) -> int:
     tasks_created = 0
+    audit_mode_preference = await resolve_audit_mode_for_new_task(
+        db,
+        connection.business_profile_id,
+        "finance",
+    )
     for tx in transactions:
         provider_tx_id = (
             tx.get("provider_transaction_id")
@@ -209,6 +220,7 @@ async def _create_tasks_from_tool_bank_transactions(
             business_profile_id=connection.business_profile_id,
             source_connection_id=connection.id,
             source_status=SourceStatus.ACTIVE.value,
+            audit_mode_preference=audit_mode_preference,
             extracted_data={
                 "provider": connection.provider,
                 "provider_transaction_id": provider_tx_id,

@@ -16,7 +16,7 @@ function buildSandboxDoc(code: string, title: string): string {
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${title}</title>
     <style>
-      html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff; color: #111827; font-family: Inter, system-ui, sans-serif; }
+      html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff; color: #111827; font-family: Manrope, system-ui, sans-serif; }
       .error { white-space: pre-wrap; padding: 12px; color: #b91c1c; font-size: 12px; }
       .hint { color: #6b7280; font-size: 12px; padding: 12px; border-top: 1px solid #e5e7eb; }
     </style>

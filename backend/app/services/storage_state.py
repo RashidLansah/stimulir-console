@@ -46,6 +46,59 @@ def map_same_site(chrome_value: str | None) -> str:
     return mapping.get(chrome_value, 'Lax')
 
 
+def normalize_cookies_for_playwright(raw_cookies: list[Any]) -> list[dict[str, Any]]:
+    """
+    Normalize cookie records so they are safe for Playwright/browser-use storageState injection.
+
+    Normalizations:
+    - Coerce `sameSite` into Playwright-valid enum values: Strict | Lax | None
+    - Ensure `url` exists when domain is present (improves cookie injection reliability)
+    - Keep only cookie-like objects that include name/value/domain
+    """
+    normalized: list[dict[str, Any]] = []
+
+    for raw in raw_cookies or []:
+        if not isinstance(raw, dict):
+            continue
+
+        name = str(raw.get("name") or "").strip()
+        value = raw.get("value")
+        domain = str(raw.get("domain") or "").strip()
+
+        if not name or value is None or not domain:
+            continue
+
+        cookie = dict(raw)
+
+        # sameSite may arrive as Chrome-style values (`no_restriction`, `unspecified`)
+        # or lowercase Playwright values. Normalize all cases.
+        same_site_raw = cookie.get("sameSite")
+        same_site_key: str | None
+        if same_site_raw is None:
+            same_site_key = None
+        else:
+            same_site_key = str(same_site_raw).strip()
+            if not same_site_key:
+                same_site_key = None
+            else:
+                lowered = same_site_key.lower()
+                if lowered in {"strict", "lax", "none", "no_restriction", "unspecified"}:
+                    same_site_key = lowered
+                else:
+                    same_site_key = lowered
+        cookie["sameSite"] = map_same_site(same_site_key)
+
+        # Add URL when missing so Playwright can inject host-scoped cookies deterministically.
+        if not cookie.get("url"):
+            host = domain.lstrip(".")
+            if host:
+                cookie["url"] = f"https://{host}/"
+
+        normalized.append(cookie)
+
+    return normalized
+
+
 def convert_to_storage_state(
     cookies: list[dict[str, Any]],
     local_storage: list[dict[str, Any]],

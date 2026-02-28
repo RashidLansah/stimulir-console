@@ -46,12 +46,12 @@ class NangoError(Exception):
 class NangoService:
     """
     Service class for interacting with Nango API.
-    
+
     Nango provides unified OAuth and API access to various providers.
     This service wraps Nango's REST API for use in Stimulir Console.
     """
-    
-    # Supported providers (only Xero for now)
+
+    # Supported providers (accounting + growth platforms)
     SUPPORTED_PROVIDERS = {
         "xero": {
             "display_name": "Xero",
@@ -79,16 +79,28 @@ class NangoService:
             "logo": "/assets/integrations/sage.svg",
             "available": False,  # Not available yet
             "scopes": []
+        },
+        "meta": {
+            "display_name": "Meta Ads",
+            "integration_id": "facebook",  # Nango uses 'facebook' for Meta/Meta Business API
+            "logo": "/assets/integrations/meta.svg",
+            "available": True,
+            "scopes": [
+                "ads_management",
+                "ads_read",
+                "business_management",
+                "read_insights",
+            ]
         }
     }
 
     def __init__(self):
         self.base_url = settings.NANGO_BASE_URL
         self.secret_key = settings.NANGO_SECRET_KEY
-        
+
         if not self.secret_key:
             logger.warning("NANGO_SECRET_KEY not configured - get it from https://app.nango.dev -> Settings -> Secrets")
-    
+
     @property
     def headers(self) -> Dict[str, str]:
         """Default headers for Nango API requests"""
@@ -102,37 +114,37 @@ class NangoService:
     # =========================================================================
 
     async def get_auth_url(
-        self, 
-        provider: str, 
+        self,
+        provider: str,
         end_user_id: str,
         redirect_uri: Optional[str] = None
     ) -> str:
         """
         Get the OAuth authorization URL for a provider using Nango Connect Sessions.
-        
-        IMPORTANT: Nango auto-generates the connection_id. We use end_user_id 
+
+        IMPORTANT: Nango auto-generates the connection_id. We use end_user_id
         (business_profile_id) to identify which user/business owns the connection.
-        
+
         Args:
             provider: Provider key (e.g., "xero")
             end_user_id: Unique identifier for the end user (business_profile_id)
             redirect_uri: Optional custom redirect URI after OAuth
-            
+
         Returns:
             OAuth authorization URL to redirect user to
         """
         if provider not in self.SUPPORTED_PROVIDERS:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         provider_config = self.SUPPORTED_PROVIDERS[provider]
         if not provider_config["available"]:
             raise NangoError(f"Provider {provider} is not available yet")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         if not self.secret_key:
             raise NangoError("NANGO_SECRET_KEY not configured. Get it from https://app.nango.dev -> Settings -> Secrets")
-        
+
         # Create a Connect Session via Nango API
         # Docs: https://docs.nango.dev/integrate/guides/authorize-an-api
         # IMPORTANT: Nango generates connection_id automatically
@@ -156,10 +168,10 @@ class NangoService:
                 )
                 response.raise_for_status()
                 session_data = response.json()
-                
+
                 # Get the connect URL from response
                 connect_url = session_data.get("data", {}).get("connect_link")
-                
+
                 if not connect_url:
                     # Fallback: build URL with session token
                     token = session_data.get("data", {}).get("token")
@@ -167,10 +179,10 @@ class NangoService:
                         connect_url = f"https://connect.nango.dev/?session_token={token}"
                     else:
                         raise NangoError("Failed to get connect URL from Nango session")
-                
+
                 logger.info(f"Created Nango connect session for {provider}, end_user_id={end_user_id}")
                 return connect_url
-                
+
             except httpx.HTTPStatusError as e:
                 error_detail = e.response.text if e.response else str(e)
                 logger.error(f"Nango API error: {error_detail}")
@@ -180,26 +192,26 @@ class NangoService:
                 raise NangoError(f"Failed to create connect session: {str(e)}")
 
     async def get_connection(
-        self, 
-        provider: str, 
+        self,
+        provider: str,
         connection_id: str
     ) -> Optional[Dict[str, Any]]:
         """
         Get connection details from Nango.
-        
+
         Args:
             provider: Provider key (e.g., "xero")
             connection_id: The connection ID used during OAuth
-            
+
         Returns:
             Connection details including credentials, or None if not found
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.get(
@@ -207,13 +219,13 @@ class NangoService:
                     headers=self.headers,
                     params={"provider_config_key": integration_id}
                 )
-                
+
                 if response.status_code == 404:
                     return None
-                
+
                 response.raise_for_status()
                 return response.json()
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango API error getting connection: {e}")
                 raise NangoError(
@@ -225,10 +237,10 @@ class NangoService:
     async def list_connections(self, integration_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         List all connections, optionally filtered by integration.
-        
+
         Args:
             integration_id: Optional filter by integration (e.g., "xero")
-            
+
         Returns:
             List of connection objects
         """
@@ -243,16 +255,16 @@ class NangoService:
                 response.raise_for_status()
                 data = response.json()
                 connections = data.get("connections", [])
-                
+
                 # Filter by integration_id client-side if specified
                 if integration_id:
                     connections = [
-                        c for c in connections 
+                        c for c in connections
                         if c.get("provider_config_key") == integration_id or c.get("provider") == integration_id
                     ]
-                
+
                 return connections
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango API error listing connections: {e}")
                 raise NangoError(
@@ -261,48 +273,48 @@ class NangoService:
                 )
 
     async def find_connection_by_end_user(
-        self, 
-        provider: str, 
+        self,
+        provider: str,
         end_user_id: str
     ) -> Optional[Dict[str, Any]]:
         """
         Find a connection by end_user_id (business_profile_id).
-        
+
         This is the recommended way to find connections when using Connect Sessions,
         since Nango auto-generates the connection_id.
-        
+
         Args:
             provider: Provider key (e.g., "xero")
             end_user_id: The end_user.id used when creating the session (business_profile_id)
-            
+
         Returns:
             Connection details if found, None otherwise
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         try:
             # List all connections for this integration
             connections = await self.list_connections(integration_id)
-            
+
             # Find the one matching our end_user_id
             for conn in connections:
                 # Check both possible locations for end_user_id
                 conn_end_user = conn.get("end_user", {})
                 conn_end_user_id = conn_end_user.get("id") if isinstance(conn_end_user, dict) else conn.get("end_user_id")
-                
+
                 if conn_end_user_id == end_user_id:
                     # Found it! Get full connection details
                     connection_id = conn.get("connection_id")
                     if connection_id:
                         return await self.get_connection(provider, connection_id)
                     return conn
-            
+
             return None
-            
+
         except NangoError:
             raise
         except Exception as e:
@@ -312,20 +324,20 @@ class NangoService:
     async def delete_connection(self, provider: str, connection_id: str) -> bool:
         """
         Delete a connection from Nango.
-        
+
         Args:
             provider: Provider key
             connection_id: The connection ID
-            
+
         Returns:
             True if deleted successfully
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.delete(
@@ -336,7 +348,7 @@ class NangoService:
                 response.raise_for_status()
                 logger.info(f"Deleted connection {connection_id} for {provider}")
                 return True
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango API error deleting connection: {e}")
                 raise NangoError(
@@ -359,9 +371,9 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Make a proxied API request through Nango.
-        
+
         Nango handles authentication and token refresh automatically.
-        
+
         Args:
             method: HTTP method (GET, POST, PUT, DELETE)
             endpoint: API endpoint (e.g., "/api.xro/2.0/BankTransactions")
@@ -369,24 +381,24 @@ class NangoService:
             connection_id: Connection ID
             params: Query parameters
             data: Request body for POST/PUT
-            
+
         Returns:
             API response data
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         headers = {
             **self.headers,
             "Provider-Config-Key": integration_id,
             "Connection-Id": connection_id
         }
-        
+
         url = f"{self.base_url}/proxy{endpoint}"
-        
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             try:
                 response = await client.request(
@@ -398,7 +410,7 @@ class NangoService:
                 )
                 response.raise_for_status()
                 return response.json()
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango proxy error: {e.response.status_code} - {e.response.text}")
                 raise NangoError(
@@ -517,10 +529,10 @@ class NangoService:
     async def get_xero_bank_accounts(self, connection_id: str) -> Dict[str, Any]:
         """
         Fetch bank accounts from Xero.
-        
+
         Args:
             connection_id: Nango connection ID
-            
+
         Returns:
             Bank accounts data from Xero
         """
@@ -540,19 +552,19 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Fetch invoices from Xero.
-        
+
         Args:
             connection_id: Nango connection ID
             page: Page number for pagination
             status: Filter by invoice status (DRAFT, SUBMITTED, AUTHORISED, etc.)
-            
+
         Returns:
             Invoices data from Xero
         """
         params = {"page": page}
         if status:
             params["Statuses"] = status
-        
+
         return await self.proxy_request(
             method="GET",
             endpoint="/api.xro/2.0/Invoices",
@@ -568,11 +580,11 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Fetch contacts (customers/suppliers) from Xero.
-        
+
         Args:
             connection_id: Nango connection ID
             page: Page number for pagination
-            
+
         Returns:
             Contacts data from Xero
         """
@@ -587,12 +599,12 @@ class NangoService:
     async def get_xero_organisation(self, connection_id: str) -> Dict[str, Any]:
         """
         Fetch organisation details from Xero.
-        
+
         Useful for getting tenant info and verifying connection.
-        
+
         Args:
             connection_id: Nango connection ID
-            
+
         Returns:
             Organisation data from Xero
         """
@@ -615,24 +627,24 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Trigger a data sync for a connection.
-        
+
         Note: Nango handles syncs differently based on your plan.
         This method triggers manual sync via Nango's API.
-        
+
         Args:
             provider: Provider key
             connection_id: Connection ID
             sync_types: Optional list of specific syncs to trigger
-            
+
         Returns:
             Sync status/result
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.post(
@@ -646,7 +658,7 @@ class NangoService:
                 )
                 response.raise_for_status()
                 return response.json()
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango sync trigger error: {e}")
                 raise NangoError(
@@ -661,20 +673,20 @@ class NangoService:
     ) -> Dict[str, Any]:
         """
         Get current sync status for a connection.
-        
+
         Args:
             provider: Provider key
             connection_id: Connection ID
-            
+
         Returns:
             Sync status data
         """
         provider_config = self.SUPPORTED_PROVIDERS.get(provider)
         if not provider_config:
             raise NangoError(f"Unsupported provider: {provider}")
-        
+
         integration_id = provider_config["integration_id"]
-        
+
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.get(
@@ -687,7 +699,7 @@ class NangoService:
                 )
                 response.raise_for_status()
                 return response.json()
-                
+
             except httpx.HTTPStatusError as e:
                 logger.error(f"Nango sync status error: {e}")
                 raise NangoError(
@@ -702,7 +714,7 @@ class NangoService:
     def get_available_providers(self) -> List[Dict[str, Any]]:
         """
         Get list of available providers with their metadata.
-        
+
         Returns:
             List of provider info dicts
         """
@@ -718,13 +730,13 @@ class NangoService:
     async def verify_connection(self, provider: str, connection_id: str) -> bool:
         """
         Verify that a connection is valid and working.
-        
+
         Makes a simple API call to test the connection.
-        
+
         Args:
             provider: Provider key
             connection_id: Connection ID
-            
+
         Returns:
             True if connection is valid
         """
@@ -733,7 +745,7 @@ class NangoService:
                 await self.get_xero_organisation(connection_id)
             else:
                 raise NangoError(f"Verification not implemented for {provider}")
-            
+
             return True
         except NangoError:
             return False
@@ -741,4 +753,3 @@ class NangoService:
 
 # Singleton instance
 nango_service = NangoService()
-

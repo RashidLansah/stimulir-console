@@ -31,8 +31,19 @@ import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
-type MailPreviewProvider = 'gmail' | 'outlook';
+type MailProvider = 'gmail' | 'outlook';
 type AccountingPreviewProvider = 'quickbooks' | 'free_agent';
+type AuditMode = 'timeline' | 'retro_video';
+
+interface AuditSettingsPayload {
+  finance_mode: AuditMode;
+  growth_mode: AuditMode;
+}
+
+interface MailOAuthStatus {
+  status: string;
+  connected_email?: string | null;
+}
 
 interface McpConfig {
   provider: McpProvider;
@@ -52,12 +63,31 @@ const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   sage: { blurb: 'Accounts and ledger sync' },
 };
 
-const MAIL_PREVIEW_META: Record<MailPreviewProvider, { label: string; blurb: string }> = {
-  gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
-  outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers' },
+const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
+  gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
+  outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
 
 const ACCOUNTING_PREVIEW_PROVIDER_SET = new Set<AccountingPreviewProvider>(['quickbooks', 'free_agent']);
+
+function MailProviderLogo({ provider }: { provider: MailProvider }) {
+  if (provider === 'outlook') {
+    return (
+      <svg viewBox="0 0 24 24" className="h-7 w-7" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="16" rx="2.8" fill="#0A64AD" />
+        <rect x="2" y="4" width="7.5" height="16" rx="2.8" fill="#064A8C" />
+        <rect x="10" y="8" width="10" height="8" rx="1.4" fill="#1B75D0" />
+        <path d="M10.8 9.1L15 12.1l4.2-3" fill="none" stroke="#FFFFFF" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M10.8 15.1l2.7-2 1.5 1.1 1.5-1.1 2.7 2" fill="none" stroke="#FFFFFF" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        <path
+          d="M6.1 8.2c1.5 0 2.7 1.2 2.7 3s-1.2 3-2.7 3-2.7-1.2-2.7-3 1.2-3 2.7-3Zm0 1.3c-.8 0-1.4.7-1.4 1.7s.6 1.7 1.4 1.7 1.4-.7 1.4-1.7-.6-1.7-1.4-1.7Z"
+          fill="#FFFFFF"
+        />
+      </svg>
+    );
+  }
+  return <img src={PROVIDER_ICONS.gmail} alt="Gmail" className="h-7 w-7" />;
+}
 
 interface BusinessProfileEditorProps {
   profile: BusinessProfile | null;
@@ -113,6 +143,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [saving, setSaving] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
+  const [currentMemberRole, setCurrentMemberRole] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('staff');
   const { addToast } = useToast();
@@ -127,10 +158,21 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [syncing, setSyncing] = useState(false);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [connectingMailProvider, setConnectingMailProvider] = useState<MailProvider | null>(null);
+  const [mailStatuses, setMailStatuses] = useState<Record<MailProvider, MailOAuthStatus>>({
+    gmail: { status: 'not_connected', connected_email: null },
+    outlook: { status: 'not_connected', connected_email: null },
+  });
 
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
+  const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
+  const [auditSettings, setAuditSettings] = useState<AuditSettingsPayload>({
+    finance_mode: 'timeline',
+    growth_mode: 'timeline',
+  });
+  const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
 
   const [formData, setFormData] = useState({
     name: profile?.name || '',
@@ -182,6 +224,38 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   }, [profile?.id]);
 
+  const fetchAuditSettings = useCallback(async () => {
+    if (!profile?.id || isCreating) return;
+    setLoadingAuditSettings(true);
+    try {
+      const response = await apiClient.get(`/api/v1/business-settings/${profile.id}/audit`);
+      const incoming = response.data as Partial<AuditSettingsPayload>;
+      setAuditSettings({
+        finance_mode: incoming.finance_mode === 'retro_video' ? 'retro_video' : 'timeline',
+        growth_mode: incoming.growth_mode === 'retro_video' ? 'retro_video' : 'timeline',
+      });
+      setAuditSettingsDirty(false);
+    } catch (error) {
+      console.error('Failed to fetch audit settings:', error);
+      addToast('Failed to load audit settings', 'error');
+    } finally {
+      setLoadingAuditSettings(false);
+    }
+  }, [addToast, isCreating, profile?.id]);
+
+  const fetchCurrentMemberRole = useCallback(async () => {
+    if (!profile?.id || !user?.id || isCreating) return;
+    try {
+      const response = await apiClient.get(`/api/v1/business-profiles/${profile.id}/members`);
+      const rows = Array.isArray(response.data) ? (response.data as Member[]) : [];
+      const me = rows.find((member) => member.id === user.id);
+      setCurrentMemberRole(me?.role ?? null);
+    } catch (error) {
+      console.error('Failed to fetch current member role:', error);
+      setCurrentMemberRole(null);
+    }
+  }, [isCreating, profile?.id, user?.id]);
+
   useEffect(() => {
     if (activeTab === 'team' && profile && !isCreating) {
       fetchMembers();
@@ -192,7 +266,18 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         fetchMcpIntegrations();
       }
     }
-  }, [activeTab, profile, isCreating, isOverlord]);
+    if (activeTab === 'workflows' && profile && !isCreating) {
+      fetchAuditSettings();
+      fetchCurrentMemberRole();
+    }
+  }, [
+    activeTab,
+    profile,
+    isCreating,
+    isOverlord,
+    fetchAuditSettings,
+    fetchCurrentMemberRole,
+  ]);
 
   useEffect(() => {
     if (!isOverlord) return;
@@ -317,6 +402,29 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       // Get the active (non-disconnected) integration
       const activeIntegration = integrationsRes.data.find((i: Integration) => i.status !== 'disconnected');
       setIntegration(activeIntegration || null);
+
+      try {
+        const [gmailRes, outlookRes] = await Promise.all([
+          apiClient.get('/api/v1/tool-mail/oauth/gmail/status', { params: { business_profile_id: profile.id } }),
+          apiClient.get('/api/v1/tool-mail/oauth/outlook/status', { params: { business_profile_id: profile.id } }),
+        ]);
+        setMailStatuses({
+          gmail: {
+            status: String(gmailRes.data?.status || 'not_connected'),
+            connected_email: gmailRes.data?.connected_email ?? null,
+          },
+          outlook: {
+            status: String(outlookRes.data?.status || 'not_connected'),
+            connected_email: outlookRes.data?.connected_email ?? null,
+          },
+        });
+      } catch (mailError) {
+        console.error('Failed to fetch mail status:', mailError);
+        setMailStatuses({
+          gmail: { status: 'not_connected', connected_email: null },
+          outlook: { status: 'not_connected', connected_email: null },
+        });
+      }
     } catch (error) {
       console.error('Failed to fetch integration data:', error);
     } finally {
@@ -535,12 +643,68 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  const handleConnectMail = async (provider: MailProvider) => {
+    if (!profile) return;
+    setConnectingMailProvider(provider);
+    try {
+      const res = await apiClient.post(`/api/v1/tool-mail/oauth/${provider}/authorize-url`, {
+        business_profile_id: profile.id,
+        referrer_url: window.location.href,
+      });
+      const authUrl = res.data?.authorization_url || res.data?.auth_url;
+      if (!authUrl || typeof authUrl !== 'string') {
+        addToast(`No auth URL returned for ${MAIL_PROVIDER_META[provider].label}`, 'error');
+        return;
+      }
+      const oauthWindow = window.open(authUrl, '_blank', 'width=600,height=800');
+      if (!oauthWindow) {
+        addToast('Popup blocked. Please allow popups and retry.', 'error');
+        return;
+      }
+      addToast(`Continue ${MAIL_PROVIDER_META[provider].label} OAuth in the new window.`, 'info');
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || `Failed to start ${MAIL_PROVIDER_META[provider].label} OAuth`;
+      addToast(String(detail), 'error');
+    } finally {
+      setConnectingMailProvider(null);
+    }
+  };
+
+  const handleDisconnectMail = async (provider: MailProvider) => {
+    if (!profile) return;
+    const shouldDisconnect = await confirm({
+      title: 'Disconnect Mail Integration',
+      message: `Disconnect ${MAIL_PROVIDER_META[provider].label} for this business?`,
+      confirmText: 'Disconnect',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDisconnect) return;
+
+    setConnectingMailProvider(provider);
+    try {
+      await apiClient.post(`/api/v1/tool-mail/oauth/${provider}/disconnect`, {
+        business_profile_id: profile.id,
+      });
+      addToast('Disconnected', 'success');
+      await fetchIntegrationData();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail || `Failed to disconnect ${MAIL_PROVIDER_META[provider].label}`;
+      addToast(String(detail), 'error');
+    } finally {
+      setConnectingMailProvider(null);
+    }
+  };
+
   const fetchMembers = async () => {
     if (!profile) return;
     setLoadingMembers(true);
     try {
       const response = await apiClient.get(`/api/v1/business-profiles/${profile.id}/members`);
-      setMembers(response.data);
+      const rows = Array.isArray(response.data) ? (response.data as Member[]) : [];
+      setMembers(rows);
+      const me = rows.find((member) => member.id === user?.id);
+      setCurrentMemberRole(me?.role ?? null);
     } catch (error) {
       console.error('Failed to fetch members:', error);
       addToast('Failed to load team members', 'error');
@@ -584,13 +748,19 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  const canEditAuditSettings = currentMemberRole === 'owner' || currentMemberRole === 'accountant';
+
   const handleSave = async () => {
     setSaving(true);
     try {
       await onSave(formData);
+      if (profile && !isCreating && auditSettingsDirty && canEditAuditSettings) {
+        await apiClient.put(`/api/v1/business-settings/${profile.id}/audit`, auditSettings);
+      }
       onClose();
     } catch (error) {
       console.error('Failed to save profile:', error);
+      addToast('Failed to save business profile changes', 'error');
     } finally {
       setSaving(false);
     }
@@ -1100,72 +1270,114 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                 <div className="rounded-xl border border-border bg-secondary/20 p-4">
                   <div className="mb-3 flex items-start justify-between gap-3">
                     <div>
-                      <h3 className="text-sm font-semibold text-foreground">Mail Integrations (Preview)</h3>
+                      <h3 className="text-sm font-semibold text-foreground">Mail Integrations</h3>
                       <p className="text-xs text-muted-foreground">
-                        Gmail and Outlook are visible now and will be enabled after the `mailcli` rollout.
+                        Gmail is enabled via `mailcli`. Outlook remains in preview.
                       </p>
                     </div>
                   </div>
 
                   <div className="space-y-2">
-                    {(['gmail', 'outlook'] as const).map((provider) => (
-                      <div
-                        key={provider}
-                        className="rounded-xl border border-border bg-secondary/30 p-4 opacity-70 blur-[0.45px]"
-                        aria-disabled="true"
-                      >
-                        <div className="flex items-start gap-3">
+                    {(['gmail', 'outlook'] as const).map((provider) => {
+                      const meta = MAIL_PROVIDER_META[provider];
+                      const isPreview = meta.preview;
+                      const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null };
+                      const isConnected = !isPreview && mailStatus.status === 'connected';
+                      const isConnectingMail = connectingMailProvider === provider;
+                      return (
+                        <div
+                          key={provider}
+                          className={cn(
+                            "rounded-xl border border-border bg-secondary/30 p-4",
+                            isPreview && "opacity-70 blur-[0.45px]",
+                          )}
+                          aria-disabled={isPreview ? "true" : "false"}
+                        >
+                          <div className="flex items-start gap-3">
                           <div className="h-9 w-9 sm:h-10 sm:w-10 rounded-lg border border-border bg-card flex items-center justify-center flex-shrink-0">
-                            {PROVIDER_ICONS[provider] ? (
-                              <img
-                                src={PROVIDER_ICONS[provider]}
-                                alt={MAIL_PREVIEW_META[provider].label}
-                                className="h-7 w-7"
-                              />
-                            ) : (
-                              <Link2 className="h-4 w-4 text-muted-foreground" />
-                            )}
-                          </div>
+                              <MailProviderLogo provider={provider} />
+                            </div>
 
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <p className="font-medium text-foreground">{MAIL_PREVIEW_META[provider].label}</p>
-                                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-slate-400" />
-                                  <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    Preview
-                                  </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <p className="font-medium text-foreground">{meta.label}</p>
+                                    <span
+                                      className={cn(
+                                        "inline-block h-2.5 w-2.5 rounded-full",
+                                        isPreview ? "bg-slate-400" : isConnected ? "bg-emerald-500" : "bg-muted-foreground/50",
+                                      )}
+                                    />
+                                    {isPreview ? (
+                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                        Preview
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <p className="text-xs text-muted-foreground">{meta.blurb}</p>
                                 </div>
-                                <p className="text-xs text-muted-foreground">{MAIL_PREVIEW_META[provider].blurb}</p>
+                              </div>
+
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  mail
+                                </span>
+                                <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  source: mailcli
+                                </span>
+                                {isPreview ? (
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    Coming soon
+                                  </span>
+                                ) : (
+                                  <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                    {isConnected ? 'Connected' : 'Not connected'}
+                                  </span>
+                                )}
+                                {!isPreview && mailStatus.connected_email ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                    <Clock className="h-3 w-3" />
+                                    {mailStatus.connected_email}
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
+                          </div>
 
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                mail
-                              </span>
-                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                source: mailcli
-                              </span>
-                              <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                Coming soon
-                              </span>
-                            </div>
+                          <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
+                            {isPreview ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                              >
+                                Connect
+                              </button>
+                            ) : isConnected ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleDisconnectMail(provider)}
+                                disabled={Boolean(connectingMailProvider)}
+                                className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
+                              >
+                                <Link2Off className="w-4 h-4" />
+                                {isConnectingMail ? 'Disconnecting...' : 'Disconnect'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleConnectMail(provider)}
+                                disabled={Boolean(connectingMailProvider)}
+                                className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                              >
+                                {isConnectingMail ? 'Connecting...' : 'Connect'}
+                              </button>
+                            )}
                           </div>
                         </div>
-
-                        <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
-                          <button
-                            type="button"
-                            disabled
-                            className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
-                          >
-                            Connect
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -1433,6 +1645,61 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                         className="w-full pl-8 pr-4 py-2.5 bg-secondary/50 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
                       />
                     </div>
+                  </div>
+
+                  <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                    <div>
+                      <p className="font-medium">Audit Mode by Domain</p>
+                      <p className="text-sm text-muted-foreground">
+                        Choose whether new tasks default to timeline audit or retro video audit.
+                      </p>
+                    </div>
+
+                    {([
+                      { key: 'finance_mode' as const, label: 'Finance' },
+                      { key: 'growth_mode' as const, label: 'Growth' },
+                    ]).map(({ key, label }) => (
+                      <div key={key} className="flex items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-foreground">{label}</span>
+                        <div className="inline-flex rounded-lg border border-border bg-secondary/40 p-1">
+                          {(['timeline', 'retro_video'] as const).map((mode) => {
+                            const active = auditSettings[key] === mode;
+                            const disabled = isCreating || loadingAuditSettings || !canEditAuditSettings;
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                disabled={disabled}
+                                onClick={() => {
+                                  setAuditSettings((prev) => ({ ...prev, [key]: mode }));
+                                  setAuditSettingsDirty(true);
+                                }}
+                                className={cn(
+                                  'rounded-md px-3 py-1.5 text-xs font-semibold transition-colors',
+                                  active
+                                    ? 'bg-primary text-primary-foreground'
+                                    : 'text-muted-foreground hover:text-foreground',
+                                  disabled && 'cursor-not-allowed opacity-60'
+                                )}
+                              >
+                                {mode === 'timeline' ? 'Timeline' : 'Retro Video'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+
+                    {isCreating && (
+                      <p className="text-xs text-muted-foreground">
+                        Audit mode settings become available after creating the profile.
+                      </p>
+                    )}
+                    {!isCreating && !canEditAuditSettings && (
+                      <p className="text-xs text-muted-foreground">
+                        Only owner/accountant can change audit mode.
+                      </p>
+                    )}
                   </div>
                 </div>
               </motion.div>

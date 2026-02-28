@@ -15,6 +15,7 @@ if "supabase" not in sys.modules:
     sys.modules["supabase"] = supabase_stub
 
 from app.api.v1 import browser_context
+from app.api.v1 import worker as worker_api
 from app.models.browser_context import BrowserContextRequestStatus
 from app.api.v1.worker import ExecutionDetailResponse
 
@@ -25,6 +26,22 @@ class _ScalarResult:
 
     def scalar_one_or_none(self):
         return self._value
+
+
+class _Scalars:
+    def __init__(self, values):
+        self._values = values
+
+    def all(self):
+        return self._values
+
+
+class _ScalarListResult:
+    def __init__(self, values):
+        self._values = values
+
+    def scalars(self):
+        return _Scalars(self._values)
 
 
 @pytest.mark.asyncio
@@ -268,6 +285,104 @@ async def test_takeover_complete_uses_task_fallback_agent_auth_session(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_takeover_complete_persists_google_storage_state_for_research(monkeypatch):
+    request_id = uuid4()
+    context_request = SimpleNamespace(
+        id=request_id,
+        business_profile_id=uuid4(),
+        task_id=uuid4(),
+        status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+        provided_at=None,
+        decline_reason="manual_takeover_in_progress",
+        context_metadata={},
+        encrypted_context={},
+        domains=[".google.com", "mail.google.com"],
+    )
+    task = SimpleNamespace(
+        id=context_request.task_id,
+        extracted_data={"agent_auth_session_id": "sess-google"},
+        status="needs_context",
+        task_type="bank_transaction",
+        business_profile_id=context_request.business_profile_id,
+        lease_id=None,
+        leased_by=None,
+        leased_at=None,
+        lease_expires_at=None,
+    )
+
+    class _FakeHttpResponse:
+        def __init__(self, payload):
+            self._payload = payload
+            self.content = b"{}"
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None):
+            if url.endswith("/sessions/sess-google/complete"):
+                return _FakeHttpResponse(
+                    {
+                        "authenticated": True,
+                        "storage_state": {
+                            "cookies": [{"name": "sid", "value": "1", "domain": ".google.com", "path": "/"}],
+                            "origins": [{"origin": "https://mail.google.com", "localStorage": []}],
+                        },
+                    }
+                )
+            if url.endswith("/probe-auth"):
+                return _FakeHttpResponse(
+                    {
+                        "authenticated": True,
+                        "final_url": "https://mail.google.com/mail/u/0/#inbox",
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_ScalarResult(context_request), _ScalarResult(None)])
+    db.get = AsyncMock(return_value=task)
+    db.commit = AsyncMock()
+    db.add = lambda _obj: None
+
+    monkeypatch.setattr(browser_context.rbac, "get_user_role_in_profile", AsyncMock(return_value="admin"))
+    monkeypatch.setattr(browser_context, "_emit_task_durable_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(browser_context, "_resume_task_from_takeover", AsyncMock(return_value=None))
+    monkeypatch.setattr(browser_context, "_has_fresh_stored_context", AsyncMock(return_value=False))
+    monkeypatch.setattr(browser_context.settings, "AGENT_AUTH_SERVICE_URL", "http://agent-auth-service:8888")
+    monkeypatch.setattr(browser_context.settings, "RESEARCH_BROWSER_SERVICE_URL", "http://research-browser-service:8888")
+    monkeypatch.setattr(browser_context.httpx, "AsyncClient", _FakeAsyncClient)
+
+    response = await browser_context.complete_takeover(
+        request_id,
+        browser_context.TakeoverCompleteRequest(context_metadata={}),
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    assert response.resumed is True
+    assert context_request.status == BrowserContextRequestStatus.PROVIDED.value
+    assert context_request.context_metadata.get("context_refreshed") is True
+    assert context_request.context_metadata.get("managed_auth_provider") == "google"
+    assert task.extracted_data.get("research_auth_handoff_source") == "storage_state"
+    assert isinstance(task.extracted_data.get("research_takeover_storage_state"), dict)
+    assert "bookkeeper_takeover_storage_state" not in task.extracted_data
+
+
+@pytest.mark.asyncio
 async def test_resume_clears_stale_needs_context_reason(monkeypatch):
     task = SimpleNamespace(
         id=uuid4(),
@@ -319,6 +434,13 @@ def test_worker_execution_includes_additive_auth_fields():
         reauth_requested_at=datetime.utcnow().isoformat(),
         completion_gate="browser_verification",
         bookkeeper_auth_handoff_source="storage_state",
+        research_auth_handoff_source="storage_state",
+        audit_mode_preference="retro_video",
+        audit_mode_effective="timeline",
+        audit_fallback_applied=True,
+        audit_fallback_reason="Retro video unavailable for this task",
+        audit_videos=[],
+        audit_domain="finance",
     )
 
     assert model.auth_policy == "session_only"
@@ -326,3 +448,193 @@ def test_worker_execution_includes_additive_auth_fields():
     assert model.auth_profile_state == "blocked"
     assert model.completion_gate == "browser_verification"
     assert model.bookkeeper_auth_handoff_source == "storage_state"
+    assert model.research_auth_handoff_source == "storage_state"
+    assert model.audit_mode_preference == "retro_video"
+    assert model.audit_mode_effective == "timeline"
+    assert model.audit_fallback_applied is True
+
+
+@pytest.mark.asyncio
+async def test_execution_detail_groups_ingestion_and_research_worker_flows(monkeypatch):
+    task_id = uuid4()
+    business_profile_id = uuid4()
+    now = datetime.utcnow()
+
+    task = SimpleNamespace(
+        id=task_id,
+        task_type="bank_transaction",
+        summary="Reconcile payment",
+        status="leased",
+        execution_mode="browser",
+        confidence_score=65.0,
+        extracted_data={"browser_context_request_id": str(uuid4())},
+        execution_timeline=None,
+        source_task_id=None,
+        session_recording_url=None,
+        session_recording_duration=None,
+        leased_at=now,
+        leased_by="choreo-worker",
+        attempt_count=1,
+        business_profile_id=business_profile_id,
+        lease_id=uuid4(),
+        executor_type=None,
+        audit_mode_preference="timeline",
+    )
+    latest_fork = SimpleNamespace(
+        id=uuid4(),
+        created_by="choreo-worker",
+        created_at=now,
+    )
+    events = [
+        SimpleNamespace(
+            event_type=worker_api.ds.DurableSessionEventTypes.TASK_LEASED,
+            created_at=now,
+            seq=1,
+            idempotency_key="leased",
+            payload={"description": "Task leased"},
+        ),
+        SimpleNamespace(
+            event_type=worker_api.ds.DurableSessionEventTypes.STEP_COMPLETED,
+            created_at=now + timedelta(seconds=1),
+            seq=2,
+            idempotency_key="ingestion-step",
+            payload={
+                "step_name": "ingestion",
+                "result": {"status": "no_match", "invoice_found": False, "skip_research": False},
+                "description": "Ingestion completed",
+            },
+        ),
+        SimpleNamespace(
+            event_type=worker_api.ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED,
+            created_at=now + timedelta(seconds=2),
+            seq=3,
+            idempotency_key="ingestion-confidence",
+            payload={"source": "ingestion_agent", "confidence": 0.65},
+        ),
+        SimpleNamespace(
+            event_type=worker_api.ds.DurableSessionEventTypes.STEP_STARTED,
+            created_at=now + timedelta(seconds=3),
+            seq=4,
+            idempotency_key="research-step",
+            payload={"description": "browser-research"},
+        ),
+    ]
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _ScalarResult(task),  # load task
+            _ScalarResult(latest_fork),  # latest durable fork
+            _ScalarListResult(events),  # durable events
+            _ScalarResult(now + timedelta(seconds=3)),  # last durable event timestamp
+        ]
+    )
+
+    monkeypatch.setattr(worker_api.rbac, "get_user_role_in_profile", AsyncMock(return_value="owner"))
+    monkeypatch.setattr(worker_api.settings, "LIVE_VIEW_ENABLED", False)
+
+    response = await worker_api.get_execution_detail(
+        task_id,
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    sections_by_worker = {section.worker: section for section in response.worker_flows}
+    assert "ingestion_worker" in sections_by_worker
+    assert "research_worker" in sections_by_worker
+    assert any(
+        "ingestion" in str(step.get("label", "")).lower()
+        for step in sections_by_worker["ingestion_worker"].flow_steps
+    )
+
+
+@pytest.mark.asyncio
+async def test_execution_detail_sanitizes_bookkeeper_model_output_and_milestones(monkeypatch):
+    task_id = uuid4()
+    business_profile_id = uuid4()
+    now = datetime.utcnow()
+    attempts = [
+        {
+            "attempt": 1,
+            "timestamp": now.isoformat(),
+            "history": [
+                {
+                    "type": "action",
+                    "timestamp": (now + timedelta(seconds=1)).isoformat(),
+                    "description": "model_output=AgentOutput(thinking=\"I should inspect the next row\")",
+                },
+                {
+                    "type": "navigate",
+                    "timestamp": (now + timedelta(seconds=2)).isoformat(),
+                    "description": "Navigated to https://go.xero.com/app!BANKREC",
+                },
+                {
+                    "type": "action",
+                    "timestamp": (now + timedelta(seconds=3)).isoformat(),
+                    "description": "Found statement line and selected matching transaction",
+                },
+                {
+                    "type": "click",
+                    "timestamp": (now + timedelta(seconds=4)).isoformat(),
+                    "description": "Clicked role=button \"Reconcile\"",
+                },
+            ],
+            "research_completed_at": (now + timedelta(seconds=5)).isoformat(),
+        }
+    ]
+    task = SimpleNamespace(
+        id=task_id,
+        task_type="bookkeeping",
+        summary="Bookkeeping execution",
+        status="approved",
+        execution_mode="browser",
+        confidence_score=92.0,
+        extracted_data={
+            "browserExecution": {"attempts": attempts},
+            "bookkeeper_success": True,
+            "bookkeeper_completion_gate": "browser_verification",
+            "browser_context_request_id": str(uuid4()),
+        },
+        execution_timeline=None,
+        source_task_id=None,
+        session_recording_url=None,
+        session_recording_duration=None,
+        leased_at=now,
+        leased_by="bookkeeper-worker",
+        attempt_count=1,
+        business_profile_id=business_profile_id,
+        lease_id=uuid4(),
+        executor_type=None,
+        audit_mode_preference="timeline",
+    )
+    latest_fork = SimpleNamespace(
+        id=uuid4(),
+        created_by="bookkeeper-worker",
+        created_at=now,
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _ScalarResult(task),  # load task
+            _ScalarResult(latest_fork),  # latest fork lookup
+            _ScalarResult(now + timedelta(seconds=5)),  # last durable event timestamp
+        ]
+    )
+
+    monkeypatch.setattr(worker_api.rbac, "get_user_role_in_profile", AsyncMock(return_value="owner"))
+    monkeypatch.setattr(worker_api.settings, "LIVE_VIEW_ENABLED", False)
+
+    response = await worker_api.get_execution_detail(
+        task_id,
+        db=db,
+        current_user={"id": str(uuid4())},
+    )
+
+    sections_by_worker = {section.worker: section for section in response.worker_flows}
+    assert "bookkeeper_worker" in sections_by_worker
+    labels = [str(step.get("label", "")) for step in sections_by_worker["bookkeeper_worker"].flow_steps]
+    assert any("Opened bank reconciliation workspace" in label for label in labels)
+    assert all("model_output=AgentOutput" not in label for label in labels)
+    milestone_labels = [str(step.get("label", "")) for step in response.customer_flow_steps]
+    assert milestone_labels and milestone_labels[0] == "Bookkeeper started"

@@ -4,6 +4,7 @@ import { renderHook, act } from '@testing-library/react';
 let capturedRequests: any[] = [];
 let streamMode: 'immediate' | 'manual' = 'immediate';
 let pendingComplete: (() => Promise<void>) | null = null;
+let streamEvents: Array<Record<string, any>> = [];
 
 vi.mock('../api/agent-chat', async () => {
   const actual = await vi.importActual<any>('../api/agent-chat');
@@ -11,8 +12,19 @@ vi.mock('../api/agent-chat', async () => {
     ...actual,
     simpleChatApi: {
       ...actual.simpleChatApi,
-      chatStream: vi.fn(async (request: any, _onChunk: any, onDone: any) => {
+      chatStream: vi.fn(async (request: any, onChunk: any, onDone: any, onError: any, onEvent: any) => {
         capturedRequests.push(request);
+        for (const event of streamEvents) {
+          if (event.type === 'content' && event.content) {
+            onChunk(event.content);
+          } else if (event.type === 'error') {
+            onEvent?.(event);
+            onError?.(event.error || 'stream error');
+            return;
+          } else {
+            onEvent?.(event);
+          }
+        }
         if (streamMode === 'manual') {
           await new Promise<void>((resolve) => {
             pendingComplete = async () => {
@@ -36,6 +48,7 @@ describe('useAgentChat pinned attachments', () => {
     capturedRequests = [];
     streamMode = 'immediate';
     pendingComplete = null;
+    streamEvents = [];
     localStorage.clear();
   });
 
@@ -127,5 +140,71 @@ describe('useAgentChat pinned attachments', () => {
     const userMsgs = result.current.messages.filter((m) => m.role === 'user');
     expect(userMsgs.some((m) => m.content === 'hello')).toBe(true);
     expect(result.current.messages.some((m) => m.role === 'assistant')).toBe(true);
+  });
+
+  it('accumulates reasoning stream events onto assistant thinking text', async () => {
+    streamEvents = [
+      { type: 'phase', phase: 'analyzing' },
+      { type: 'reasoning_start' },
+      { type: 'reasoning_delta', reasoning: 'Check' },
+      { type: 'reasoning_delta', reasoning: ' ' },
+      { type: 'reasoning_delta', reasoning: 'totals.\n' },
+      { type: 'reasoning_delta', reasoning: 'Validate confidence bounds.' },
+      { type: 'phase', phase: 'finalizing' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('Summarize the tasks');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.thinking).toContain('Check totals.');
+    expect(assistant?.thinking).toContain('\n');
+    expect(assistant?.thinking).toContain('Validate confidence bounds.');
+  });
+
+  it('preserves streamed chat content when artifact lane fails', async () => {
+    streamEvents = [
+      { type: 'content', content: 'Stance: clear to close with minor pending reconciliations.' },
+      {
+        type: 'artifact_error',
+        error: 'Missing required text/html artifact output.',
+        error_code: 'artifact_contract_violation',
+        trace_id: 'trace-123',
+      },
+      {
+        type: 'error',
+        error: 'Artifact generation failed: streamed model output did not contain a valid text/html artifact.',
+        error_code: 'artifact_contract_violation',
+        trace_id: 'trace-123',
+      },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('visualise and report');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content).toContain('Stance: clear to close');
+    expect(assistant?.content).toContain('Artifact error:');
+    expect(assistant?.status).toBe('complete');
+    expect(assistant?.traceId).toBe('trace-123');
+    expect(result.current.error).toBeNull();
   });
 });

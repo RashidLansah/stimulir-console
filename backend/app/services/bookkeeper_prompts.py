@@ -2,7 +2,6 @@
 
 Follows the same pattern as research_prompts.py:
 - Loads prompts from database via PromptManager
-- Falls back to default prompts if not in DB
 - Renders templates with task data variables
 """
 import logging
@@ -36,23 +35,15 @@ async def load_prompts_from_db(db) -> Dict[str, str]:
     """Load bookkeeper prompts from database via PromptManager."""
     global _PROMPTS_CACHE, _CACHE_LOADED
 
-    try:
-        from app.services.prompt_manager import PromptManager
+    from app.services.prompt_manager import PromptManager
 
-        manager = PromptManager(db)
-        # Get prompts with bookkeeper type (or fall back to task type)
-        prompts = await manager.get_all_prompts(active_only=True)
-        # Filter for bookkeeper prompts
-        bookkeeper_prompts = [p for p in prompts if p.key.startswith("bookkeeper_")]
-        _PROMPTS_CACHE = {p.key: p.content for p in bookkeeper_prompts}
-        _CACHE_LOADED = True
-        logger.info(f"Loaded {len(_PROMPTS_CACHE)} bookkeeper prompts from DB")
-        return _PROMPTS_CACHE
-    except Exception as e:
-        logger.warning(f"Failed to load prompts from DB: {e}")
-        _PROMPTS_CACHE = {}
-        _CACHE_LOADED = True
-        return {}
+    manager = PromptManager(db)
+    prompts = await manager.get_all_prompts(active_only=True)
+    bookkeeper_prompts = [p for p in prompts if p.key.startswith("bookkeeper_")]
+    _PROMPTS_CACHE = {p.key: p.content for p in bookkeeper_prompts}
+    _CACHE_LOADED = True
+    logger.info(f"Loaded {len(_PROMPTS_CACHE)} bookkeeper prompts from DB")
+    return _PROMPTS_CACHE
 
 
 async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any]) -> str:
@@ -77,8 +68,9 @@ async def get_bookkeeper_prompt_async(step_name: str, task_data: Dict[str, Any])
         prompt_content = _PROMPTS_CACHE.get(prompt_key)
 
         if not prompt_content:
-            prompt_content = _get_default_prompt(step_name)
-            logger.debug(f"Using default prompt for {step_name}")
+            raise RuntimeError(
+                f"Missing required prompt '{prompt_key}' in PromptManager for bookkeeper step '{step_name}'."
+            )
 
         extracted_data = task_data.get("extracted_data", {})
         research = extracted_data.get("research_results", {})
@@ -194,123 +186,9 @@ def _enforce_prompt_guardrails(step_name: str, rendered_prompt: str, variables: 
 
 
 def _get_default_prompt(step_name: str) -> str:
-    """Get default prompt for step when not found in database.
-
-    These are minimal fallbacks — production prompts should be in DB.
-    """
-    prompts = {
-        "xero_login": """Navigate to Xero and log in using the provided credentials.
-
-{{#if has_stored_cookies}}== STORED SESSION COOKIES AVAILABLE ==
-You have stored Xero session cookies. Try accessing Xero directly first.{{/if}}
-
-== CREDENTIALS (use these to log in) ==
-Email: {{xero_email}}
-Password: {{xero_password}}
-
-Steps:
-{{#if has_stored_cookies}}OPTION A (with stored cookies - TRY THIS FIRST):
-1. Navigate directly to https://go.xero.com/ (this should use your stored cookies)
-2. Check the current URL - if you see app.xero.com or go.xero.com dashboard, you're logged in → call done with logged_in: true, login_method: "stored_cookies"
-3. If redirected to login page, proceed to Option B
-
-OPTION B (if Option A fails):{{/if}}
-1. Go to https://login.xero.com/
-2. Check the current URL - if redirected to Dashboard or app.xero.com, you're already logged in → call done with logged_in: true
-3. If you see "Use password instead" link, click it first
-4. After clicking "Use password instead", WAIT for password field to appear
-5. FILL IN the Email address field with: {{xero_email}} (do NOT use any other email)
-6. FILL IN the Password field with: {{xero_password}} (use the exact password provided)
-7. Click the "Log in" button
-8. Wait for page redirect (URL changes to app.xero.com or Xero Dashboard)
-9. If prompted for 2FA/MFA, wait up to 30 seconds for auto-completion
-10. If prompted to select an organization, select the first one
-11. Use get_url() to confirm you're on the Xero Dashboard
-
-CRITICAL: You MUST use the exact credentials provided above. The email is {{xero_email}} and password is {{xero_password}}.
-
-CRITICAL: After clicking "Use password instead", do NOT navigate away until you have:
-- Filled in the password field
-- Clicked the Log in button
-- Seen the page redirect to app.xero.com or xero.com/dashboard
-
-Return a single JSON object as your final response:
-{
-  "logged_in": true,
-  "organization": "Organization Name",
-  "current_url": "https://...",
-  "login_method": "credentials|already_logged_in",
-  "notes": "Any observations"
-}""",
-
-        "bank_reconciliation": """Reconcile a bank transaction in Xero.
-
-== TARGET TRANSACTION ==
-Vendor: {{vendor_name}}
-Amount: {{currency}} {{amount}}
-Date: {{transaction_date}} (allow +/-1 day drift)
-Description: {{description}}
-{{#if account_code}}Suggested Account Code: {{account_code}} (best-effort; chart-of-accounts varies){{/if}}
-{{#if category}}Category: {{category}}{{/if}}
-{{#if matched_invoice}}Possible Matching Invoice Reference: {{invoice_reference}} (prefer Match tab if found){{/if}}
-
-== STEPS (follow in order, stop if stuck after 3 retries on any step) ==
-
-1. Navigate to https://go.xero.com/ — you have stored session cookies.
-   If redirected to login, STOP and return {"reconciled": false, "reauth_required": true, "blocked_reason": "login_wall"}.
-
-2. Go to Business > Bank accounts. Find the "Mettle" account card and click "Reconcile N items".
-
-3. On the reconciliation page you see bank statement lines on the LEFT.
-   Find the line matching {{currency}} {{amount}} from {{vendor_name}} near {{transaction_date}}.
-   If not visible, scroll down or use the search/filter. Use get_dom() to inspect page content.
-
-4. Click the statement line row itself (not just the checkbox) to open the right-side panel with tabs: Match / Create / Transfer / Discuss.
-
-5. CHECK MATCH TAB FIRST: If Xero found an existing invoice/bill match, tick it and click "Reconcile" at the bottom. Skip to step 8.
-
-6. If no match, click the "Create" TAB (it is a tab selector, NOT a submit button) and fill:
-   - Who: type "{{vendor_name}}" and select from dropdown suggestions
-   - What: click the account dropdown and choose the correct account for this expense.
-     {{#if account_code}}Try selecting the suggested code "{{account_code}}" if it exists in this Xero org.{{/if}}
-     {{#if category}}If the suggested code is missing or incorrect, search for a reasonable account by name (e.g. "{{category}}") and pick the best match.{{/if}}
-   - Why: type "{{description}}"
-   - Tax: leave default
-
-7. Click the "OK" button at the bottom of the panel. This is the actual reconcile/submit action.
-   "Add details" is NOT the submit — it just expands optional fields. Ignore it.
-
-8. VERIFY: confirm success by checking ONE of:
-   - The statement line disappears from the list
-   - The "Reconcile N items" counter decreased
-   - A success banner appears
-   If validation errors appear (red highlights), fix them and click OK again.
-
-9. IF THE LINE IS MISSING from the reconcile list, it may already be reconciled.
-   Click "View all Reconciled" and search for {{vendor_name}} + {{currency}} {{amount}}.
-   If found, return success with method "already_reconciled".
-
-Return ONLY a JSON object (no markdown, no extra text):
-{
-  "reconciled": true,
-  "method": "match|create|already_reconciled",
-  "vendor_entered": "vendor name or null if match method",
-  "account_code_entered": "account code you selected (or null if match method)",
-  "amount_reconciled": "MUST be numeric-only with 2 decimals as a string (example: \"18.56\"). Do NOT include currency codes/symbols/words/parentheses. If unsure, use \"{{amount}}\".",
-  "description_entered": "description or null",
-  "xero_transaction_url": "current page URL",
-  "items_remaining": "MUST be digits-only as a string (example: \"12\") or null. If you cannot read it reliably, return null.",
-  "notes": "brief observation"
-}
-
-CRITICAL OUTPUT RULES:
-- Output MUST be valid JSON (double quotes, no trailing commas).
-- Output MUST contain all keys shown.
-- Never guess numbers. If you cannot extract a value reliably, use null.
-""",
-    }
-
-    return prompts.get(step_name, f"Complete the bookkeeping step: {step_name}")
+    raise RuntimeError(
+        f"Default prompt fallback is disabled in strict mode (step: {step_name})."
+    )
 
 
 def _render_template(template: str, variables: Dict[str, Any]) -> str:

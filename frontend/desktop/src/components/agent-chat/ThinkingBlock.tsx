@@ -24,6 +24,7 @@ import type { BrowserExecutionStep } from '@/lib/api/agent-chat';
 interface ThinkingBlockProps {
   thinking?: string;
   thinkingDurationMs?: number;
+  liveDurationSeconds?: number;
   steps?: BrowserExecutionStep[];
   traceId?: string;
   isExecuting?: boolean;
@@ -58,6 +59,7 @@ function formatDuration(ms: number): string {
 export function ThinkingBlock({
   thinking,
   thinkingDurationMs,
+  liveDurationSeconds,
   steps,
   traceId,
   isExecuting = false,
@@ -68,8 +70,21 @@ export function ThinkingBlock({
   if (!hasContent && !isExecuting) return null;
 
   const stepCount = steps?.length || 0;
+  const hasSteps = stepCount > 0;
+  const hasReasoning = Boolean(thinking && thinking.trim().length > 0);
   const successCount = steps?.filter((s) => s.success).length || 0;
   const hasErrors = steps?.some((s) => !s.success);
+  const compactReasoningLabel =
+    isExecuting &&
+    hasReasoning &&
+    thinking &&
+    thinking.trim().length <= 64 &&
+    !thinking.includes('\n')
+      ? thinking.trim()
+      : null;
+  const collapsedLabel = hasSteps && !hasReasoning
+    ? (isExecuting ? 'Navigating...' : 'Navigated')
+    : (compactReasoningLabel || (isExecuting ? 'Reasoning...' : 'Reasoning'));
 
   return (
     <div className="my-2">
@@ -96,22 +111,23 @@ export function ThinkingBlock({
         />
 
         <span className="flex-1">
-          {isExecuting ? (
-            <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">Navigating...</span>
-          ) : (
-            <>
-              Navigated
-              {thinkingDurationMs && (
-                <span className="opacity-60">
-                  {' '}in {formatDuration(thinkingDurationMs)}
-                </span>
-              )}
-              {stepCount > 0 && (
-                <span className="opacity-60">
-                  {' '}&middot; {stepCount} step{stepCount !== 1 ? 's' : ''}
-                </span>
-              )}
-            </>
+          <span className={cn(isExecuting && "text-[hsl(var(--chat-accent,27_55%_63%))]")}>
+            {collapsedLabel}
+          </span>
+          {!isExecuting && thinkingDurationMs && (
+            <span className="opacity-60">
+              {' '}in {formatDuration(thinkingDurationMs)}
+            </span>
+          )}
+          {isExecuting && typeof liveDurationSeconds === 'number' && (
+            <span className="opacity-60">
+              {' '}&middot; {liveDurationSeconds}s
+            </span>
+          )}
+          {stepCount > 0 && (
+            <span className="opacity-60">
+              {' '}&middot; {stepCount} step{stepCount !== 1 ? 's' : ''}
+            </span>
           )}
         </span>
 
@@ -132,11 +148,11 @@ export function ThinkingBlock({
       {/* Expanded Content */}
       {isExpanded && (
         <div className="mt-2 pl-4 border-l-2 border-[hsl(var(--chat-accent,27_55%_63%))]/20 space-y-3">
-          {/* Thinking Section */}
+          {/* Reasoning Section */}
           {thinking && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                Thinking
+                Reasoning
               </div>
               <div className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))]/50 rounded-xl p-3 whitespace-pre-wrap">
                 {thinking}

@@ -1010,7 +1010,7 @@ async def generate_artifact_content(
     Generate artifact content using LLM based on playbook and/or lead context.
 
     Uses HybrIE AI Studio for content generation.
-    Falls back to template-based generation if LLM is unavailable.
+    Strict mode: no template fallback when LLM/config is unavailable.
 
     Args:
         playbook: Optional GrowthPlaybook for messaging context
@@ -1083,11 +1083,15 @@ async def generate_artifact_content(
     # Check if LLM is available
     llm_client = get_growth_llm()
     if not llm_client.api_key:
-        logger.warning("LLM not configured, falling back to template generation")
+        logger.error("LLM not configured for growth artifact generation")
         if trace:
-            await trace.log_warning("LLM not configured, using template fallback")
-            await trace.complete(success=True)
-        return await _fallback_generate(playbook, artifact_type, context)
+            await trace.log_error("LLM not configured")
+            await trace.complete(success=False, error="llm_unavailable")
+        return {
+            "error": "LLM unavailable for growth artifact generation.",
+            "error_code": "llm_unavailable",
+            "artifact_type": artifact_type,
+        }
 
     # Map artifact types to LLM-supported types
     llm_artifact_type = artifact_type
@@ -1134,38 +1138,26 @@ async def generate_artifact_content(
                 "artifact_type": artifact_type,
             }
         else:
-            logger.warning(f"LLM generation failed: {result.get('error')}, falling back to template")
+            logger.warning(f"LLM generation failed: {result.get('error')}")
             if trace:
-                await trace.log_warning("LLM failed, using template", {"error": result.get("error")})
-                await trace.complete(success=True)
-            return await _fallback_generate(playbook, artifact_type, context)
+                await trace.log_error("LLM generation failed", {"error": result.get("error")})
+                await trace.complete(success=False, error=str(result.get("error") or "llm_generation_failed"))
+            return {
+                "error": str(result.get("error") or "LLM generation failed"),
+                "error_code": "llm_generation_failed",
+                "artifact_type": artifact_type,
+            }
 
     except Exception as e:
-        logger.error(f"LLM generation error: {e}, falling back to template")
+        logger.error(f"LLM generation error: {e}")
         if trace:
             await trace.log_error(f"LLM generation error: {e}")
             await trace.complete(success=False, error=str(e))
-        return await _fallback_generate(playbook, artifact_type, context)
-
-
-async def _fallback_generate(
-    playbook: GrowthPlaybook,
-    artifact_type: str,
-    context: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Fallback to template-based generation when LLM is unavailable."""
-    if artifact_type == ArtifactType.EMAIL_SEQUENCE.value:
-        return await _generate_email_sequence(playbook, context)
-    elif artifact_type == ArtifactType.LANDING_PAGE.value:
-        return await _generate_landing_page(playbook, context)
-    elif artifact_type == ArtifactType.DEMO_SCRIPT.value:
-        return await _generate_demo_script(playbook, context)
-    elif artifact_type == ArtifactType.LINKEDIN_SEQUENCE.value:
-        return await _generate_linkedin_sequence(playbook, context)
-    elif artifact_type == ArtifactType.OBJECTION_HANDLER.value:
-        return await _generate_objection_handlers(playbook, context)
-    else:
-        return {"error": f"Unknown artifact type: {artifact_type}"}
+        return {
+            "error": str(e),
+            "error_code": "llm_generation_failed",
+            "artifact_type": artifact_type,
+        }
 
 
 async def _generate_email_sequence(playbook: GrowthPlaybook, context: Optional[str]) -> Dict:

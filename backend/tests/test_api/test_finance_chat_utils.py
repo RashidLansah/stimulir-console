@@ -6,10 +6,10 @@ from app.api.v1.finance_chat import (
     _artifact_is_valid,
     _artifact_required,
     _build_artifact_only_chat_summary,
-    _build_fallback_session_summary,
+    _build_structured_finance_chat_commentary,
     _build_trace_kwargs,
     _clean_artifact_body,
-    _fallback_artifact,
+    _normalize_finance_required_signals,
     _parse_artifacts_from_text,
     _preferred_artifact_type,
     _strip_artifact_markup_for_stream,
@@ -18,7 +18,6 @@ from app.services.context_studio_artifacts import (
     looks_like_html_style_fragment,
     strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
-    wrap_bare_html_as_artifact,
 )
 
 
@@ -83,9 +82,9 @@ def test_artifact_not_required_for_trivial_chat_in_reporting_context():
     assert required is False
 
 
-def test_artifact_required_when_multiple_tasks_attached():
+def test_artifact_not_required_by_task_count_only():
     required = _artifact_required({"task_ids": ["a", "b", "c"]}, "quick answer")
-    assert required is True
+    assert required is False
 
 
 def test_artifact_not_required_for_trivial_chat_even_with_tasks_attached():
@@ -93,9 +92,22 @@ def test_artifact_not_required_for_trivial_chat_even_with_tasks_attached():
     assert required is False
 
 
+def test_artifact_required_for_structured_summary_when_tasks_attached():
+    required = _artifact_required({"task_ids": ["a", "b", "c"]}, "Summarize and rank these tasks")
+    assert required is True
+
+
 def test_artifact_required_general_heuristic_for_substantial_prompt():
     required = _artifact_required({}, "Generate a board update summary and plan")
     assert required is True
+
+
+def test_artifact_not_required_for_exploratory_visual_report_question():
+    required = _artifact_required(
+        {"task_ids": ["a", "b", "c"]},
+        "What about visualising and generating a report on the above?",
+    )
+    assert required is False
 
 
 def test_parse_artifacts_handles_ant_artifact_content_wrapper():
@@ -106,16 +118,13 @@ def test_parse_artifacts_handles_ant_artifact_content_wrapper():
     assert "antArtifactContent" not in artifacts[0]["content"]
 
 
-def test_fallback_artifact_is_canonical_markdown():
-    artifact = _fallback_artifact({"month_key": "2025-12", "operation_type": "month_end_close"}, "Plain response")
-    assert artifact["identifier"]
-    assert artifact["type"] == "text/markdown"
-    assert "2025-12" in artifact["title"]
-    assert "Plain response" in artifact["content"]
-
-
 def test_preferred_artifact_type_uses_html_for_chart_requests():
     preferred = _preferred_artifact_type({}, "Analyze all attached tasks and provide a stacked priority chart dashboard")
+    assert preferred == "text/html"
+
+
+def test_preferred_artifact_type_uses_html_for_visualise_requests():
+    preferred = _preferred_artifact_type({}, "visualise it")
     assert preferred == "text/html"
 
 
@@ -124,14 +133,27 @@ def test_preferred_artifact_type_uses_context_visualization_flag():
     assert preferred == "text/html"
 
 
-def test_fallback_artifact_can_render_html_when_preferred():
-    artifact = _fallback_artifact(
-        {"month_key": "2025-12", "operation_type": "reporting"},
-        "Plain response",
-        preferred_type="text/html",
+def test_artifact_required_for_visualise_requests():
+    required = _artifact_required({}, "visualise it")
+    assert required is True
+
+
+def test_artifact_required_ignores_model_output_markers_in_strict_mode():
+    required = _artifact_required(
+        {},
+        "quick answer",
+        model_content='<antArtifact identifier="x" type="text/html">...</antArtifact>',
     )
-    assert artifact["type"] == "text/html"
-    assert "<section" in artifact["content"]
+    assert required is False
+
+
+def test_preferred_artifact_type_ignores_model_html_in_strict_mode():
+    preferred = _preferred_artifact_type(
+        {},
+        "quick answer",
+        model_content="<div>html from model output</div>",
+    )
+    assert preferred == "text/markdown"
 
 
 def test_stream_visible_text_never_leaks_angle_bracket_when_artifact_required():
@@ -187,27 +209,22 @@ def test_deterministic_fallback_artifact_never_includes_full_uuid():
     assert csa._UUID_RE.search(artifact.get("content") or "") is None
 
 
-def test_bare_html_is_salvaged_into_artifact_without_wrapper():
-    content = "Summary first\\n<section><h1>Hello</h1></section>"
-    chat_part, artifact = wrap_bare_html_as_artifact(content, title="Test Artifact", preferred_type="text/html")
-    assert "Summary first" in chat_part
-    assert artifact["type"] == "text/html"
-    assert "<section" in artifact["content"]
-
-
-def test_deterministic_fallback_artifact_avoids_meta_notes():
-    artifact = _fallback_artifact(
-        {"month_key": "2026-02", "operation_type": "reporting"},
-        "The user wants me to do things. Looking at the data:",
-        preferred_type="text/html",
-        pinned_tasks=[
-            {"id": "1", "summary": "Task A", "status": "failed", "type": "reconciliation", "amount": 100.0, "currency": "GBP", "confidence": 0.8},
-            {"id": "2", "summary": "Task B", "status": "needs_context", "type": "bookkeeping", "amount": 10.0, "currency": "GBP", "confidence": 0.2},
-        ],
+def test_deterministic_summary_uses_finance_risk_language():
+    summary = csa.build_deterministic_task_summary(
+        context={"domain": "finance_ops", "month_key": "2026-02"},
+        tasks=[{"status": "pending"}],
     )
-    assert artifact["type"] == "text/html"
-    assert "Priority stack" in artifact["content"]
-    assert "The user wants me" not in artifact["content"]
+    assert "Financial risk" in summary
+    assert "financial exposure" in summary.lower()
+
+
+def test_deterministic_summary_uses_growth_risk_language():
+    summary = csa.build_deterministic_task_summary(
+        context={"domain": "growth", "month_key": "2026-02"},
+        tasks=[{"status": "pending"}],
+    )
+    assert "Pipeline risk" in summary
+    assert "signal" in summary.lower() or "pipeline" in summary.lower()
 
 
 def test_strip_artifact_markup_for_stream_removes_artifact_blocks():
@@ -246,19 +263,6 @@ def test_artifact_is_valid_detects_markdown_in_html_and_html_in_markdown():
     assert ok is False
 
 
-def test_build_fallback_session_summary_enforces_constraints():
-    summary = _build_fallback_session_summary(
-        "Analyze these attached tasks and give me a month end close summary with key risks and actions",
-        "<antArtifact identifier=\"x\" type=\"text/html\" title=\"T\"><section>Body</section></antArtifact>",
-        {"month_key": "2026-02", "operation_type": "month_end_close"},
-    )
-    assert summary["title"]
-    assert len(summary["title"]) <= 50
-    assert summary["summary"]
-    assert len(summary["summary"]) <= 180
-    assert "\n" not in summary["summary"]
-
-
 def test_build_artifact_only_chat_summary_is_meaningful_and_non_generic():
     text = _build_artifact_only_chat_summary(
         "Give me a report on completed tasks",
@@ -268,3 +272,50 @@ def test_build_artifact_only_chat_summary_is_meaningful_and_non_generic():
     assert "Generated an artifact" not in text
     assert "Completed Tasks Report" in text
     assert "attached tasks" in text
+
+
+def test_normalize_finance_required_signals_appends_missing_confidence_reason_line():
+    chat_text = (
+        "Stance: Close is clear with a manageable pending queue.\n"
+        "Business stake: GBP 248.55 pending across four reconciliations.\n"
+        "Next action: Approve pending reconciliations before close."
+    )
+    normalized, signals = _normalize_finance_required_signals(
+        chat_text=chat_text,
+        pinned_tasks=[
+            {"status": "pending", "amount": 90, "currency": "GBP", "confidence": 0.9, "id": "a1"},
+            {"status": "completed", "amount": 18.56, "currency": "GBP", "confidence": 0.75, "id": "a2"},
+        ],
+        enforce_required_signals=True,
+    )
+    assert "Confidence reason:" in normalized
+    assert signals.get("confidence_reason")
+
+
+def test_build_structured_finance_chat_commentary_is_detailed_and_sectioned():
+    text = _build_structured_finance_chat_commentary(
+        chat_text="I'll generate a visual report for close review.",
+        pinned_tasks=[
+            {"status": "pending", "amount": 90, "currency": "GBP", "confidence": 0.9, "ref": "abc12345", "vendor": "Anthropic"},
+            {"status": "pending", "amount": 49.99, "currency": "GBP", "confidence": 0.9, "ref": "def67890", "vendor": "Apple"},
+            {"status": "completed", "amount": 18.56, "currency": "GBP", "confidence": 0.78, "ref": "ghi11111", "vendor": "Supabase"},
+        ],
+        signals={
+            "stance": "Close is clear with manageable pending work.",
+            "business_stake": "GBP 139.99 pending across two reconciliations.",
+            "confidence_reason": "The attached tasks include explicit status and amount values.",
+            "next_action": "Review and approve pending reconciliations before close.",
+        },
+    )
+
+    assert "### Situation" in text
+    assert "### Business Stake" in text
+    assert "### Confidence" in text
+    assert "### Next Move" in text
+    assert "Stance:" in text
+    assert "Business stake:" in text
+    assert "Confidence reason:" in text
+    assert "Next action:" in text
+    assert "Pending queue details" in text
+    assert "ref abc12345" in text
+    assert len(text.split()) >= 120

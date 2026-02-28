@@ -27,6 +27,7 @@ vi.mock('@/lib/stores/context-studio-store', () => ({
     setMode: vi.fn(),
     setPinnedTrayCollapsed: vi.fn(),
     upsertArtifact: vi.fn(),
+    clearArtifactsForScope: vi.fn(),
     openArtifact: vi.fn(),
     closeArtifact: vi.fn(),
     getArtifactsForScope: vi.fn(() => []),
@@ -40,10 +41,10 @@ vi.mock('@/lib/auth/auth-context', () => ({
   })),
 }));
 
-describe('ContextStudio toolsIntended tags', () => {
+describe('ContextStudio tool pin visibility', () => {
   const renderStudio = (node: ReactNode) => render(<ToastProvider>{node}</ToastProvider>);
 
-  it('renders tool tags when provided in session metadata', () => {
+  it('does not render header badges for toolsIntended-only metadata', () => {
     renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace', subtitle: 'Sub' }}
@@ -55,11 +56,10 @@ describe('ContextStudio toolsIntended tags', () => {
       />
     );
 
-    expect(screen.getByText('notion')).toBeTruthy();
-    expect(screen.getByText('developer_worker')).toBeTruthy();
+    expect(screen.queryByTitle('Attached tool')).toBeNull();
   });
 
-  it('does not render tool tags when toolsIntended is missing', () => {
+  it('does not render header badges when there are no attached tool pins', () => {
     renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
@@ -75,21 +75,31 @@ describe('ContextStudio toolsIntended tags', () => {
     expect(screen.queryByText('developer_worker')).toBeNull();
   });
 
-  it('caps tool tags at 12 entries', () => {
-    const tools = Array.from({ length: 20 }).map((_, idx) => `tool_${idx}`);
+  it('shows pinned tool cards only when they are explicitly attached', () => {
     renderStudio(
       <ContextStudio
         workspace={{ scopeKey: 'scope-1', title: 'Workspace' }}
         chat={{
           transport: 'finance',
           sessionTopicId: 'topic-1',
-          sessionMetadata: { toolsIntended: tools },
+          sessionMetadata: { toolsIntended: ['notion', 'developer_worker'] },
+        }}
+        pinnedContext={{
+          items: [
+            { id: 'tool:notion', title: 'Notion', subtitle: 'Connected tool', json: { tool: 'notion' } },
+            {
+              id: 'tool:developer-worker',
+              title: 'Developer Worker',
+              subtitle: 'Cloud runtime',
+              json: { tool: 'developer_worker' },
+            },
+          ],
         }}
       />
     );
 
-    expect(screen.getByText('tool_0')).toBeTruthy();
-    expect(screen.getByText('tool_11')).toBeTruthy();
-    expect(screen.queryByText('tool_12')).toBeNull();
+    expect(screen.getByText('Notion')).toBeTruthy();
+    expect(screen.getByText('Developer Worker')).toBeTruthy();
+    expect(screen.queryByTitle('Attached tool')).toBeNull();
   });
 });

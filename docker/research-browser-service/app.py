@@ -55,6 +55,7 @@ try:
     from browser_use.controller import Controller
 except Exception:  # pragma: no cover - optional in newer versions
     Controller = None
+from playwright.async_api import async_playwright
 
 # Configure logging
 logging.basicConfig(
@@ -160,6 +161,20 @@ class ExecuteResponse(BaseModel):
     recording_path: str | None = None
     recording_duration: float | None = None
     task_id: str | None = None
+
+
+class ProbeAuthRequest(BaseModel):
+    provider: str = "google"
+    task_id: Optional[str] = None
+    storage_state: Optional[Dict[str, Any]] = None
+
+
+class ProbeAuthResponse(BaseModel):
+    provider: str
+    authenticated: bool
+    blocked_reason: Optional[str] = None
+    final_url: Optional[str] = None
+    message: Optional[str] = None
 
 
 class WorkerInfoResponse(BaseModel):
@@ -356,7 +371,7 @@ async def create_browser(storage_state_path: Optional[str] = None):
         browser = Browser(highlight_elements=False, **browser_kwargs)
     except TypeError:
         browser = Browser(**browser_kwargs)
-    
+
     await browser.start()
     logger.info("Browser started successfully")
 
@@ -716,6 +731,130 @@ async def execute_research_task(
                 logger.warning(f"Failed to close browser: {e}")
 
 
+def _is_google_authenticated(final_url: Optional[str]) -> bool:
+    if not final_url:
+        return False
+    lowered = final_url.lower()
+    if "accounts.google.com" in lowered:
+        return False
+    return "mail.google.com" in lowered or "calendar.google.com" in lowered
+
+
+def _is_xero_authenticated(final_url: Optional[str]) -> bool:
+    if not final_url:
+        return False
+    lowered = final_url.lower()
+    if "login.xero.com" in lowered and "/identity/user/login" in lowered:
+        return False
+    return "go.xero.com" in lowered or "app.xero.com" in lowered
+
+
+def _classify_probe(provider: str, final_url: Optional[str], page_html: Optional[str]) -> tuple[bool, Optional[str]]:
+    lowered_url = str(final_url or "").lower()
+    lowered_html = str(page_html or "").lower()
+
+    if provider == "xero":
+        if _is_xero_authenticated(final_url):
+            return True, None
+        if "login.xero.com" in lowered_url or "/identity/user/login" in lowered_url:
+            return False, "login_wall"
+        if any(token in lowered_html for token in ("access denied", "akamai", "captcha", "challenge")):
+            return False, "waf_block"
+        return False, None
+
+    # Default: google
+    if _is_google_authenticated(final_url):
+        return True, None
+    if "accounts.google.com" in lowered_url:
+        if (
+            "/challenge/" in lowered_url
+            or "/v3/signin/challenge" in lowered_url
+            or "two-step verification" in lowered_html
+            or "verify it’s you" in lowered_html
+            or "verify it's you" in lowered_html
+        ):
+            return False, "mfa_required"
+        return False, "login_wall"
+    if any(token in lowered_html for token in ("access denied", "captcha", "unusual traffic")):
+        return False, "waf_block"
+    return False, None
+
+
+async def _probe_auth(provider: str, storage_state: Optional[Dict[str, Any]]) -> ProbeAuthResponse:
+    provider_norm = (provider or "google").strip().lower()
+    if provider_norm not in {"google", "xero"}:
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+
+    target_url = "https://mail.google.com/mail/u/0/#inbox" if provider_norm == "google" else "https://go.xero.com/"
+    playwright = None
+    browser = None
+    context = None
+    page = None
+    try:
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--window-size=1280,800",
+            ],
+        )
+        context_kwargs: Dict[str, Any] = {"viewport": {"width": 1280, "height": 800}}
+        if isinstance(storage_state, dict):
+            context_kwargs["storage_state"] = storage_state
+        context = await browser.new_context(**context_kwargs)
+        page = await context.new_page()
+        try:
+            await page.goto(target_url, wait_until="domcontentloaded")
+        except TypeError:
+            await page.goto(target_url)
+        await asyncio.sleep(0.8)
+
+        final_url = page.url
+        try:
+            page_html = await page.content()
+        except Exception:
+            page_html = None
+
+        authenticated, blocked_reason = _classify_probe(provider_norm, final_url, page_html)
+        return ProbeAuthResponse(
+            provider=provider_norm,
+            authenticated=authenticated,
+            blocked_reason=blocked_reason,
+            final_url=final_url,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("probe_auth failed provider=%s: %s", provider_norm, exc)
+        return ProbeAuthResponse(
+            provider=provider_norm,
+            authenticated=False,
+            blocked_reason=None,
+            final_url=None,
+            message=str(exc),
+        )
+    finally:
+        if context:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if playwright:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
+
+
 
 
 # =============================================================================
@@ -737,6 +876,12 @@ async def health_check():
             avg_task_duration_seconds=0.0,
         ),
     )
+
+
+@app.post("/probe-auth", response_model=ProbeAuthResponse)
+async def probe_auth(request: ProbeAuthRequest):
+    """Probe provider auth status using supplied storage_state (LLM-free)."""
+    return await _probe_auth(request.provider, request.storage_state)
 
 
 @app.post("/execute", response_model=ExecuteResponse)

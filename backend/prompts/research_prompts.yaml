@@ -5,6 +5,7 @@
 - key: gmail_invoice_search
   name: Gmail Invoice Search
   prompt_type: task
+  label: production
   variables:
     vendor_name: string
     amount: string
@@ -76,6 +77,7 @@
 - key: gmail_context_search
   name: Gmail Context Search
   prompt_type: task
+  label: production
   variables:
     vendor_name: string
     amount: string
@@ -120,6 +122,7 @@
 - key: calendar_event_search
   name: Calendar Event Search
   prompt_type: task
+  label: production
   variables:
     vendor_name: string
     amount: string

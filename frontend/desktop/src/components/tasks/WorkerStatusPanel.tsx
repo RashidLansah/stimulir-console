@@ -132,7 +132,36 @@ interface BookkeeperStatus {
   }>;
 }
 
-type WorkerTab = 'research' | 'bookkeeper';
+interface IngestionStatus {
+  orchestrator?: 'choreo' | 'legacy';
+  tasks_queued: number;
+  tasks_executing: number;
+  tasks_ingested: number;
+  tasks_failed: number;
+  worker_running?: boolean;
+  worker_last_heartbeat?: string | null;
+  worker_last_error?: string | null;
+  currently_executing?: {
+    id: string;
+    task_id: string;
+    started_at?: string | null;
+    attempt?: number | null;
+  } | null;
+}
+
+const EMPTY_INGESTION_STATUS: IngestionStatus = {
+  orchestrator: 'choreo',
+  tasks_queued: 0,
+  tasks_executing: 0,
+  tasks_ingested: 0,
+  tasks_failed: 0,
+  worker_running: false,
+  worker_last_heartbeat: null,
+  worker_last_error: null,
+  currently_executing: null,
+};
+
+type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthWorkerTab = 'overview' | 'radar' | 'simulation' | 'leads' | 'playbook';
 
 export function WorkerStatusPopover({
@@ -156,7 +185,10 @@ export function WorkerStatusPopover({
   const [viewMode, setViewMode] = useState<ViewMode>('overview');
   const [selectedTask, setSelectedTask] = useState<ResearchedTask | null>(null);
   const [resettingTask, setResettingTask] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<WorkerTab>('research');
+  const [activeTab, setActiveTab] = useState<WorkerTab>('ingestion');
+  const [ingestionStatus, setIngestionStatus] = useState<IngestionStatus | null>(null);
+  const [ingestionLoading, setIngestionLoading] = useState(true);
+  const [ingestionError, setIngestionError] = useState<string | null>(null);
   const [bookkeeperStatus, setBookkeeperStatus] = useState<BookkeeperStatus | null>(null);
   const [bookkeeperLoading, setBookkeeperLoading] = useState(true);
   const [bookkeeperError, setBookkeeperError] = useState<string | null>(null);
@@ -280,6 +312,47 @@ export function WorkerStatusPopover({
     }
   };
 
+  const fetchIngestionStatus = async (isManualRefresh = false) => {
+    if (!session?.access_token || !activeProfile?.id) {
+      setIngestionStatus(EMPTY_INGESTION_STATUS);
+      setIngestionLoading(false);
+      return;
+    }
+
+    if (isManualRefresh) setRefreshing(true);
+    try {
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+      const response = await fetch(
+        `${API_URL}/api/v1/worker/ingestion/status?business_profile_id=${activeProfile.id}`,
+        {
+          headers: {
+            'Authorization': `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (!response.ok) {
+        if (response.status === 404) {
+          setIngestionStatus(EMPTY_INGESTION_STATUS);
+          setIngestionError('Ingestion endpoint unavailable on current backend build');
+          return;
+        }
+        throw new Error('Failed to fetch ingestion status');
+      }
+
+      const data = await response.json();
+      setIngestionStatus(data);
+      setIngestionError(null);
+    } catch (err) {
+      setIngestionStatus(EMPTY_INGESTION_STATUS);
+      setIngestionError(err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setIngestionLoading(false);
+      if (isManualRefresh) setRefreshing(false);
+    }
+  };
+
   const fetchGrowthStatus = async (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
     try {
@@ -381,6 +454,12 @@ export function WorkerStatusPopover({
     if (isEngineeringOps || isGrowthOps) return;
     if (!isOpen || !session?.access_token || !activeProfile?.id) {
       return;
+    }
+
+    if (activeTab === 'ingestion') {
+      fetchIngestionStatus();
+      const interval = setInterval(fetchIngestionStatus, 5000);
+      return () => clearInterval(interval);
     }
 
     if (activeTab === 'bookkeeper') {
@@ -725,6 +804,7 @@ export function WorkerStatusPopover({
     );
   }
 
+  const effectiveIngestionStatus = ingestionStatus ?? EMPTY_INGESTION_STATUS;
   const isExecuting = !!status?.currently_executing;
   const hasQueued = (status?.tasks_queued ?? 0) > 0;
   const leaseCountdown = formatTimeRemaining(status?.currently_executing?.lease_expires_at);
@@ -772,16 +852,25 @@ export function WorkerStatusPopover({
 	            <div className="flex items-center gap-2">
 	              <div className={cn(
 	                "w-2 h-2 rounded-full",
-	                activeTab === 'research'
-	                  ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
-	                  : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
+	                activeTab === 'ingestion'
+                    ? (
+                      effectiveIngestionStatus.tasks_executing
+                        ? "bg-green-500 animate-pulse"
+                        : effectiveIngestionStatus.tasks_queued > 0
+                          ? "bg-yellow-500"
+                          : "bg-gray-400"
+                    )
+	                  : activeTab === 'research'
+	                    ? (isExecuting ? "bg-green-500 animate-pulse" : hasQueued ? "bg-yellow-500" : "bg-gray-400")
+	                    : (bookkeeperStatus?.worker_running ? "bg-green-500 animate-pulse" : "bg-gray-400")
 	              )} />
 		              <span className="text-sm font-semibold text-foreground">Finance Worker</span>
 	            </div>
 	            <div className="flex items-center gap-1">
 	              <button
 	                onClick={() => {
-	                  if (activeTab === 'research') fetchStatus(true);
+                    if (activeTab === 'ingestion') fetchIngestionStatus(true);
+	                  else if (activeTab === 'research') fetchStatus(true);
 	                  else fetchBookkeeperStatus(true);
 	                }}
 	                disabled={refreshing}
@@ -801,6 +890,17 @@ export function WorkerStatusPopover({
 	            </div>
 	          </div>
 	          <div className="flex gap-1 rounded-xl border border-border bg-card p-1">
+	            <button
+	              onClick={() => setActiveTab('ingestion')}
+	              className={cn(
+	                "flex-1 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors",
+	                activeTab === 'ingestion'
+	                  ? "bg-[hsl(var(--accent,28_30%_95%))] text-foreground ring-1 ring-[hsl(var(--primary,28_41%_63%)/0.25)]"
+	                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/50"
+	              )}
+	            >
+	              Ingestion
+	            </button>
 	            <button
 	              onClick={() => setActiveTab('research')}
 	              className={cn(
@@ -825,6 +925,121 @@ export function WorkerStatusPopover({
 	            </button>
 	          </div>
 	        </div>
+
+        {/* Ingestion Tab Content */}
+        {activeTab === 'ingestion' && (
+          <>
+            {ingestionLoading && !ingestionStatus ? (
+              <div className="p-8 text-center text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2" />
+                <span className="text-sm">Loading ingestion status...</span>
+              </div>
+            ) : (
+              <div className="max-h-[70vh] overflow-y-auto">
+                {ingestionError && (
+                  <div className="px-4 pt-3">
+                    <div className="rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-xs text-red-700">
+                      {ingestionError}
+                    </div>
+                  </div>
+                )}
+                <div className="p-4 grid grid-cols-4 gap-2">
+                  <div className="text-center p-2 rounded-lg border border-yellow-200 bg-yellow-100/40">
+                    <div className="text-xl font-bold text-yellow-700">{effectiveIngestionStatus.tasks_queued}</div>
+                    <div className="text-[10px] text-yellow-800/70 uppercase font-medium">Queued</div>
+                  </div>
+                  <div className="text-center p-2 rounded-lg border border-primary/25 bg-[hsl(var(--accent,28_30%_95%))]">
+                    <div className="text-xl font-bold text-primary">{effectiveIngestionStatus.tasks_executing}</div>
+                    <div className="text-[10px] text-primary/70 uppercase font-medium">Executing</div>
+                  </div>
+                  <div className="text-center p-2 rounded-lg border border-emerald-200 bg-emerald-100/35">
+                    <div className="text-xl font-bold text-emerald-700">{effectiveIngestionStatus.tasks_ingested}</div>
+                    <div className="text-[10px] text-emerald-800/70 uppercase font-medium">Ingested</div>
+                  </div>
+                  <div className="text-center p-2 rounded-lg border border-red-200 bg-red-100/35">
+                    <div className="text-xl font-bold text-red-700">{effectiveIngestionStatus.tasks_failed}</div>
+                    <div className="text-[10px] text-red-800/70 uppercase font-medium">Failed</div>
+                  </div>
+                </div>
+
+                <div className="px-4 pb-3">
+                  <div className="text-[10px] font-medium text-muted-foreground uppercase mb-2">Diagnostics</div>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <RefreshCw className={cn("w-3.5 h-3.5", effectiveIngestionStatus.worker_running ? 'text-green-600' : 'text-red-600')} />
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-muted-foreground uppercase">
+                            {effectiveIngestionStatus.orchestrator === 'choreo'
+                              ? 'Choreo Worker'
+                              : effectiveIngestionStatus.orchestrator === 'legacy'
+                                ? 'Legacy Worker'
+                                : 'Worker'}
+                          </div>
+                          <div className="text-xs font-medium text-foreground truncate">
+                            Last heartbeat {effectiveIngestionStatus.worker_last_heartbeat ? formatTimeAgo(effectiveIngestionStatus.worker_last_heartbeat) : 'unknown'}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={cn("text-xs font-semibold", effectiveIngestionStatus.worker_running ? 'text-green-600' : 'text-red-600')}>
+                        {effectiveIngestionStatus.worker_running ? 'Running' : 'Stopped'}
+                      </span>
+                    </div>
+
+                    {effectiveIngestionStatus.worker_last_error && (
+                      <div className="flex items-center justify-between gap-3 p-2 bg-red-50/60 dark:bg-red-950/20 rounded-lg">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-red-500 uppercase">Last Worker Error</div>
+                            <div className="text-xs font-medium text-red-700 truncate">
+                              {effectiveIngestionStatus.worker_last_error}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-[10px] text-red-500">Check logs</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-3 p-2 bg-secondary/20 rounded-lg">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Play className={cn("w-3.5 h-3.5", effectiveIngestionStatus.currently_executing ? 'text-primary' : 'text-muted-foreground')} />
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-muted-foreground uppercase">Execution</div>
+                          <div className="text-xs font-medium text-foreground truncate">
+                            {effectiveIngestionStatus.currently_executing
+                              ? `Task ${String(effectiveIngestionStatus.currently_executing.task_id || '').slice(0, 8)}...`
+                              : 'No active run'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className={cn("text-xs font-semibold", effectiveIngestionStatus.currently_executing ? 'text-primary' : 'text-muted-foreground')}>
+                          {effectiveIngestionStatus.currently_executing ? 'Executing' : 'Idle'}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          {effectiveIngestionStatus.currently_executing
+                            ? `Attempt #${effectiveIngestionStatus.currently_executing.attempt || 0}`
+                            : `${effectiveIngestionStatus.tasks_queued} queued`}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {!effectiveIngestionStatus.currently_executing && effectiveIngestionStatus.tasks_queued === 0 && effectiveIngestionStatus.tasks_ingested === 0 && effectiveIngestionStatus.tasks_failed === 0 && (
+                  <div className="px-4 pb-4 text-center text-muted-foreground">
+                    <div className="w-12 h-12 mx-auto mb-2 rounded-full bg-gray-100 flex items-center justify-center">
+                      <Search className="w-6 h-6 text-gray-400" />
+                    </div>
+                    <p className="text-sm font-medium">No tasks in ingestion queue</p>
+                    <p className="text-xs mt-1">Ingestion starts when reconciliation begins</p>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
 
         {/* Research Tab Content */}
         {activeTab === 'research' && (
@@ -1474,7 +1689,9 @@ export function WorkerStatusPopover({
         {/* Footer */}
         <div className="px-4 py-2 border-t border-border bg-secondary/20 text-center">
           <span className="text-[10px] text-muted-foreground">
-            {activeTab === 'research'
+            {activeTab === 'ingestion'
+              ? 'Ingestion prepares finance inputs before research'
+              : activeTab === 'research'
               ? 'Research improves confidence | Human review required for approval'
               : 'Bookkeeper syncs verified tasks to your systems automatically'}
           </span>
@@ -1502,11 +1719,22 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
           'Content-Type': 'application/json',
         };
 
-        const [researchRes, bookkeeperRes, growthRes] = await Promise.allSettled([
+        const [ingestionRes, researchRes, bookkeeperRes, growthRes] = await Promise.allSettled([
+          fetch(`${API_URL}/api/v1/worker/ingestion/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/worker/bookkeeper/status?business_profile_id=${activeProfile.id}`, { headers }),
           fetch(`${API_URL}/api/v1/growth/worker/activity`, { headers }),
         ]);
+
+        let ingestionActive = false;
+        if (ingestionRes.status === 'fulfilled' && ingestionRes.value.ok) {
+          const data = await ingestionRes.value.json();
+          ingestionActive = Boolean(
+            (data?.tasks_executing ?? 0) > 0 ||
+            (data?.tasks_queued ?? 0) > 0 ||
+            Boolean(data?.currently_executing)
+          );
+        }
 
         let researchActive = false;
         if (researchRes.status === 'fulfilled' && researchRes.value.ok) {
@@ -1539,7 +1767,7 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
           growthActive = Boolean(data?.has_activity);
         }
 
-        setHasActivity(researchActive || bookkeeperActive || growthActive);
+        setHasActivity(ingestionActive || researchActive || bookkeeperActive || growthActive);
       } catch (e) {
         // Ignore errors
       }

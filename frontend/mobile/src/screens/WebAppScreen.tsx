@@ -56,9 +56,8 @@ function mapDeepLinkToConsolePath(url: string): string | null {
 
       if (!route) return `mobile/${domain}${u.search || ''}${u.hash || ''}`;
       if (route === 'context' && targetId) {
-        q.set('ask', '1');
         const qs = q.toString();
-        return `mobile/${domain}/task/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+        return `mobile/${domain}/context/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
       }
       if (route === 'task' && targetId) {
         const qs = q.toString();
@@ -78,9 +77,8 @@ function mapDeepLinkToConsolePath(url: string): string | null {
       const taskId = parts[1] || '';
       if (!taskId) return null;
       const q = new URLSearchParams(u.searchParams);
-      q.set('ask', '1');
       const qs = q.toString();
-      return `mobile/${normalizedDomain}/task/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+      return `mobile/${normalizedDomain}/context/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
     }
 
     // Contract: stimulir://task/{id}
@@ -136,19 +134,19 @@ function isSafeWebViewUrl(url: string, baseUrl: string): boolean {
   }
 }
 
-function shouldOpenOutsideWebView(url: string): boolean {
-  if (!url) return false;
-  const lower = url.toLowerCase();
+function resolveInAppNavigationUrl(url: string, baseUrl: string): string | null {
+  const next = String(url || '').trim();
+  if (!next) return null;
 
-  // Keep normal web navigation (http/https) inside the in-app WebView so
-  // OAuth/manage-auth flows do not bounce users to Safari/Chrome.
-  if (lower.startsWith('http://') || lower.startsWith('https://')) return false;
+  if (next.startsWith('stimulir://')) {
+    const mapped = mapDeepLinkToConsolePath(next);
+    return mapped ? safeJoinUrl(baseUrl, mapped) : null;
+  }
 
-  // Native deep links should still go through OS link handling.
-  if (lower.startsWith('stimulir://')) return true;
-
-  // Non-web schemes should open externally.
-  return true;
+  const lower = next.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) return next;
+  if (lower.startsWith('about:') || lower.startsWith('data:') || lower.startsWith('blob:')) return next;
+  return null;
 }
 
 export function WebAppScreen() {
@@ -348,18 +346,16 @@ export function WebAppScreen() {
     if (msg.type === 'open-url' && typeof msg.url === 'string') {
       const next = String(msg.url || '');
       if (!next) return;
-      if (shouldOpenOutsideWebView(next)) {
-        Linking.openURL(next).catch(() => undefined);
-      } else {
-        setCurrentUrl(next);
-      }
+      const inApp = resolveInAppNavigationUrl(next, baseUrl);
+      if (!inApp) return;
+      setCurrentUrl(inApp);
       return;
     }
     if (msg.type === 'log' && typeof msg.message === 'string') {
       // eslint-disable-next-line no-console
       console.log(`[web] ${msg.level || 'info'}: ${msg.message}`);
     }
-  }, []);
+  }, [baseUrl]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -383,18 +379,16 @@ export function WebAppScreen() {
             if (isSafeWebViewUrl(nextUrl, baseUrl)) return true;
 
             if (nextUrl.startsWith('stimulir://')) {
-              Linking.openURL(nextUrl).catch(() => undefined);
+              const mapped = mapDeepLinkToConsolePath(nextUrl);
+              if (mapped) {
+                setCurrentUrl(safeJoinUrl(baseUrl, mapped));
+              }
               return false;
             }
 
-            // Keep external web OAuth/auth pages in-app (same WebView) so users
-            // don't get kicked to Safari/Chrome and lose app context.
-            if (!shouldOpenOutsideWebView(nextUrl)) {
+            const lower = nextUrl.toLowerCase();
+            if (lower.startsWith('http://') || lower.startsWith('https://')) {
               return true;
-            }
-
-            if (nextUrl) {
-              Linking.openURL(nextUrl).catch(() => undefined);
             }
             return false;
           }}
@@ -442,15 +436,6 @@ export function WebAppScreen() {
                 style={styles.menuItem}
               >
                 <Text style={styles.menuItemText}>Share current page</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={async () => {
-                  await Linking.openURL(currentUrl);
-                }}
-                style={styles.menuItem}
-              >
-                <Text style={styles.menuItemText}>Open in Safari</Text>
               </Pressable>
 
               <Pressable

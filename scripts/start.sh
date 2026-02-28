@@ -180,10 +180,6 @@ PY
         set -a
         source "$runtime_env_file"
         set +a
-        # Local compose containers usually do not have AWS credentials.
-        # Disable in-container Secrets Manager fetch once values are materialized.
-        export USE_AWS_SECRETS_MANAGER=false
-        export AWS_SECRETS_MANAGER_SECRET_IDS=""
         log_success "Loaded runtime secrets from AWS Secrets Manager"
     else
         log_warn "No runtime secrets were loaded from AWS Secrets Manager"
@@ -229,7 +225,7 @@ load_env() {
             export HYBRIE_SERVER_IMAGE_TAG="$resolved_tag"
             log_info "Resolved HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG} from GHCR"
         else
-            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.8-ci}"
+            export HYBRIE_SERVER_IMAGE_TAG="${HYBRIE_SERVER_IMAGE_TAG_FALLBACK:-0.1.5}"
             log_info "Defaulting HYBRIE_SERVER_IMAGE_TAG=${HYBRIE_SERVER_IMAGE_TAG}"
         fi
     fi
@@ -249,6 +245,8 @@ load_env() {
     export ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE="${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}"
     export ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE="${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}"
     export ACCOUNTING_ENABLE_SAGE="${ACCOUNTING_ENABLE_SAGE:-false}"
+    export MAILCLI_USE_AWS_SECRETS_MANAGER="${MAILCLI_USE_AWS_SECRETS_MANAGER:-false}"
+    export MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS="${MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS:-}"
 
     # Helpful warning: OAuth-based MCP integrations require these settings. If you
     # store them in AWS Secrets Manager (recommended), make sure your integration
@@ -400,9 +398,18 @@ start_mailcli() {
     cd "$PROJECT_ROOT"
 
     export MAILCLI_URL MAILCLI_INTERNAL_API_KEY MAILCLI_TOKEN_ENCRYPTION_KEY BACKEND_PUBLIC_ORIGIN
+    export MAILCLI_USE_AWS_SECRETS_MANAGER MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS AWS_SECRETS_MANAGER_SECRET_IDS AWS_REGION
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
     export GMAIL_CLIENT_ID GMAIL_CLIENT_SECRET GMAIL_SCOPE GMAIL_AUTHORIZATION_URL GMAIL_TOKEN_URL GMAIL_BASE_URL GMAIL_SUBSCRIPTION_TOPIC
     export MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET MICROSOFT_SCOPE MICROSOFT_AUTHORIZATION_URL MICROSOFT_TOKEN_URL MICROSOFT_BASE_URL MICROSOFT_CLIENT_STATE
     export AWS_SES_REGION AWS_SES_S3_BUCKET_NAME AWS_SES_ACCESS_KEY_ID AWS_SES_SECRET_ACCESS_KEY EMAIL_FORWARD_PREFIX EMAIL_FORWARD_DOMAIN
+
+    if [ -z "${GMAIL_CLIENT_ID:-}" ]; then
+        log_warn "GMAIL_CLIENT_ID is empty. Gmail OAuth will fail until mail credentials are loaded from secrets or env."
+    fi
+    if [ -z "${GMAIL_CLIENT_SECRET:-}" ]; then
+        log_warn "GMAIL_CLIENT_SECRET is empty. Gmail OAuth token exchange will fail."
+    fi
 
     docker-compose up -d mailcli
 

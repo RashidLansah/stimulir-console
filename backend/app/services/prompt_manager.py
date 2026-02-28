@@ -148,7 +148,34 @@ class PromptManager:
         existing = result.scalar_one_or_none()
 
         # Check if content has changed
+        # If content is unchanged, still enforce requested label.
         if existing and existing.content == content:
+            desired_label = prompt_def.get('label')
+            if desired_label and existing.label != desired_label:
+                # Keep label uniqueness per key while avoiding unnecessary new versions.
+                old_labeled_stmt = (
+                    select(Prompt)
+                    .where(Prompt.key == key)
+                    .where(Prompt.label == desired_label)
+                    .where(Prompt.id != existing.id)
+                )
+                old_labeled_result = await self.db.execute(old_labeled_stmt)
+                old_labeled = old_labeled_result.scalar_one_or_none()
+                if old_labeled:
+                    old_labeled.label = None
+                    await self.db.flush()
+
+                existing.label = desired_label
+                existing.active = True
+                await self.db.flush()
+
+                return {
+                    'key': key,
+                    'action': 'updated',
+                    'version': existing.version,
+                    'reason': f'label updated to {desired_label}'
+                }
+
             return {
                 'key': key,
                 'action': 'skipped',
@@ -238,7 +265,7 @@ class PromptManager:
             file_result = await self.load_seed_file(seed_file)
 
             for prompt_result in file_result['prompts']:
-                if prompt_result['action'] == 'created':
+                if prompt_result['action'] in ('created', 'updated'):
                     results['synced'] += 1
                 elif prompt_result['action'] == 'skipped':
                     results['skipped'] += 1
