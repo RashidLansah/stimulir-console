@@ -1,11 +1,9 @@
 """Context Studio artifact and streaming safety helpers.
 
-These helpers provide a hardcoded reliability layer around "artifact"-style
+These helpers provide strict parsing and streaming hygiene for artifact-style
 responses:
-- Parse Claude-style <antArtifact> wrappers (including common malformed variants).
+- Parse canonical <antArtifact ...>...</antArtifact> wrappers.
 - Strip artifact markup for streaming-safe chat text.
-- Salvage bare HTML into an artifact when the model forgets the wrapper.
-- Deterministic, task-aware fallback artifacts (no LLM repair).
 """
 
 from __future__ import annotations
@@ -151,7 +149,8 @@ def artifact_is_valid(artifact_type: str, content: str) -> Tuple[bool, str]:
         markdown_patterns = [
             r"(?m)^#{1,6}\s",  # headings
             r"\*\*[^*]+\*\*",  # bold
-            r"(?m)^\s*[-*]\s+",  # list markers
+            # Markdown list markers, but allow CSS universal selector lines like "* { ... }".
+            r"(?m)^\s*[-*]\s+(?!\{)",  # list markers
             r"(?m)^\s*\|.*\|\s*$",  # table rows
             r"```",  # code fences
         ]
@@ -234,25 +233,6 @@ def extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
                 }
             )
         )
-
-    if not artifacts:
-        malformed = re.search(r"<antArtifactContent>([\s\S]*?)</antArtifactContent>", content, re.IGNORECASE)
-        if malformed:
-            artifacts.append(
-                normalize_artifact(
-                    {
-                        "identifier": "artifact-content",
-                        "title": "Generated artifact",
-                        "type": "text/markdown",
-                        "content": malformed.group(1),
-                    }
-                )
-            )
-
-    if not artifacts:
-        unclosed = _extract_unclosed_artifact_from_text(content)
-        if unclosed:
-            artifacts.append(unclosed)
 
     return artifacts
 
@@ -508,8 +488,60 @@ def redact_uuids(text: str) -> str:
     return _UUID_RE.sub(lambda m: short_ref(m.group(0), 8), text)
 
 
+def _context_domain(context: Optional[Dict[str, Any]]) -> str:
+    ctx = context or {}
+    domain = str(ctx.get("domain") or ctx.get("ops_domain") or "finance_ops").strip().lower()
+    if domain in {"finance", "finance_accounting", "finance_ops"}:
+        return "finance_ops"
+    if domain in {"engineering", "engineering_ops"}:
+        return "engineering_ops"
+    if domain in {"growth", "growth_ops"}:
+        return "growth"
+    return "finance_ops"
+
+
+def _domain_fallback_copy(context: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    domain = _context_domain(context)
+    if domain == "growth":
+        return {
+            "risk_label": "Pipeline risk",
+            "next_action_default": "Open the artifact for ranked signals, confidence bands, and next outreach moves.",
+            "next_action_failed": "Escalate blocked signals first, then clear context gaps before reprioritizing outreach.",
+            "next_action_needs_context": "Close missing context on top signals first, then rank the next qualification moves.",
+            "next_action_pending": "Work the pending signal stack in order of confidence-adjusted upside.",
+            "stack_label": "Top signals",
+            "stack_subtext": "Review the artifact for ranked signals and the execution sequence.",
+            "artifact_suffix": "Growth Ops Summary",
+            "item_noun": "signals",
+        }
+    if domain == "engineering_ops":
+        return {
+            "risk_label": "Delivery risk",
+            "next_action_default": "Open the artifact for blocker ranking, ownership, and the next execution steps.",
+            "next_action_failed": "Triage failing work first, then clear context blockers before the next handoff.",
+            "next_action_needs_context": "Resolve missing implementation context first, then continue the delivery queue.",
+            "next_action_pending": "Pull the pending work stack in sequence and lock owner/timing for each item.",
+            "stack_label": "Top work items",
+            "stack_subtext": "Review the artifact for blocker rank and owner-level execution moves.",
+            "artifact_suffix": "Engineering Ops Summary",
+            "item_noun": "work items",
+        }
+    return {
+        "risk_label": "Financial risk",
+        "next_action_default": "Open the artifact for the ranked risk stack and cash-impact actions.",
+        "next_action_failed": "Escalate failed items first, then clear context blockers before close.",
+        "next_action_needs_context": "Resolve missing context first, then work the remaining close queue by risk.",
+        "next_action_pending": "Process the pending stack in order of confidence-weighted financial exposure.",
+        "stack_label": "Top tasks",
+        "stack_subtext": "Review the artifact for ranked risk and close-sequencing actions.",
+        "artifact_suffix": "Finance Ops Summary",
+        "item_noun": "tasks",
+    }
+
+
 def build_deterministic_task_summary(context: Optional[Dict[str, Any]], tasks: List[Dict[str, Any]]) -> str:
     ctx = context or {}
+    copy = _domain_fallback_copy(ctx)
     month_key = str(ctx.get("month_key") or ctx.get("monthKey") or "").strip()
     task_total = len(tasks)
 
@@ -536,19 +568,21 @@ def build_deterministic_task_summary(context: Optional[Dict[str, Any]], tasks: L
     if not risk_bits and pending:
         risk_bits.append(f"{pending} pending")
 
-    next_action = "Open the artifact for the ranked stack and chart."
+    next_action = copy["next_action_default"]
     if failed:
-        next_action = "Triage failed tasks first, then resolve context gaps."
+        next_action = copy["next_action_failed"]
     elif needs_ctx:
-        next_action = "Resolve missing context first, then work through pending tasks."
+        next_action = copy["next_action_needs_context"]
+    elif pending:
+        next_action = copy["next_action_pending"]
 
     bullets: List[str] = []
     if scope_bits:
         bullets.append(f"- **Scope:** {' · '.join(scope_bits)}")
     if risk_bits:
-        bullets.append(f"- **Top risks:** {' · '.join(risk_bits)}")
+        bullets.append(f"- **{copy['risk_label']}:** {' · '.join(risk_bits)}")
     bullets.append(f"- **Next action:** {next_action}")
-    return "\n".join(bullets[:3]).strip() or "- Open the artifact for details."
+    return "\n".join(bullets[:3]).strip() or f"- {copy['next_action_default']}"
 
 
 def build_deterministic_task_fallback_artifact(
@@ -559,10 +593,11 @@ def build_deterministic_task_fallback_artifact(
     source_text: str = "",
 ) -> Dict[str, Any]:
     ctx = context or {}
+    copy = _domain_fallback_copy(ctx)
     month_key = str(ctx.get("month_key") or ctx.get("monthKey") or datetime.utcnow().strftime("%Y-%m")).strip()
     operation_raw = str(ctx.get("operation_type") or ctx.get("operationType") or "reporting")
     operation = operation_raw.replace("_", " ").strip().title()
-    title = f"{month_key} {operation} Summary".strip()
+    title = f"{month_key} {operation} {copy['artifact_suffix']}".strip()
 
     # Derive tasks from context.task_ids when pinned payload is missing.
     if not tasks:
@@ -580,7 +615,7 @@ def build_deterministic_task_fallback_artifact(
         lines = [f"## {title}", "", summary]
         if tasks:
             lines.append("")
-            lines.append("Top tasks:")
+            lines.append(f"{copy['stack_label']}:")
             for task in tasks[:20]:
                 status = _status_key(str(task.get("status") or ""))
                 ttype = _type_key(str(task.get("type") or ""))
@@ -698,14 +733,15 @@ def build_deterministic_task_fallback_artifact(
 
     # Next actions.
     actions: List[str] = []
+    item_noun = str(copy.get("item_noun") or "tasks")
     if failed:
-        actions.append(f"Triage {failed} failed tasks first (blocking / high risk).")
+        actions.append(f"Triage {failed} failed {item_noun} first (blocking / high risk).")
     if needs_ctx:
-        actions.append(f"Resolve missing context for {needs_ctx} tasks to unblock progress.")
+        actions.append(f"Resolve missing context for {needs_ctx} {item_noun} to unblock progress.")
     if pending and not failed:
-        actions.append(f"Review {pending} pending tasks in priority order.")
+        actions.append(f"Review {pending} pending {item_noun} in priority order.")
     if not actions:
-        actions.append("Review the ranked task stack and confirm the next actions.")
+        actions.append(copy["next_action_default"])
 
     rows = []
     for i, task in enumerate(top_n, start=1):
@@ -769,7 +805,7 @@ def build_deterministic_task_fallback_artifact(
         f'<h1 style="margin:0 0 4px;font-size:22px">{_escape(title)}</h1>'
         f'<div style="font-size:12px;color:#64748b">{_escape(month_key)} · {_escape(operation)}</div>'
         "</div>"
-        '<div style="font-size:11px;color:#64748b;text-align:right">Deterministic fallback</div>'
+        '<div style="font-size:11px;color:#64748b;text-align:right">Deterministic fallback artifact</div>'
         "</div>"
     )
     parts.append(
@@ -782,7 +818,7 @@ def build_deterministic_task_fallback_artifact(
         "</div>"
         "</div>"
         '<div style="padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
-        '<div style="font-size:11px;color:#64748b">Top risks</div>'
+        f'<div style="font-size:11px;color:#64748b">{_escape(copy["risk_label"])}</div>'
         f'<div style="margin-top:6px;font-size:14px;font-weight:700">{failed} failed · {needs_ctx} needs context</div>'
         '<div style="margin-top:10px;height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden">'
         f'<div style="height:8px;width:{min(100.0, ((failed + needs_ctx) / max(1, len(tasks))) * 100.0):.2f}%;background:#ffb700"></div>'
@@ -791,7 +827,7 @@ def build_deterministic_task_fallback_artifact(
         '<div style="padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#ffffff">'
         '<div style="font-size:11px;color:#64748b">Next action</div>'
         f'<div style="margin-top:6px;font-size:14px;font-weight:700">{_escape(actions[0])}</div>'
-        '<div style="margin-top:10px;font-size:12px;color:#64748b">Review the artifact for the full stack.</div>'
+        f'<div style="margin-top:10px;font-size:12px;color:#64748b">{_escape(copy["stack_subtext"])}</div>'
         "</div>"
         "</div>"
     )

@@ -17,6 +17,8 @@ export interface MobileTaskFiltersState {
   confidenceRange: [number, number];
 }
 
+const FINANCE_DEFAULT_LIST_STATUSES = new Set(['pending', 'approved', 'rejected', 'needs_context']);
+
 function mapTask(raw: any): Task {
   const tags = Array.isArray(raw.tags) ? [...raw.tags] : [];
   return {
@@ -242,6 +244,8 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
       filtered = filtered.filter((t) => filters.status.includes(getFilterStatus(t, opsDomain)));
     } else if (viewMode === 'swipe') {
       filtered = filtered.filter((t) => t.status === 'pending');
+    } else if (viewMode === 'list' && opsDomain === 'finance') {
+      filtered = filtered.filter((task) => FINANCE_DEFAULT_LIST_STATUSES.has(getFilterStatus(task, opsDomain)));
     }
 
     if (filters.type.length > 0) {

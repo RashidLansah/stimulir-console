@@ -43,7 +43,7 @@ class BusinessProfile(Base):
     approval_workflows = Column(JSON, default={})
     entity_mappings = Column(JSON, default={})
     context_patterns = Column(JSON, default={})
-    
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     version = Column(Float, default=1.0)
@@ -60,7 +60,7 @@ class Task(Base):
     summary = Column(String)
     status = Column(String, default=TaskStatus.PENDING.value)
     confidence_score = Column(Float)
-    
+
     # External References
     browser_session_id = Column(UUID(as_uuid=True), nullable=True)
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=True)
@@ -107,6 +107,7 @@ class Task(Base):
     # Session recording for audit/replay
     session_recording_url = Column(String, nullable=True)  # Supabase storage URL
     session_recording_duration = Column(Float, nullable=True)  # Duration in seconds
+    audit_mode_preference = Column(String, nullable=True)  # timeline | retro_video snapshot at task creation
 
     # Lightpanda/Chrome executor: Screenshots and timeline (no video)
     screenshot_urls = Column(JSONB, default=list)  # Array of Supabase screenshot URLs

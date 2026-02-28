@@ -16,6 +16,7 @@ class IntegrationProvider(str, enum.Enum):
     QUICKBOOKS = "quickbooks"
     FREE_AGENT = "free_agent"
     SAGE = "sage"
+    META = "meta"
 
 
 class ConnectionStatus(str, enum.Enum):

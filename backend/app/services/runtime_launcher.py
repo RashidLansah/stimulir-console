@@ -18,6 +18,27 @@ VALID_APP_ROLES = {
     "scheduler",
 }
 
+STRICT_REQUIRED_PROMPT_KEYS = {
+    "stimulir_persona_core_v1",
+    "stimulir_user_calibration_v1",
+    "stimulir_persona_router_v1",
+    "stimulir_response_contract_v1",
+    "stimulir_interaction_contract_v1",
+    "stimulir_clarification_gate_v1",
+    "stimulir_tool_policy_v1",
+    "stimulir_quality_gate_v1",
+    "stimulir_domain_finance_v1",
+    "stimulir_domain_engineering_v1",
+    "stimulir_domain_growth_v1",
+    "context_studio_system",
+    "agent_chat_browser_system",
+    "gmail_invoice_search",
+    "gmail_context_search",
+    "calendar_event_search",
+    "bookkeeper_xero_login",
+    "bookkeeper_bank_reconciliation",
+}
+
 
 def normalize_role(role: Optional[str]) -> str:
     raw = (role or "all").strip().lower()
@@ -76,8 +97,30 @@ async def sync_prompts() -> None:
                 results["skipped"],
                 results["failed"],
             )
+            if int(results.get("failed") or 0) > 0:
+                raise RuntimeError(
+                    f"Prompt sync failed for {results.get('failed')} prompt entries."
+                )
+
+            missing_keys = []
+            for key in sorted(STRICT_REQUIRED_PROMPT_KEYS):
+                prompt = await manager.pull_prompt(key, label="production")
+                if not prompt or not str(prompt.content or "").strip():
+                    missing_keys.append(key)
+
+            if missing_keys:
+                raise RuntimeError(
+                    "Strict prompt readiness failed: missing production-labeled prompts: "
+                    + ", ".join(missing_keys)
+                )
+
+            logger.info(
+                "Strict prompt readiness passed for %s required keys",
+                len(STRICT_REQUIRED_PROMPT_KEYS),
+            )
     except Exception as exc:
         logger.error("Failed to sync prompts on startup: %s", exc)
+        raise
 
 
 async def start_runtime_tasks(app_role: str) -> RuntimeTasks:

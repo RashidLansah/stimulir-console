@@ -64,6 +64,9 @@ function deepLinkFromMobilePath(path: string, search: string): string | null {
     }
     return `stimulir://task/${encodeURIComponent(parts[3])}?domain=${domain}`;
   }
+  if (section === 'context' && parts[3]) {
+    return `stimulir://context/${encodeURIComponent(parts[3])}?domain=${domain}`;
+  }
   if (section === 'live') return `stimulir://ops/${domain}/live${search}`;
   if (section === 'more') return `stimulir://ops/${domain}/more${search}`;
   return `stimulir://ops/${domain}${search}`;

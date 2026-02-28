@@ -15,13 +15,13 @@ export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error';
 
 export type SessionStatus = 'idle' | 'connecting' | 'active' | 'error' | 'closed';
 
-export type AttachmentType = 
-  | 'file' 
-  | 'image' 
-  | 'url' 
-  | 'lead' 
-  | 'signal' 
-  | 'playbook' 
+export type AttachmentType =
+  | 'file'
+  | 'image'
+  | 'url'
+  | 'lead'
+  | 'signal'
+  | 'playbook'
   | 'task'
   | 'artifact'
   | 'screenshot'
@@ -47,7 +47,7 @@ export interface ChatAttachment {
 // ACTION PROPOSAL TYPES
 // =============================================================================
 
-export type ActionType = 
+export type ActionType =
   | 'send_email'
   | 'send_linkedin_message'
   | 'send_twitter_dm'
@@ -131,8 +131,11 @@ export interface ChatMessage {
   // Browser execution fields (for browser mode)
   thinking?: string;
   thinkingDurationMs?: number;
+  thinkingStartedAt?: string;
   browserSteps?: BrowserExecutionStep[];
   traceId?: string;
+  activity?: string;
+  activityStartedAt?: string;
 }
 
 // =============================================================================
@@ -232,17 +235,24 @@ export interface CreateSessionResponse {
 // STREAMING TYPES
 // =============================================================================
 
-export type StreamEventType = 
+export type StreamEventType =
   | 'message_start'
   | 'message_delta'
   | 'message_complete'
   | 'tool_start'
   | 'tool_progress'
   | 'tool_complete'
+  | 'tool_call_start'
+  | 'tool_call_result'
+  | 'tool_call_error'
   | 'artifact_start'
   | 'artifact_delta'
   | 'artifact_complete'
   | 'artifact_error'
+  | 'reasoning_start'
+  | 'reasoning_delta'
+  | 'reasoning_done'
+  | 'phase'
   | 'error'
   | 'session_update'
   | 'browser_screenshot';
@@ -255,6 +265,13 @@ export interface StreamEvent {
     content?: string;
     toolCall?: ToolCall;
     error?: string;
+    error_code?: string;
+    trace_id?: string;
+    provider?: string;
+    model?: string;
+    quality_failures?: string[];
+    reasoning?: string;
+    phase?: string;
     session?: Partial<ChatSession>;
     screenshot?: string; // base64
     artifact?: {
@@ -279,7 +296,7 @@ export interface UseAgentChatOptions {
    * Which SSE "simple chat" transport to use for mode='chat'.
    * Defaults to 'finance' to preserve existing behavior.
    */
-  transport?: 'finance' | 'growth';
+  transport?: 'finance' | 'engineering' | 'growth';
   autoConnect?: boolean;
   onMessage?: (message: ChatMessage) => void;
   onStreamEvent?: (event: StreamEvent) => void;
@@ -357,14 +374,14 @@ export interface AgentChatContextType {
   // Current session
   currentSession: ChatSession | null;
   setCurrentSession: (session: ChatSession | null) => void;
-  
+
   // Mode
   agentMode: AgentMode;
   setAgentMode: (mode: AgentMode) => void;
-  
+
   // Available agents
   agents: AgentInfo[];
-  
+
   // UI state
   isChatOpen: boolean;
   setIsChatOpen: (open: boolean) => void;

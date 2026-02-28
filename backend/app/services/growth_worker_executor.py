@@ -662,7 +662,10 @@ class GrowthWorkerExecutor:
             parse_and_store_signals,
         )
         from app.services.exa_search import exa_results_to_signal_payloads, search_exa
-        from app.services.growth_prompt_loader import get_prompt_loader
+        from app.services.growth_prompt_loader import (
+            GrowthPromptTemplateError,
+            get_prompt_loader,
+        )
 
         # Get the topic
         if not task.topic_id:
@@ -769,30 +772,46 @@ class GrowthWorkerExecutor:
         if not prompt_text:
             # Generate prompt using the prompt loader
             loader = get_prompt_loader()
-            # Get prompt based on platform
-            if platform == "reddit":
-                subreddit = task.config.get("subreddit", topic.subreddits[0] if topic.subreddits else "all")
-                keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
-                prompt_obj = loader.get_prompt('reddit', 'signal_search', subreddit=subreddit, keyword=keyword)
-                prompt_text = prompt_obj.prompt if prompt_obj else None
-            elif platform == "hackernews":
-                keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
-                prompt_obj = loader.get_prompt('hackernews', 'signal_search', keyword=keyword)
-                prompt_text = prompt_obj.prompt if prompt_obj else None
-            elif platform == "linkedin":
-                keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
-                group = task.config.get("group")
-                if group:
-                    prompt_obj = loader.get_prompt('linkedin', 'signal_search',
-                                                   group_name=group.get('name', ''), keyword=keyword)
+            try:
+                # Get prompt based on platform
+                if platform == "reddit":
+                    subreddit = task.config.get("subreddit", topic.subreddits[0] if topic.subreddits else "all")
+                    keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
+                    prompt_obj = loader.get_prompt('reddit', 'signal_search', subreddit=subreddit, keyword=keyword)
+                    prompt_text = prompt_obj.prompt
+                elif platform == "hackernews":
+                    keyword = task.config.get("keyword", topic.keywords[0] if topic.keywords else "")
+                    prompt_obj = loader.get_prompt('hackernews', 'signal_search', keyword=keyword)
+                    prompt_text = prompt_obj.prompt
+                elif platform == "linkedin":
+                    keyword = task.config.get("keyword")
+                    if not keyword:
+                        return {
+                            "success": False,
+                            "error": "Missing required LinkedIn keyword for radar scan task.",
+                            "error_code": "missing_linkedin_keywords",
+                        }
+                    group = task.config.get("group")
+                    if group:
+                        prompt_obj = loader.get_prompt('linkedin', 'signal_search', group_name=group.get('name', ''), keyword=keyword)
+                    else:
+                        prompt_obj = loader.get_prompt('linkedin', 'signal_search', keyword=keyword)
+                    prompt_text = prompt_obj.prompt
                 else:
-                    prompt_obj = loader.get_prompt('linkedin', 'signal_search', keyword=keyword)
-                prompt_text = prompt_obj.prompt if prompt_obj else None
-            else:
-                return {"success": False, "error": f"Unsupported platform: {platform}"}
+                    return {"success": False, "error": f"Unsupported platform: {platform}"}
+            except GrowthPromptTemplateError as exc:
+                return {
+                    "success": False,
+                    "error": f"Prompt template failure ({exc.code}): {exc}",
+                    "error_code": exc.code or "missing_prompt_template",
+                }
 
         if not prompt_text:
-            return {"success": False, "error": "Failed to generate prompt"}
+            return {
+                "success": False,
+                "error": "Prompt template failure: generated prompt was empty.",
+                "error_code": "missing_prompt_template",
+            }
 
         await trace.log_info(f"Generated prompt for {platform}", {
             "platform": platform,
@@ -833,6 +852,9 @@ class GrowthWorkerExecutor:
             "platform": platform,
             "topic_name": topic.name,
         }
+        recording_urls: list[str] = []
+        browser_history: list[Any] = []
+        worker_id: Optional[str] = None
 
         try:
             use_auth = bool(task.config.get("use_auth", False))
@@ -857,11 +879,17 @@ class GrowthWorkerExecutor:
                 await trace.log_info(f"Task executed by worker {worker_id}", {"worker_id": worker_id})
 
             # Store recording URLs if available
-            recording_urls = browser_result.get("recording_urls")
-            if recording_urls:
+            raw_recordings = browser_result.get("recording_urls")
+            if isinstance(raw_recordings, list):
+                recording_urls = [str(url) for url in raw_recordings if url]
+            raw_history = browser_result.get("history")
+            if isinstance(raw_history, list):
+                browser_history = raw_history
+            if recording_urls or browser_history:
                 task.result = {
                     **(task.result or {}),
                     "recording_urls": recording_urls,
+                    "history": browser_history,
                     "worker_id": worker_id,
                 }
                 await db.commit()
@@ -954,6 +982,9 @@ class GrowthWorkerExecutor:
             "signals_captured": len(signals),
             "platform": platform,
             "topic_name": topic.name,
+            "recording_urls": recording_urls,
+            "history": browser_history,
+            "worker_id": worker_id,
         }
 
     async def _execute_lead_enrichment(
@@ -1175,7 +1206,20 @@ class GrowthWorkerExecutor:
         """Mark a task as completed."""
         task.status = GrowthTaskStatus.COMPLETED.value
         task.completed_at = datetime.utcnow()
-        task.result = result
+        existing_result = dict(task.result or {})
+        merged_result = dict(existing_result)
+        incoming = dict(result or {})
+
+        for key, value in incoming.items():
+            if key in {"recording_urls", "history"}:
+                if isinstance(value, list) and value:
+                    merged_result[key] = value
+                elif key not in merged_result:
+                    merged_result[key] = value
+                continue
+            merged_result[key] = value
+
+        task.result = merged_result
         task.signals_captured = result.get("signals_captured", 0)
         task.lease_id = None
         task.leased_by = None
@@ -1274,7 +1318,7 @@ async def create_radar_scan_tasks(
     This replaces direct execution with task queue creation.
     Returns list of created task IDs.
     """
-    from app.services.growth_prompt_loader import get_prompt_loader
+    from app.services.growth_prompt_loader import GrowthPromptTemplateError, get_prompt_loader
 
     def _normalize_platform(value: Optional[str]) -> Optional[str]:
         if not value:
@@ -1495,15 +1539,6 @@ async def create_radar_scan_tasks(
                                 lookback_reddit=reddit_time,
                                 lookback_label=lookback_label,
                             )
-                            if not prompt_obj:
-                                _log_task_skip(
-                                    topic,
-                                    platform,
-                                    "missing_prompt_template",
-                                    subreddit=subreddit,
-                                    keyword=keyword,
-                                )
-                                continue
 
                             await _create_task(
                                 topic=topic,
@@ -1529,14 +1564,6 @@ async def create_radar_scan_tasks(
 
                     for keyword in keywords:
                         prompt_obj = loader.get_prompt("hackernews", "signal_search", keyword=keyword)
-                        if not prompt_obj:
-                            _log_task_skip(
-                                topic,
-                                platform,
-                                "missing_prompt_template",
-                                keyword=keyword,
-                            )
-                            continue
 
                         await _create_task(
                             topic=topic,
@@ -1557,25 +1584,13 @@ async def create_radar_scan_tasks(
                     ]
                     keyword_source = "linkedin_keywords"
                     if not linkedin_keywords:
-                        fallback_keywords = [
-                            k for k in _normalize_string_list(topic.keywords) if _is_sane_keyword(k)
-                        ]
-                        if fallback_keywords:
-                            linkedin_keywords = fallback_keywords
-                            keyword_source = "keywords_fallback"
-                            logger.info(
-                                "Using LinkedIn keyword fallback from topic.keywords: %s",
-                                {
-                                    "topic_id": str(topic.id),
-                                    "topic_name": topic.name,
-                                    "platform": platform,
-                                    "keyword_count": len(linkedin_keywords),
-                                },
-                            )
-
-                    if not linkedin_keywords:
-                        _log_task_skip(topic, platform, "missing_linkedin_keywords")
-                        continue
+                        raise GrowthPromptTemplateError(
+                            "missing_linkedin_keywords",
+                            (
+                                f"Missing linkedin_keywords for topic '{topic.name}' "
+                                f"({topic.id}) while creating LinkedIn radar tasks."
+                            ),
+                        )
 
                     linkedin_groups = _normalize_linkedin_groups(topic.linkedin_groups)
 
@@ -1590,15 +1605,6 @@ async def create_radar_scan_tasks(
                                     keyword=keyword,
                                     lookback_label=lookback_label,
                                 )
-                                if not prompt_obj:
-                                    _log_task_skip(
-                                        topic,
-                                        platform,
-                                        "missing_prompt_template",
-                                        keyword=keyword,
-                                        group_name=group_name,
-                                    )
-                                    continue
 
                                 await _create_task(
                                     topic=topic,
@@ -1622,14 +1628,6 @@ async def create_radar_scan_tasks(
                                 keyword=keyword,
                                 lookback_label=lookback_label,
                             )
-                            if not prompt_obj:
-                                _log_task_skip(
-                                    topic,
-                                    platform,
-                                    "missing_prompt_template",
-                                    keyword=keyword,
-                                )
-                                continue
 
                             await _create_task(
                                 topic=topic,

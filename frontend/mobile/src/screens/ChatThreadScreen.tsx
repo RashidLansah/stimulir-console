@@ -18,7 +18,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import Markdown from 'react-native-markdown-display';
 import { WebView } from 'react-native-webview';
 
-import { simpleChatStream, type SimpleChatMessage } from '../lib/api';
+import { fetchTaskById, getGrowthLead, getGrowthSignal, simpleChatStream, type SimpleChatMessage } from '../lib/api';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import {
   createEmptyChatSession,
@@ -36,6 +36,8 @@ import { Icon, type IconName } from '../components/mobile/Icon';
 import { parseArtifactsFromText, type ParsedArtifact } from '../lib/artifacts';
 import { useMonthScope, monthScopeKey } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
+import type { Task } from '../types/api';
+import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -45,18 +47,314 @@ type UiMessage = {
   content: string;
   createdAt: string;
   artifacts?: ParsedArtifact[];
+  reasoning?: string;
+  reasoningStartedAt?: string;
+  reasoningDurationMs?: number;
+  activity?: string;
+  activityStartedAt?: string;
+  toolCalls?: UiToolCall[];
 };
+
+type UiToolCall = {
+  id: string;
+  name: string;
+  status: 'running' | 'completed' | 'error';
+  detail?: string;
+};
+
+type MobileEntityRef =
+  | { kind: 'task'; id: string }
+  | { kind: 'growth-signal'; id: string }
+  | { kind: 'growth-lead'; id: string };
+
+type TaskAttachment = {
+  id: string;
+  ref: string;
+  name: string;
+  metadata: Record<string, unknown>;
+  data: Record<string, unknown>;
+};
+
+type ToolTag =
+  | 'notion'
+  | 'github'
+  | 'linear'
+  | 'developer_worker'
+  | 'growth_radar'
+  | 'growth_experiment'
+  | 'growth_apply_lead';
 
 type ToolItem = {
   id: string;
   name: string;
   handle: string;
+  tag: ToolTag;
   desc: string;
   icon: IconName;
 };
 
 function makeId(prefix: string) {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function parseMobileEntityId(raw: string): MobileEntityRef {
+  const value = String(raw || '').trim();
+  if (!value) return { kind: 'task', id: '' };
+
+  const idx = value.indexOf(':');
+  if (idx === -1) return { kind: 'task', id: value };
+
+  const prefix = value.slice(0, idx);
+  const id = value.slice(idx + 1);
+  if (prefix === 'growth-signal') return { kind: 'growth-signal', id };
+  if (prefix === 'growth-lead') return { kind: 'growth-lead', id };
+  return { kind: 'task', id: value };
+}
+
+function isPinnedContextMessage(content: string): boolean {
+  return /^Pinned context:\s*attachments/i.test(String(content || '').trim());
+}
+
+function toTaskAttachment(task: Task): TaskAttachment {
+  return {
+    id: String(task.id),
+    ref: String(task.id).slice(0, 8),
+    name: String(task.summary || task.task_type || 'Task'),
+    metadata: {
+      status: String(task.status || 'unknown'),
+      taskType: String(task.task_type || 'task'),
+    },
+    data: {
+      id: task.id,
+      summary: task.summary,
+      status: task.status,
+      type: task.task_type,
+      extractedData: task.extracted_data || {},
+      confidence: task.confidence_score ?? null,
+      createdAt: task.created_at || null,
+    },
+  };
+}
+
+function buildPinnedContextSystemMessage(attachments: TaskAttachment[]): SimpleChatMessage | null {
+  if (attachments.length === 0) return null;
+  return {
+    role: 'system',
+    content: `Pinned context: attachments\n\n${JSON.stringify(
+      attachments.map((attachment) => ({
+        id: attachment.id,
+        type: attachment.id.startsWith('tool:') ? 'tool' : 'task',
+        name: attachment.name,
+        ref: attachment.ref,
+        metadata: attachment.metadata,
+        data: attachment.data,
+      }))
+    )}`,
+  };
+}
+
+function toolTagLabel(tag: ToolTag): string {
+  if (tag === 'developer_worker') return 'Developer Worker';
+  if (tag === 'growth_radar') return 'Growth Radar';
+  if (tag === 'growth_experiment') return 'Growth Experiment';
+  if (tag === 'growth_apply_lead') return 'Apply Lead';
+  if (tag === 'github') return 'GitHub';
+  if (tag === 'linear') return 'Linear';
+  return 'Notion';
+}
+
+function parseMentionedTools(input: string): ToolTag[] {
+  const text = String(input || '').toLowerCase();
+  const tags = new Set<ToolTag>();
+  if (/@notion\b/.test(text)) tags.add('notion');
+  if (/@github\b/.test(text)) tags.add('github');
+  if (/@linear\b/.test(text)) tags.add('linear');
+  if (/@developer\b|@dev\b|@developer-worker\b|@dev-worker\b|@developer_worker\b/.test(text)) {
+    tags.add('developer_worker');
+  }
+  if (/@radar\b|@demand-radar\b|@growth_radar\b/.test(text)) tags.add('growth_radar');
+  if (/@experiment\b|@market-sim\b|@market-simulation\b|@growth_experiment\b/.test(text)) {
+    tags.add('growth_experiment');
+  }
+  if (/@lead\b|@apply-lead\b|@lead-apply\b|@apply_lead\b/.test(text)) tags.add('growth_apply_lead');
+  return Array.from(tags);
+}
+
+function toToolPinnedAttachment(tag: ToolTag): TaskAttachment {
+  const id = `tool:${tag}`;
+  return {
+    id,
+    ref: tag,
+    name: toolTagLabel(tag),
+    metadata: {
+      tool: tag,
+      source: 'mobile_tool_picker',
+    },
+    data: {
+      tool: tag,
+      label: toolTagLabel(tag),
+    },
+  };
+}
+
+function buildFallbackTaskAttachments(routeTaskIds: string[]): TaskAttachment[] {
+  return routeTaskIds
+    .map((rawId) => parseMobileEntityId(rawId))
+    .filter((entity) => Boolean(entity.id))
+    .map((entity) => {
+      const normalizedId =
+        entity.kind === 'task' ? entity.id : `${entity.kind}:${entity.id}`;
+      const labelPrefix =
+        entity.kind === 'growth-signal'
+          ? 'Growth signal'
+          : entity.kind === 'growth-lead'
+            ? 'Growth lead'
+            : 'Task';
+      return {
+        id: normalizedId,
+        ref: normalizedId.slice(0, 8),
+        name: `${labelPrefix} ${normalizedId.slice(0, 8)}`,
+        metadata: {
+          status: 'pending',
+          taskType: entity.kind,
+        },
+        data: {
+          id: normalizedId,
+          summary: `${labelPrefix} ${normalizedId.slice(0, 8)}`,
+          status: 'pending',
+          type: entity.kind,
+        },
+      };
+    });
+}
+
+function formatPhaseLabel(raw: string): string {
+  const phase = String(raw || '').trim().toLowerCase();
+  if (!phase) return 'Processing';
+  if (phase === 'starting') return 'Starting';
+  if (phase === 'analyzing') return 'Retrieving Data';
+  if (phase === 'writing') return 'Writing Response';
+  if (phase === 'tooling') return 'Using Tool';
+  if (phase === 'validating_artifact') return 'Generating Artifact';
+  if (phase === 'finalizing') return 'Finalizing';
+  return phase.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function toolNameFromEvent(event: Record<string, any>): string {
+  const tool = event?.toolCall || event?.data?.toolCall || {};
+  return String(tool?.name || event?.name || event?.tool || event?.data?.name || 'Tool');
+}
+
+function toolCallIdFromEvent(event: Record<string, any>): string {
+  const tool = event?.toolCall || event?.data?.toolCall || {};
+  return String(tool?.id || event?.tool_call_id || event?.data?.tool_call_id || toolNameFromEvent(event));
+}
+
+function toolDetailFromEvent(event: Record<string, any>): string {
+  const tool = event?.toolCall || event?.data?.toolCall || {};
+  const candidates = [tool?.error, event?.error, tool?.output, event?.output, event?.data?.error];
+  for (const value of candidates) {
+    if (value == null) continue;
+    if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 160);
+    if (typeof value === 'object') {
+      try {
+        const serialized = JSON.stringify(value);
+        if (serialized.trim()) return serialized.slice(0, 160);
+      } catch {
+        continue;
+      }
+    }
+  }
+  return '';
+}
+
+function upsertStreamArtifact(
+  map: Map<string, ParsedArtifact>,
+  event: Record<string, any>,
+  fallbackIdentifier?: string
+): string | null {
+  const artifact = event?.artifact || event?.data?.artifact;
+  if (!artifact || typeof artifact !== 'object') return fallbackIdentifier || null;
+  const explicitIdentifier = String(artifact.identifier || artifact.id || '').trim();
+  const identifier = explicitIdentifier || String(fallbackIdentifier || 'generated-artifact').trim();
+  const movedPrevious =
+    fallbackIdentifier && fallbackIdentifier !== identifier ? map.get(fallbackIdentifier) : undefined;
+  const previous = map.get(identifier) || movedPrevious;
+  const eventType = String(event?.type || '').trim().toLowerCase();
+  const shouldAppend = eventType === 'artifact_delta';
+  const nextContent = artifact.content == null
+    ? previous?.content || ''
+    : `${shouldAppend ? previous?.content || '' : ''}${String(artifact.content)}`;
+  if (movedPrevious && fallbackIdentifier && fallbackIdentifier !== identifier) {
+    map.delete(fallbackIdentifier);
+  }
+  map.set(identifier, {
+    identifier,
+    title: String(artifact.title || previous?.title || 'Generated artifact'),
+    type: String(artifact.type || previous?.type || 'text/markdown'),
+    content: nextContent,
+  });
+  return identifier;
+}
+
+function mergeArtifactsFromSources(parsed: ParsedArtifact[], streamed: ParsedArtifact[]): ParsedArtifact[] {
+  const merged = new Map<string, ParsedArtifact>();
+  for (const artifact of [...parsed, ...streamed]) {
+    const key = `${artifact.identifier || artifact.title}|${artifact.type}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, artifact);
+      continue;
+    }
+    const existingLen = String(existing.content || '').length;
+    const candidateLen = String(artifact.content || '').length;
+    if (candidateLen >= existingLen) {
+      merged.set(key, artifact);
+    }
+  }
+
+  const values = Array.from(merged.values());
+  if (values.length <= 1) return values;
+
+  let hasRealArtifact = false;
+  for (const artifact of values) {
+    const id = String(artifact.identifier || '').trim().toLowerCase();
+    const contentLen = String(artifact.content || '').trim().length;
+    if (id && id !== 'generated-artifact' && contentLen > 0) {
+      hasRealArtifact = true;
+      break;
+    }
+  }
+
+  return values.filter((artifact) => {
+    const id = String(artifact.identifier || '').trim().toLowerCase();
+    if (id !== 'generated-artifact') return true;
+    if (!hasRealArtifact) return true;
+    return false;
+  });
+}
+
+function isRenderableArtifact(
+  artifact: ParsedArtifact,
+  options?: { allowStreamingPlaceholder?: boolean }
+): boolean {
+  const allowStreamingPlaceholder = options?.allowStreamingPlaceholder === true;
+  const id = String(artifact.identifier || '').trim().toLowerCase();
+  const title = String(artifact.title || '').trim().toLowerCase();
+  const contentLen = String(artifact.content || '').trim().length;
+  if (
+    contentLen === 0 &&
+    (id === 'generated-artifact' || title === '' || title === 'generated artifact')
+  ) {
+    return allowStreamingPlaceholder;
+  }
+  return true;
+}
+
+function toolsIntendedForDomain(domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
+  if (domain === 'engineering') return ['developer_worker', 'github', 'linear', 'notion'];
+  if (domain === 'growth') return ['growth_radar', 'growth_experiment', 'growth_apply_lead', 'notion'];
+  return ['notion', 'developer_worker'];
 }
 
 function toUi(messages: ChatMessage[]): UiMessage[] {
@@ -89,28 +387,61 @@ function formatClock(value: string) {
   return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function elapsedSeconds(value: string | undefined, nowMs: number): number | undefined {
+  if (!value) return undefined;
+  const startMs = Date.parse(value);
+  if (!Number.isFinite(startMs)) return undefined;
+  return Math.max(0, Math.floor((nowMs - startMs) / 1000));
+}
+
+function streamActivityIcon(activity: string): IconName {
+  const normalized = String(activity || '').toLowerCase();
+  if (!normalized) return 'zap';
+  if (normalized.includes('artifact')) return 'file-text';
+  if (normalized.includes('tool') || normalized.includes('using')) return 'refresh-cw';
+  if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return 'search';
+  return 'zap';
+}
+
 export function ChatThreadScreen() {
   const navigation = useNavigation<Nav>();
   const route = useRoute<any>();
   const scrollRef = useRef<ScrollView | null>(null);
+  const sessionIdRef = useRef<string>('');
+  const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
   const { profiles, selectedProfileId } = useProfiles();
 
   const mode: 'new' | 'session' = route.name === 'ChatThreadSession' ? 'session' : 'new';
   const routeDomain = normalizeOpsDomain(route.params?.opsDomain || 'finance');
-  const sessionId = mode === 'session' ? String(route.params?.sessionId || '') : makeId('session');
+  if (!sessionIdRef.current) {
+    sessionIdRef.current = mode === 'session' ? String(route.params?.sessionId || '') : makeId('session');
+  }
+  const sessionId = sessionIdRef.current;
   const initialPrompt = String(route.params?.prompt || '');
+  const routeTaskIds = useMemo<string[]>(() => {
+    const ids: string[] = Array.isArray(route.params?.taskIds)
+      ? route.params.taskIds.map((value: unknown) => String(value || '').trim()).filter(Boolean)
+      : [];
+    const singleTaskId = String(route.params?.taskId || '').trim();
+    if (singleTaskId) ids.unshift(singleTaskId);
+    return Array.from(new Set(ids));
+  }, [route.params?.taskId, route.params?.taskIds]);
+  const isTaskThread = routeTaskIds.length > 0;
 
   const [loading, setLoading] = useState(mode === 'session');
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [sending, setSending] = useState(false);
   const [input, setInput] = useState(initialPrompt);
   const [error, setError] = useState<string | null>(null);
+  const [taskAttachments, setTaskAttachments] = useState<TaskAttachment[]>([]);
+  const [selectedTools, setSelectedTools] = useState<ToolTag[]>([]);
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
+  const [streamNowMs, setStreamNowMs] = useState<number>(() => Date.now());
 
   const sessionTitle = useMemo(() => {
     const title = String(route.params?.title || '').trim();
@@ -122,19 +453,73 @@ export function ChatThreadScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
   );
+  const toolsIntended = useMemo(() => toolsIntendedForDomain(routeDomain), [routeDomain]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      if (routeTaskIds.length === 0) {
+        setTaskAttachments([]);
+        return;
+      }
+
+      try {
+        const loaded: Task[] = [];
+        for (const rawId of routeTaskIds) {
+          const entity = parseMobileEntityId(rawId);
+          if (!entity.id) continue;
+
+          try {
+            if (fixturesEnabled && entity.kind === 'task') {
+              const fixture = getFixtureChatSessions(routeDomain)
+                .flatMap((session) => session.messages)
+                .find((message) => String(message.id || '') === entity.id);
+              if (fixture) {
+                loaded.push({
+                  id: entity.id,
+                  summary: fixture.content || 'Task',
+                  status: 'pending',
+                  task_type: 'task',
+                  confidence_score: null,
+                } as Task);
+                continue;
+              }
+            }
+
+            if (entity.kind === 'task') {
+              // eslint-disable-next-line no-await-in-loop
+              loaded.push(await fetchTaskById(entity.id));
+            } else if (entity.kind === 'growth-signal') {
+              // eslint-disable-next-line no-await-in-loop
+              const signal = await getGrowthSignal(entity.id);
+              loaded.push(mapGrowthBoardCardToTask(mapSignalToGrowthBoardCard(signal)));
+            } else if (entity.kind === 'growth-lead') {
+              // eslint-disable-next-line no-await-in-loop
+              const lead = await getGrowthLead(entity.id);
+              loaded.push(mapGrowthBoardCardToTask(mapLeadToGrowthBoardCard(lead)));
+            }
+          } catch {
+            // keep loading other attachments if one fails
+          }
+        }
+
+        if (cancelled) return;
+        setTaskAttachments(loaded.map(toTaskAttachment));
+      } catch {
+        if (!cancelled) setTaskAttachments([]);
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [routeDomain, routeTaskIds]);
 
   useEffect(() => {
     let mounted = true;
     (async () => {
       if (mode !== 'session') {
-        setMessages([
-          {
-            id: makeId('system'),
-            role: 'system',
-            content: 'Workspace chat is scoped to the current mobile ops workspace.',
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+        setMessages([]);
         setLoading(false);
         return;
       }
@@ -173,6 +558,12 @@ export function ChatThreadScreen() {
     };
   }, [mode, routeDomain, sessionId]);
 
+  useEffect(() => {
+    if (!sending) return;
+    const id = setInterval(() => setStreamNowMs(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [sending]);
+
   const persistMessages = useCallback(
     async (next: UiMessage[]) => {
       if (fixturesEnabled) return;
@@ -199,12 +590,22 @@ export function ChatThreadScreen() {
 
   const send = useCallback(async () => {
     const text = input.trim();
-    if (!text || sending) return;
+    if (!text || sending || sendInFlightRef.current) return;
+    const latestUserMessage = [...messages].reverse().find((msg) => msg.role === 'user');
+    if (
+      latestUserMessage &&
+      latestUserMessage.content.trim() === text &&
+      Number.isFinite(Date.parse(latestUserMessage.createdAt)) &&
+      Date.now() - Date.parse(latestUserMessage.createdAt) < 1800
+    ) {
+      return;
+    }
     if (routeDomain === 'engineering' && !selectedProfileId) {
       setError('Select a business profile before starting engineering chat.');
       return;
     }
 
+    sendInFlightRef.current = true;
     setSending(true);
     setError(null);
     setInput('');
@@ -212,7 +613,15 @@ export function ChatThreadScreen() {
     const now = new Date().toISOString();
     const userMsg: UiMessage = { id: makeId('user'), role: 'user', content: text, createdAt: now };
     const assistantId = makeId('assistant');
-    const assistantShell: UiMessage = { id: assistantId, role: 'assistant', content: '', createdAt: now };
+    const assistantShell: UiMessage = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      createdAt: now,
+      reasoningStartedAt: now,
+      activity: 'Starting',
+      activityStartedAt: now,
+    };
 
     setMessages((cur) => {
       const next = [...cur, userMsg, assistantShell];
@@ -220,25 +629,73 @@ export function ChatThreadScreen() {
       return next;
     });
 
+    const updateAssistant = (mutate: (msg: UiMessage) => UiMessage) => {
+      setMessages((cur) => {
+        const next = cur.map((m) => (m.id === assistantId ? mutate(m) : m));
+        void persistMessages(next);
+        return next;
+      });
+    };
+
+    let assistantHasSubstantiveOutput = false;
     try {
       if (fixturesEnabled) {
         const canned = `Fixture reply (${routeDomain}): captured "${text.slice(0, 120)}".`;
         await new Promise((r) => setTimeout(r, 120));
-        setMessages((cur) => {
-          const next = cur.map((m) => (m.id === assistantId ? { ...m, content: canned } : m));
-          void persistMessages(next);
-          return next;
+        updateAssistant((msg) => {
+          return { ...msg, content: canned, activity: undefined, reasoning: undefined, toolCalls: undefined };
         });
         requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
         return;
       }
 
-      const payloadMessages: SimpleChatMessage[] = [...messages, userMsg].map((m) => ({
+      const mentionedTools = parseMentionedTools(text);
+      const effectiveToolsIntended = Array.from(new Set<ToolTag>([
+        ...toolsIntended,
+        ...selectedTools,
+        ...mentionedTools,
+      ]));
+      const effectiveAttachments =
+        taskAttachments.length > 0 ? taskAttachments : buildFallbackTaskAttachments(routeTaskIds);
+      const effectiveTaskIds = effectiveAttachments.map((attachment) => attachment.id);
+      const pinnedContextForRequest = buildPinnedContextSystemMessage([
+        ...effectiveAttachments,
+        ...effectiveToolsIntended.map((tool) => toToolPinnedAttachment(tool)),
+      ]);
+
+      const payloadMessages: SimpleChatMessage[] = [...messages, userMsg]
+        .filter((m) => !(m.role === 'system' && isPinnedContextMessage(m.content)))
+        .map((m) => ({
         role: m.role,
         content: m.content,
       }));
+      if (pinnedContextForRequest) payloadMessages.unshift(pinnedContextForRequest);
 
       let streamed = '';
+      let reasoning = '';
+      let reasoningStartedAt = '';
+      let reasoningDurationMs: number | undefined;
+      let activity = 'Starting';
+      let activityStartedAt = new Date().toISOString();
+      const streamTools = new Map<string, UiToolCall>();
+      const streamArtifacts = new Map<string, ParsedArtifact>();
+      let activeStreamArtifactIdentifier: string | undefined;
+      const syncAssistant = () => {
+        const parsed = parseArtifactsFromText(streamed);
+        const mergedArtifacts = mergeArtifactsFromSources(parsed.artifacts, Array.from(streamArtifacts.values()));
+        updateAssistant((msg) => ({
+          ...msg,
+          content: parsed.visibleText || streamed,
+          artifacts: mergedArtifacts.length > 0 ? mergedArtifacts : undefined,
+          reasoning: reasoning.trim() ? reasoning : undefined,
+          reasoningStartedAt: reasoningStartedAt || undefined,
+          reasoningDurationMs,
+          activity: activity || undefined,
+          activityStartedAt: activity ? activityStartedAt : undefined,
+          toolCalls: streamTools.size > 0 ? Array.from(streamTools.values()) : undefined,
+        }));
+      };
+
       await simpleChatStream({
         request: {
           mode: 'chat',
@@ -246,47 +703,98 @@ export function ChatThreadScreen() {
           context: {
             domain: toDomainTag(routeDomain),
             platform: 'mobile',
-            modeContext: 'chat_thread',
+            modeContext: isTaskThread ? 'task_thread' : 'chat_thread',
+            threadType: isTaskThread ? (effectiveTaskIds.length > 1 ? 'task_list_thread' : 'task_thread') : 'workspace_thread',
             sessionId,
             business_profile_id: selectedProfileId || undefined,
             businessProfileId: selectedProfileId || undefined,
             business_profile_name: activeProfileName,
             month_key: monthKey,
             monthKey,
+            task_id: effectiveTaskIds.length === 1 ? effectiveTaskIds[0] : undefined,
+            task_ids: effectiveTaskIds.length > 0 ? effectiveTaskIds : undefined,
+            tools_intended: effectiveToolsIntended,
+            toolsIntended: effectiveToolsIntended,
           },
         },
         onChunk: (chunk) => {
+          if (String(chunk || '').trim()) assistantHasSubstantiveOutput = true;
           streamed += chunk;
-          const parsed = parseArtifactsFromText(streamed);
-          setMessages((cur) => {
-            const next = cur.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    content: parsed.visibleText || streamed,
-                    artifacts: parsed.artifacts.length > 0 ? parsed.artifacts : undefined,
-                  }
-                : m
-            );
-            void persistMessages(next);
-            return next;
-          });
+          syncAssistant();
+        },
+        onEvent: (event) => {
+          const type = String(event?.type || '').trim().toLowerCase();
+          if (!type) return;
+
+          if (type === 'reasoning_start') {
+            if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
+            reasoningDurationMs = undefined;
+            syncAssistant();
+            return;
+          }
+          if (type === 'reasoning_delta') {
+            const delta = String(event?.reasoning || event?.data?.reasoning || '');
+            if (delta) {
+              reasoning += delta;
+              if (delta.trim()) assistantHasSubstantiveOutput = true;
+            }
+            if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type === 'reasoning_done') {
+            if (reasoningStartedAt) {
+              const startedAtMs = Date.parse(reasoningStartedAt);
+              if (Number.isFinite(startedAtMs)) {
+                reasoningDurationMs = Math.max(0, Date.now() - startedAtMs);
+              }
+            }
+            syncAssistant();
+            return;
+          }
+          if (type === 'phase') {
+            activity = formatPhaseLabel(String(event?.phase || event?.data?.phase || '')) || 'Processing';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type.startsWith('tool_')) {
+            const toolId = toolCallIdFromEvent(event);
+            const status: UiToolCall['status'] = type.includes('error')
+              ? 'error'
+              : type.includes('complete') || type.includes('result')
+                ? 'completed'
+                : 'running';
+            const existing = streamTools.get(toolId);
+            streamTools.set(toolId, {
+              id: toolId,
+              name: toolNameFromEvent(event),
+              status,
+              detail: toolDetailFromEvent(event) || existing?.detail,
+            });
+            activity = `Using ${toolNameFromEvent(event)}`;
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type.startsWith('artifact_')) {
+            assistantHasSubstantiveOutput = true;
+            const updatedIdentifier = upsertStreamArtifact(streamArtifacts, event, activeStreamArtifactIdentifier);
+            if (updatedIdentifier) activeStreamArtifactIdentifier = updatedIdentifier;
+            activity = type === 'artifact_complete' ? 'Finalizing' : 'Generating Artifact';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+          }
         },
         onDone: () => {
-          const parsed = parseArtifactsFromText(streamed);
-          setMessages((cur) => {
-            const next = cur.map((m) =>
-              m.id === assistantId
-                ? {
-                    ...m,
-                    content: parsed.visibleText || streamed,
-                    artifacts: parsed.artifacts.length > 0 ? parsed.artifacts : undefined,
-                  }
-                : m
-            );
-            void persistMessages(next);
-            return next;
-          });
+          if (!reasoningDurationMs && reasoningStartedAt) {
+            const startedAtMs = Date.parse(reasoningStartedAt);
+            if (Number.isFinite(startedAtMs)) {
+              reasoningDurationMs = Math.max(0, Date.now() - startedAtMs);
+            }
+          }
+          activity = '';
+          syncAssistant();
         },
         onError: (e) => {
           throw new Error(e);
@@ -297,15 +805,40 @@ export function ChatThreadScreen() {
     } catch (err: any) {
       setError(err?.message || 'Failed to send');
       setMessages((cur) => {
-        const next = cur.filter((m) => m.id !== assistantId);
+        const hasAssistantOutput = assistantHasSubstantiveOutput || cur.some(
+          (m) =>
+            m.id === assistantId &&
+            (Boolean(String(m.content || '').trim()) ||
+              Boolean(String(m.reasoning || '').trim()) ||
+              Boolean(Array.isArray(m.artifacts) && m.artifacts.length > 0))
+        );
+        const next = hasAssistantOutput
+          ? cur
+          : cur.filter((m) => m.id !== assistantId && m.id !== userMsg.id);
         void persistMessages(next);
         return next;
       });
       setInput(text);
     } finally {
       setSending(false);
+      sendInFlightRef.current = false;
     }
-  }, [activeProfileName, input, messages, monthKey, persistMessages, routeDomain, selectedProfileId, sending, sessionId]);
+  }, [
+    activeProfileName,
+    input,
+    isTaskThread,
+    messages,
+    monthKey,
+    persistMessages,
+    routeTaskIds,
+    routeDomain,
+    selectedProfileId,
+    selectedTools,
+    sending,
+    sessionId,
+    taskAttachments,
+    toolsIntended,
+  ]);
 
   const toolItems = useMemo(() => {
     const items: ToolItem[] = [
@@ -313,6 +846,7 @@ export function ChatThreadScreen() {
         id: 'developer',
         name: 'Developer Worker',
         handle: '@developer',
+        tag: 'developer_worker',
         desc: 'Attach terminal/files runtime',
         icon: 'chevron-right',
       },
@@ -320,14 +854,59 @@ export function ChatThreadScreen() {
         id: 'notion',
         name: 'Notion',
         handle: '@notion',
+        tag: 'notion',
         desc: 'Docs and databases',
         icon: 'link',
       },
+      {
+        id: 'github',
+        name: 'GitHub',
+        handle: '@github',
+        tag: 'github',
+        desc: 'Repos and pull requests',
+        icon: 'link',
+      },
+      {
+        id: 'linear',
+        name: 'Linear',
+        handle: '@linear',
+        tag: 'linear',
+        desc: 'Issues and workflow',
+        icon: 'link',
+      },
     ];
+    if (routeDomain === 'growth') {
+      items.push(
+        {
+          id: 'growth-radar',
+          name: 'Growth Radar',
+          handle: '@radar',
+          tag: 'growth_radar',
+          desc: 'Capture and triage buying signals',
+          icon: 'refresh-cw',
+        },
+        {
+          id: 'growth-experiment',
+          name: 'Growth Experiment',
+          handle: '@experiment',
+          tag: 'growth_experiment',
+          desc: 'Run messaging simulation',
+          icon: 'refresh-cw',
+        },
+        {
+          id: 'growth-lead',
+          name: 'Apply Lead',
+          handle: '@lead',
+          tag: 'growth_apply_lead',
+          desc: 'Apply context to a selected lead',
+          icon: 'refresh-cw',
+        }
+      );
+    }
     const query = toolQuery.trim().toLowerCase();
     if (!query) return items;
     return items.filter((item) => `${item.name} ${item.handle} ${item.desc}`.toLowerCase().includes(query));
-  }, [toolQuery]);
+  }, [routeDomain, toolQuery]);
 
   const navigateTab = useCallback(
     (tab: BottomTabKey) => {
@@ -345,18 +924,30 @@ export function ChatThreadScreen() {
   );
 
   const allArtifacts = useMemo(() => {
-    const rows: Array<ParsedArtifact & { key: string }> = [];
+    const rows = new Map<string, ParsedArtifact & { key: string }>();
     for (const msg of messages) {
       if (!Array.isArray(msg.artifacts) || msg.artifacts.length === 0) continue;
       for (let i = 0; i < msg.artifacts.length; i += 1) {
         const artifact = msg.artifacts[i];
-        rows.push({
+        if (!isRenderableArtifact(artifact)) continue;
+        const id = String(artifact.identifier || '').trim().toLowerCase();
+        const title = String(artifact.title || '').trim().toLowerCase();
+        const content = String(artifact.content || '').trim();
+        const isGeneratedPlaceholder =
+          content.length === 0 &&
+          (id === 'generated-artifact' || title === '' || title === 'generated artifact');
+        if (isGeneratedPlaceholder) continue;
+
+        const dedupeKey = content
+          ? `${String(artifact.type || 'text/markdown')}|${content}`
+          : `${String(artifact.identifier || artifact.title || 'generated-artifact')}|${String(artifact.type || 'text/markdown')}`;
+        rows.set(dedupeKey, {
           ...artifact,
-          key: `${msg.id}-${artifact.identifier}-${i}`,
+          key: `${msg.id}-${artifact.identifier || artifact.title || i}`,
         });
       }
     }
-    return rows;
+    return Array.from(rows.values());
   }, [messages]);
 
   return (
@@ -373,42 +964,9 @@ export function ChatThreadScreen() {
             <Text style={styles.headerSub}>{activeProfileName} · {monthKey}</Text>
           </View>
 
-          <View style={styles.headerSpacer} />
-        </View>
-
-        <View style={styles.workspaceHeader}>
-          <View style={styles.workspaceBrandWrap}>
-            <View style={styles.workspaceLogo}>
-              <Icon name="zap" size={16} color="#c79e7a" />
-            </View>
-            <View>
-              <Text style={styles.workspaceTitle}>Workspace chat</Text>
-              <Text style={styles.workspaceSub}>{activeProfileName} · {monthKey}</Text>
-              <View style={styles.workspaceTags}>
-                <View style={styles.workspaceTag}>
-                  <Text style={styles.workspaceTagText}>notion</Text>
-                </View>
-                <View style={styles.workspaceTag}>
-                  <Text style={styles.workspaceTagText}>developer_worker</Text>
-                </View>
-              </View>
-            </View>
-          </View>
-
-          <View style={styles.workspaceActions}>
-            <TouchableOpacity
-              style={[styles.artifactsButton, allArtifacts.length === 0 && styles.artifactsButtonDisabled]}
-              disabled={allArtifacts.length === 0}
-              onPress={() => setArtifactsOpen(true)}
-            >
-              <Text style={[styles.artifactsText, allArtifacts.length === 0 && styles.artifactsTextDisabled]}>
-                Artifacts ({allArtifacts.length})
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.dismissButton} onPress={() => setArtifactsOpen(false)}>
-              <Icon name="x" size={16} color={colors.foreground} />
-            </TouchableOpacity>
-          </View>
+          <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
+            <Text style={styles.headerArtifactsText}>Artifacts ({allArtifacts.length})</Text>
+          </TouchableOpacity>
         </View>
 
         {loading ? (
@@ -423,9 +981,34 @@ export function ChatThreadScreen() {
             contentContainerStyle={styles.thread}
             onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
           >
-            {messages.map((msg) => {
+            {messages.map((msg, index) => {
               const who = msg.role === 'assistant' ? 'Stimulir' : msg.role === 'user' ? 'You' : 'System';
               const isAssistant = msg.role === 'assistant';
+              const isStreamingAssistant = isAssistant && sending && index === messages.length - 1;
+              const reasoningSeconds = typeof msg.reasoningDurationMs === 'number'
+                ? Math.max(0, Math.floor(msg.reasoningDurationMs / 1000))
+                : isStreamingAssistant
+                  ? elapsedSeconds(msg.reasoningStartedAt, streamNowMs)
+                  : undefined;
+              const activitySeconds = isStreamingAssistant ? elapsedSeconds(msg.activityStartedAt, streamNowMs) : undefined;
+              const normalizedActivity = String(msg.activity || '').trim().toLowerCase();
+              const topStatusIsReasoning = Boolean(msg.reasoningStartedAt);
+              const topStatusText = 'Reasoning';
+              const topStatusSeconds = topStatusIsReasoning ? reasoningSeconds : undefined;
+              const showTopStatus = isAssistant && (topStatusIsReasoning || isStreamingAssistant);
+              const showBottomActivity =
+                isStreamingAssistant &&
+                Boolean(msg.activity) &&
+                !normalizedActivity.startsWith('reasoning') &&
+                normalizedActivity !== 'starting';
+              const isArtifactStreaming = isStreamingAssistant && normalizedActivity.includes('artifact');
+              const visibleArtifacts = Array.isArray(msg.artifacts)
+                ? msg.artifacts.filter((artifact) =>
+                    isRenderableArtifact(artifact, {
+                      allowStreamingPlaceholder: isArtifactStreaming,
+                    })
+                  )
+                : [];
               return (
                 <View key={msg.id} style={[styles.msgBlock, isAssistant && styles.msgBlockAlt]}>
                   <View style={[styles.msgAvatar, isAssistant && styles.msgAvatarAssistant]}>
@@ -441,11 +1024,68 @@ export function ChatThreadScreen() {
                       <Text style={styles.msgWho}>{who}</Text>
                       <Text style={styles.msgWhen}>{formatClock(msg.createdAt)}</Text>
                     </View>
-                    <Text style={styles.msgText}>{msg.content || (msg.role === 'assistant' ? '...' : '')}</Text>
+                    {showTopStatus ? (
+                      <View style={styles.streamStatusWrap}>
+                        <View style={styles.streamStatusRow}>
+                          <Icon name="chevron-right" size={13} color={colors.primary} />
+                          <Icon name="zap" size={13} color={colors.primary} />
+                          <Text style={styles.streamStatusText}>{topStatusText}...</Text>
+                          {typeof topStatusSeconds === 'number' ? (
+                            <Text style={styles.streamStatusSeconds}>
+                              {topStatusSeconds}s
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    ) : null}
+                    {msg.content ? (
+                      isAssistant ? (
+                        <View style={styles.msgMarkdownWrap}>
+                          <Markdown style={chatMarkdownStyles}>{msg.content}</Markdown>
+                        </View>
+                      ) : (
+                        <Text style={styles.msgText}>{msg.content}</Text>
+                      )
+                    ) : msg.role === 'assistant' ? (
+                      visibleArtifacts.length > 0 ? (
+                        <Text style={styles.msgText}>
+                          {isArtifactStreaming ? 'Generating artifact. Preview card below.' : 'Artifact ready. Open from the cards below.'}
+                        </Text>
+                      ) : !isStreamingAssistant ? (
+                        <Text style={styles.msgText}>...</Text>
+                      ) : null
+                    ) : null}
 
-                    {Array.isArray(msg.artifacts) && msg.artifacts.length > 0 ? (
+                    {showBottomActivity ? (
+                      <View style={styles.streamStatusWrap}>
+                        <View style={styles.streamStatusRow}>
+                          <Icon name={streamActivityIcon(msg.activity || '')} size={13} color={colors.primary} />
+                          <Text style={styles.streamStatusText}>{msg.activity}...</Text>
+                          {typeof activitySeconds === 'number' ? (
+                            <Text style={styles.streamStatusSeconds}>{activitySeconds}s</Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    ) : null}
+                    {Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 ? (
+                      <View style={styles.toolCallsWrap}>
+                        {msg.toolCalls.map((tool) => (
+                          <View key={`${msg.id}-${tool.id}`} style={styles.toolCallItem}>
+                            <Icon
+                              name={tool.status === 'error' ? 'x' : tool.status === 'completed' ? 'check' : 'refresh-cw'}
+                              size={11}
+                              color={tool.status === 'error' ? colors.destructive : tool.status === 'completed' ? '#008236' : colors.mutedForeground}
+                            />
+                            <Text style={styles.toolCallName}>{tool.name}</Text>
+                            <Text style={styles.toolCallStatus}>{tool.status}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    ) : null}
+
+                    {visibleArtifacts.length > 0 ? (
                       <View style={styles.inlineArtifacts}>
-                        {msg.artifacts.map((artifact, idx) => (
+                        {visibleArtifacts.map((artifact, idx) => (
                           <TouchableOpacity
                             key={`${msg.id}-${artifact.identifier}-${idx}`}
                             style={styles.inlineArtifactCard}
@@ -456,10 +1096,10 @@ export function ChatThreadScreen() {
                             </View>
                             <View style={styles.inlineArtifactBody}>
                               <Text style={styles.inlineArtifactTitle} numberOfLines={1}>
-                                {artifact.title}
+                                {String(artifact.title || artifact.identifier || 'Generated artifact')}
                               </Text>
                               <Text style={styles.inlineArtifactMeta} numberOfLines={1}>
-                                {artifact.type}
+                                {String(artifact.type || 'text/markdown')}
                               </Text>
                             </View>
                           </TouchableOpacity>
@@ -528,20 +1168,37 @@ export function ChatThreadScreen() {
               </View>
 
               <ScrollView contentContainerStyle={styles.toolsList}>
-                {toolItems.map((tool) => (
-                  <TouchableOpacity key={tool.id} style={styles.toolRow}>
-                    <View style={styles.toolIconWrap}>
-                      <Icon name={tool.icon} size={16} color={tool.id === 'developer' ? '#c79e7a' : '#9a7a58'} />
-                    </View>
-                    <View style={styles.toolBody}>
-                      <View style={styles.toolTopRow}>
-                        <Text style={styles.toolName}>{tool.name}</Text>
-                        <Text style={styles.toolHandle}>{tool.handle}</Text>
+                {toolItems.map((tool) => {
+                  const attached = selectedTools.includes(tool.tag);
+                  return (
+                    <TouchableOpacity
+                      key={tool.id}
+                      style={[styles.toolRow, attached && styles.toolRowAttached]}
+                      onPress={() => {
+                        setSelectedTools((prev) => {
+                          if (prev.includes(tool.tag)) return prev.filter((tag) => tag !== tool.tag);
+                          return [...prev, tool.tag];
+                        });
+                        setInput((cur) => {
+                          const token = tool.handle;
+                          if (new RegExp(`${token}\\b`, 'i').test(cur)) return cur;
+                          return `${cur.trim()} ${token}`.trim();
+                        });
+                      }}
+                    >
+                      <View style={styles.toolIconWrap}>
+                        <Icon name={tool.icon} size={16} color={tool.id === 'developer' ? '#c79e7a' : '#9a7a58'} />
                       </View>
-                      <Text style={styles.toolDesc}>{tool.desc}</Text>
-                    </View>
-                  </TouchableOpacity>
-                ))}
+                      <View style={styles.toolBody}>
+                        <View style={styles.toolTopRow}>
+                          <Text style={styles.toolName}>{tool.name}</Text>
+                          <Text style={styles.toolHandle}>{tool.handle}</Text>
+                        </View>
+                        <Text style={styles.toolDesc}>{tool.desc}</Text>
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
               </ScrollView>
             </Pressable>
           </Pressable>
@@ -669,70 +1326,18 @@ const styles = StyleSheet.create({
   headerCenter: { flex: 1, alignItems: 'center' },
   headerTitle: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '700' },
   headerSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1 },
-  headerSpacer: { width: 82 },
-  workspaceHeader: {
-    minHeight: 86.5,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.borderSoft,
-    backgroundColor: colors.card,
-    paddingHorizontal: spacing.md,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  workspaceBrandWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    flex: 1,
-  },
-  workspaceLogo: {
-    width: 36,
-    height: 36,
+  headerArtifactsButton: {
+    minWidth: 118,
+    height: 38,
     borderRadius: radii.sm,
     borderWidth: 1,
     borderColor: colors.borderSoft,
     backgroundColor: colors.card,
+    paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  workspaceTitle: { ...typography.bodyStrong, color: colors.foreground, letterSpacing: -0.2 },
-  workspaceSub: { fontSize: 11, lineHeight: 16.5, color: 'rgba(117,117,117,0.6)', fontWeight: '500' },
-  workspaceTags: { flexDirection: 'row', gap: spacing.xs, marginTop: 4 },
-  workspaceTag: {
-    minHeight: 21,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: colors.borderSoft,
-    backgroundColor: colors.secondary,
-    paddingHorizontal: 9,
-    justifyContent: 'center',
-  },
-  workspaceTagText: { fontSize: 10, lineHeight: 15, fontWeight: '600', color: colors.primary },
-  workspaceActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  artifactsButton: {
-    minHeight: 30,
-    borderRadius: radii.sm,
-    borderWidth: 1,
-    borderColor: colors.borderSoft,
-    backgroundColor: colors.card,
-    paddingHorizontal: 13,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  artifactsButtonDisabled: {
-    opacity: 0.55,
-  },
-  artifactsText: { ...typography.caption, color: colors.foreground, fontWeight: '500' },
-  artifactsTextDisabled: { color: colors.mutedForeground },
-  dismissButton: {
-    width: 32,
-    height: 32,
-    borderRadius: radii.sm,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  headerArtifactsText: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '500' },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   thread: {
     paddingBottom: 214,
@@ -780,6 +1385,55 @@ const styles = StyleSheet.create({
     letterSpacing: -0.08,
     color: colors.foreground,
   },
+  msgMarkdownWrap: {
+    marginTop: spacing.xs,
+  },
+  streamStatusWrap: {
+    marginTop: spacing.xs,
+    gap: 8,
+  },
+  streamStatusRow: {
+    minHeight: 36,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  streamStatusText: {
+    ...typography.body,
+    color: colors.primary,
+    fontWeight: '500',
+    fontSize: 14,
+    lineHeight: 20,
+    flex: 1,
+  },
+  streamStatusSeconds: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  toolCallsWrap: {
+    marginTop: spacing.xs,
+    gap: 4,
+  },
+  toolCallItem: {
+    minHeight: 24,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    paddingHorizontal: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  toolCallName: { ...typography.caption, color: colors.foreground, fontWeight: '600', flexShrink: 1 },
+  toolCallStatus: { ...typography.caption, color: colors.mutedForeground, textTransform: 'capitalize' },
   inlineArtifacts: {
     marginTop: spacing.sm,
     gap: spacing.xs,
@@ -1030,6 +1684,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
   },
+  toolRowAttached: {
+    backgroundColor: colors.cardMuted,
+  },
   toolIconWrap: {
     width: 32,
     height: 32,
@@ -1091,6 +1748,78 @@ const styles = StyleSheet.create({
     backgroundColor: colors.background,
   },
 });
+
+const chatMarkdownStyles = {
+  body: {
+    color: colors.foreground,
+    fontSize: 16,
+    lineHeight: 26,
+    letterSpacing: -0.08,
+  },
+  heading1: { color: colors.foreground, fontSize: 24, lineHeight: 32, fontWeight: '700' as const },
+  heading2: { color: colors.foreground, fontSize: 21, lineHeight: 30, fontWeight: '700' as const },
+  heading3: { color: colors.foreground, fontSize: 18, lineHeight: 26, fontWeight: '700' as const },
+  paragraph: { color: colors.foreground, fontSize: 16, lineHeight: 26, letterSpacing: -0.08 },
+  bullet_list: { marginTop: 4, marginBottom: 8 },
+  ordered_list: { marginTop: 4, marginBottom: 8 },
+  list_item: { color: colors.foreground, fontSize: 16, lineHeight: 24 },
+  strong: { color: colors.foreground, fontWeight: '700' as const },
+  em: { color: colors.foreground },
+  blockquote: {
+    borderLeftWidth: 3,
+    borderLeftColor: colors.border,
+    color: colors.mutedForeground,
+    paddingLeft: 10,
+    marginVertical: 6,
+  },
+  code_inline: {
+    backgroundColor: colors.secondary,
+    color: colors.foreground,
+    borderRadius: 8,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  code_block: {
+    backgroundColor: colors.secondary,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    color: colors.foreground,
+  },
+  fence: {
+    backgroundColor: colors.secondary,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 10,
+    color: colors.foreground,
+  },
+  hr: {
+    backgroundColor: colors.border,
+    height: 1,
+    marginVertical: 10,
+  },
+  table: {
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  th: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    color: colors.foreground,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  td: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    color: colors.foreground,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+};
 
 const artifactMarkdownStyles = {
   body: { color: colors.foreground, lineHeight: 22 },

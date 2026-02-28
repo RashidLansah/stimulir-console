@@ -21,6 +21,7 @@ import {
   createGrowthTopic,
   fetchAllTasks,
   fetchBookkeeperWorkerStatus,
+  fetchIngestionWorkerStatus,
   fetchGrowthLeadsPage,
   fetchGrowthExperiments,
   fetchGrowthPlaybooks,
@@ -32,6 +33,7 @@ import {
   runGrowthRadar,
   type BookkeeperWorkerStatus,
   type GrowthWorkerActivity,
+  type IngestionWorkerStatus,
   type ResearchWorkerStatus,
 } from '../lib/api';
 import type {
@@ -51,7 +53,7 @@ import { Icon } from '../components/mobile/Icon';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
 import { matchesOpsDomain } from '../lib/ops-domain';
 
-type WorkerTab = 'research' | 'bookkeeper';
+type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthTab = 'overview' | 'signal' | 'market_sim' | 'leads' | 'playbook';
 type PlaybookViewMode = 'active' | 'archived';
 type GrowthTopicPlatform =
@@ -73,6 +75,44 @@ type EngineeringSnapshot = {
   completed: number;
   failed: number;
   currentTask: Task | null;
+};
+
+const EMPTY_RESEARCH_STATUS: ResearchWorkerStatus = {
+  tasks_queued: 0,
+  tasks_executing: 0,
+  tasks_researched: 0,
+  tasks_failed: 0,
+  worker_running: false,
+  worker_last_tick: null,
+  worker_last_error: null,
+  currently_executing: null,
+  queued_tasks: [],
+};
+
+const EMPTY_BOOKKEEPER_STATUS: BookkeeperWorkerStatus = {
+  orchestrator: 'choreo',
+  tasks_pending: 0,
+  tasks_executing: 0,
+  tasks_booked: 0,
+  tasks_failed: 0,
+  worker_running: false,
+  worker_last_heartbeat: null,
+  worker_last_error: null,
+  currently_executing: null,
+  queued_tasks: [],
+  recent_bookings: [],
+};
+
+const EMPTY_INGESTION_STATUS: IngestionWorkerStatus = {
+  orchestrator: 'choreo',
+  tasks_queued: 0,
+  tasks_executing: 0,
+  tasks_ingested: 0,
+  tasks_failed: 0,
+  worker_running: false,
+  worker_last_heartbeat: null,
+  worker_last_error: null,
+  currently_executing: null,
 };
 
 const GROWTH_PLATFORM_OPTIONS: Array<{ value: GrowthTopicPlatform; label: string }> = [
@@ -283,7 +323,7 @@ export function LiveScreen() {
   const { width } = useWindowDimensions();
   const isCompact = width <= 393;
 
-  const [workerTab, setWorkerTab] = useState<WorkerTab>('research');
+  const [workerTab, setWorkerTab] = useState<WorkerTab>('ingestion');
   const [growthTab, setGrowthTab] = useState<GrowthTab>('overview');
   const [playbookViewMode, setPlaybookViewMode] = useState<PlaybookViewMode>('active');
 
@@ -293,6 +333,7 @@ export function LiveScreen() {
 
   const [research, setResearch] = useState<ResearchWorkerStatus | null>(null);
   const [bookkeeper, setBookkeeper] = useState<BookkeeperWorkerStatus | null>(null);
+  const [ingestion, setIngestion] = useState<IngestionWorkerStatus | null>(null);
   const [growth, setGrowth] = useState<GrowthWorkerActivity | null>(null);
   const [engineeringTasks, setEngineeringTasks] = useState<Task[]>([]);
   const [growthSignals, setGrowthSignals] = useState<GrowthSignal[]>([]);
@@ -321,6 +362,26 @@ export function LiveScreen() {
       const fixture = getFixtureLiveStatus(opsDomain);
       setResearch(fixture.research);
       setBookkeeper(fixture.bookkeeper);
+      setIngestion(
+        fixture.research
+          ? {
+              orchestrator: fixture.bookkeeper?.orchestrator || 'choreo',
+              tasks_queued: fixture.research.tasks_queued ?? 0,
+              tasks_executing: fixture.research.tasks_executing ?? 0,
+              tasks_ingested: fixture.research.tasks_researched ?? 0,
+              tasks_failed: fixture.research.tasks_failed ?? 0,
+              worker_running: fixture.research.worker_running ?? false,
+              worker_last_heartbeat: fixture.research.worker_last_tick ?? null,
+              worker_last_error: fixture.research.worker_last_error ?? null,
+              currently_executing: fixture.research.currently_executing
+                ? {
+                    id: fixture.research.currently_executing.id,
+                    task_id: fixture.research.currently_executing.id,
+                  }
+                : null,
+            }
+          : null
+      );
       setGrowth(fixture.growth);
 
       if (opsDomain === 'engineering') {
@@ -420,6 +481,7 @@ export function LiveScreen() {
       if (!selectedProfileId) {
         setResearch(null);
         setBookkeeper(null);
+        setIngestion(null);
         setGrowth(null);
         setEngineeringTasks([]);
         setGrowthSignals([]);
@@ -462,6 +524,7 @@ export function LiveScreen() {
       setGrowthTopics(topics || []);
       setResearch(null);
       setBookkeeper(null);
+      setIngestion(null);
       setEngineeringTasks([]);
       return;
     }
@@ -487,6 +550,7 @@ export function LiveScreen() {
       setEngineeringTasks(rows.filter((task) => matchesOpsDomain(task, 'engineering')));
       setResearch(null);
       setBookkeeper(null);
+      setIngestion(null);
       setGrowth(null);
       setGrowthSignals([]);
       setGrowthLeads([]);
@@ -501,6 +565,7 @@ export function LiveScreen() {
     if (!selectedProfileId) {
       setResearch(null);
       setBookkeeper(null);
+      setIngestion(null);
       setGrowth(null);
       setEngineeringTasks([]);
       setGrowthSignals([]);
@@ -514,13 +579,41 @@ export function LiveScreen() {
       return;
     }
 
-    const [researchStatus, bookkeeperStatus] = await Promise.all([
+    const [ingestionResult, researchResult, bookkeeperResult] = await Promise.allSettled([
+      fetchIngestionWorkerStatus(selectedProfileId),
       fetchResearchWorkerStatus(selectedProfileId),
       fetchBookkeeperWorkerStatus(selectedProfileId),
     ]);
 
-    setResearch(researchStatus);
-    setBookkeeper(bookkeeperStatus);
+    const nextIngestionRaw = ingestionResult.status === 'fulfilled' ? ingestionResult.value : EMPTY_INGESTION_STATUS;
+    const nextResearch = researchResult.status === 'fulfilled' ? researchResult.value : EMPTY_RESEARCH_STATUS;
+    const nextBookkeeper = bookkeeperResult.status === 'fulfilled' ? bookkeeperResult.value : EMPTY_BOOKKEEPER_STATUS;
+
+    // Ingestion uses the shared Choreo worker lane. If ingestion status is unavailable
+    // or missing heartbeat fields, inherit shared worker liveness from the other finance lanes.
+    const sharedWorkerRunning = Boolean(nextResearch.worker_running || nextBookkeeper.worker_running);
+    const sharedHeartbeat = nextBookkeeper.worker_last_heartbeat || nextResearch.worker_last_tick || null;
+    const nextIngestion: IngestionWorkerStatus = {
+      ...nextIngestionRaw,
+      worker_running: Boolean(nextIngestionRaw.worker_running || sharedWorkerRunning),
+      worker_last_heartbeat: nextIngestionRaw.worker_last_heartbeat || sharedHeartbeat,
+    };
+
+    setIngestion(nextIngestion);
+    setResearch(nextResearch);
+    setBookkeeper(nextBookkeeper);
+    if (ingestionResult.status === 'rejected' && researchResult.status === 'rejected' && bookkeeperResult.status === 'rejected') {
+      const reason = ingestionResult.reason || researchResult.reason || bookkeeperResult.reason;
+      const message =
+        typeof reason?.message === 'string'
+          ? reason.message
+          : typeof reason === 'string'
+            ? reason
+            : 'Worker status endpoints unavailable';
+      setError(message.includes('"detail":"Not Found"') ? 'Worker status endpoint unavailable on current backend build' : message);
+    } else {
+      setError(null);
+    }
     setGrowth(null);
     setGrowthSignals([]);
     setGrowthLeads([]);
@@ -679,9 +772,16 @@ export function LiveScreen() {
   const isRunning = useMemo(() => {
     if (opsDomain === 'growth') return Boolean(growth?.has_activity);
     if (opsDomain === 'engineering') return engineeringSnapshot.executing > 0;
+    if (workerTab === 'ingestion') {
+      return Boolean(
+        ingestion?.worker_running ||
+        (ingestion?.tasks_executing || 0) > 0 ||
+        (ingestion?.currently_executing)
+      );
+    }
     if (workerTab === 'bookkeeper') return Boolean(bookkeeper?.worker_running);
     return Boolean(research?.worker_running);
-  }, [bookkeeper?.worker_running, engineeringSnapshot.executing, growth?.has_activity, opsDomain, research?.worker_running, workerTab]);
+  }, [bookkeeper?.worker_running, engineeringSnapshot.executing, growth?.has_activity, ingestion, opsDomain, research?.worker_running, workerTab]);
 
   const financeWorkerName = 'Finance Worker';
   const headerName =
@@ -691,13 +791,28 @@ export function LiveScreen() {
   const runBadge = `Worker ${isRunning ? 'Running' : 'Idle'}`;
   const financeHeaderDotColor = useMemo(() => {
     if (opsDomain !== 'finance') return '#94a3b8';
+    if (workerTab === 'ingestion') {
+      if (ingestion?.tasks_executing) return '#22c55e';
+      if (ingestion?.tasks_queued) return '#eab308';
+      return '#94a3b8';
+    }
     if (workerTab === 'bookkeeper') {
       return bookkeeper?.worker_running ? '#22c55e' : '#94a3b8';
     }
     if (research?.currently_executing) return '#22c55e';
     if ((research?.tasks_queued || 0) > 0) return '#eab308';
     return '#94a3b8';
-  }, [bookkeeper?.worker_running, opsDomain, research?.currently_executing, research?.tasks_queued, workerTab]);
+  }, [bookkeeper?.worker_running, ingestion?.tasks_executing, ingestion?.tasks_queued, opsDomain, research?.currently_executing, research?.tasks_queued, workerTab]);
+
+  const ingestionStats = useMemo(() => {
+    if (!ingestion) return null;
+    return {
+      queued: ingestion.tasks_queued ?? 0,
+      executing: ingestion.tasks_executing ?? 0,
+      ingested: ingestion.tasks_ingested ?? 0,
+      failed: ingestion.tasks_failed ?? 0,
+    };
+  }, [ingestion]);
 
   const researchStats = useMemo(() => {
     if (!research) return null;
@@ -801,6 +916,7 @@ export function LiveScreen() {
               value={workerTab}
               onChange={setWorkerTab}
               items={[
+                { value: 'ingestion', label: 'Ingestion' },
                 { value: 'research', label: 'Research' },
                 { value: 'bookkeeper', label: 'Bookkeeper' },
               ]}
@@ -818,7 +934,14 @@ export function LiveScreen() {
               <View style={[styles.financeStatsSection, isCompact && styles.financeStatsSectionCompact]}>
                 {error ? <Text style={styles.errorText}>{error}</Text> : null}
                 <View style={[styles.financeStatGrid, isCompact && styles.financeStatGridCompact]}>
-                  {workerTab === 'research' && researchStats ? (
+                  {workerTab === 'ingestion' && ingestionStats ? (
+                    <>
+                      <StatCard label="Queued" value={ingestionStats.queued} tone="amber" compact={isCompact} style={styles.financeStatCard} />
+                      <StatCard label="Executing" value={ingestionStats.executing} tone="neutral" compact={isCompact} style={styles.financeStatCard} />
+                      <StatCard label="Ingested" value={ingestionStats.ingested} tone="green" compact={isCompact} style={styles.financeStatCard} />
+                      <StatCard label="Failed" value={ingestionStats.failed} tone="red" compact={isCompact} style={styles.financeStatCard} />
+                    </>
+                  ) : workerTab === 'research' && researchStats ? (
                     <>
                       <StatCard label="Queued" value={researchStats.queued} tone="amber" compact={isCompact} style={styles.financeStatCard} />
                       <StatCard label="Executing" value={researchStats.executing} tone="neutral" compact={isCompact} style={styles.financeStatCard} />
@@ -845,13 +968,19 @@ export function LiveScreen() {
               <View style={styles.financeFlatPanel}>
                 <View style={styles.diagRow}>
                   <Icon name="refresh-cw" size={14} color={isRunning ? '#16a34a' : colors.mutedForeground} />
-                  <View style={styles.diagBody}>
-                    <Text style={styles.diagTitle}>CHOREO WORKER</Text>
-                    <Text style={styles.diagMeta}>
-                      {workerTab === 'bookkeeper' ? 'Last heartbeat' : 'Last tick'}{' '}
-                      {formatAgo(workerTab === 'bookkeeper' ? bookkeeper?.worker_last_heartbeat : research?.worker_last_tick)}
-                    </Text>
-                  </View>
+                    <View style={styles.diagBody}>
+                      <Text style={styles.diagTitle}>CHOREO WORKER</Text>
+                      <Text style={styles.diagMeta}>
+                      {workerTab === 'bookkeeper' || workerTab === 'ingestion' ? 'Last heartbeat' : 'Last tick'}{' '}
+                      {formatAgo(
+                        workerTab === 'bookkeeper'
+                          ? bookkeeper?.worker_last_heartbeat
+                          : workerTab === 'ingestion'
+                            ? ingestion?.worker_last_heartbeat
+                            : research?.worker_last_tick
+                      )}
+                      </Text>
+                    </View>
                   <Text style={[styles.diagStatus, isRunning ? styles.diagStatusRun : styles.diagStatusIdle]}>
                     {isRunning ? 'Running' : 'Idle'}
                   </Text>
@@ -875,7 +1004,7 @@ export function LiveScreen() {
                       </Text>
                     </View>
                   </View>
-                ) : (
+                ) : workerTab === 'bookkeeper' ? (
                   <View style={styles.diagRow}>
                     <Icon name="check" size={14} color="#16a34a" />
                     <View style={styles.diagBody}>
@@ -892,13 +1021,39 @@ export function LiveScreen() {
                         : ''}
                     </Text>
                   </View>
+                ) : (
+                  <View style={styles.diagRow}>
+                    <Icon name="play" size={14} color={colors.mutedForeground} />
+                    <View style={styles.diagBody}>
+                      <Text style={styles.diagTitle}>INGESTION EXECUTION</Text>
+                      <Text style={styles.diagMeta}>
+                        {ingestion?.currently_executing?.task_id
+                          ? `Task ${String(ingestion.currently_executing.task_id).slice(0, 8)}...`
+                          : 'No active ingestion run'}
+                      </Text>
+                    </View>
+                    <View style={styles.diagRightCluster}>
+                      <Icon name="eye" size={14} color={colors.mutedForeground} />
+                      <Text style={styles.diagStatusIdle}>
+                        {ingestion?.currently_executing ? 'Executing' : 'Idle'}
+                      </Text>
+                    </View>
+                  </View>
                 )}
 
-                {(workerTab === 'research' ? research?.worker_last_error : bookkeeper?.worker_last_error) ? (
+                {(workerTab === 'research'
+                  ? research?.worker_last_error
+                  : workerTab === 'bookkeeper'
+                    ? bookkeeper?.worker_last_error
+                    : ingestion?.worker_last_error) ? (
                   <>
                     <View style={styles.diagDivider} />
                     <Text style={styles.diagErrorText}>
-                      Last error: {workerTab === 'research' ? research?.worker_last_error : bookkeeper?.worker_last_error}
+                      Last error: {workerTab === 'research'
+                        ? research?.worker_last_error
+                        : workerTab === 'bookkeeper'
+                          ? bookkeeper?.worker_last_error
+                          : ingestion?.worker_last_error}
                     </Text>
                   </>
                 ) : null}
@@ -926,10 +1081,41 @@ export function LiveScreen() {
                     <Text style={styles.emptyBody}>Low confidence tasks will appear here</Text>
                   </View>
                 )
+              ) : workerTab === 'ingestion' ? (
+                (ingestion?.tasks_queued || 0) > 0 || (ingestion?.tasks_executing || 0) > 0 ? (
+                  <View style={styles.financeFlatPanel}>
+                    <Text style={styles.queueHeading}>INGESTION LANE</Text>
+                    <View style={styles.diagRow}>
+                      <Icon name="refresh-cw" size={14} color={colors.mutedForeground} />
+                      <View style={styles.diagBody}>
+                        <Text style={styles.diagMeta}>
+                          {(ingestion?.tasks_queued || 0) > 0
+                            ? `${ingestion?.tasks_queued || 0} queued for ingestion`
+                            : 'No queued ingestion runs'}
+                        </Text>
+                        <Text style={styles.diagMeta}>
+                          {(ingestion?.tasks_executing || 0) > 0
+                            ? `${ingestion?.tasks_executing || 0} executing`
+                            : 'No active ingestion execution'}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={styles.financeQueueEmpty}>
+                    <View style={styles.emptyIconWrap}>
+                      <Icon name="search" size={24} color={colors.mutedForeground} />
+                    </View>
+                    <Text style={styles.emptyTitle}>No tasks in ingestion queue</Text>
+                    <Text style={styles.emptyBody}>Ingestion runs appear when reconciliation starts</Text>
+                  </View>
+                )
               ) : null}
 
               <Text style={styles.footerText}>
-                {workerTab === 'research'
+                {workerTab === 'ingestion'
+                  ? 'Ingestion prepares finance context before research'
+                  : workerTab === 'research'
                   ? 'Research improves confidence | Human review required for approval'
                   : 'Bookkeeper syncs verified tasks to your systems automatically'}
               </Text>

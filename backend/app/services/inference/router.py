@@ -38,6 +38,48 @@ def _extract_sse_data_line(line: str) -> Optional[str]:
     return stripped[len("data:") :].lstrip()
 
 
+def _coerce_stream_text(value: Any) -> Optional[str]:
+    """Best-effort conversion of streamed delta payloads to text."""
+    if isinstance(value, str):
+        return value if value else None
+    if isinstance(value, dict):
+        for key in ("text", "content", "reasoning", "reasoning_content", "thinking"):
+            text = _coerce_stream_text(value.get(key))
+            if text:
+                return text
+        return None
+    if isinstance(value, list):
+        parts: List[str] = []
+        for item in value:
+            text = _coerce_stream_text(item)
+            if text:
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    return None
+
+
+def _coerce_message_text(value: Any) -> Optional[str]:
+    """Extract assistant message text from non-stream responses."""
+    if isinstance(value, str):
+        return value if value else None
+    if isinstance(value, dict):
+        for key in ("text", "content", "value"):
+            text = _coerce_message_text(value.get(key))
+            if text:
+                return text
+        return None
+    if isinstance(value, list):
+        parts: List[str] = []
+        for item in value:
+            text = _coerce_message_text(item)
+            if text:
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    return None
+
+
 def _extract_openai_compat_delta(payload_json: Any) -> tuple[Optional[str], Optional[str]]:
     """Best-effort extraction of streamed text from OpenAI-compatible payloads."""
     if not isinstance(payload_json, dict):
@@ -49,12 +91,18 @@ def _extract_openai_compat_delta(payload_json: Any) -> tuple[Optional[str], Opti
 
     delta = choice0.get("delta")
     if isinstance(delta, dict):
-        content = delta.get("content")
+        content = _coerce_stream_text(delta.get("content"))
         if content is None:
             # Some providers use `delta.text` instead of `delta.content`.
-            content = delta.get("text")
-        if isinstance(content, str) and content:
+            content = _coerce_stream_text(delta.get("text"))
+        if content:
             return content, None
+
+        # Reasoning/thinking channels from OpenAI-compatible providers.
+        for key in ("reasoning_content", "reasoning", "thinking", "reasoning_text"):
+            reasoning = _coerce_stream_text(delta.get(key))
+            if reasoning:
+                return reasoning, "reasoning"
 
     # Fallback for completion-style payloads (`choices[0].text`).
     text = choice0.get("text")
@@ -111,7 +159,7 @@ class InferenceRequest:
         model_hint: Optional[str] = None,
         provider_hint: Optional[str] = None,
         features: Optional[List[str]] = None,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = None,
         temperature: float = 0.7,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -298,7 +346,7 @@ class _OpenAICompatMixin:
         messages: List[Dict[str, Any]],
         *,
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = None,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
         response_format: Optional[str] = None,
@@ -312,10 +360,11 @@ class _OpenAICompatMixin:
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "top_p": 0.9,
             "stream": stream,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         if tools:
             payload["tools"] = tools
@@ -347,7 +396,7 @@ class _OpenAICompatMixin:
         messages: List[Dict[str, Any]],
         *,
         temperature: float = 0.7,
-        max_tokens: int = 4096,
+        max_tokens: Optional[int] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         timeout_seconds: int = 30,
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -359,10 +408,11 @@ class _OpenAICompatMixin:
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
             "top_p": 0.9,
             "stream": True,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
         if tools:
             payload["tools"] = tools
 
@@ -405,7 +455,7 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
         self.base_url = (base_url or settings.HYBRIE_API_URL).rstrip("/")
         self.api_key = api_key or settings.HYBRIE_API_KEY
         # Keep parity with existing Stimulir defaults (do not silently switch to Qwen).
-        self.default_model = default_model or "moonshotai/Kimi-K2.5"
+        self.default_model = default_model or "MiniMaxAI/MiniMax-M2.1"
         self.timeout_seconds = timeout_seconds
 
     def has_credentials(self) -> bool:
@@ -447,7 +497,25 @@ class HybrIEProvider(_OpenAICompatMixin, IInferenceProvider):
                 latency_ms=latency_ms,
             )
         try:
-            content = payload["choices"][0]["message"]["content"]
+            choice = payload.get("choices", [{}])[0] if isinstance(payload.get("choices"), list) else {}
+            message = choice.get("message") if isinstance(choice, dict) else {}
+            content = _coerce_message_text((message or {}).get("content"))
+            if not content:
+                finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+                reasoning_present = bool(
+                    _coerce_stream_text((message or {}).get("reasoning_content"))
+                    or _coerce_stream_text((message or {}).get("reasoning"))
+                )
+                return InferenceResponse(
+                    success=False,
+                    provider=self.provider_name,
+                    model=payload.get("model") or model,
+                    raw_error=(
+                        "Provider returned empty assistant content"
+                        f" (finish_reason={finish_reason or 'unknown'}, reasoning_present={reasoning_present})."
+                    ),
+                    latency_ms=latency_ms,
+                )
             return InferenceResponse(
                 success=True,
                 text=content,

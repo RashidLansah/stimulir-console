@@ -251,6 +251,24 @@ export interface TaskExecutionTimelineStep {
   data?: Record<string, unknown>;
 }
 
+export type AuditMode = 'timeline' | 'retro_video';
+
+export interface AuditVideoEntry {
+  worker: string;
+  stage: string;
+  url?: string | null;
+  duration_seconds?: number | null;
+  available: boolean;
+}
+
+export interface WorkerFlowSection {
+  worker: string;
+  worker_label: string;
+  source?: string | null;
+  flow_steps?: TaskExecutionFlowStep[];
+  videos?: AuditVideoEntry[];
+}
+
 export interface TaskExecutionDetail {
   task_id: string;
   task_type?: string;
@@ -271,4 +289,16 @@ export interface TaskExecutionDetail {
   auth_policy?: string;
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   fork_created_by?: string | null;
+  audit_mode_preference?: AuditMode;
+  audit_mode_effective?: AuditMode;
+  audit_fallback_applied?: boolean;
+  audit_fallback_reason?: string | null;
+  audit_videos?: AuditVideoEntry[];
+  worker_flows?: WorkerFlowSection[];
+  audit_domain?: 'finance' | 'growth' | 'engineering' | 'unknown' | string;
+}
+
+export interface BusinessAuditSettings {
+  finance_mode: AuditMode;
+  growth_mode: AuditMode;
 }

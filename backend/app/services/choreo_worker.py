@@ -31,6 +31,7 @@ from app.models.task import Task, TaskStatus, TaskType
 from app.services.research_prompts import aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
 from app.services.finance_ingestion import run_ingestion_for_task
+from app.services.storage_state import normalize_cookies_for_playwright
 from app.services import durable_sessions as ds
 from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueRuntime, RunOutcome
 # Outbox removed - using direct Choreo event sending
@@ -513,6 +514,10 @@ async def research_bank_transaction(ctx, step):
 
         # Step 2: Ingestion agent lane (mailcli/accountingcli/doccli context)
         current_step = "ingestion"
+        await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_STARTED, {
+            "step_name": "ingestion",
+            "description": "Ingestion started",
+        })
         ingestion_result = await _run_step(
             step,
             current_step,
@@ -527,12 +532,30 @@ async def research_bank_transaction(ctx, step):
         ingestion_invoice_found = bool(ingestion_result.get("invoice_found"))
         ingestion_invoice_extracted = bool(ingestion_result.get("invoice_extracted"))
         skip_research = bool(ingestion_result.get("skip_research"))
+        mail_providers = ingestion_meta.get("mail", {}).get("providers", {}) if isinstance(ingestion_meta.get("mail"), dict) else {}
+        mail_matches = 0
+        mail_attachments = 0
+        if isinstance(mail_providers, dict):
+            for provider_meta in mail_providers.values():
+                if not isinstance(provider_meta, dict):
+                    continue
+                try:
+                    mail_matches += int(provider_meta.get("matches") or 0)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    mail_attachments += int(provider_meta.get("attachments") or 0)
+                except (TypeError, ValueError):
+                    pass
+        accounting_meta = ingestion_meta.get("accounting") if isinstance(ingestion_meta.get("accounting"), dict) else {}
+        decision_meta = ingestion_meta.get("decision") if isinstance(ingestion_meta.get("decision"), dict) else {}
         if isinstance(ingestion_result.get("task_extracted_data"), dict):
             task_data["extracted_data"] = ingestion_result["task_extracted_data"]
             task_data["amount"] = (task_data["extracted_data"] or {}).get("amount", task_data.get("amount"))
             task_data["category"] = (task_data["extracted_data"] or {}).get("category", task_data.get("category"))
         await _emit_trace(task_id, ds.DurableSessionEventTypes.STEP_COMPLETED, {
             "step_name": "ingestion",
+            "description": "Ingestion completed",
             "skipped": False,
             "result": {
                 "status": ingestion_result.get("status"),
@@ -540,6 +563,11 @@ async def research_bank_transaction(ctx, step):
                 "invoice_extracted": ingestion_invoice_extracted,
                 "skip_research": skip_research,
                 "confidence": ingestion_confidence,
+                "decision_reason": decision_meta.get("decision_reason"),
+                "accounting_provider": accounting_meta.get("provider"),
+                "accounting_matched": bool(accounting_meta.get("matched")),
+                "mail_matches": mail_matches,
+                "mail_attachments": mail_attachments,
             },
         })
         await _emit_trace(task_id, ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED, {
@@ -1104,12 +1132,18 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                     COOKIE_MAX_AGE_SECONDS = 3600
                     age_seconds = (now - (stored.updated_at or stored.created_at)).total_seconds()
                     if age_seconds <= COOKIE_MAX_AGE_SECONDS:
+                        normalized_cookies = normalize_cookies_for_playwright(
+                            stored.cookies if isinstance(stored.cookies, list) else []
+                        )
                         task_result["_browser_ctx"] = {
-                            "cookies": stored.cookies or [],
+                            "cookies": normalized_cookies,
                             "local_storage": [],
                             "extension_context": {},
                         }
-                        logger.info(f"Task {task.id}: pre-fetched browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+                        logger.info(
+                            f"Task {task.id}: pre-fetched browser context "
+                            f"({len(normalized_cookies)} cookies, {age_seconds:.0f}s old)"
+                        )
                     else:
                         logger.info(f"Task {task.id}: stored cookies stale ({age_seconds:.0f}s), will fetch fresh")
                         stored.refresh_requested = True
@@ -1215,8 +1249,11 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 # Fall through to slow path (BrowserContextRequest)
             else:
                 logger.info(f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)")
+                normalized_cookies = normalize_cookies_for_playwright(
+                    stored.cookies if isinstance(stored.cookies, list) else []
+                )
                 return {
-                    "cookies": stored.cookies or [],
+                    "cookies": normalized_cookies,
                     "local_storage": [],
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
@@ -1307,7 +1344,9 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
 
                 if encrypted_context.get("cookies"):
                     decrypted = crypto.decrypt(encrypted_context["cookies"])
-                    cookies = decrypted if isinstance(decrypted, list) else []
+                    cookies = normalize_cookies_for_playwright(
+                        decrypted if isinstance(decrypted, list) else []
+                    )
                     logger.info(f"Task {task_id}: decrypted {len(cookies)} cookies")
 
                 if encrypted_context.get("localStorage"):
@@ -1324,7 +1363,9 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                         try:
                             parsed = json.loads(raw) if isinstance(raw, str) else raw
                             if key == "cookies":
-                                cookies = parsed if isinstance(parsed, list) else []
+                                cookies = normalize_cookies_for_playwright(
+                                    parsed if isinstance(parsed, list) else []
+                                )
                             else:
                                 local_storage = parsed if isinstance(parsed, list) else []
                         except (json.JSONDecodeError, TypeError):
@@ -1523,7 +1564,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
             raw_cookies = takeover_storage_state.get("cookies")
             raw_origins = takeover_storage_state.get("origins")
             if isinstance(raw_cookies, list):
-                cookies = [dict(c) for c in raw_cookies if isinstance(c, dict)]
+                cookies = normalize_cookies_for_playwright(raw_cookies)
             local_storage = _extract_local_storage_from_origins(raw_origins)
             if isinstance(raw_origins, list):
                 takeover_origins = [dict(o) for o in raw_origins if isinstance(o, dict)]
@@ -1542,7 +1583,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
         if not browser_ctx:
             # Fallback: fetch from DB (shouldn't happen normally)
             browser_ctx = await _get_browser_context(task_data)
-        cookies = browser_ctx.get("cookies", [])
+        cookies = normalize_cookies_for_playwright(browser_ctx.get("cookies", []))
         local_storage = browser_ctx.get("local_storage", [])
         extension_context = browser_ctx.get("extension_context", {})
         freshness_raw = browser_ctx.get("context_age_seconds")
@@ -1985,7 +2026,7 @@ async def _validate_and_retry_output(
     try:
         retry_result = await browser_use_service.execute_task(
             task_description=retry_description,
-            cookies=browser_ctx.get("cookies", []),
+            cookies=normalize_cookies_for_playwright(browser_ctx.get("cookies", [])),
             local_storage=browser_ctx.get("local_storage", []),
             extension_context=browser_ctx.get("extension_context", {}),
             task_id=task_id,

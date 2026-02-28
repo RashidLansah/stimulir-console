@@ -64,6 +64,7 @@ export const PROVIDER_ICONS: Record<string, string> = {
   gmail: '/assets/integrations/gmail.svg',
   outlook: '/assets/integrations/outlook.svg',
   sage: '/assets/integrations/sage.svg',
+  meta: '/assets/integrations/meta.svg',
 };
 
 // Status display helpers

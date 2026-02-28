@@ -39,13 +39,14 @@ services:
   # HybrIE is the only inference surface Stimulir Console talks to. Any cloud backend
   # credentials are handled inside HybrIE.
   hybrie:
-    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.8-ci}
+    image: ghcr.io/tosi-n/hybrie-server:${HYBRIE_SERVER_IMAGE_TAG:-0.1.5}
     platform: linux/amd64
     environment:
       - RUST_LOG=info
       - HYBRIE_API_KEY=${HYBRIE_API_KEY:-hybrie}
       - HYBRIE_INFERENCE_API_ENABLED=true
       - HYBRIE_INFERENCE_API_BIND=0.0.0.0:8080
+      - HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS=${HYBRIE_CLOUD_REQUEST_TIMEOUT_SECONDS:-600}
       - INFERENCE_DEFAULT_PROVIDER=hybrie
       - INFERENCE_ALLOWED_PROVIDERS=hybrie
       - INFERENCE_STRICT_PROVIDER_MODE=true
@@ -538,6 +539,13 @@ services:
       context: ../mailcli
       dockerfile: service/Dockerfile
     environment:
+      - MAILCLI_USE_AWS_SECRETS_MANAGER=${MAILCLI_USE_AWS_SECRETS_MANAGER:-false}
+      - MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS=${MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS:-}
+      - AWS_SECRETS_MANAGER_SECRET_IDS=${AWS_SECRETS_MANAGER_SECRET_IDS:-}
+      - AWS_REGION=${AWS_REGION:-eu-west-2}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
       - MAILCLI_INTERNAL_API_KEY=${MAILCLI_INTERNAL_API_KEY:-}
       - MAILCLI_TOKEN_ENCRYPTION_KEY=${MAILCLI_TOKEN_ENCRYPTION_KEY:-iu6SKclrmwsvh1jwTF-QYK4ahkFGu9lKe-_RpHhm3E4=}
       - MAILCLI_DATABASE_URL=sqlite+aiosqlite:////data/mailcli.db

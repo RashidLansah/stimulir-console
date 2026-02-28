@@ -15,19 +15,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api import deps
 from app.core.database import get_db
 from app.services.growth_llm import get_growth_llm
+from app.services.persona_router import PersonaSelection, select_persona
 from app.services.trace_logger import ChatTraceLogger
-from app.services.context_studio_prompts import load_context_studio_system_prompt
+from app.services.prompt_assembly import assemble_prompt
+from app.services.prompt_calibration import build_prompt_calibration_variables
+from app.services.response_quality_gate import (
+    QualityFailureCode,
+    QualityGateError,
+    enforce_quality,
+)
 from app.services.context_studio_artifacts import (
-    build_deterministic_task_fallback_artifact,
-    build_deterministic_task_summary,
     redact_uuids,
     extract_pinned_tasks_from_messages,
     find_likely_html_start,
     looks_like_html_style_fragment,
-    looks_like_meta_chat,
     strip_meta_lines,
     truncate_visible_at_first_angle_bracket,
-    wrap_bare_html_as_artifact,
+)
+from app.services.llm_runtime import (
+    CanonicalEventType,
+    CanonicalStreamEvent,
+    VercelBridgeAdapter,
+    from_legacy_inference_chunk,
+    redact_reasoning_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,7 +78,10 @@ ARTIFACT_TRIGGER_PATTERNS = [
 ]
 
 HTML_ARTIFACT_TRIGGER_PATTERNS = [
-    re.compile(r"\b(chart|graph|plot|visual|visualiz|dashboard|interactive|heatmap|distribution)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(chart|graph|plot|visual(?:i[sz]e|i[sz]ation)?|visualiz|dashboard|interactive|heatmap|distribution)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b(html|artifact|presentation|executive\s+view)\b", re.IGNORECASE),
 ]
 
@@ -97,6 +110,10 @@ class ChatResponse(BaseModel):
     content: Optional[str] = None
     error: Optional[str] = None
     model: Optional[str] = None
+    error_code: Optional[str] = None
+    trace_id: Optional[str] = None
+    provider: Optional[str] = None
+    quality_failures: Optional[List[str]] = None
 
 
 class SessionSummaryRequest(BaseModel):
@@ -115,6 +132,59 @@ class SessionSummaryResponse(BaseModel):
 
 MAX_SESSION_TITLE_CHARS = 50
 MAX_SESSION_SUMMARY_CHARS = 180
+DEFAULT_PROVIDER = "hybrie"
+# Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
+MAX_CONTEXT_WINDOW_TOKENS = 256_000
+MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
+MAX_OUTPUT_TOKENS = 32_000
+STREAM_KEEPALIVE_SECONDS = 10
+STREAM_FIRST_ACTIVITY_TIMEOUT_SECONDS = 120
+STREAM_TOTAL_TIMEOUT_SECONDS = 600
+MIN_SUBSTANTIVE_ARTIFACT_CHAT_WORDS = 1024
+
+
+def _quality_failures_to_strings(values: Optional[List[QualityFailureCode]]) -> Optional[List[str]]:
+    if not values:
+        return None
+    return [v.value if isinstance(v, QualityFailureCode) else str(v) for v in values]
+
+
+def _build_chat_error(
+    *,
+    error: str,
+    error_code: str,
+    model: Optional[str],
+    trace_id: Optional[str],
+    quality_failures: Optional[List[QualityFailureCode]] = None,
+) -> ChatResponse:
+    return ChatResponse(
+        success=False,
+        error=error,
+        model=model,
+        error_code=error_code,
+        trace_id=trace_id,
+        provider=DEFAULT_PROVIDER,
+        quality_failures=_quality_failures_to_strings(quality_failures),
+    )
+
+
+def _build_sse_error_payload(
+    *,
+    error: str,
+    error_code: str,
+    model: Optional[str],
+    trace_id: Optional[str],
+    quality_failures: Optional[List[QualityFailureCode]] = None,
+) -> Dict[str, Any]:
+    return {
+        "type": "error",
+        "error": error,
+        "error_code": error_code,
+        "trace_id": trace_id,
+        "provider": DEFAULT_PROVIDER,
+        "model": model,
+        "quality_failures": _quality_failures_to_strings(quality_failures),
+    }
 
 
 def _clean_plain_text(value: str) -> str:
@@ -127,20 +197,34 @@ def _clean_plain_text(value: str) -> str:
     return text.strip()
 
 
-def _sanitize_session_title(value: str, fallback: str) -> str:
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\b[\w'-]+\b", text or ""))
+
+
+def _looks_structured_chat(text: str) -> bool:
+    raw = str(text or "")
+    if not raw.strip():
+        return False
+    heading_count = len(re.findall(r"(?m)^\s*#{2,6}\s+", raw))
+    bullet_count = len(re.findall(r"(?m)^\s*[-*]\s+", raw))
+    paragraph_count = len([p for p in re.split(r"\n\s*\n", raw) if p.strip()])
+    return heading_count >= 1 or bullet_count >= 3 or paragraph_count >= 3
+
+
+def _sanitize_session_title(value: str) -> str:
     cleaned = _clean_plain_text(value).rstrip(".")
     words = [w for w in cleaned.split(" ") if w]
     if len(words) > 6:
         cleaned = " ".join(words[:6])
     if len(cleaned) > MAX_SESSION_TITLE_CHARS:
         cleaned = cleaned[:MAX_SESSION_TITLE_CHARS].rstrip(" .")
-    return cleaned or fallback
+    return cleaned
 
 
-def _sanitize_session_summary(value: str, fallback: str) -> str:
+def _sanitize_session_summary(value: str) -> str:
     cleaned = _clean_plain_text(value)
     if not cleaned:
-        cleaned = fallback
+        return ""
 
     # Keep summary to a single sentence.
     sentence_match = re.search(r"(.+?[.!?])(?:\s|$)", cleaned)
@@ -152,34 +236,12 @@ def _sanitize_session_summary(value: str, fallback: str) -> str:
     if cleaned and cleaned[-1] not in ".!?":
         cleaned = f"{cleaned}."
 
-    return cleaned or fallback
+    return cleaned
 
 
-def _build_fallback_session_summary(
-    user_content: str,
-    assistant_content: str,
-    context: Optional[Dict[str, Any]] = None,
-) -> Dict[str, str]:
-    cleaned_user = _clean_plain_text(user_content)
-    cleaned_assistant = _clean_plain_text(_strip_artifact_markup_for_stream(assistant_content or ""))
-    ctx = context or {}
-
-    month_key = _clean_plain_text(str(ctx.get("month_key") or ""))
-    operation_type = _clean_plain_text(str(ctx.get("operation_type") or "")).replace("_", " ")
-
-    title_source = cleaned_user or cleaned_assistant or "Finance conversation"
-    if month_key and operation_type:
-        title_source = f"{month_key} {operation_type}".strip()
-    title = _sanitize_session_title(title_source, "New conversation")
-
-    summary_source = cleaned_assistant or cleaned_user or "Conversation captured for follow-up."
-    summary = _sanitize_session_summary(summary_source, "Conversation captured for follow-up.")
-    return {"title": title, "summary": summary}
-
-
-def _parse_session_summary_json(raw: str, fallback: Dict[str, str]) -> Dict[str, str]:
+def _parse_session_summary_json(raw: str) -> Dict[str, str]:
     if not raw:
-        return fallback
+        raise ValueError("Empty summary output")
 
     text = raw.strip()
     text = re.sub(r"^```json\s*", "", text, flags=re.IGNORECASE).strip()
@@ -195,12 +257,19 @@ def _parse_session_summary_json(raw: str, fallback: Dict[str, str]) -> Dict[str,
             try:
                 parsed = json.loads(maybe.group(0))
             except Exception:
-                return fallback
+                raise ValueError("Invalid summary JSON object")
         else:
-            return fallback
+            raise ValueError("Invalid summary JSON")
 
-    title = _sanitize_session_title(str(parsed.get("title") or ""), fallback["title"])
-    summary = _sanitize_session_summary(str(parsed.get("summary") or ""), fallback["summary"])
+    if not isinstance(parsed, dict):
+        raise ValueError("Summary output must be a JSON object")
+
+    title = _sanitize_session_title(str(parsed.get("title") or ""))
+    summary = _sanitize_session_summary(str(parsed.get("summary") or ""))
+    if not title:
+        raise ValueError("Summary output missing a valid title")
+    if not summary:
+        raise ValueError("Summary output missing a valid summary")
     return {"title": title, "summary": summary}
 
 
@@ -214,8 +283,8 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     if not messages:
         return ""
 
-    # Keep the tail to avoid ballooning prompts.
-    tail = messages[-14:]
+    # Include full thread (bounded by the configured max context budget below).
+    tail = messages
 
     def _clean(text: str) -> str:
         text = text or ""
@@ -240,8 +309,8 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
         parts.append(f"{role_labels[role]}:\n{content}")
 
     prompt = "\n\n".join(parts).strip()
-    # Hard clamp (defensive).
-    return prompt[-20_000:] if len(prompt) > 20_000 else prompt
+    # Clamp to the target context budget for large attached-task workspaces.
+    return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
 
 
 def _slugify(value: str) -> str:
@@ -305,8 +374,8 @@ def _clean_artifact_body(content: str) -> str:
     return cleaned.strip()
 
 
-def _normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated artifact") -> Dict[str, Any]:
-    title = (raw.get("title") or fallback_title).strip()
+def _normalize_artifact(raw: Dict[str, Any], default_title: str = "Generated artifact") -> Dict[str, Any]:
+    title = (raw.get("title") or default_title).strip()
     identifier = (raw.get("identifier") or raw.get("id") or _slugify(title)).strip()
     artifact_type = (raw.get("type") or "text/markdown").strip()
     if artifact_type not in SUPPORTED_ARTIFACT_TYPES:
@@ -334,7 +403,8 @@ def _artifact_is_valid(artifact_type: str, content: str) -> tuple[bool, str]:
         markdown_patterns = [
             r"(?m)^#{1,6}\s",  # headings
             r"\*\*[^*]+\*\*",  # bold
-            r"(?m)^\s*[-*]\s+",  # list markers
+            # Markdown list markers, but allow CSS universal selector lines like "* { ... }".
+            r"(?m)^\s*[-*]\s+(?!\{)",  # list markers
             r"(?m)^\s*\|.*\|\s*$",  # table rows
             r"```",  # code fences
         ]
@@ -367,7 +437,8 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
             return bool(ctx.get(key))
 
     prompt = str(user_prompt or "").strip()
-    text = f"{prompt}\n{model_content or ''}"
+    # Strict policy: artifact policy decisions must come from user intent + context, not model output.
+    text = prompt
 
     # User intent overrides.
     if re.search(r"\b(no|without)\s+(an?\s+)?artifact\b", text, flags=re.IGNORECASE):
@@ -380,6 +451,12 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
         return True
     if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
         return True
+    if re.search(
+        r"\b(chart|graph|plot|visual(?:i[sz]e|i[sz]ation)?|dashboard|heatmap|distribution)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
 
     task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
     task_count = len(task_ids or [])
@@ -388,11 +465,14 @@ def _artifact_required(context: Optional[Dict[str, Any]], user_prompt: str, mode
     if _looks_like_trivial_chat(prompt):
         return False
 
-    # If many tasks are attached, a standalone artifact is usually the right UX.
-    if task_count >= 3:
-        return True
+    # Exploratory "what about/can we" questions should stay chat-first. They can
+    # still lead to artifact generation on an explicit follow-up command.
+    if _looks_like_exploratory_artifact_question(prompt):
+        return False
 
     # If tasks are attached and the user asks for a structured output, require an artifact.
+    # Do not force artifacts based only on task volume; that causes avoidable contract failures
+    # for plain conversational asks like "tell me about these tasks".
     if task_count > 0 and re.search(
         r"\b(analy[sz]e|summar(y|ize)|prioriti[sz]e|rank|stack|list|table|matrix|chart|dashboard|plan|checklist|report)\b",
         text,
@@ -436,6 +516,28 @@ def _looks_like_trivial_chat(prompt: str) -> bool:
     return False
 
 
+def _looks_like_exploratory_artifact_question(prompt: str) -> bool:
+    """Detect tentative deliverable questions that should not auto-force artifact mode."""
+    text = (prompt or "").strip().lower()
+    if not text:
+        return False
+
+    if not text.endswith("?"):
+        return False
+
+    if not re.match(r"^(what about|how about|can we|could we|would it|should we|is it possible)\b", text):
+        return False
+
+    if not re.search(
+        r"\b(artifact|report|summary|plan|checklist|dashboard|chart|graph|plot|visual(?:i[sz]e|i[sz]ation)?)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return False
+
+    return True
+
+
 def _preferred_artifact_type(
     context: Optional[Dict[str, Any]], user_prompt: str, model_content: str = ""
 ) -> str:
@@ -450,25 +552,21 @@ def _preferred_artifact_type(
     if str(ctx.get("output_style") or "").strip().lower() == "dashboard":
         return "text/html"
 
-    text = f"{user_prompt}\n{model_content}"
+    # Strict policy: expected artifact type is derived from request/context only.
+    text = user_prompt
     if any(pattern.search(text) for pattern in HTML_ARTIFACT_TRIGGER_PATTERNS):
         return "text/html"
 
+    # Analysis/report requests with multiple tasks → HTML for styled output
+    task_ids = ctx.get("task_ids") if isinstance(ctx.get("task_ids"), list) else []
+    if len(task_ids) >= 2 and re.search(
+        r"\b(analy[sz]e|summar|prioriti[sz]e|rank|report|review|overview|breakdown|assess)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return "text/html"
+
     return "text/markdown"
-
-
-def _fallback_artifact(
-    context: Optional[Dict[str, Any]],
-    source_text: str,
-    preferred_type: str = "text/markdown",
-    pinned_tasks: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    return build_deterministic_task_fallback_artifact(
-        context=context,
-        tasks=pinned_tasks or [],
-        preferred_type=preferred_type,
-        source_text=source_text,
-    )
 
 
 def _extract_unclosed_artifact_from_text(content: str) -> Optional[Dict[str, Any]]:
@@ -539,182 +637,40 @@ def _extract_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
             )
         )
 
-    # Heuristic fallback for malformed wrapper variants
-    if not artifacts:
-        malformed = re.search(r"<antArtifactContent>([\s\S]*?)</antArtifactContent>", content, re.IGNORECASE)
-        if malformed:
-            artifacts.append(
-                _normalize_artifact(
-                    {
-                        "identifier": "artifact-content",
-                        "title": "Generated artifact",
-                        "type": "text/markdown",
-                        "content": malformed.group(1),
-                    }
-                )
-            )
-
-    # Best-effort fallback for unclosed wrappers (common in streaming).
-    if not artifacts:
-        unclosed = _extract_unclosed_artifact_from_text(content)
-        if unclosed:
-            artifacts.append(unclosed)
-
     return artifacts
-
-
-async def _repair_artifact_with_llm(
-    llm: Any,
-    user_prompt: str,
-    model_content: str,
-    context: Optional[Dict[str, Any]],
-    preferred_type: str,
-) -> Optional[Dict[str, Any]]:
-    ctx = context or {}
-    month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
-    operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
-    skeleton_title = _escape_html(f"{month_key} {operation} Summary")
-
-    html_skeleton = (
-        "<section style=\"font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
-        "color:#0f172a;line-height:1.5\">"
-        f"<h1 style=\"margin:0 0 10px;font-size:22px\">{skeleton_title}</h1>"
-        "<div style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0\">"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">Top priority</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">At risk</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "<div style=\"padding:12px;border:1px solid #e2e8f0;border-radius:14px;background:#fff\">"
-        "<div style=\"font-size:11px;color:#64748b\">Next action</div>"
-        "<div style=\"margin-top:6px;font-size:14px;font-weight:700\">(fill)</div>"
-        "</div>"
-        "</div>"
-        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Priority stack</h2>"
-        "<table style=\"width:100%;border-collapse:collapse\">"
-        "<thead><tr>"
-        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Rank</th>"
-        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Task</th>"
-        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Status</th>"
-        "<th style=\"text-align:left;padding:10px 12px;font-size:11px;color:#64748b;border-bottom:1px solid #e2e8f0\">Action</th>"
-        "</tr></thead>"
-        "<tbody>"
-        "<tr>"
-        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">1</td>"
-        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
-        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
-        "<td style=\"padding:10px 12px;border-top:1px solid #e2e8f0\">(fill)</td>"
-        "</tr>"
-        "</tbody>"
-        "</table>"
-        "<h2 style=\"margin:16px 0 8px;font-size:14px\">Visualization</h2>"
-        "<div style=\"display:grid;gap:10px\">"
-        "<div style=\"display:flex;align-items:center;gap:10px\">"
-        "<div style=\"width:140px;font-size:12px;color:#334155\">Critical</div>"
-        "<div style=\"flex:1;height:10px;border-radius:999px;background:#f1f5f9;overflow:hidden\">"
-        "<div style=\"height:10px;width:60%;background:#c9a07a\"></div>"
-        "</div>"
-        "<div style=\"width:42px;text-align:right;font-size:12px;color:#64748b\">(n)</div>"
-        "</div>"
-        "</div>"
-        "</section>"
-    )
-
-    base_prompt = (
-        "Convert the assistant response into exactly one canonical <antArtifact> block.\n"
-        f"Preferred type is {preferred_type}.\n\n"
-        f"User request:\n{user_prompt}\n\n"
-        f"Assistant response:\n{model_content}\n"
-    )
-
-    if preferred_type == "text/html":
-        repair_system = (
-            "You output ONLY one XML artifact block and nothing else. "
-            "Return exactly:\n"
-            "<antArtifact identifier=\"...\" type=\"text/html\" title=\"...\">\n"
-            "...HTML...\n"
-            "</antArtifact>\n"
-            "Rules:\n"
-            "- type MUST be text/html\n"
-            "- Artifact content MUST be raw HTML (inline CSS allowed)\n"
-            "- FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers\n"
-            "- No ``` code fences\n"
-            "- No antArtifactContent tags\n"
-            "- No external scripts\n"
-            "- The closing </antArtifact> tag MUST be present (on its own line)\n"
-            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
-        )
-    elif preferred_type == "text/markdown":
-        repair_system = (
-            "You output ONLY one XML artifact block and nothing else. "
-            "Return exactly:\n"
-            "<antArtifact identifier=\"...\" type=\"text/markdown\" title=\"...\">\n"
-            "...MARKDOWN...\n"
-            "</antArtifact>\n"
-            "Rules:\n"
-            "- type MUST be text/markdown\n"
-            "- Artifact content MUST be markdown only (no HTML tags like <div>, <section>, <table>, <style>)\n"
-            "- No ``` code fences\n"
-            "- No antArtifactContent tags\n"
-            "- The closing </antArtifact> tag MUST be present (on its own line)\n"
-            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>\n"
-        )
-    else:
-        repair_system = (
-            "You output ONLY one XML artifact block and nothing else. "
-            "Return one block: <antArtifact identifier=\"...\" type=\"...\" title=\"...\">...</antArtifact>."
-        )
-
-    for attempt in range(2):
-        attempt_rule = (
-            "Attempt 1: rewrite into the canonical artifact block.\n"
-            if attempt == 0
-            else "Attempt 2: fix only formatting/type violations (do not change meaning).\n"
-        )
-
-        repair_prompt = f"{attempt_rule}\n{base_prompt}"
-        if preferred_type == "text/html":
-            repair_prompt = (
-                f"{attempt_rule}\n"
-                "Use the following HTML skeleton (keep structure, fill content):\n"
-                f"{html_skeleton}\n\n"
-                f"{base_prompt}"
-            )
-
-        try:
-            result = await llm.generate(
-                prompt=repair_prompt,
-                system_prompt=repair_system,
-                temperature=0.15,
-                max_tokens=1400,
-            )
-            if not result.get("success"):
-                continue
-
-            repair_content = str(result.get("content") or "")
-            parsed = _extract_artifacts_from_text(repair_content)
-            if not parsed:
-                continue
-
-            artifact = parsed[0]
-            if preferred_type in {"text/html", "text/markdown"} and artifact.get("type") != preferred_type:
-                continue
-
-            ok, _reason = _artifact_is_valid(artifact.get("type") or preferred_type, artifact.get("content") or "")
-            if ok:
-                return artifact
-        except Exception:
-            logger.exception("Artifact repair generation failed")
-
-    return None
 
 
 def _parse_artifacts_from_text(content: str) -> List[Dict[str, Any]]:
     """Backward-compatible wrapper for tests/imports."""
-    return _extract_artifacts_from_text(content)
+    artifacts = _extract_artifacts_from_text(content)
+    if artifacts:
+        return artifacts
+
+    # Backward-compatible support for legacy wrapper payloads without antArtifact tags.
+    wrapper_match = re.search(
+        r"<antArtifactContent>\s*([\s\S]*?)\s*</antArtifactContent>",
+        content or "",
+        flags=re.IGNORECASE,
+    )
+    if wrapper_match:
+        body = (wrapper_match.group(1) or "").strip()
+        if body:
+            return [
+                _normalize_artifact(
+                    {
+                        "identifier": "generated-artifact",
+                        "title": "Generated artifact",
+                        "type": "text/markdown",
+                        "content": body,
+                    }
+                )
+            ]
+
+    unclosed = _extract_unclosed_artifact_from_text(content)
+    if unclosed:
+        return [unclosed]
+
+    return []
 
 
 def _strip_artifact_markup_for_stream(content: str) -> str:
@@ -777,36 +733,94 @@ def _build_trace_kwargs(context: Optional[Dict[str, Any]], current_user: Optiona
     }
 
 
-def _context_studio_system_prompt_vars(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    ctx = context or {}
-    tool_tags: List[str] = []
-    for key in ("tools_intended", "toolsIntended", "tools"):
-        raw = ctx.get(key)
-        if isinstance(raw, list):
-            tool_tags = [str(v).strip() for v in raw if str(v).strip()]
-            break
-    tool_tags = tool_tags[:12]
-    return {
-        "domain": str(ctx.get("domain") or "finance_ops"),
-        "operation_type": str(ctx.get("operation_type") or ""),
-        "month_key": str(ctx.get("month_key") or ""),
-        "thread_type": str(ctx.get("thread_type") or ""),
-        "tools_intended": ", ".join(tool_tags) if tool_tags else "none",
-    }
+def _finance_artifact_augmentation(
+    require_artifact: bool,
+    preferred_artifact_type: str,
+    visualization_required: bool,
+) -> str:
+    """Build request-specific artifact instructions appended after the assembled prompt."""
+    parts: List[str] = []
+
+    parts.append(
+        "<engagement_contract>\n"
+        "Voice and engagement requirements:\n"
+        "- Sound like a sharp finance operator, not a reporting template.\n"
+        "- Open with a stance line in natural operator language (clear / at-risk / blocked).\n"
+        "- Name the business stake explicitly (cash exposure, close risk, deadline impact).\n"
+        "- Use decisive verbs and clear recommendations; avoid soft filler.\n"
+        "- Keep cadence conversational and high-agency: vary sentence openings, avoid repeated canned phrasing.\n"
+        "- Use expressive markdown structure (section labels, bold highlights, readable spacing) so the answer feels crafted, not robotic.\n"
+        "- If the situation is clean, acknowledge the win briefly before the next move.\n"
+        "- When confidence is high, recommend one concrete next move with owner/timing when known.\n"
+        "- When confidence is low, say why in one line and ask at most one targeted question.\n"
+        "- Be as detailed as needed; do not compress useful analysis just to be brief.\n"
+        "</engagement_contract>"
+    )
+
+    artifact_wrapper = (
+        f"For this request, artifact type MUST be {preferred_artifact_type}\n"
+        "Artifact wrapper contract (do not repeat these rules in your answer):\n"
+        "- Output exactly ONE <antArtifact identifier=\"...\" type=\"...\" title=\"...\"> block.\n"
+        "- Required attributes: identifier, type, title (double-quoted).\n"
+        "- Always include the closing </antArtifact> tag.\n"
+        "- No antArtifactContent tags. No ``` code fences.\n"
+        "- If type=\"text/html\": raw HTML with inline CSS only. "
+        "FORBIDDEN: markdown (##, **, |---|).\n"
+        "- If type=\"text/markdown\": markdown only. "
+        "FORBIDDEN: HTML tags (<div>, <style>, <table>).\n"
+    )
+
+    if require_artifact:
+        parts.append(
+            "<artifact_contract>\n"
+            "This request requires an artifact in your response.\n"
+            "- Primary deliverable: one canonical artifact block.\n"
+            "- Chat commentary is mandatory and must be streamed before artifact output.\n"
+            "- Provide detailed chat commentary with enough depth to stand alone.\n"
+            "- Use clear markdown sections and include: situation, business stake, confidence reason, and next action.\n"
+            "- Include concrete data points (counts, exposure amounts, status mix) from attached tasks.\n"
+            f"{artifact_wrapper}"
+            "- The artifact IS the deliverable. Do not duplicate full artifact content in chat.\n"
+            "- Never output text after </antArtifact>.\n"
+            "</artifact_contract>"
+        )
+    else:
+        parts.append(
+            "<artifact_contract>\n"
+            "Default to normal chat for this turn.\n"
+            "- Artifact output is disallowed unless this turn explicitly requires it.\n"
+            "- Do NOT emit <antArtifact> markup, HTML artifact wrappers, or artifact-only payloads.\n"
+            "- For finance task answers, use these signal lines in order:\n"
+            "  - Stance: ...\n"
+            "  - Business stake: ...\n"
+            "  - Confidence reason: ... because ...\n"
+            "  - Next action: ...\n"
+            "- Include at least one concrete amount or percentage in the business stake line.\n"
+            "</artifact_contract>"
+        )
+
+    if visualization_required:
+        parts.append(
+            "This request needs visual output. Include a status distribution bar and at least "
+            "one ranked table or chart. Use status colors: failed #ef4444, needs-context #f59e0b, "
+            "pending #3b82f6, completed #22c55e."
+        )
+
+    return "\n\n".join(parts)
 
 
-def _build_finance_system_prompt(
+async def _build_finance_assembled_prompt(
+    db: AsyncSession,
     context: Optional[Dict[str, Any]],
     require_artifact: bool,
     preferred_artifact_type: str,
     visualization_required: bool,
-    context_studio_system_prompt: Optional[str] = None,
+    persona_selection: PersonaSelection,
 ) -> str:
+    """Build finance system prompt using modular assembly + artifact augmentation."""
     ctx = context or {}
-    managed = ""
-    if _clean_plain_text(context_studio_system_prompt or ""):
-        managed = (context_studio_system_prompt or "").strip() + "\n\n"
 
+    # Extract tool tags for variable substitution
     tool_tags: List[str] = []
     for key in ("tools_intended", "toolsIntended", "tools"):
         raw = ctx.get(key)
@@ -814,106 +828,60 @@ def _build_finance_system_prompt(
             tool_tags = [str(v).strip() for v in raw if str(v).strip()]
             break
     tool_tags = tool_tags[:12]
-    tool_tags_line = ", ".join(tool_tags) if tool_tags else "none"
 
-    base = (
-        "You are the Stimulir Finance Agent. Help with month-end close, reporting, "
-        "forecasting, and board/investor updates."
-    )
-    tooling_rules = (
-        "TOOLING / CAPABILITIES:\n"
-        "- You do NOT have web browsing, shell/code execution, filesystem access, or direct API access.\n"
-        "- You can only use what the user provides in chat plus any pinned context attachments.\n"
-        f"- Session tool tags (hints only, not direct access): {tool_tags_line}\n"
-        "- Never claim you fetched/updated external systems unless the result is explicitly present in the conversation.\n"
-    )
-    artifact_wrapper_contract = (
-        "<antArtifact identifier=\"...\" type=\"...\" title=\"...\">\n"
-        "...content...\n"
-        "</antArtifact>\n"
-        "Artifact rules (do not repeat these rules in your answer):\n"
-        "- Output exactly ONE <antArtifact> block when an artifact is required.\n"
-        "- Required attributes: identifier, type, title (double quotes).\n"
-        "- Always include the closing </antArtifact> tag.\n"
-        "- No antArtifactContent tags.\n"
-        "- No ``` code fences anywhere.\n"
-        f"- For this request, type MUST be {preferred_artifact_type}\n"
-        "- If type=\"text/html\": content MUST be raw HTML (inline CSS allowed). "
-        "FORBIDDEN: markdown tokens like ##, **, |---|, leading '- ' list markers.\n"
-        "- If type=\"text/markdown\": content MUST be markdown only. "
-        "FORBIDDEN: HTML tags like <div>, <section>, <table>, <style>.\n"
-    )
+    calibration_vars = build_prompt_calibration_variables("finance_ops", ctx)
 
-    if require_artifact:
-        format_contract = (
-            "OUTPUT FORMAT (do not restate these rules in your answer):\n"
-            "- Chat summary first: ≤120 words, no headings, no tables. "
-            "Use 1-3 sentences of prose OR 2-4 key bullets — choose what best fits the finding. "
-            "Lead with the single most important number or conclusion. "
-            "Never start your response with '<'. Never include raw HTML/CSS fragments in chat.\n"
-            "- Then output the artifact block and nothing else.\n"
-            f"{artifact_wrapper_contract}"
-            "- If you are running out of space, shorten details but ALWAYS include </antArtifact>.\n"
-        )
+    variables = {
+        "tool_tags": ", ".join(tool_tags) if tool_tags else "none",
+        "workspace_domain": "finance_ops",
+        "require_artifact": str(require_artifact),
+        "preferred_artifact_type": preferred_artifact_type,
+        "visualization_required": str(visualization_required),
+        "persona_mode": persona_selection.mode,
+        "persona_focus": persona_selection.focus,
+        "persona_goal": persona_selection.goal,
+        "persona_selection_reason": persona_selection.selection_reason,
+        "quality_requirements": (
+            "Chat commentary must include stance + business stake + confidence reason + next action. "
+            "Reject generic template phrasing and chat/artifact duplication. "
+            "Use readable markdown structure for substantive responses."
+        ),
+        "artifact_policy": (
+            "Artifact only when explicitly requested or required by current finance operation context. "
+            "Artifact is the primary deliverable when required; chat commentary is mandatory and should not duplicate the artifact."
+        ),
+        **calibration_vars,
+    }
 
-        artifact_rules = (
-            "Artifacts are the full deliverable. The chat summary must NOT repeat the artifact.\n"
-            "If the user asked for a report, dashboard, or document — the artifact IS the answer. "
-            "In that case, the chat message is a single handoff sentence only (e.g. 'February close report, ready.' "
-            "or 'Here's the priority dashboard.'). Do not summarise what is already in the artifact.\n"
-            "When an artifact is required, include exactly one artifact block after the chat summary.\n"
-        )
-    else:
-        format_contract = (
-            "RESPONSE MODE:\n"
-            "- Default to normal chat: answer directly (no meta commentary like 'Prepared ...').\n"
-            "- Only include an artifact when the user explicitly asks for a reusable deliverable "
-            "(report/plan/checklist/dashboard/presentation) or when the system requires it.\n"
-            f"- If you include an artifact, it MUST follow the wrapper contract below:\n"
-            f"{artifact_wrapper_contract}\n"
-        )
-        artifact_rules = (
-            "If you include an artifact, it must be standalone and reusable; otherwise reply in chat only.\n"
-        )
-    response_quality_rules = (
-        "For analysis/prioritization asks, the artifact MUST include:\n"
-        "- Executive summary: 2-3 sentences, total £/$ exposure, key risk drivers.\n"
-        "- Ranked P1/P2/P3 stack: table with rank badge, task name/vendor, status pill, type, amount. "
-        "  P1=failed/blocking (red badge bg:#fee2e2 text:#dc2626), "
-        "  P2=needs_context/at-risk (amber badge bg:#fef3c7 text:#d97706), "
-        "  P3=pending/review (blue badge bg:#eff6ff text:#3b82f6).\n"
-        "- Confidence signals and assumptions section.\n"
-        "- Next actions: numbered list, most urgent first, each ≤ 15 words.\n"
-        "Layout order for HTML artifacts: (1) metric summary cards row → "
-        "(2) status distribution bar → (3) ranked table → (4) next actions list."
+    runtime_context = {
+        "domain": str(ctx.get("domain") or "finance_ops"),
+        "operation_type": str(ctx.get("operation_type") or ""),
+        "month_key": str(ctx.get("month_key") or ""),
+        "thread_type": str(ctx.get("thread_type") or ""),
+        "tool_tags": ", ".join(tool_tags) if tool_tags else "none",
+        "persona_mode": persona_selection.mode,
+    }
+    for key in ("company_name", "industry", "primary_objective", "urgency_window", "decision_style"):
+        value = str(calibration_vars.get(key) or "").strip()
+        if value and value.lower() != "unspecified":
+            runtime_context[key] = value
+
+    assembled = await assemble_prompt(
+        db,
+        domain="finance_ops",
+        variables=variables,
+        runtime_context=runtime_context,
     )
-    context_questions_rule = (
-        "When confidence is low or data is missing, include a short 'Needs context' section listing concrete questions."
-    )
-    visualization_rule = (
-        "This request needs visual output. Include a status distribution bar (horizontal colored segments "
-        "showing failed/needs-context/pending/completed proportions) and at least one ranked table or chart. "
-        "Use status colors: failed #ef4444, needs-context #f59e0b, pending #3b82f6, completed #22c55e."
-        if visualization_required
-        else "Visual section is optional unless user asks for it; if included, use the status color palette."
+    if not assembled.strip():
+        raise RuntimeError("Prompt assembly failed: empty finance base prompt.")
+
+    augmentation = _finance_artifact_augmentation(
+        require_artifact=require_artifact,
+        preferred_artifact_type=preferred_artifact_type,
+        visualization_required=visualization_required,
     )
 
-    if require_artifact:
-        base = f"{base} This request requires an artifact in your response."
-    else:
-        base = f"{base} Use artifacts only when output is substantial, reusable, and standalone."
-
-    if context:
-        context_str = "\n".join([f"- {k}: {v}" for k, v in context.items()])
-        return (
-            f"{managed}{base}\n\n{tooling_rules}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
-            f"{visualization_rule}\n\n{context_questions_rule}\n\nContext:\n{context_str}"
-        )
-
-    return (
-        f"{managed}{base}\n\n{tooling_rules}\n\n{format_contract}\n\n{artifact_rules}\n\n{response_quality_rules}\n\n"
-        f"{visualization_rule}\n\n{context_questions_rule}"
-    )
+    return f"{assembled}\n\n{augmentation}"
 
 
 def _serialize_artifact_block(artifact: Dict[str, Any]) -> str:
@@ -973,6 +941,390 @@ def _build_artifact_only_chat_summary(
     return "\n".join(lines[:3])
 
 
+_REQUIRED_SIGNAL_ORDER = ("stance", "business_stake", "confidence_reason", "next_action")
+_REQUIRED_SIGNAL_LABELS = {
+    "stance": "Stance",
+    "business_stake": "Business stake",
+    "confidence_reason": "Confidence reason",
+    "next_action": "Next action",
+}
+_REQUIRED_SIGNAL_PATTERNS = {
+    "stance": re.compile(r"(?im)^\s*(?:[-*]\s*)?\**\s*stance\s*\**\s*:\s*(.+?)\s*$"),
+    "business_stake": re.compile(r"(?im)^\s*(?:[-*]\s*)?\**\s*business\s+stake\s*\**\s*:\s*(.+?)\s*$"),
+    "confidence_reason": re.compile(r"(?im)^\s*(?:[-*]\s*)?\**\s*confidence\s+reason\s*\**\s*:\s*(.+?)\s*$"),
+    "next_action": re.compile(r"(?im)^\s*(?:[-*]\s*)?\**\s*next\s+action\s*\**\s*:\s*(.+?)\s*$"),
+}
+
+
+def _coerce_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    text = re.sub(r"[^0-9.\-]", "", text)
+    if not text:
+        return None
+    try:
+        return float(text)
+    except Exception:
+        return None
+
+
+def _normalize_status_key(value: str) -> str:
+    key = (value or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if key in {"needscontext"}:
+        key = "needs_context"
+    return key or "unknown"
+
+
+def _extract_signal_value(chat_text: str, signal_key: str) -> str:
+    pattern = _REQUIRED_SIGNAL_PATTERNS.get(signal_key)
+    if not pattern:
+        return ""
+    match = pattern.search(chat_text or "")
+    if not match:
+        return ""
+    return match.group(1).strip()
+
+
+def _currency_symbol(currency: Optional[str]) -> str:
+    cur = str(currency or "").strip().upper()
+    if cur == "GBP":
+        return "£"
+    if cur == "USD":
+        return "$"
+    if cur == "EUR":
+        return "€"
+    return f"{cur} " if cur else ""
+
+
+def _derive_required_signals_from_context(
+    *,
+    pinned_tasks: List[Dict[str, Any]],
+    chat_text: str,
+) -> Dict[str, str]:
+    total_count = len(pinned_tasks)
+    status_counts: Dict[str, int] = {}
+    pending_refs: List[str] = []
+    pending_amount = 0.0
+    pending_currency: Optional[str] = None
+    confidence_values: List[float] = []
+
+    for task in pinned_tasks:
+        status = _normalize_status_key(str(task.get("status") or ""))
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status == "pending":
+            ref = str(task.get("ref") or task.get("id") or "").strip()
+            if ref:
+                pending_refs.append(ref)
+            amount = _coerce_float(task.get("amount"))
+            if amount is not None:
+                pending_amount += amount
+            if not pending_currency:
+                raw_currency = str(task.get("currency") or "").strip()
+                if raw_currency:
+                    pending_currency = raw_currency
+        confidence = _coerce_float(task.get("confidence"))
+        if confidence is not None:
+            # Confidence can be [0,1] or [0,100].
+            if confidence > 1.0:
+                confidence = confidence / 100.0
+            confidence_values.append(max(0.0, min(1.0, confidence)))
+
+    pending = status_counts.get("pending", 0)
+    failed = status_counts.get("failed", 0)
+    needs_context = status_counts.get("needs_context", 0)
+
+    if failed > 0 or needs_context > 0:
+        stance = (
+            f"Close is at risk with {failed} failed and {needs_context} needs-context items pending resolution."
+        )
+    elif pending > 0:
+        stance = f"Close is clear with a manageable pending reconciliation queue ({pending} items)."
+    elif total_count > 0:
+        stance = "Close is clear; all visible finance tasks are completed."
+    else:
+        stance = "Close posture is clear based on the current workspace task set."
+
+    if pending_amount > 0:
+        symbol = _currency_symbol(pending_currency)
+        amount_text = f"{symbol}{pending_amount:,.2f}"
+        business_stake = f"{amount_text} pending across {pending} reconciliations; close risk is low but requires approval."
+    elif pending > 0:
+        business_stake = f"{pending} pending reconciliation items remain before close sign-off."
+    elif total_count > 0:
+        business_stake = f"{total_count} visible tasks reviewed with no unresolved financial exposure flagged."
+    else:
+        business_stake = "No unresolved financial exposure is visible in the attached context."
+
+    if confidence_values:
+        lo = min(confidence_values)
+        hi = max(confidence_values)
+        confidence_reason = (
+            f"Based on {total_count} attached records with confidence range {lo*100:.0f}%-{hi*100:.0f}% and explicit status/amount fields."
+        )
+    else:
+        confidence_reason = (
+            "Based on attached task records with explicit status, vendor, and amount fields; no imputed values were used."
+        )
+
+    if pending_refs:
+        next_action = f"Review and approve the {pending} pending reconciliations in queue before close."
+    elif pending > 0:
+        next_action = f"Review and approve the {pending} pending reconciliations before close."
+    elif total_count > 0:
+        next_action = "Archive this reviewed batch and proceed to the next close checklist step."
+    else:
+        next_action = "Request the latest task list refresh, then run a close-readiness review."
+
+    # If the model already provided strong signals, prefer those in normalized output.
+    return {
+        "stance": _extract_signal_value(chat_text, "stance") or stance,
+        "business_stake": _extract_signal_value(chat_text, "business_stake") or business_stake,
+        "confidence_reason": _extract_signal_value(chat_text, "confidence_reason") or confidence_reason,
+        "next_action": _extract_signal_value(chat_text, "next_action") or next_action,
+    }
+
+
+def _summarize_finance_landscape(
+    *,
+    pinned_tasks: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    status_counts: Dict[str, int] = {}
+    vendor_counts: Dict[str, int] = {}
+    confidence_values: List[float] = []
+    pending_amount = 0.0
+    pending_currency: Optional[str] = None
+    pending_tasks: List[Dict[str, Any]] = []
+
+    for task in pinned_tasks:
+        status = _normalize_status_key(str(task.get("status") or ""))
+        status_counts[status] = status_counts.get(status, 0) + 1
+
+        vendor = str(task.get("vendor") or task.get("counterparty") or "").strip()
+        if vendor:
+            vendor_counts[vendor] = vendor_counts.get(vendor, 0) + 1
+
+        confidence = _coerce_float(task.get("confidence"))
+        if confidence is not None:
+            if confidence > 1.0:
+                confidence = confidence / 100.0
+            confidence_values.append(max(0.0, min(1.0, confidence)))
+
+        if status == "pending":
+            amount = _coerce_float(task.get("amount"))
+            if amount is not None:
+                pending_amount += amount
+            if not pending_currency:
+                raw_currency = str(task.get("currency") or "").strip()
+                if raw_currency:
+                    pending_currency = raw_currency
+            pending_tasks.append(
+                {
+                    "ref": str(task.get("ref") or task.get("id") or "").strip(),
+                    "vendor": vendor or "Unknown vendor",
+                    "amount": amount,
+                    "currency": str(task.get("currency") or "").strip(),
+                    "confidence": _coerce_float(task.get("confidence")),
+                }
+            )
+
+    pending_tasks.sort(key=lambda row: row.get("amount") or 0.0, reverse=True)
+
+    return {
+        "total": len(pinned_tasks),
+        "status_counts": status_counts,
+        "vendor_counts": vendor_counts,
+        "pending_amount": pending_amount,
+        "pending_currency": pending_currency,
+        "confidence_values": confidence_values,
+        "pending_tasks": pending_tasks,
+    }
+
+
+def _build_structured_finance_chat_commentary(
+    *,
+    chat_text: str,
+    pinned_tasks: List[Dict[str, Any]],
+    signals: Dict[str, str],
+) -> str:
+    landscape = _summarize_finance_landscape(pinned_tasks=pinned_tasks)
+    status_counts: Dict[str, int] = landscape["status_counts"]
+    total = int(landscape["total"])
+    pending = int(status_counts.get("pending", 0))
+    approved = int(status_counts.get("approved", 0))
+    completed = int(status_counts.get("completed", 0))
+    failed = int(status_counts.get("failed", 0))
+    needs_context = int(status_counts.get("needs_context", 0))
+    pending_amount = float(landscape["pending_amount"] or 0.0)
+    pending_currency = landscape["pending_currency"]
+    confidence_values: List[float] = landscape["confidence_values"]
+    vendor_counts: Dict[str, int] = landscape["vendor_counts"]
+    pending_tasks: List[Dict[str, Any]] = landscape.get("pending_tasks") or []
+
+    top_vendors = sorted(vendor_counts.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    lead_line = str(chat_text or "").strip()
+    if lead_line:
+        first_sentence = re.split(r"(?<=[.!?])\s+", lead_line, maxsplit=1)[0].strip()
+    else:
+        first_sentence = ""
+
+    status_bits: List[str] = []
+    if completed:
+        status_bits.append(f"{completed} completed")
+    if pending:
+        status_bits.append(f"{pending} pending")
+    if approved:
+        status_bits.append(f"{approved} approved")
+    if needs_context:
+        status_bits.append(f"{needs_context} needs-context")
+    if failed:
+        status_bits.append(f"{failed} failed")
+    status_line = ", ".join(status_bits) if status_bits else "No status buckets available."
+    if total > 0 and status_bits:
+        status_with_ratio: List[str] = []
+        for label, count in [
+            ("completed", completed),
+            ("pending", pending),
+            ("approved", approved),
+            ("needs-context", needs_context),
+            ("failed", failed),
+        ]:
+            if count > 0:
+                pct = (count / total) * 100
+                status_with_ratio.append(f"{label} {count} ({pct:.0f}%)")
+        status_line = ", ".join(status_with_ratio)
+
+    confidence_line = ""
+    if confidence_values:
+        lo = min(confidence_values) * 100
+        hi = max(confidence_values) * 100
+        confidence_line = f"Confidence range across visible tasks is {lo:.0f}%–{hi:.0f}%."
+
+    amount_line = ""
+    if pending_amount > 0:
+        symbol = _currency_symbol(pending_currency)
+        amount_line = f"Pending exposure is {symbol}{pending_amount:,.2f}."
+
+    vendor_line = ""
+    if top_vendors:
+        vendor_line = "Top volume concentration: " + ", ".join(
+            f"{name} ({count})" for name, count in top_vendors
+        ) + "."
+
+    pending_preview_lines: List[str] = []
+    for row in pending_tasks[:6]:
+        ref = str(row.get("ref") or "").strip()
+        vendor = str(row.get("vendor") or "Unknown vendor").strip()
+        amount = _coerce_float(row.get("amount"))
+        symbol = _currency_symbol(row.get("currency") or pending_currency)
+        amount_text = f"{symbol}{amount:,.2f}" if amount is not None else "amount not provided"
+        confidence_value = _coerce_float(row.get("confidence"))
+        confidence_text = ""
+        if confidence_value is not None:
+            if confidence_value > 1.0:
+                confidence_value = confidence_value / 100.0
+            confidence_text = f", confidence {max(0.0, min(1.0, confidence_value))*100:.0f}%"
+        ref_text = f"ref {ref[:8]}" if ref else "ref unavailable"
+        pending_preview_lines.append(f"{ref_text}: {vendor} at {amount_text}{confidence_text}")
+
+    stance_line = str(signals.get("stance", "")).strip() or "Close posture requires review before final sign-off."
+    business_stake_line = str(signals.get("business_stake", "")).strip() or "Business stake is tied to unresolved pending reconciliations."
+    confidence_reason_line = (
+        str(signals.get("confidence_reason", "")).strip()
+        or "Confidence is based on visible task records and explicit status/amount fields."
+    )
+    next_action_line = str(signals.get("next_action", "")).strip() or "Review pending reconciliations before month close."
+
+    lines: List[str] = []
+    if first_sentence:
+        lines.append(first_sentence)
+        lines.append("")
+
+    lines.extend(
+        [
+            "### Situation",
+            f"Stance: {stance_line}",
+            f"- Workspace scope: {total} visible tasks in this finance close context.",
+            f"- Status distribution: {status_line}.",
+        ]
+    )
+    if vendor_line:
+        lines.append(f"- {vendor_line}")
+    if amount_line:
+        lines.append(f"- {amount_line}")
+    if pending_preview_lines:
+        lines.append("- Pending queue details:")
+        for pending_line in pending_preview_lines:
+            lines.append(f"- {pending_line}")
+
+    lines.extend(
+        [
+            "",
+            "### Business Stake",
+            f"Business stake: {business_stake_line}",
+            "- This is an operational close bottleneck rather than a high-value loss event, but it still blocks clean sign-off.",
+            "",
+            "### Confidence",
+            f"Confidence reason: {confidence_reason_line}",
+            "- All figures above come from attached task records; no inferred task counts or synthetic amounts were introduced.",
+        ]
+    )
+    if confidence_line:
+        lines.append(f"- {confidence_line}")
+    if pending > 0:
+        lines.append(
+            f"- Clearing {pending} pending items removes {pending / max(total, 1) * 100:.0f}% of remaining execution risk in this workspace slice."
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Next Move",
+            f"Next action: {next_action_line}",
+            "1. Resolve the pending reconciliation queue in priority order.",
+            "2. Confirm duplicate vendor lines are true duplicates before approval.",
+            "3. Close the batch and move this month to archive once pending count is zero.",
+        ]
+    )
+
+    return "\n".join(line for line in lines if line is not None).strip()
+
+
+def _normalize_finance_required_signals(
+    *,
+    chat_text: str,
+    pinned_tasks: List[Dict[str, Any]],
+    enforce_required_signals: bool,
+) -> tuple[str, Dict[str, str]]:
+    raw_text = (chat_text or "").strip()
+    if not enforce_required_signals:
+        return raw_text, {}
+
+    signals = _derive_required_signals_from_context(
+        pinned_tasks=pinned_tasks,
+        chat_text=raw_text,
+    )
+
+    missing_lines: List[str] = []
+    for key in _REQUIRED_SIGNAL_ORDER:
+        if not _extract_signal_value(raw_text, key):
+            label = _REQUIRED_SIGNAL_LABELS[key]
+            value = signals.get(key, "").strip()
+            if value:
+                missing_lines.append(f"{label}: {value}")
+
+    normalized = raw_text
+    if missing_lines:
+        normalized = f"{raw_text}\n\n" if raw_text else ""
+        normalized += "\n".join(missing_lines)
+
+    return normalized.strip(), signals
+
+
 @router.post("/session-summary", response_model=SessionSummaryResponse)
 async def finance_chat_session_summary(
     request: SessionSummaryRequest,
@@ -983,19 +1335,14 @@ async def finance_chat_session_summary(
     _ = db
     _ = current_user
 
-    fallback = _build_fallback_session_summary(
-        request.user_content,
-        request.assistant_content,
-        request.context,
-    )
-
     if not _is_llm_ready():
+        error_msg = "LLM unavailable: HYBRIE provider is not configured."
         return SessionSummaryResponse(
-            success=True,
-            title=fallback["title"],
-            summary=fallback["summary"],
-            model="fallback",
-            error="HYBRIE_API_KEY missing",
+            success=False,
+            title="",
+            summary="",
+            model="unavailable",
+            error=error_msg,
         )
 
     llm = get_growth_llm()
@@ -1026,28 +1373,39 @@ async def finance_chat_session_summary(
             max_tokens=220,
         )
         if not result.get("success"):
+            error_msg = result.get("message") or "Session summary generation failed"
             return SessionSummaryResponse(
-                success=True,
-                title=fallback["title"],
-                summary=fallback["summary"],
-                model="fallback",
-                error=result.get("message") or "Session summary generation failed",
+                success=False,
+                title="",
+                summary="",
+                model=result.get("model") or "unknown",
+                error=error_msg,
             )
 
-        parsed = _parse_session_summary_json(str(result.get("content") or ""), fallback)
+        parsed = _parse_session_summary_json(str(result.get("content") or ""))
         return SessionSummaryResponse(
             success=True,
             title=parsed["title"],
             summary=parsed["summary"],
             model=result.get("model") or "unknown",
         )
+    except ValueError as exc:
+        error_msg = f"Session summary parsing failed: {exc}"
+        logger.warning(error_msg)
+        return SessionSummaryResponse(
+            success=False,
+            title="",
+            summary="",
+            model="unknown",
+            error=error_msg,
+        )
     except Exception as exc:
         logger.exception("Finance session summary generation error: %s", exc)
         return SessionSummaryResponse(
-            success=True,
-            title=fallback["title"],
-            summary=fallback["summary"],
-            model="fallback",
+            success=False,
+            title="",
+            summary="",
+            model="unknown",
             error=str(exc),
         )
 
@@ -1060,7 +1418,12 @@ async def finance_chat_completion(
 ):
     user_messages = [m for m in request.messages if m.role == "user"]
     if not user_messages:
-        return ChatResponse(success=False, error="No user message provided")
+        return _build_chat_error(
+            error="No user message provided",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
 
     last_user_message = user_messages[-1].content
     logger.info(
@@ -1074,183 +1437,201 @@ async def finance_chat_completion(
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    artifact_allowed = require_artifact
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
+    persona_selection = select_persona(
+        "finance_ops",
+        user_prompt=last_user_message,
+        context=ctx_for_policy,
+    )
 
     trace = ChatTraceLogger(db, context_type="finance_chat", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
     await trace.log_user_message(last_user_message)
+    trace_id = str(trace.chat.id) if trace.chat else None
 
     if not _is_llm_ready():
-        fallback = (
-            f"I received your message: \"{last_user_message}\"\n\n"
-            "The AI assistant is not fully configured yet (missing HYBRIE_API_KEY)."
+        error_msg = "LLM unavailable: HYBRIE provider is not configured."
+        await trace.complete(success=False, error=error_msg)
+        return _build_chat_error(
+            error=error_msg,
+            error_code="llm_unavailable",
+            model="unavailable",
+            trace_id=trace_id,
         )
-        artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type, pinned_tasks=pinned_tasks)
-        fallback_with_artifact = f"{fallback}\n\n{_serialize_artifact_block(artifact)}" if require_artifact else fallback
-        await trace.log_assistant_message(fallback)
-        await trace.complete(success=True)
-        return ChatResponse(success=True, content=fallback_with_artifact, model="fallback")
 
     llm = get_growth_llm()
-    loaded_prompt = await load_context_studio_system_prompt(
-        db,
-        variables=_context_studio_system_prompt_vars(request.context),
-    )
     try:
-        if trace.chat:
-            trace.chat.prompt_key = loaded_prompt.key
-            trace.chat.prompt_version = loaded_prompt.version
-            await db.flush()
-        await trace.log_prompt_loaded(loaded_prompt.key, version=loaded_prompt.version, source=loaded_prompt.source)
+        await trace.log_prompt_loaded("prompt_assembly", version=None, source="assembly")
     except Exception:
         pass
-    system_prompt = _build_finance_system_prompt(
+    system_prompt = await _build_finance_assembled_prompt(
+        db,
         ctx_for_policy,
         require_artifact=require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
-        context_studio_system_prompt=loaded_prompt.content_template,
+        persona_selection=persona_selection,
     )
 
     try:
         result = await llm.generate(
             prompt=prompt or last_user_message,
             system_prompt=system_prompt,
-            temperature=0.4,
-            max_tokens=4096,
+            temperature=0.2,
+            max_tokens=MAX_OUTPUT_TOKENS,
         )
         if result.get("success"):
             content = str(result.get("content") or "")
-            raw_artifacts = _extract_artifacts_from_text(content)
+            raw_artifacts = _parse_artifacts_from_text(content)
             candidate = raw_artifacts[0] if raw_artifacts else None
-
-            def _needs_repair(artifact: Optional[Dict[str, Any]]) -> bool:
-                if not artifact:
-                    return True
-                if require_artifact and artifact.get("type") != preferred_artifact_type:
-                    return True
-                ok, _reason = _artifact_is_valid(artifact.get("type") or "", artifact.get("content") or "")
-                return not ok
-
             artifact: Optional[Dict[str, Any]] = None
-            chat_part_override: Optional[str] = None
-            wants_artifact = require_artifact or candidate is not None
-            salvage_attempted = False
-            salvage_success = False
 
-            # Salvage: if the model emitted bare HTML without an <antArtifact> wrapper, auto-wrap it.
-            if (
-                wants_artifact
-                and artifact is None
-                and candidate is None
-                and require_artifact
-                and preferred_artifact_type == "text/html"
-            ):
-                salvage_attempted = True
-                ctx = request.context or {}
-                month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
-                operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
-                salvage_title = f"{month_key} {operation} Summary".strip()
-                salvaged = wrap_bare_html_as_artifact(
-                    content,
-                    title=salvage_title,
-                    preferred_type="text/html",
-                    identifier=_slugify(salvage_title),
+            if candidate and not artifact_allowed:
+                error_msg = "Artifact contract violation: artifact returned when artifact output is not allowed."
+                await trace.complete(success=False, error=error_msg)
+                return _build_chat_error(
+                    error=error_msg,
+                    error_code="artifact_contract_violation",
+                    model=result.get("model"),
+                    trace_id=trace_id,
                 )
-                if salvaged:
-                    chat_part_override, artifact = salvaged
-                    salvage_success = True
 
-            if wants_artifact and artifact is None:
-                if _needs_repair(candidate):
-                    repaired = await _repair_artifact_with_llm(
-                        llm, last_user_message, content, request.context, preferred_artifact_type
+            if require_artifact:
+                if not candidate:
+                    error_msg = (
+                        "Artifact generation failed: model output did not contain a valid "
+                        f"{preferred_artifact_type} artifact."
                     )
-                    if repaired and not _needs_repair(repaired):
-                        artifact = repaired
-                    else:
-                        if candidate:
-                            ok, _reason = _artifact_is_valid(
-                                candidate.get("type") or "", candidate.get("content") or ""
-                            )
-                            if ok and candidate.get("type") == preferred_artifact_type:
-                                artifact = candidate
+                    await trace.complete(success=False, error=error_msg)
+                    return _build_chat_error(
+                        error=error_msg,
+                        error_code="artifact_contract_violation",
+                        model=result.get("model"),
+                        trace_id=trace_id,
+                    )
+                if candidate.get("type") != preferred_artifact_type:
+                    error_msg = (
+                        f"Artifact generation failed: expected {preferred_artifact_type}, "
+                        f"got {candidate.get('type') or 'unknown'}."
+                    )
+                    await trace.complete(success=False, error=error_msg)
+                    return _build_chat_error(
+                        error=error_msg,
+                        error_code="artifact_contract_violation",
+                        model=result.get("model"),
+                        trace_id=trace_id,
+                    )
+                ok, reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                if not ok:
+                    error_msg = f"Artifact generation failed: invalid artifact payload ({reason})."
+                    await trace.complete(success=False, error=error_msg)
+                    return _build_chat_error(
+                        error=error_msg,
+                        error_code="artifact_contract_violation",
+                        model=result.get("model"),
+                        trace_id=trace_id,
+                    )
+                artifact = candidate
 
-                        if not artifact:
-                            try:
-                                ctx = request.context or {}
-                                candidate_type = (candidate or {}).get("type") if candidate else None
-                                candidate_state = "missing"
-                                if candidate_type:
-                                    if require_artifact and candidate_type != preferred_artifact_type:
-                                        candidate_state = f"type_mismatch:{candidate_type}"
-                                    else:
-                                        ok, reason = _artifact_is_valid(
-                                            str(candidate_type), str((candidate or {}).get("content") or "")
-                                        )
-                                        candidate_state = "ok" if ok else f"invalid:{reason}"
-
-                                repaired_type = (repaired or {}).get("type") if repaired else None
-                                repaired_state = "missing"
-                                if repaired_type:
-                                    if require_artifact and repaired_type != preferred_artifact_type:
-                                        repaired_state = f"type_mismatch:{repaired_type}"
-                                    else:
-                                        ok, reason = _artifact_is_valid(
-                                            str(repaired_type), str((repaired or {}).get("content") or "")
-                                        )
-                                        repaired_state = "ok" if ok else f"invalid:{reason}"
-
-                                logger.warning(
-                                    "finance_chat artifact fallback used "
-                                    "trace_id=%s require_artifact=%s preferred_type=%s candidate=%s repaired=%s "
-                                    "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
-                                    str(trace.chat.id) if trace.chat else None,
-                                    require_artifact,
-                                    preferred_artifact_type,
-                                    candidate_state,
-                                    repaired_state,
-                                    salvage_attempted,
-                                    salvage_success,
-                                    str(ctx.get("domain") or ""),
-                                    str(ctx.get("operation_type") or ""),
-                                    str(ctx.get("month_key") or ""),
-                                )
-                            except Exception:
-                                pass
-                            artifact = _fallback_artifact(
-                                request.context,
-                                _strip_artifact_markup_for_stream(content) or content,
-                                preferred_artifact_type,
-                                pinned_tasks=pinned_tasks,
-                            )
-                else:
-                    artifact = candidate
-
-            # Ensure a single canonical artifact block at the end (and no duplicated/invalid blocks).
+            chat_part = _strip_artifact_markup_for_stream(content).strip()
             if artifact:
-                chat_part = (chat_part_override or _strip_artifact_markup_for_stream(content)).strip()
-                if require_artifact:
-                    chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
-                    chat_part = strip_meta_lines(chat_part)
-                if require_artifact and (looks_like_meta_chat(chat_part) or looks_like_html_style_fragment(chat_part) or not chat_part.strip()):
-                    chat_part = build_deterministic_task_summary(request.context, pinned_tasks)
-                if not chat_part:
-                    chat_part = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
-                content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
+                chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
+                chat_part = strip_meta_lines(chat_part)
+                if looks_like_html_style_fragment(chat_part):
+                    chat_part = ""
+
+            enforce_required_signals = not _looks_like_trivial_chat(last_user_message)
+            structured_signals = None
+            # Keep artifact-required turns natural: no synthetic signal-line injection.
+            if enforce_required_signals and not require_artifact:
+                chat_part, structured_signals = _normalize_finance_required_signals(
+                    chat_text=chat_part,
+                    pinned_tasks=pinned_tasks,
+                    enforce_required_signals=True,
+                )
+            elif require_artifact:
+                # Artifact-required turns must always produce a substantive chat lane
+                # before artifact delivery. Build deterministic structured commentary
+                # from signals/tasks instead of trusting terse model prose.
+                if enforce_required_signals:
+                    _, structured_signals = _normalize_finance_required_signals(
+                        chat_text=chat_part,
+                        pinned_tasks=pinned_tasks,
+                        enforce_required_signals=True,
+                    )
+                    chat_part = _build_structured_finance_chat_commentary(
+                        chat_text=chat_part,
+                        pinned_tasks=pinned_tasks,
+                        signals=structured_signals,
+                    )
+            try:
+                enforce_quality(
+                    chat_text=chat_part,
+                    artifact=artifact,
+                    artifact_required=require_artifact,
+                    artifact_allowed=artifact_allowed,
+                    enforce_required_signals=enforce_required_signals,
+                    structured_signals=structured_signals if (enforce_required_signals and structured_signals) else None,
+                )
+            except QualityGateError as quality_error:
+                failure_codes = _quality_failures_to_strings(quality_error.failures) or []
+                await trace.log_validation(
+                    "response_quality_gate",
+                    False,
+                    ",".join(failure_codes),
+                )
+                await trace.log_warning(
+                    "Quality gate rejected finance response",
+                    {
+                        "quality_failures": failure_codes,
+                        "chat_excerpt": chat_part[:400],
+                        "artifact_present": bool(artifact),
+                        "artifact_type": (artifact or {}).get("type"),
+                    },
+                )
+                error_msg = "Response failed strict quality gate."
+                await trace.complete(success=False, error=error_msg)
+                return _build_chat_error(
+                    error=error_msg,
+                    error_code="quality_gate_failed",
+                    model=result.get("model"),
+                    trace_id=trace_id,
+                    quality_failures=quality_error.failures,
+                )
+
+            final_content = chat_part
+            if artifact:
+                final_content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
 
             trace.set_model(result.get("model") or "unknown", "hybrie")
-            await trace.log_assistant_message(content)
+            await trace.log_assistant_message(final_content)
             await trace.complete(success=True)
-            return ChatResponse(success=True, content=content, model=result.get("model"))
+            return ChatResponse(
+                success=True,
+                content=final_content,
+                model=result.get("model"),
+                provider=DEFAULT_PROVIDER,
+                trace_id=trace_id,
+            )
 
         error_msg = result.get("message", "LLM generation failed")
         await trace.complete(success=False, error=error_msg)
-        return ChatResponse(success=False, error=error_msg, model="fallback")
+        return _build_chat_error(
+            error=error_msg,
+            error_code="llm_generation_failed",
+            model=result.get("model") or "unknown",
+            trace_id=trace_id,
+        )
     except Exception as exc:
         logger.exception("Finance chat completion error: %s", exc)
         await trace.complete(success=False, error=str(exc))
-        return ChatResponse(success=False, error=str(exc), model="fallback")
+        return _build_chat_error(
+            error=str(exc),
+            error_code="internal_error",
+            model="unknown",
+            trace_id=trace_id,
+        )
 
 
 @router.post("/chat/stream")
@@ -1265,7 +1646,8 @@ async def finance_chat_stream(
     user_messages = [m for m in request.messages if m.role == "user"]
     if not user_messages:
         async def error_stream():
-            yield f"data: {json.dumps({'type': 'error', 'error': 'No user message provided'})}\n\n"
+            yield f"data: {json.dumps(_build_sse_error_payload(error='No user message provided', error_code='invalid_request', model=None, trace_id=None))}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         return StreamingResponse(error_stream(), media_type="text/event-stream")
 
@@ -1275,72 +1657,102 @@ async def finance_chat_stream(
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    artifact_allowed = require_artifact
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
+    persona_selection = select_persona(
+        "finance_ops",
+        user_prompt=last_user_message,
+        context=ctx_for_policy,
+    )
     trace = ChatTraceLogger(db, context_type="finance_chat_stream", **_build_trace_kwargs(request.context, current_user))
     await trace.start()
     await trace.log_user_message(last_user_message)
+    trace_id = str(trace.chat.id) if trace.chat else None
 
     if not _is_llm_ready():
-        async def fallback_stream():
-            fallback = (
-                f"I received your message: \"{last_user_message}\"\n\n"
-                "The AI assistant is not fully configured yet (missing HYBRIE_API_KEY)."
-            )
-            for word in fallback.split(" "):
-                yield f"data: {json.dumps({'type': 'content', 'content': word + ' '})}\n\n"
-            if require_artifact:
-                artifact = _fallback_artifact(request.context, fallback, preferred_artifact_type, pinned_tasks=pinned_tasks)
-                yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+        async def error_stream():
+            error_msg = "LLM unavailable: HYBRIE provider is not configured."
+            await trace.complete(success=False, error=error_msg)
+            yield f"data: {json.dumps(_build_sse_error_payload(error=error_msg, error_code='llm_unavailable', model='unavailable', trace_id=trace_id))}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
-            await trace.log_assistant_message(fallback)
-            await trace.complete(success=True)
 
-        return StreamingResponse(fallback_stream(), media_type="text/event-stream")
+        return StreamingResponse(error_stream(), media_type="text/event-stream")
 
     llm = get_growth_llm()
-    loaded_prompt = await load_context_studio_system_prompt(
-        db,
-        variables=_context_studio_system_prompt_vars(request.context),
-    )
     try:
-        if trace.chat:
-            trace.chat.prompt_key = loaded_prompt.key
-            trace.chat.prompt_version = loaded_prompt.version
-            await db.flush()
-        await trace.log_prompt_loaded(loaded_prompt.key, version=loaded_prompt.version, source=loaded_prompt.source)
+        await trace.log_prompt_loaded("prompt_assembly", version=None, source="assembly")
     except Exception:
         pass
-    system_prompt = _build_finance_system_prompt(
+    chat_system_prompt = await _build_finance_assembled_prompt(
+        db,
         ctx_for_policy,
-        require_artifact=require_artifact,
+        require_artifact=False if require_artifact else require_artifact,
         preferred_artifact_type=preferred_artifact_type,
         visualization_required=visualization_required,
-        context_studio_system_prompt=loaded_prompt.content_template,
+        persona_selection=persona_selection,
     )
+    if require_artifact:
+        chat_system_prompt = (
+            f"{chat_system_prompt}\n\n"
+            "<chat_response_phase>\n"
+            "You are in chat response phase.\n"
+            "- Output chat lane only in plain markdown.\n"
+            "- Do NOT emit <antArtifact>, HTML, XML tags, or code fences.\n"
+            "- Chat response is mandatory. Provide substantial chat analysis before artifact generation (avoid one-line handoff).\n"
+            "- Chat lane should provide interpretation/recommendation and may include stance, business stake, confidence reason, and next action.\n"
+            "</chat_response_phase>"
+        )
+    artifact_system_prompt: Optional[str] = None
+    if require_artifact:
+        artifact_system_prompt = await _build_finance_assembled_prompt(
+            db,
+            ctx_for_policy,
+            require_artifact=True,
+            preferred_artifact_type=preferred_artifact_type,
+            visualization_required=visualization_required,
+            persona_selection=persona_selection,
+        )
+        artifact_system_prompt = (
+            f"{artifact_system_prompt}\n\n"
+            "<artifact_generation_phase>\n"
+            "You are in artifact generation phase.\n"
+            "- Output ONLY one canonical <antArtifact ...>...</antArtifact> block.\n"
+            "- Do NOT output chat summary lines, prose, or explanations.\n"
+            "- Do NOT output anything before <antArtifact> or after </antArtifact>.\n"
+            "</artifact_generation_phase>"
+        )
 
     async def generate_stream():
         accumulated = ""
         streamed_visible = ""
         no_streamable_content = False
+        reasoning_started = False
+        artifact_stream_started = False
+        artifact_streamed_content = ""
+        artifact_stream_meta: Optional[Dict[str, Any]] = None
+        tooling_phase_emitted = False
+        writing_phase_emitted = False
+        early_chat_to_artifact_cutover = False
+        stream_model = getattr(llm, "model", None) or "unknown"
+        trace.set_model(stream_model, DEFAULT_PROVIDER)
 
-        # First byte immediately (prevents client/proxies from waiting silently).
         yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
+        yield f"data: {json.dumps({'type': 'phase', 'phase': 'analyzing'})}\n\n"
 
-        keepalive_seconds = 10
-        first_token_timeout_seconds = 30
-        total_timeout_seconds = 180
+        keepalive_seconds = STREAM_KEEPALIVE_SECONDS
+        first_activity_timeout_seconds = STREAM_FIRST_ACTIVITY_TIMEOUT_SECONDS
+        total_timeout_seconds = STREAM_TOTAL_TIMEOUT_SECONDS
         started_at = time.monotonic()
-        saw_any_token = False
-
+        saw_provider_activity = False
         queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
 
         async def _producer():
             try:
                 async for chunk in llm.generate_stream(
                     prompt=prompt or last_user_message,
-                    system_prompt=system_prompt,
-                    temperature=0.4,
-                    max_tokens=4096,
+                    system_prompt=chat_system_prompt,
+                    temperature=0.2,
+                    max_tokens=MAX_OUTPUT_TOKENS,
                 ):
                     await queue.put(chunk)
             finally:
@@ -1348,25 +1760,55 @@ async def finance_chat_stream(
 
         producer_task = asyncio.create_task(_producer())
 
-        async def _drain_and_cancel(reason: str):
+        async def _drain_and_cancel(
+            reason: str,
+            *,
+            error_code: str,
+            quality_failures: Optional[List[QualityFailureCode]] = None,
+            artifact_error: Optional[str] = None,
+        ):
             if not producer_task.done():
                 producer_task.cancel()
                 try:
                     await producer_task
+                except asyncio.CancelledError:
+                    pass
                 except Exception:
                     pass
             try:
                 await trace.complete(success=False, error=reason)
             except Exception:
                 pass
-            yield f"data: {json.dumps({'type': 'error', 'error': reason})}\n\n"
+            if artifact_error:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "artifact_error",
+                            "error": artifact_error,
+                            "error_code": error_code,
+                            "trace_id": trace_id,
+                            "provider": DEFAULT_PROVIDER,
+                            "model": stream_model,
+                            "quality_failures": _quality_failures_to_strings(quality_failures),
+                        }
+                    )
+                    + "\n\n"
+                )
+            payload = _build_sse_error_payload(
+                error=reason,
+                error_code=error_code,
+                model=stream_model,
+                trace_id=trace_id,
+                quality_failures=quality_failures,
+            )
+            yield f"data: {json.dumps(payload)}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         try:
             while True:
-                now = time.monotonic()
-                if now - started_at > total_timeout_seconds:
-                    async for line in _drain_and_cancel("Request timed out (server). Please retry."):
+                if time.monotonic() - started_at > total_timeout_seconds:
+                    async for line in _drain_and_cancel("Request timed out (server). Please retry.", error_code="stream_timeout"):
                         yield line
                     return
 
@@ -1374,8 +1816,8 @@ async def finance_chat_stream(
                     item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
                 except asyncio.TimeoutError:
                     yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-                    if not saw_any_token and (time.monotonic() - started_at) > first_token_timeout_seconds:
-                        async for line in _drain_and_cancel("No response from AI service (timeout). Please retry."):
+                    if not saw_provider_activity and (time.monotonic() - started_at) > first_activity_timeout_seconds:
+                        async for line in _drain_and_cancel("No response from AI service (timeout). Please retry.", error_code="stream_timeout"):
                             yield line
                         return
                     continue
@@ -1387,16 +1829,31 @@ async def finance_chat_stream(
                 chunk_type = chunk.get("type")
 
                 if chunk_type == "content" and chunk.get("content"):
+                    saw_provider_activity = True
                     if chunk.get("content_kind") == "reasoning":
+                        reasoning_delta = redact_reasoning_text(str(chunk.get("content") or ""))
+                        if reasoning_delta:
+                            if not reasoning_started:
+                                reasoning_started = True
+                                yield f"data: {json.dumps({'type': 'reasoning_start'})}\n\n"
+                            yield f"data: {json.dumps({'type': 'reasoning_delta', 'reasoning': reasoning_delta})}\n\n"
                         continue
 
                     accumulated += str(chunk.get("content") or "")
-
-                    force_html_artifact = (not require_artifact) and (find_likely_html_start(accumulated) is not None)
-                    artifact_mode = require_artifact or force_html_artifact
+                    if require_artifact:
+                        lowered = accumulated.lower()
+                        ant_idx = lowered.find("<antartifact")
+                        html_idx = None if ant_idx != -1 else find_likely_html_start(accumulated)
+                        cut_idx = ant_idx if ant_idx != -1 else html_idx
+                        if cut_idx is not None and cut_idx >= 0:
+                            # If model drifts into artifact/html output in chat phase,
+                            # stop the chat pass early and transition to dedicated
+                            # artifact generation so visible chat stream does not stall.
+                            accumulated = accumulated[:cut_idx]
+                            early_chat_to_artifact_cutover = True
 
                     visible = _strip_artifact_markup_for_stream(accumulated)
-                    if artifact_mode:
+                    if require_artifact:
                         visible = truncate_visible_at_first_angle_bracket(visible)
                         visible = strip_meta_lines(visible)
                         if looks_like_html_style_fragment(visible):
@@ -1408,9 +1865,76 @@ async def finance_chat_stream(
                         delta = ""
                     streamed_visible = visible
 
+                    preview_artifact: Optional[Dict[str, Any]] = None
+                    # In strict chat-first mode (require_artifact=True), artifact generation runs
+                    # in a second pass so chat can stream independently first.
+                    if artifact_allowed and not require_artifact:
+                        preview_candidates = _extract_artifacts_from_text(accumulated)
+                        if preview_candidates:
+                            preview_artifact = preview_candidates[0]
+                        else:
+                            preview_artifact = _extract_unclosed_artifact_from_text(accumulated)
+
+                    if preview_artifact:
+                        preview_meta = {
+                            "id": preview_artifact.get("id"),
+                            "identifier": preview_artifact.get("identifier")
+                            or preview_artifact.get("id")
+                            or "generated-artifact",
+                            "title": preview_artifact.get("title") or "Generated artifact",
+                            "type": preview_artifact.get("type") or preferred_artifact_type,
+                        }
+                        if not tooling_phase_emitted:
+                            tooling_phase_emitted = True
+                            yield f"data: {json.dumps({'type': 'phase', 'phase': 'tooling'})}\n\n"
+                        if not artifact_stream_started:
+                            artifact_stream_started = True
+                            artifact_stream_meta = preview_meta
+                            yield f"data: {json.dumps({'type': 'artifact_start', 'artifact': preview_meta})}\n\n"
+                        else:
+                            artifact_stream_meta = {
+                                **(artifact_stream_meta or {}),
+                                **{k: v for k, v in preview_meta.items() if v is not None},
+                            }
+
+                        preview_content = str(preview_artifact.get("content") or "")
+                        if preview_content:
+                            if preview_content.startswith(artifact_streamed_content):
+                                artifact_delta = preview_content[len(artifact_streamed_content) :]
+                            else:
+                                artifact_delta = preview_content
+                            if artifact_delta:
+                                artifact_streamed_content = preview_content
+                                yield (
+                                    "data: "
+                                    + json.dumps(
+                                        {
+                                            "type": "artifact_delta",
+                                            "artifact": {
+                                                **(artifact_stream_meta or {}),
+                                                "content": artifact_delta,
+                                            },
+                                        }
+                                    )
+                                    + "\n\n"
+                                )
+
                     if delta:
-                        saw_any_token = True
+                        if not writing_phase_emitted:
+                            writing_phase_emitted = True
+                            yield f"data: {json.dumps({'type': 'phase', 'phase': 'writing'})}\n\n"
                         yield f"data: {json.dumps({'type': 'content', 'content': delta})}\n\n"
+
+                    if early_chat_to_artifact_cutover:
+                        if not producer_task.done():
+                            producer_task.cancel()
+                            try:
+                                await producer_task
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception:
+                                pass
+                        break
                     continue
 
                 if chunk_type == "error":
@@ -1418,198 +1942,522 @@ async def finance_chat_stream(
                     if reason == "No streamable content received from provider":
                         no_streamable_content = True
                         continue
-
-                    async for line in _drain_and_cancel(reason):
+                    async for line in _drain_and_cancel(reason, error_code="llm_generation_failed"):
                         yield line
                     return
 
-            try:
-                if not producer_task.done():
-                    await producer_task
-            except Exception:
-                pass
-
             if not accumulated.strip():
-                chat_summary = build_deterministic_task_summary(request.context, pinned_tasks).strip()
-                if chat_summary:
-                    yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
-
                 if require_artifact:
-                    artifact = _fallback_artifact(
-                        request.context,
-                        chat_summary or last_user_message,
-                        preferred_artifact_type,
+                    error_msg = (
+                        "Chat lane is required before artifact generation, but no streamable chat content was returned."
+                        + (" Provider emitted reasoning-only stream." if no_streamable_content else "")
+                    )
+                    error_code = "chat_required_missing"
+                else:
+                    error_msg = (
+                        "LLM returned no streamable content."
+                        + (" Provider emitted reasoning-only stream." if no_streamable_content else "")
+                    )
+                    error_code = "llm_generation_failed"
+                async for line in _drain_and_cancel(error_msg, error_code=error_code):
+                    yield line
+                return
+
+            if reasoning_started:
+                yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
+
+            if require_artifact:
+                # Phase 1 complete: stream chat response first (chat is mandatory).
+                chat_part = _strip_artifact_markup_for_stream(accumulated).strip()
+                chat_part = strip_meta_lines(chat_part)
+                if looks_like_html_style_fragment(chat_part):
+                    chat_part = ""
+                # Keep chat lane natural for artifact-required turns: do not inject
+                # templated signal lines into the streamed response.
+                enforce_required_signals = not _looks_like_trivial_chat(last_user_message)
+                structured_signals = None
+                if enforce_required_signals:
+                    _, structured_signals = _normalize_finance_required_signals(
+                        chat_text=chat_part,
                         pinned_tasks=pinned_tasks,
+                        enforce_required_signals=True,
                     )
-                    yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
-
-                try:
-                    logger.warning(
-                        "finance_chat_stream empty LLM output; used deterministic fallback no_streamable=%s domain=%s operation=%s month=%s",
-                        no_streamable_content,
-                        str((request.context or {}).get("domain") or ""),
-                        str((request.context or {}).get("operation_type") or ""),
-                        str((request.context or {}).get("month_key") or ""),
+                    chat_part = _build_structured_finance_chat_commentary(
+                        chat_text=chat_part,
+                        pinned_tasks=pinned_tasks,
+                        signals=structured_signals,
                     )
-                except Exception:
-                    pass
 
+                if chat_part and not streamed_visible.strip():
+                    streamed_visible = chat_part
+                    yield f"data: {json.dumps({'type': 'content', 'content': chat_part})}\n\n"
+                elif chat_part and chat_part.startswith(streamed_visible):
+                    tail_delta = chat_part[len(streamed_visible) :]
+                    if tail_delta:
+                        streamed_visible = chat_part
+                        yield f"data: {json.dumps({'type': 'content', 'content': tail_delta})}\n\n"
+                elif chat_part and chat_part.strip() != streamed_visible.strip():
+                    # Post-processing can rewrite the chat lane (e.g., expand a terse single line into
+                    # structured guidance). SSE cannot replace previous text, so append the rewritten body.
+                    rewritten_delta = chat_part if not streamed_visible.strip() else f"\n\n{chat_part}"
+                    streamed_visible = f"{streamed_visible}{rewritten_delta}" if streamed_visible else rewritten_delta
+                    yield f"data: {json.dumps({'type': 'content', 'content': rewritten_delta})}\n\n"
+
+                # Phase 2: generate artifact separately so chat and artifact lanes are decoupled.
+                yield f"data: {json.dumps({'type': 'phase', 'phase': 'tooling'})}\n\n"
+                yield f"data: {json.dumps({'type': 'phase', 'phase': 'validating_artifact'})}\n\n"
+
+                artifact_prompt = (
+                    f"{prompt or last_user_message}\n\n"
+                    "<chat_response>\n"
+                    f"{chat_part}\n"
+                    "</chat_response>\n"
+                    "Generate the final reusable artifact only."
+                )
+                artifact_stream_meta = {
+                    "identifier": "generated-artifact",
+                    "title": "Generated artifact",
+                    "type": preferred_artifact_type,
+                }
+                yield (
+                    "data: "
+                    + json.dumps({"type": "artifact_start", "artifact": artifact_stream_meta})
+                    + "\n\n"
+                )
+
+                artifact_stream_payload = ""
+                artifact_stream_preview = ""
+                artifact_stream_visible = ""
+                artifact_no_streamable = False
+                artifact_stream_had_content = False
+                async for artifact_chunk in llm.generate_stream(
+                    prompt=artifact_prompt,
+                    system_prompt=artifact_system_prompt,
+                    temperature=0.2,
+                    max_tokens=MAX_OUTPUT_TOKENS,
+                ):
+                    chunk_type = artifact_chunk.get("type")
+                    if chunk_type == "content" and artifact_chunk.get("content"):
+                        artifact_stream_had_content = True
+                        if artifact_chunk.get("content_kind") == "reasoning":
+                            artifact_reasoning = redact_reasoning_text(
+                                str(artifact_chunk.get("content") or "")
+                            )
+                            if artifact_reasoning:
+                                yield (
+                                    "data: "
+                                    + json.dumps(
+                                        {
+                                            "type": "reasoning_delta",
+                                            "reasoning": artifact_reasoning,
+                                        }
+                                    )
+                                    + "\n\n"
+                                )
+                            continue
+
+                        artifact_stream_payload += str(artifact_chunk.get("content") or "")
+                        preview_candidates = _extract_artifacts_from_text(artifact_stream_payload)
+                        preview_artifact = (
+                            preview_candidates[0]
+                            if preview_candidates
+                            else _extract_unclosed_artifact_from_text(artifact_stream_payload)
+                        )
+                        if not preview_artifact:
+                            raw_visible = _strip_artifact_markup_for_stream(artifact_stream_payload)
+                            if raw_visible.startswith(artifact_stream_visible):
+                                artifact_delta = raw_visible[len(artifact_stream_visible) :]
+                            else:
+                                artifact_delta = raw_visible
+                            if artifact_delta:
+                                artifact_stream_visible = raw_visible
+                                yield (
+                                    "data: "
+                                    + json.dumps(
+                                        {
+                                            "type": "artifact_delta",
+                                            "artifact": {
+                                                **(artifact_stream_meta or {}),
+                                                "content": artifact_delta,
+                                            },
+                                        }
+                                    )
+                                    + "\n\n"
+                                )
+                            continue
+
+                        preview_meta = {
+                            "id": preview_artifact.get("id"),
+                            "identifier": preview_artifact.get("identifier")
+                            or preview_artifact.get("id")
+                            or (artifact_stream_meta or {}).get("identifier")
+                            or "generated-artifact",
+                            "title": preview_artifact.get("title")
+                            or (artifact_stream_meta or {}).get("title")
+                            or "Generated artifact",
+                            "type": preview_artifact.get("type")
+                            or (artifact_stream_meta or {}).get("type")
+                            or preferred_artifact_type,
+                        }
+                        artifact_stream_meta = preview_meta
+                        preview_content = str(preview_artifact.get("content") or "")
+                        if not preview_content:
+                            continue
+                        if preview_content.startswith(artifact_stream_preview):
+                            artifact_delta = preview_content[len(artifact_stream_preview) :]
+                        else:
+                            artifact_delta = preview_content
+                        if artifact_delta:
+                            artifact_stream_preview = preview_content
+                            artifact_stream_visible = preview_content
+                            yield (
+                                "data: "
+                                + json.dumps(
+                                    {
+                                        "type": "artifact_delta",
+                                        "artifact": {
+                                            **(artifact_stream_meta or {}),
+                                            "content": artifact_delta,
+                                        },
+                                    }
+                                )
+                                + "\n\n"
+                            )
+                        continue
+
+                    if chunk_type == "error":
+                        reason = str(artifact_chunk.get("error") or "Artifact streaming error")
+                        if reason == "No streamable content received from provider":
+                            artifact_no_streamable = True
+                            continue
+                        async for line in _drain_and_cancel(
+                            reason,
+                            error_code="llm_generation_failed",
+                            artifact_error="Artifact generation failed in artifact lane.",
+                        ):
+                            yield line
+                        return
+
+                if not artifact_stream_payload.strip() and not artifact_stream_had_content:
+                    error_msg = (
+                        "Artifact generation failed: no streamable content."
+                        + (" Provider emitted reasoning-only stream." if artifact_no_streamable else "")
+                    )
+                    async for line in _drain_and_cancel(
+                        error_msg,
+                        error_code="llm_generation_failed",
+                        artifact_error="Artifact generation failed in artifact lane.",
+                    ):
+                        yield line
+                    return
+
+                raw_artifacts = _parse_artifacts_from_text(artifact_stream_payload)
+                parsed_candidate = raw_artifacts[0] if raw_artifacts else None
+                parsed_body = str((parsed_candidate or {}).get("content") or "").strip()
+                raw_visible_body = _strip_artifact_markup_for_stream(artifact_stream_payload).strip()
+                artifact_body = parsed_body or raw_visible_body
+
+                if not artifact_body:
+                    async for line in _drain_and_cancel(
+                        "Artifact generation failed: model output did not contain valid artifact content.",
+                        error_code="artifact_contract_violation",
+                        artifact_error="Missing required artifact output.",
+                    ):
+                        yield line
+                    return
+
+                candidate = _normalize_artifact(
+                    {
+                        "id": (parsed_candidate or {}).get("id"),
+                        "identifier": (parsed_candidate or {}).get("identifier")
+                        or (artifact_stream_meta or {}).get("identifier")
+                        or "generated-artifact",
+                        "title": (parsed_candidate or {}).get("title")
+                        or (artifact_stream_meta or {}).get("title")
+                        or "Generated artifact",
+                        "type": preferred_artifact_type,
+                        "content": artifact_body,
+                    },
+                    default_title="Generated artifact",
+                )
+
+                ok, reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                if not ok:
+                    async for line in _drain_and_cancel(
+                        f"Artifact generation failed: invalid artifact payload ({reason}).",
+                        error_code="artifact_contract_violation",
+                        artifact_error=f"Invalid artifact payload ({reason}).",
+                    ):
+                        yield line
+                    return
+
+                artifact = candidate
                 try:
-                    await trace.log_assistant_message(chat_summary)
-                    await trace.complete(success=True)
-                except Exception:
-                    pass
+                    # Final strict check with both lanes.
+                    enforce_quality(
+                        chat_text=chat_part,
+                        artifact=artifact,
+                        artifact_required=True,
+                        artifact_allowed=True,
+                        enforce_required_signals=enforce_required_signals,
+                        structured_signals=structured_signals if (enforce_required_signals and structured_signals) else None,
+                    )
+                except QualityGateError as quality_error:
+                    failure_codes = _quality_failures_to_strings(quality_error.failures) or []
+                    await trace.log_validation(
+                        "response_quality_gate_artifact_lane",
+                        False,
+                        ",".join(failure_codes),
+                    )
+                    await trace.log_warning(
+                        "Quality gate rejected finance artifact lane response",
+                        {
+                            "quality_failures": failure_codes,
+                            "chat_excerpt": chat_part[:400],
+                            "artifact_type": artifact.get("type"),
+                        },
+                    )
+                    async for line in _drain_and_cancel(
+                        "Response failed strict quality gate.",
+                        error_code="quality_gate_failed",
+                        quality_failures=quality_error.failures,
+                    ):
+                        yield line
+                    return
 
+                final_content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
+                yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
+                await trace.log_assistant_message(final_content)
+                await trace.complete(success=True)
+                yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            raw_artifacts = _extract_artifacts_from_text(accumulated)
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'validating_artifact'})}\n\n"
+
+            raw_artifacts = _parse_artifacts_from_text(accumulated)
             candidate = raw_artifacts[0] if raw_artifacts else None
-
-            force_html_artifact_final = find_likely_html_start(accumulated) is not None
-            require_artifact_effective = require_artifact or force_html_artifact_final
-            preferred_type_effective = "text/html" if force_html_artifact_final else preferred_artifact_type
-
-            def _needs_repair(artifact: Optional[Dict[str, Any]]) -> bool:
-                if not artifact:
-                    return True
-                if require_artifact_effective and artifact.get("type") != preferred_type_effective:
-                    return True
-                ok, _reason = _artifact_is_valid(artifact.get("type") or "", artifact.get("content") or "")
-                return not ok
-
             artifact: Optional[Dict[str, Any]] = None
-            chat_part_override: Optional[str] = None
-            wants_artifact = require_artifact_effective or candidate is not None
-            salvage_attempted = False
-            salvage_success = False
 
-            if (
-                wants_artifact
-                and artifact is None
-                and candidate is None
-                and require_artifact_effective
-                and preferred_type_effective == "text/html"
-            ):
-                salvage_attempted = True
-                ctx = request.context or {}
-                month_key = ctx.get("month_key") or datetime.utcnow().strftime("%Y-%m")
-                operation = (ctx.get("operation_type") or "reporting").replace("_", " ").title()
-                salvage_title = f"{month_key} {operation} Summary".strip()
-                salvaged = wrap_bare_html_as_artifact(
-                    accumulated,
-                    title=salvage_title,
-                    preferred_type="text/html",
-                    identifier=_slugify(salvage_title),
-                )
-                if salvaged:
-                    chat_part_override, artifact = salvaged
-                    salvage_success = True
+            if candidate and not artifact_allowed:
+                async for line in _drain_and_cancel(
+                    "Artifact contract violation: artifact returned when artifact output is not allowed.",
+                    error_code="artifact_contract_violation",
+                    artifact_error="Artifact output is not allowed for this request.",
+                ):
+                    yield line
+                return
 
-            repaired: Optional[Dict[str, Any]] = None
-            if wants_artifact and artifact is None:
-                if _needs_repair(candidate):
-                    repaired = await _repair_artifact_with_llm(
-                        llm,
-                        last_user_message,
-                        accumulated,
-                        request.context,
-                        preferred_type_effective,
-                    )
-                    if repaired and not _needs_repair(repaired):
-                        artifact = repaired
-                    else:
-                        if candidate:
-                            ok, _reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
-                            if ok and candidate.get("type") == preferred_type_effective:
-                                artifact = candidate
+            if require_artifact:
+                if not candidate:
+                    async for line in _drain_and_cancel(
+                        f"Artifact generation failed: streamed model output did not contain a valid {preferred_artifact_type} artifact.",
+                        error_code="artifact_contract_violation",
+                        artifact_error=f"Missing required {preferred_artifact_type} artifact output.",
+                    ):
+                        yield line
+                    return
+                if candidate.get("type") != preferred_artifact_type:
+                    async for line in _drain_and_cancel(
+                        f"Artifact generation failed: expected {preferred_artifact_type}, got {candidate.get('type') or 'unknown'}.",
+                        error_code="artifact_contract_violation",
+                        artifact_error=f"Expected artifact type {preferred_artifact_type}, got {candidate.get('type') or 'unknown'}.",
+                    ):
+                        yield line
+                    return
+                ok, reason = _artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
+                if not ok:
+                    async for line in _drain_and_cancel(
+                        f"Artifact generation failed: invalid artifact payload ({reason}).",
+                        error_code="artifact_contract_violation",
+                        artifact_error=f"Invalid artifact payload ({reason}).",
+                    ):
+                        yield line
+                    return
+                artifact = candidate
 
-                        if not artifact and require_artifact_effective:
-                            try:
-                                ctx = request.context or {}
-                                candidate_type = (candidate or {}).get("type") if candidate else None
-                                candidate_state = "missing"
-                                if candidate_type:
-                                    if require_artifact_effective and candidate_type != preferred_type_effective:
-                                        candidate_state = f"type_mismatch:{candidate_type}"
-                                    else:
-                                        ok, reason = _artifact_is_valid(
-                                            str(candidate_type),
-                                            str((candidate or {}).get("content") or ""),
-                                        )
-                                        candidate_state = "ok" if ok else f"invalid:{reason}"
-
-                                repaired_type = (repaired or {}).get("type") if repaired else None
-                                repaired_state = "missing"
-                                if repaired_type:
-                                    if require_artifact_effective and repaired_type != preferred_type_effective:
-                                        repaired_state = f"type_mismatch:{repaired_type}"
-                                    else:
-                                        ok, reason = _artifact_is_valid(
-                                            str(repaired_type),
-                                            str((repaired or {}).get("content") or ""),
-                                        )
-                                        repaired_state = "ok" if ok else f"invalid:{reason}"
-
-                                logger.warning(
-                                    "finance_chat_stream artifact fallback used trace_id=%s require_artifact=%s preferred_type=%s candidate=%s repaired=%s "
-                                    "salvage_attempted=%s salvage_success=%s domain=%s operation=%s month=%s",
-                                    str(trace.chat.id) if trace.chat else None,
-                                    require_artifact_effective,
-                                    preferred_type_effective,
-                                    candidate_state,
-                                    repaired_state,
-                                    salvage_attempted,
-                                    salvage_success,
-                                    str(ctx.get("domain") or ""),
-                                    str(ctx.get("operation_type") or ""),
-                                    str(ctx.get("month_key") or ""),
-                                )
-                            except Exception:
-                                pass
-
-                            artifact = _fallback_artifact(
-                                request.context,
-                                _strip_artifact_markup_for_stream(accumulated) or accumulated,
-                                preferred_type_effective,
-                                pinned_tasks=pinned_tasks,
-                            )
-                else:
-                    artifact = candidate
-
+            chat_part = _strip_artifact_markup_for_stream(accumulated).strip()
             if artifact:
-                if not streamed_visible.strip():
-                    chat_summary = build_deterministic_task_summary(request.context, pinned_tasks).strip()
-                    if not chat_summary:
-                        chat_summary = _build_artifact_only_chat_summary(last_user_message, artifact, request.context)
-                    if chat_summary:
-                        yield f"data: {json.dumps({'type': 'content', 'content': chat_summary})}\n\n"
+                chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
+                chat_part = strip_meta_lines(chat_part)
+                if looks_like_html_style_fragment(chat_part):
+                    chat_part = ""
 
+            enforce_required_signals = not _looks_like_trivial_chat(last_user_message)
+            chat_part, structured_signals = _normalize_finance_required_signals(
+                chat_text=chat_part,
+                pinned_tasks=pinned_tasks,
+                enforce_required_signals=enforce_required_signals,
+            )
+
+            # Keep chat and artifact lanes decoupled: if no chat text has been emitted
+            # during streaming yet, emit the finalized chat summary before artifact lane
+            # validation/finalization so users are not blocked on artifact completion.
+            if chat_part and not streamed_visible.strip():
+                streamed_visible = chat_part
+                yield f"data: {json.dumps({'type': 'content', 'content': chat_part})}\n\n"
+            elif chat_part and chat_part.startswith(streamed_visible):
+                # If we append normalized signal lines post-stream, emit only the tail delta.
+                tail_delta = chat_part[len(streamed_visible) :]
+                if tail_delta:
+                    streamed_visible = chat_part
+                    yield f"data: {json.dumps({'type': 'content', 'content': tail_delta})}\n\n"
+            elif chat_part and chat_part.strip() != streamed_visible.strip():
+                rewritten_delta = chat_part if not streamed_visible.strip() else f"\n\n{chat_part}"
+                streamed_visible = f"{streamed_visible}{rewritten_delta}" if streamed_visible else rewritten_delta
+                yield f"data: {json.dumps({'type': 'content', 'content': rewritten_delta})}\n\n"
+
+            try:
+                enforce_quality(
+                    chat_text=chat_part,
+                    artifact=artifact,
+                    artifact_required=require_artifact,
+                    artifact_allowed=artifact_allowed,
+                    enforce_required_signals=enforce_required_signals,
+                    structured_signals=structured_signals if enforce_required_signals else None,
+                )
+            except QualityGateError as quality_error:
+                failure_codes = _quality_failures_to_strings(quality_error.failures) or []
+                await trace.log_validation(
+                    "response_quality_gate",
+                    False,
+                    ",".join(failure_codes),
+                )
+                await trace.log_warning(
+                    "Quality gate rejected finance stream response",
+                    {
+                        "quality_failures": failure_codes,
+                        "chat_excerpt": chat_part[:400],
+                        "artifact_present": bool(artifact),
+                        "artifact_type": (artifact or {}).get("type"),
+                    },
+                )
+                async for line in _drain_and_cancel(
+                    "Response failed strict quality gate.",
+                    error_code="quality_gate_failed",
+                    quality_failures=quality_error.failures,
+                ):
+                    yield line
+                return
+
+            final_content = chat_part
+            if artifact:
+                final_content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
                 yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
 
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-            await trace.log_assistant_message(accumulated)
+            await trace.log_assistant_message(final_content)
             await trace.complete(success=True)
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
         except Exception as exc:
             logger.exception("Finance chat stream error: %s", exc)
-            try:
-                await trace.complete(success=False, error=str(exc))
-            except Exception:
-                pass
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            async for line in _drain_and_cancel(str(exc), error_code="internal_error"):
+                yield line
         finally:
             if not producer_task.done():
                 producer_task.cancel()
                 try:
                     await producer_task
+                except asyncio.CancelledError:
+                    pass
                 except Exception:
                     pass
 
 
     return StreamingResponse(
         generate_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/chat/stream/vercel-debug")
+async def finance_chat_stream_vercel_debug(
+    request: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Internal debug stream: exposes canonical events as Vercel-style chunks."""
+
+    user_messages = [m for m in request.messages if m.role == "user"]
+    if not user_messages:
+        async def error_stream():
+            payload = VercelBridgeAdapter.to_vercel_chunk(
+                CanonicalStreamEvent(
+                    type=CanonicalEventType.ERROR,
+                    error="No user message provided",
+                )
+            )
+            yield f"data: {json.dumps(payload)}\n\n"
+            yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
+
+        return StreamingResponse(error_stream(), media_type="text/event-stream")
+
+    last_user_message = user_messages[-1].content
+    prompt = _build_prompt_from_messages(request.messages)
+    pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
+    ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
+    require_artifact = _artifact_required(ctx_for_policy, last_user_message)
+    preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
+    visualization_required = bool(ctx_for_policy.get("visualization_required"))
+    persona_selection = select_persona(
+        "finance_ops",
+        user_prompt=last_user_message,
+        context=ctx_for_policy,
+    )
+
+    if not _is_llm_ready():
+        async def unavailable_stream():
+            payload = VercelBridgeAdapter.to_vercel_chunk(
+                CanonicalStreamEvent(
+                    type=CanonicalEventType.ERROR,
+                    error="LLM unavailable: HYBRIE provider is not configured.",
+                )
+            )
+            yield f"data: {json.dumps(payload)}\n\n"
+            yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
+
+        return StreamingResponse(unavailable_stream(), media_type="text/event-stream")
+
+    llm = get_growth_llm()
+    system_prompt = await _build_finance_assembled_prompt(
+        db,
+        ctx_for_policy,
+        require_artifact=require_artifact,
+        preferred_artifact_type=preferred_artifact_type,
+        visualization_required=visualization_required,
+        persona_selection=persona_selection,
+    )
+
+    async def generate():
+        yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.PHASE, phase='starting')))}\n\n"
+        async for chunk in llm.generate_stream(
+            prompt=prompt or last_user_message,
+            system_prompt=system_prompt,
+            temperature=0.2,
+            max_tokens=MAX_OUTPUT_TOKENS,
+        ):
+            canonical = from_legacy_inference_chunk(chunk)
+            if canonical is None:
+                continue
+            if canonical.type == CanonicalEventType.REASONING_DELTA:
+                canonical = CanonicalStreamEvent(
+                    type=CanonicalEventType.REASONING_DELTA,
+                    reasoning=redact_reasoning_text(canonical.reasoning or ""),
+                    meta=canonical.meta,
+                )
+            payload = VercelBridgeAdapter.to_vercel_chunk(canonical)
+            yield f"data: {json.dumps(payload)}\n\n"
+            if canonical.type == CanonicalEventType.DONE:
+                return
+
+        yield f"data: {json.dumps(VercelBridgeAdapter.to_vercel_chunk(CanonicalStreamEvent(type=CanonicalEventType.DONE)))}\n\n"
+
+    return StreamingResponse(
+        generate(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

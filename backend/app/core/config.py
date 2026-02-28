@@ -80,8 +80,14 @@ class Settings(BaseSettings):
     INFERENCE_ROUTER_DEFAULT_PROVIDER: str = "hybrie"
     INFERENCE_ROUTER_ALLOWED_PROVIDERS: str = "hybrie"
     INFERENCE_ROUTER_FALLBACK_PROVIDERS: str = ""
-    INFERENCE_ROUTER_REQUEST_TIMEOUT_SECONDS: int = 60
+    INFERENCE_ROUTER_REQUEST_TIMEOUT_SECONDS: int = 600
     INFERENCE_ROUTER_STREAM_TIMEOUT_SECONDS: int = 120
+    # Runtime adapter used by chat services:
+    # - inference_router: current HybrIE inference router adapter
+    # - pydanticai: PydanticAI runtime adapter (strict; no implicit fallback)
+    LLM_RUNTIME_ADAPTER: str = "inference_router"
+    # Keep Vercel bridge mapping available for stream normalization/debug.
+    LLM_RUNTIME_VERCEL_BRIDGE_ENABLED: bool = True
 
     # ============================================
     # Browser-Use / noVNC Configuration

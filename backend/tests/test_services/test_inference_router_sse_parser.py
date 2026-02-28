@@ -43,7 +43,7 @@ async def test_openai_compat_sse_done_without_content_yields_error():
 
 
 @pytest.mark.asyncio
-async def test_openai_compat_sse_ignores_reasoning_deltas():
+async def test_openai_compat_sse_emits_reasoning_deltas_with_kind():
     from app.services.inference.router import _iter_openai_compat_sse_chunks
 
     chunks = [
@@ -60,6 +60,29 @@ async def test_openai_compat_sse_ignores_reasoning_deltas():
     ]
 
     assert chunks == [
+        {"type": "content", "content": "step 1", "content_kind": "reasoning"},
         {"type": "content", "content": "Hello"},
+        {"type": "done"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_sse_coerces_structured_reasoning_delta():
+    from app.services.inference.router import _iter_openai_compat_sse_chunks
+
+    chunks = [
+        chunk
+        async for chunk in _iter_openai_compat_sse_chunks(
+            _lines(
+                [
+                    'data: {"choices":[{"delta":{"reasoning_content":[{"text":"step "},{"text":"2"}]}}]}',
+                    "data:[DONE]",
+                ]
+            )
+        )
+    ]
+
+    assert chunks == [
+        {"type": "content", "content": "step 2", "content_kind": "reasoning"},
         {"type": "done"},
     ]

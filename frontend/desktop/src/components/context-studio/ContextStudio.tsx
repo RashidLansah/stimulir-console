@@ -42,8 +42,65 @@ import {
 } from '@/lib/api/bank-statements';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
-  const base = parsed.identifier || parsed.id || `artifact-${Date.now()}`;
-  return `${scopeKey}:${base}`;
+  const rawBase = String(parsed.identifier || parsed.id || parsed.title || 'generated-artifact')
+    .trim()
+    .toLowerCase();
+  const safeBase = rawBase
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'generated-artifact';
+  return `${scopeKey}:${safeBase}`;
+}
+
+function isGeneratedPlaceholderArtifact(record: ArtifactRecord): boolean {
+  const id = String(record.id || '').trim().toLowerCase();
+  const title = String(record.title || '').trim().toLowerCase();
+  const contentLen = String(record.content || '').trim().length;
+  const isGeneratedId = id.endsWith(':generated-artifact') || id === 'generated-artifact';
+  const isGeneratedTitle = title === '' || title === 'generated artifact';
+  return (isGeneratedId || isGeneratedTitle) && contentLen === 0;
+}
+
+function getDisplayArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
+  if (!records.length) return records;
+
+  const realBySource = new Set(
+    records
+      .filter((record) => !isGeneratedPlaceholderArtifact(record) && Boolean(record.sourceMessageId))
+      .map((record) => String(record.sourceMessageId))
+  );
+
+  const filtered = records.filter((record) => {
+    if (!isGeneratedPlaceholderArtifact(record)) return true;
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    if (sourceMessageId && realBySource.has(sourceMessageId)) return false;
+    // Placeholder artifacts should never be user-visible in the artifact counter/list.
+    return false;
+  });
+
+  const dedupedByBody = new Map<string, ArtifactRecord>();
+  for (const record of filtered) {
+    const content = String(record.content || '').trim();
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    const bodyKey = content
+      ? `${record.type}|${content}`
+      : `${record.type}|${record.id}|${sourceMessageId || 'nosource'}`;
+    const existing = dedupedByBody.get(bodyKey);
+    if (!existing) {
+      dedupedByBody.set(bodyKey, record);
+      continue;
+    }
+    const existingScore =
+      Number(existing.version || 0) * 1_000_000 + Date.parse(String(existing.updatedAt || existing.createdAt || 0));
+    const nextScore =
+      Number(record.version || 0) * 1_000_000 + Date.parse(String(record.updatedAt || record.createdAt || 0));
+    if (nextScore >= existingScore) {
+      dedupedByBody.set(bodyKey, record);
+    }
+  }
+
+  return Array.from(dedupedByBody.values()).sort(
+    (a, b) => Date.parse(String(b.updatedAt || b.createdAt || 0)) - Date.parse(String(a.updatedAt || a.createdAt || 0))
+  );
 }
 
 function initialsFromUser(user: { email?: string | null; user_metadata?: Record<string, unknown> } | null): string {
@@ -1067,7 +1124,7 @@ export interface ContextStudioProps {
     onExit?: () => void;
   };
   chat: {
-    transport: 'finance' | 'growth';
+    transport: 'finance' | 'engineering' | 'growth';
     sessionTopicId: string;
     sessionMetadata: Record<string, any>;
     autoResume?: boolean;
@@ -1089,6 +1146,7 @@ export interface ContextStudioProps {
   layout?: {
     variant: 'fullpage' | 'dock';
     defaultMode?: StudioMode;
+    showHeader?: boolean;
   };
 }
 
@@ -1117,9 +1175,13 @@ export function ContextStudio({
     return 'web';
   }, []);
   const isMobilePlatform = clientPlatform === 'mobile';
+  const showHeader = layout.showHeader ?? true;
   const localModeAllowed = clientPlatform === 'desktop';
   const [runtimePinnedItems, setRuntimePinnedItems] = useState<ContextStudioPinnedItem[]>([]);
   const [runtimePinnedAttachments, setRuntimePinnedAttachments] = useState<ChatAttachment[]>([]);
+  const streamingArtifactsRef = useRef<Record<string, ParsedArtifactPayload>>({});
+  const streamingArtifactIdsRef = useRef<Record<string, string>>({});
+  const artifactSessionScopeRef = useRef<string>('');
 
   const {
     mode,
@@ -1130,6 +1192,7 @@ export function ContextStudio({
     setMode,
     setPinnedTrayCollapsed,
     upsertArtifact,
+    clearArtifactsForScope,
     openArtifact,
     closeArtifact,
     getArtifactsForScope,
@@ -1137,8 +1200,13 @@ export function ContextStudio({
   } = useContextStudioStore();
 
   const scopeKey = workspace.scopeKey;
-  const artifacts = getArtifactsForScope(scopeKey);
-  const openArtifactRecord = getOpenArtifactForScope(scopeKey);
+  const artifactsRaw = getArtifactsForScope(scopeKey);
+  const artifacts = useMemo(() => getDisplayArtifacts(artifactsRaw), [artifactsRaw]);
+  const openArtifactRecordRaw = getOpenArtifactForScope(scopeKey);
+  const openArtifactRecord = useMemo(() => {
+    if (!openArtifactId) return null;
+    return artifacts.find((artifact) => artifact.id === openArtifactId) || openArtifactRecordRaw;
+  }, [artifacts, openArtifactId, openArtifactRecordRaw]);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
   const toolTags = useMemo(() => {
@@ -1435,19 +1503,63 @@ export function ContextStudio({
   }, [artifacts, mode, openArtifact, openArtifactId, openArtifactRecord]);
 
   const handleArtifactComplete = useCallback(
-    (payload: ParsedArtifactPayload, sourceMessageId?: string, options?: { autoOpen?: boolean }) => {
-      const id = makeArtifactId(scopeKey, payload);
+    (
+      payload: ParsedArtifactPayload,
+      sourceMessageId?: string,
+      options?: { autoOpen?: boolean; artifactIdOverride?: string }
+    ) => {
+      const existingBySourceMessage = sourceMessageId
+        ? getArtifactsForScope(scopeKey).find((a) => a.sourceMessageId === sourceMessageId)
+        : undefined;
+      const id = options?.artifactIdOverride || existingBySourceMessage?.id || makeArtifactId(scopeKey, payload);
       // IMPORTANT: Don't depend on `artifacts` array identity here. If this callback
       // changes on every artifact upsert, it can cascade into useAgentChat callback
       // churn -> auto-resume effects -> infinite update loops.
       const existing = getArtifactsForScope(scopeKey).find((a) => a.id === id);
+      const nextType = toArtifactType(payload.type);
+      const nextTitle = payload.title || payload.identifier || 'Generated artifact';
+
+      // Idempotency guard: if this exact message already committed the same artifact body,
+      // do not create a synthetic new version on replay/re-parse.
+      if (
+        existing &&
+        existing.status === 'complete' &&
+        existing.sourceMessageId &&
+        sourceMessageId &&
+        existing.sourceMessageId === sourceMessageId &&
+        existing.type === nextType &&
+        existing.title === nextTitle &&
+        existing.content === payload.content
+      ) {
+        if (options?.autoOpen ?? !isMobilePlatform) {
+          openArtifact(existing.id);
+          if (isMobilePlatform) {
+            setMode('chat_only');
+          }
+        }
+        return;
+      }
+
+      const hasMaterialChange =
+        !existing ||
+        existing.content !== payload.content ||
+        existing.type !== nextType ||
+        existing.title !== nextTitle;
+
+      const nextVersion = existing
+        ? existing.status === 'streaming'
+          ? existing.version
+          : hasMaterialChange
+            ? existing.version + 1
+            : existing.version
+        : 1;
       const artifact: ArtifactRecord = {
         id,
         taskId: scopeKey,
         monthKey: scopeKey,
-        title: payload.title || payload.identifier || 'Generated artifact',
-        type: toArtifactType(payload.type),
-        version: (existing?.version || 0) + 1,
+        title: nextTitle,
+        type: nextType,
+        version: nextVersion,
         content: payload.content,
         status: 'complete',
         createdAt: existing?.createdAt || new Date().toISOString(),
@@ -1470,19 +1582,120 @@ export function ContextStudio({
 
   const handleStreamEvent = useCallback(
     (event: StreamEvent) => {
-      if (event.type !== 'artifact_complete' || !event.data.artifact?.content) return;
-      handleArtifactComplete(
-        {
-          id: event.data.artifact.id,
-          identifier: event.data.artifact.identifier,
-          title: event.data.artifact.title,
-          type: event.data.artifact.type,
-          content: event.data.artifact.content,
-        },
-        event.messageId
-      );
+      const artifactData = event.data.artifact;
+      if (!artifactData) return;
+
+      const streamKey =
+        event.messageId && String(event.messageId).trim()
+          ? `message:${String(event.messageId).trim()}`
+          : `artifact:${artifactData.id || artifactData.identifier || 'artifact'}`;
+
+      if (event.type === 'artifact_start') {
+        const payload: ParsedArtifactPayload = {
+          id: artifactData.id,
+          identifier: artifactData.identifier || artifactData.id,
+          title: artifactData.title || 'Generated artifact',
+          type: artifactData.type || 'text/markdown',
+          content: '',
+        };
+        streamingArtifactsRef.current[streamKey] = payload;
+
+        const artifactId = makeArtifactId(scopeKey, payload);
+        streamingArtifactIdsRef.current[streamKey] = artifactId;
+        const existing = getArtifactsForScope(scopeKey).find((a) => a.id === artifactId);
+        const artifact: ArtifactRecord = {
+          id: artifactId,
+          taskId: scopeKey,
+          monthKey: scopeKey,
+          title: payload.title || payload.identifier || 'Generated artifact',
+          type: toArtifactType(payload.type),
+          version: existing?.version || 1,
+          content: payload.content,
+          status: 'streaming',
+          createdAt: existing?.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          sourceMessageId: event.messageId,
+        };
+        upsertArtifact(scopeKey, artifact);
+        if (!isMobilePlatform && mode !== 'artifact_fullscreen') {
+          if (mode !== 'split_artifact') {
+            setMode('split_artifact');
+          }
+          openArtifact(artifact.id);
+        }
+        return;
+      }
+
+      if (event.type === 'artifact_delta') {
+        const existingPayload = streamingArtifactsRef.current[streamKey] || {
+          id: artifactData.id,
+          identifier: artifactData.identifier || artifactData.id,
+          title: artifactData.title || 'Generated artifact',
+          type: artifactData.type || 'text/markdown',
+          content: '',
+        };
+        const delta = String(artifactData.content || '');
+        const payload: ParsedArtifactPayload = {
+          ...existingPayload,
+          content: `${existingPayload.content || ''}${delta}`,
+        };
+        streamingArtifactsRef.current[streamKey] = payload;
+
+        const artifactId = streamingArtifactIdsRef.current[streamKey] || makeArtifactId(scopeKey, payload);
+        streamingArtifactIdsRef.current[streamKey] = artifactId;
+        const existing = getArtifactsForScope(scopeKey).find((a) => a.id === artifactId);
+        const artifact: ArtifactRecord = {
+          id: artifactId,
+          taskId: scopeKey,
+          monthKey: scopeKey,
+          title: payload.title || payload.identifier || 'Generated artifact',
+          type: toArtifactType(payload.type),
+          version: existing?.version || 1,
+          content: payload.content,
+          status: 'streaming',
+          createdAt: existing?.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          sourceMessageId: event.messageId,
+        };
+        upsertArtifact(scopeKey, artifact);
+        return;
+      }
+
+      if (event.type !== 'artifact_complete') return;
+      const buffered = streamingArtifactsRef.current[streamKey];
+      const artifactIdFromStream = streamingArtifactIdsRef.current[streamKey];
+      delete streamingArtifactsRef.current[streamKey];
+      delete streamingArtifactIdsRef.current[streamKey];
+
+      const payload: ParsedArtifactPayload = {
+        id: artifactData.id,
+        identifier: artifactData.identifier || artifactData.id || buffered?.identifier,
+        title: artifactData.title || buffered?.title,
+        type: artifactData.type || buffered?.type,
+        content: artifactData.content || buffered?.content || '',
+      };
+      if (!payload.content) return;
+      handleArtifactComplete(payload, event.messageId, { artifactIdOverride: artifactIdFromStream });
+      if (event.messageId) {
+        setLastParsedMessageIds((prev) => {
+          if (prev.has(event.messageId!)) return prev;
+          const next = new Set(prev);
+          next.add(event.messageId!);
+          return next;
+        });
+      }
     },
-    [handleArtifactComplete]
+    [
+      getArtifactsForScope,
+      handleArtifactComplete,
+      isMobilePlatform,
+      mode,
+      openArtifact,
+      scopeKey,
+      setLastParsedMessageIds,
+      setMode,
+      upsertArtifact,
+    ]
   );
 
   const {
@@ -1521,6 +1734,23 @@ export function ContextStudio({
       return '';
     }
   }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId]);
+
+  const activeArtifactSessionId = session?.id || chat.sessionId || autoResumeSessionId || '';
+
+  useEffect(() => {
+    const scopeToken = `${scopeKey}::${activeArtifactSessionId || 'no-session'}`;
+    if (artifactSessionScopeRef.current === scopeToken) return;
+
+    artifactSessionScopeRef.current = scopeToken;
+    streamingArtifactsRef.current = {};
+    streamingArtifactIdsRef.current = {};
+    setLastParsedMessageIds(new Set());
+    clearArtifactsForScope(scopeKey);
+
+    if (openArtifactId) {
+      closeArtifact();
+    }
+  }, [activeArtifactSessionId, clearArtifactsForScope, closeArtifact, openArtifactId, scopeKey]);
 
   useEffect(() => {
     if (chat.sessionId) return;
@@ -1804,7 +2034,7 @@ export function ContextStudio({
   const chatMessages = (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[hsl(var(--chat-bg,30_25%_98%))]">
       {chatError ? (
-        <div className="mx-auto mt-4 max-w-3xl rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+        <div className="mx-auto mt-4 max-w-3xl whitespace-pre-line rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {chatError}
         </div>
       ) : null}
@@ -1825,117 +2055,105 @@ export function ContextStudio({
   return (
     <div className={cn('context-studio bg-[hsl(var(--chat-bg,30_25%_98%))]', layout.variant === 'fullpage' ? 'h-screen' : 'h-full')}>
       <div className="flex h-full flex-col">
-        {/* Header */}
-        <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 sm:px-5 py-3 shadow-[var(--chat-shadow-sm)]">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]">
-              <StimulirLogo size={22} />
-            </div>
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold tracking-tight text-foreground">
-                {workspace.title}
-              </p>
-              {workspace.subtitle && (
-                <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
-                  {workspace.subtitle}
+        {showHeader ? (
+          <header className="flex items-center justify-between border-b border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 sm:px-5 py-3 shadow-[var(--chat-shadow-sm)]">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-sm)] ring-1 ring-[hsl(var(--chat-border,0_0%_90%))]">
+                <StimulirLogo size={22} />
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold tracking-tight text-foreground">
+                  {workspace.title}
                 </p>
-              )}
-              {toolTags.length > 0 && (
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {toolTags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="inline-flex items-center rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-2 py-0.5 text-[10px] font-semibold text-[hsl(var(--chat-accent,27_55%_63%))]"
-                      title="Intended tool for this workspace"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            {workspace.rightControls}
-            {artifacts.length > 0 && (
-              <div ref={artifactMenuRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setArtifactMenuOpen((v) => !v)}
-                  className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
-                >
-                  Artifacts ({artifacts.length})
-                </button>
-                {artifactMenuOpen && (
-                  <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
-                    <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-2.5">
-                      <p className="text-xs font-semibold text-foreground">Artifacts</p>
-                      <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                        Latest first
-                      </p>
-                    </div>
-                    <div className="max-h-[360px] overflow-auto">
-                      {artifacts.map((artifact) => (
-                        <div
-                          key={artifact.id}
-                          className={cn(
-                            'px-4 py-3 transition-colors hover:bg-[hsl(var(--chat-bg,0_0%_98%))]',
-                            openArtifactId === artifact.id && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/60'
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              openArtifactMobile(artifact.id);
-                              setArtifactMenuOpen(false);
-                            }}
-                            className="w-full text-left"
-                          >
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-[13px] font-semibold text-foreground">
-                                  {artifact.title}
-                                </p>
-                                <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
-                                  {artifact.type} · v{artifact.version}
-                                </p>
-                              </div>
-                              <p className="flex-shrink-0 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/55">
-                                {new Date(artifact.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                              </p>
-                            </div>
-                          </button>
-                          {onPinArtifactToContext ? (
-                            <div className="mt-2 flex justify-end">
-                              <button
-                                type="button"
-                                onClick={() => onPinArtifactToContext(artifact)}
-                                className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2 py-1 text-[11px] font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-                              >
-                                Pin To Context
-                              </button>
-                            </div>
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                {workspace.subtitle && (
+                  <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
+                    {workspace.subtitle}
+                  </p>
                 )}
               </div>
-            )}
-            {workspace.onExit && (
-              <button
-                type="button"
-                onClick={workspace.onExit}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
-                aria-label="Close"
-                title="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-        </header>
+            </div>
+            <div className="flex items-center gap-2">
+              {workspace.rightControls}
+              {artifacts.length > 0 && (
+                <div ref={artifactMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setArtifactMenuOpen((v) => !v)}
+                    className="rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-3 py-1.5 text-xs font-medium text-foreground shadow-[var(--chat-shadow-sm)] transition-all hover:shadow-[var(--chat-shadow-md)] hover:border-[hsl(var(--chat-accent,27_55%_63%))]/30"
+                  >
+                    Artifacts ({artifacts.length})
+                  </button>
+                  {artifactMenuOpen && (
+                    <div className="absolute right-0 top-[calc(100%+8px)] z-50 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] shadow-[var(--chat-shadow-lg)]">
+                      <div className="border-b border-[hsl(var(--chat-border,30_15%_90%))] px-4 py-2.5">
+                        <p className="text-xs font-semibold text-foreground">Artifacts</p>
+                        <p className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                          Latest first
+                        </p>
+                      </div>
+                      <div className="max-h-[360px] overflow-auto">
+                        {artifacts.map((artifact) => (
+                          <div
+                            key={artifact.id}
+                            className={cn(
+                              'px-4 py-3 transition-colors hover:bg-[hsl(var(--chat-bg,0_0%_98%))]',
+                              openArtifactId === artifact.id && 'bg-[hsl(var(--chat-accent-soft,28_30%_95%))]/60'
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                openArtifactMobile(artifact.id);
+                                setArtifactMenuOpen(false);
+                              }}
+                              className="w-full text-left"
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-[13px] font-semibold text-foreground">
+                                    {artifact.title}
+                                  </p>
+                                  <p className="truncate text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/70">
+                                    {artifact.type} · v{artifact.version}
+                                  </p>
+                                </div>
+                                <p className="flex-shrink-0 text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/55">
+                                  {new Date(artifact.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </p>
+                              </div>
+                            </button>
+                            {onPinArtifactToContext ? (
+                              <div className="mt-2 flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => onPinArtifactToContext(artifact)}
+                                  className="rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2 py-1 text-[11px] font-semibold text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                                >
+                                  Pin To Context
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              {workspace.onExit && (
+                <button
+                  type="button"
+                  onClick={workspace.onExit}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-[hsl(var(--chat-muted,30_10%_55%))] hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] hover:text-foreground transition-colors"
+                  aria-label="Close"
+                  title="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          </header>
+        ) : null}
 
         {/* Main content */}
         <div className="min-h-0 flex-1">
@@ -1944,6 +2162,7 @@ export function ContextStudio({
               artifact={openArtifactRecord}
               onExit={() => setMode(isMobilePlatform ? 'chat_only' : 'split_artifact')}
               onClose={closeArtifact}
+              onPublish={onPinArtifactToContext}
             />
           ) : openSplit ? (
             <Group
@@ -1999,6 +2218,7 @@ export function ContextStudio({
                   artifact={openArtifactRecord}
                   onClose={closeArtifact}
                   onExpand={() => setMode('artifact_fullscreen')}
+                  onPublish={onPinArtifactToContext}
                 />
               </Panel>
             </Group>

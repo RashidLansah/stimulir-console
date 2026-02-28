@@ -15,6 +15,7 @@ from app.core.database import get_db, get_async_session
 from app.core.config import settings
 from app.api import deps, rbac
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
+from app.models.growth import GrowthWorkerTask
 from app.models.durable_session import DurableSessionEvent, DurableSessionFork
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.finance_documents import IngestionRun
@@ -31,6 +32,11 @@ import logging
 from app.services import durable_sessions as ds
 from app.services.research_prompts import get_research_prompts_async, aggregate_research_results
 from app.services.graduation import graduate_to_reconciliation
+from app.services.audit_mode import (
+    infer_task_audit_domain,
+    normalize_audit_mode,
+    resolve_effective_audit_mode,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -1160,6 +1166,22 @@ class ResetTaskResponse(BaseModel):
     message: str
 
 
+class AuditVideoEntry(BaseModel):
+    worker: str
+    stage: str
+    url: Optional[str] = None
+    duration_seconds: Optional[float] = None
+    available: bool = False
+
+
+class WorkerFlowSection(BaseModel):
+    worker: str
+    worker_label: str
+    source: str = "none"
+    flow_steps: list = []
+    videos: list[AuditVideoEntry] = []
+
+
 class ExecutionDetailResponse(BaseModel):
     """Detailed execution info for a task including timeline."""
     task_id: str
@@ -1167,7 +1189,7 @@ class ExecutionDetailResponse(BaseModel):
     summary: str
     status: str
     execution_mode: Optional[str] = None
-    confidence_score: float
+    confidence_score: Optional[float] = None
     is_executing: bool
     leased_at: Optional[str] = None
     leased_by: Optional[str] = None
@@ -1209,6 +1231,13 @@ class ExecutionDetailResponse(BaseModel):
     last_durable_event_at: Optional[str] = None
     stalled: bool = False
     fork_created_by: Optional[str] = None  # created_by on latest durable fork ("bookkeeper-worker", "choreo-worker", etc.)
+    audit_mode_preference: Literal["timeline", "retro_video"] = "timeline"
+    audit_mode_effective: Literal["timeline", "retro_video"] = "timeline"
+    audit_fallback_applied: bool = False
+    audit_fallback_reason: Optional[str] = None
+    audit_videos: list[AuditVideoEntry] = []
+    worker_flows: list[WorkerFlowSection] = []
+    audit_domain: Literal["finance", "growth", "engineering", "unknown"] = "finance"
 
 
 @router.get("/execution/{task_id}", response_model=ExecutionDetailResponse)
@@ -1248,12 +1277,69 @@ async def get_execution_detail(
     timeline_missing_reason: Optional[str] = None
     source_task: Optional[Task] = None
     fork_created_by: Optional[str] = None
+    audit_domain = infer_task_audit_domain(task.task_type, extracted_data)
+    audit_mode_preference = normalize_audit_mode(task.audit_mode_preference)
+    audit_videos: list[AuditVideoEntry] = []
+    growth_worker_task: Optional[GrowthWorkerTask] = None
+
+    def _append_audit_video(
+        *,
+        worker: str,
+        stage: str,
+        url: Optional[str],
+        duration_seconds: Optional[float] = None,
+    ) -> None:
+        audit_videos.append(
+            AuditVideoEntry(
+                worker=worker,
+                stage=stage,
+                url=url,
+                duration_seconds=duration_seconds,
+                available=bool(url),
+            )
+        )
+
+    def _finance_worker_label(candidate_task: Task) -> str:
+        task_type = str(candidate_task.task_type or "").lower()
+        leased_by = str(candidate_task.leased_by or "").lower()
+        if "bookkeep" in task_type or "bookkeep" in leased_by:
+            return "bookkeeper"
+        if task_type == "reconciliation":
+            return "reconciliation"
+        return "research"
 
     if task.source_task_id:
         source_result = await db.execute(select(Task).where(Task.id == task.source_task_id))
         source_task = source_result.scalar_one_or_none()
         if source_task and source_task.business_profile_id == task.business_profile_id:
             timeline_source_task_id = str(source_task.id)
+            if source_task.session_recording_url:
+                _append_audit_video(
+                    worker=_finance_worker_label(source_task),
+                    stage="source_task",
+                    url=source_task.session_recording_url,
+                    duration_seconds=source_task.session_recording_duration,
+                )
+
+    if task.session_recording_url:
+        _append_audit_video(
+            worker=_finance_worker_label(task),
+            stage="task",
+            url=task.session_recording_url,
+            duration_seconds=task.session_recording_duration,
+        )
+
+    if audit_domain == "growth":
+        raw_growth_worker_task_id = extracted_data.get("growth_worker_task_id")
+        try:
+            growth_worker_task_id = UUID(str(raw_growth_worker_task_id)) if raw_growth_worker_task_id else None
+        except Exception:
+            growth_worker_task_id = None
+        if growth_worker_task_id:
+            growth_result = await db.execute(
+                select(GrowthWorkerTask).where(GrowthWorkerTask.id == growth_worker_task_id)
+            )
+            growth_worker_task = growth_result.scalar_one_or_none()
 
     # Deterministic resolution order:
     # 1) current task browserExecution, 2) source task browserExecution, 3) execution_timeline, 4) durable events.
@@ -1294,19 +1380,210 @@ async def get_execution_detail(
             return "gmail_context_search"
         return "research"
 
+    def _classify_growth_task(description: str, task_type_value: str) -> str:
+        text = (description or "").lower()
+        if "radar" in text or "signal" in text or task_type_value == "radar_scan":
+            return "radar_action"
+        if "lead" in text or "enrich" in text or task_type_value == "lead_enrichment":
+            return "lead_action"
+        if "experiment" in text or task_type_value == "experiment_run":
+            return "experiment_action"
+        if "artifact" in text or task_type_value == "artifact_generation":
+            return "artifact_action"
+        return "growth_action"
+
     def _compact_desc(description: str) -> str:
         text = (description or "").strip()
         if not text:
             return "Action"
         return text if len(text) <= 120 else f"{text[:117]}..."
 
+    bookkeeper_context = (
+        str(task.task_type or "").strip().lower() in {"bookkeeping", "reconciliation"}
+        or "bookkeep" in str(task.leased_by or "").lower()
+        or any(
+            key in extracted_data
+            for key in [
+                "bookkeeper_result",
+                "bookkeeper_success",
+                "bookkeeper_completion_gate",
+                "bookkeeper_error_meta",
+            ]
+        )
+    )
+
+    def _clean_bookkeeper_label(description: str, event_type: str = "") -> Optional[str]:
+        text = (description or "").strip()
+        if not text:
+            return None
+        lowered = text.lower()
+        event_type_lower = (event_type or "").strip().lower()
+
+        # Suppress verbose LLM chatter that is not an operator-visible action.
+        if lowered.startswith("model_output=") or "agentoutput(thinking=" in lowered:
+            return None
+
+        if "auth preflight failed" in lowered:
+            return "Auth preflight failed"
+        if "load-task" in lowered or "load task" in lowered:
+            return "Loaded reconciliation task"
+        if "go.xero.com" in lowered or "bank rec" in lowered or "bankrec" in lowered:
+            return "Opened bank reconciliation workspace"
+        if "statement line" in lowered or ("found" in lowered and "transaction" in lowered):
+            return "Located statement line"
+        if "selected" in lowered and ("transaction" in lowered or "account" in lowered or "software" in lowered):
+            return "Selected reconciliation match"
+        if "typed" in lowered and "description" in lowered:
+            return "Filled reconciliation description"
+        if "clicked" in lowered and (
+            "reconcile" in lowered
+            or '"ok"' in lowered
+            or "role=button \"ok\"" in lowered
+            or "role=button \"reconcile\"" in lowered
+        ):
+            return "Confirmed reconciliation"
+        if "verify" in lowered and "recon" in lowered:
+            return "Verified reconciliation result"
+        if "error code: 404" in lowered:
+            return "Xero transient error handled"
+        if event_type_lower == "navigate" and "xero" in lowered:
+            return "Navigated in Xero"
+
+        return _compact_desc(text)
+
+    def _build_ingestion_flow_steps() -> list[dict]:
+        if audit_domain != "finance" or not isinstance(extracted_data, dict):
+            return []
+
+        ingestion_status = str(extracted_data.get("ingestion_status") or "").strip().lower()
+        ingestion_meta = (
+            extracted_data.get("ingestion_result_meta")
+            if isinstance(extracted_data.get("ingestion_result_meta"), dict)
+            else {}
+        )
+        if not ingestion_status and not ingestion_meta:
+            return []
+
+        steps: list[dict] = []
+        started_ts = task.leased_at.isoformat() if task.leased_at else None
+
+        def _push(
+            label: str,
+            *,
+            outcome: str = "success",
+            timestamp: Optional[str] = None,
+            details: Optional[dict] = None,
+        ) -> None:
+            steps.append(
+                {
+                    "step_number": 0,
+                    "task": "ingestion",
+                    "label": _compact_desc(label),
+                    "outcome": outcome,
+                    "source": "ingestion",
+                    "timestamp": timestamp,
+                    "details": details or {},
+                }
+            )
+
+        _push("Ingestion started", outcome="start", timestamp=started_ts)
+
+        doc_meta = ingestion_meta.get("doccli") if isinstance(ingestion_meta.get("doccli"), dict) else {}
+        if doc_meta:
+            doc_found = bool(doc_meta.get("found"))
+            _push(
+                "Document evidence resolved" if doc_found else "No document evidence",
+                outcome="success" if doc_found else "start",
+                details={"doccli_job_id": doc_meta.get("job_id"), "found": doc_found},
+            )
+
+        accounting_meta = ingestion_meta.get("accounting") if isinstance(ingestion_meta.get("accounting"), dict) else {}
+        if accounting_meta:
+            provider = str(accounting_meta.get("provider") or "").strip()
+            matched = bool(accounting_meta.get("matched"))
+            label = "Accounting context matched"
+            if provider:
+                label = f"{label} ({provider})" if matched else f"No accounting match ({provider})"
+            elif not matched:
+                label = "No accounting context match"
+            _push(
+                label,
+                outcome="success" if matched else "start",
+                details={"provider": provider or None, "matched": matched},
+            )
+
+        mail_meta = ingestion_meta.get("mail") if isinstance(ingestion_meta.get("mail"), dict) else {}
+        providers_meta = mail_meta.get("providers") if isinstance(mail_meta.get("providers"), dict) else {}
+        if providers_meta:
+            mail_matches = 0
+            mail_attachments = 0
+            for provider_payload in providers_meta.values():
+                if not isinstance(provider_payload, dict):
+                    continue
+                try:
+                    mail_matches += int(provider_payload.get("matches") or 0)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    mail_attachments += int(provider_payload.get("attachments") or 0)
+                except (TypeError, ValueError):
+                    pass
+            _push(
+                f"Mail search completed ({mail_matches} matches, {mail_attachments} attachments)",
+                outcome="success" if (mail_matches > 0 or mail_attachments > 0) else "start",
+                details={"providers": providers_meta, "query": mail_meta.get("query")},
+            )
+
+        decision_meta = ingestion_meta.get("decision") if isinstance(ingestion_meta.get("decision"), dict) else {}
+        decision_reason = str(
+            decision_meta.get("decision_reason")
+            or extracted_data.get("ingestion_decision_reason")
+            or ingestion_status
+            or "computed"
+        )
+        skip_research = bool(
+            decision_meta.get("skip_research")
+            if "skip_research" in decision_meta
+            else extracted_data.get("ingestion_skip_research")
+        )
+        confidence = _normalize_confidence(
+            decision_meta.get("confidence_score")
+            if "confidence_score" in decision_meta
+            else extracted_data.get("ingestion_confidence_score")
+        )
+        confidence_label = f"{confidence * 100:.0f}%" if confidence is not None else "n/a"
+        _push(
+            f"Ingestion decision computed ({decision_reason}, confidence {confidence_label})",
+            outcome="error" if ingestion_status == "failed" else "success",
+            details={
+                "status": ingestion_status or None,
+                "decision_reason": decision_reason,
+                "skip_research": skip_research,
+                "confidence_score": confidence,
+            },
+        )
+
+        if ingestion_status == "failed":
+            _push("Ingestion failed", outcome="error")
+        elif skip_research:
+            _push("Ingestion skipped browser research", outcome="success")
+        else:
+            _push("Ingestion handed off to browser research", outcome="success")
+
+        return steps
+
     for attempt in attempts:
+        started_at = attempt.get("started_at") or attempt.get("timestamp")
         # Add attempt start
-        if attempt.get("started_at"):
+        if started_at:
             timeline.append({
                 "type": "start",
-                "timestamp": attempt["started_at"],
-                "description": f"Research attempt #{attempt.get('attempt_number', 1)} started",
+                "timestamp": started_at,
+                "description": (
+                    f"Bookkeeper attempt #{attempt.get('attempt_number', attempt.get('attempt', 1))} started"
+                    if bookkeeper_context
+                    else f"Research attempt #{attempt.get('attempt_number', 1)} started"
+                ),
                 "worker_id": attempt.get("worker_id"),
             })
 
@@ -1373,6 +1650,52 @@ async def get_execution_detail(
             )
             durable_events.extend(event_result.scalars().all())
 
+        def _describe_durable_event(event_type: str, payload: dict) -> str:
+            step_name = str(payload.get("step_name") or payload.get("step") or "").strip().lower()
+            result_payload = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+
+            if step_name == "ingestion":
+                if event_type == ds.DurableSessionEventTypes.STEP_STARTED:
+                    return "Ingestion started"
+                if event_type == ds.DurableSessionEventTypes.STEP_COMPLETED:
+                    status = str(result_payload.get("status") or payload.get("status") or "").strip().lower()
+                    invoice_found = bool(result_payload.get("invoice_found"))
+                    skip_research = bool(result_payload.get("skip_research") or payload.get("skip_research"))
+                    confidence = _normalize_confidence(result_payload.get("confidence") or payload.get("confidence"))
+                    parts: list[str] = []
+                    if status:
+                        parts.append(status)
+                    parts.append("invoice found" if invoice_found else "invoice not found")
+                    if skip_research:
+                        parts.append("skip research")
+                    if confidence is not None:
+                        parts.append(f"{confidence * 100:.0f}%")
+                    return f"Ingestion completed ({', '.join(parts)})" if parts else "Ingestion completed"
+                if event_type == ds.DurableSessionEventTypes.STEP_FAILED:
+                    error = payload.get("error")
+                    return f"Ingestion failed: {error}" if error else "Ingestion failed"
+
+            source = str(payload.get("source") or result_payload.get("source") or "").strip().lower()
+            if event_type == ds.DurableSessionEventTypes.CONFIDENCE_COMPUTED and source == "ingestion_agent":
+                confidence = _normalize_confidence(payload.get("confidence"))
+                return (
+                    f"Ingestion confidence computed ({confidence * 100:.0f}%)"
+                    if confidence is not None
+                    else "Ingestion confidence computed"
+                )
+
+            if event_type == ds.DurableSessionEventTypes.GRADUATION_COMPLETED and source == "ingestion_agent":
+                return "Graduated from ingestion"
+
+            return str(
+                payload.get("description")
+                or payload.get("step_name")
+                or payload.get("step")
+                or payload.get("reason")
+                or payload.get("error")
+                or event_type.replace("_", " ").title()
+            )
+
         seen_event_keys: set[tuple[str, Optional[str], Optional[str]]] = set()
         for event in sorted(
             durable_events,
@@ -1401,13 +1724,7 @@ async def get_execution_detail(
             else:
                 mapped_type = "action"
 
-            description = (
-                payload.get("description")
-                or payload.get("step")
-                or payload.get("reason")
-                or payload.get("error")
-                or event_type.replace("_", " ").title()
-            )
+            description = _describe_durable_event(event_type, payload)
 
             timeline.append(
                 {
@@ -1415,6 +1732,7 @@ async def get_execution_detail(
                     "timestamp": event.created_at.isoformat() if event.created_at else None,
                     "description": str(description),
                     "result": payload.get("result"),
+                    "step_name": payload.get("step_name") if isinstance(payload, dict) else None,
                 }
             )
 
@@ -1489,27 +1807,50 @@ async def get_execution_detail(
     elif attempts:
         for attempt in attempts:
             attempt_no = attempt.get("attempt_number") or attempt.get("attempt") or 1
+            attempt_started_at = attempt.get("started_at") or attempt.get("timestamp")
+            attempt_task = "bookkeeping" if bookkeeper_context else "research"
             flow_steps.append(
                 {
                     "step_number": flow_index,
-                    "task": "research",
-                    "label": f"Attempt {attempt_no} started",
+                    "task": attempt_task,
+                    "label": (
+                        f"Bookkeeper attempt {attempt_no} started"
+                        if bookkeeper_context
+                        else f"Attempt {attempt_no} started"
+                    ),
                     "outcome": "start",
                     "source": "browser_execution",
-                    "timestamp": attempt.get("started_at"),
+                    "timestamp": attempt_started_at,
                     "details": {"worker_id": attempt.get("worker_id")},
                 }
             )
             flow_index += 1
             for event in attempt.get("history", []):
                 if isinstance(event, dict):
-                    description = _compact_desc(str(event.get("description", event.get("type", "action"))))
+                    raw_description = str(event.get("description", event.get("type", "action")))
+                    event_type = str(event.get("type", "action"))
+                    if bookkeeper_context:
+                        cleaned = _clean_bookkeeper_label(raw_description, event_type)
+                        if not cleaned:
+                            continue
+                        description = cleaned
+                        flow_task = "bookkeeping"
+                        lower_desc = description.lower()
+                        outcome = (
+                            "error"
+                            if event_type == "error" or "error" in lower_desc or "failed" in lower_desc
+                            else "success"
+                        )
+                    else:
+                        description = _compact_desc(raw_description)
+                        flow_task = _classify_research_task(description)
+                        outcome = "error" if event.get("type") == "error" else "success"
                     flow_steps.append(
                         {
                             "step_number": flow_index,
-                            "task": _classify_research_task(description),
+                            "task": flow_task,
                             "label": description,
-                            "outcome": "error" if event.get("type") == "error" else "success",
+                            "outcome": outcome,
                             "source": "browser_execution",
                             "timestamp": event.get("timestamp"),
                             "details": {"url": event.get("url")},
@@ -1517,11 +1858,19 @@ async def get_execution_detail(
                     )
                     flow_index += 1
                 elif isinstance(event, str):
-                    description = _compact_desc(event)
+                    if bookkeeper_context:
+                        cleaned = _clean_bookkeeper_label(event)
+                        if not cleaned:
+                            continue
+                        description = cleaned
+                        flow_task = "bookkeeping"
+                    else:
+                        description = _compact_desc(event)
+                        flow_task = _classify_research_task(description)
                     flow_steps.append(
                         {
                             "step_number": flow_index,
-                            "task": _classify_research_task(description),
+                            "task": flow_task,
                             "label": description,
                             "outcome": "success",
                             "source": "browser_execution",
@@ -1534,8 +1883,8 @@ async def get_execution_detail(
                 flow_steps.append(
                     {
                         "step_number": flow_index,
-                        "task": "research",
-                        "label": "Attempt completed",
+                        "task": attempt_task,
+                        "label": "Bookkeeper attempt completed" if bookkeeper_context else "Attempt completed",
                         "outcome": "success",
                         "source": "browser_execution",
                         "timestamp": attempt.get("research_completed_at"),
@@ -1547,7 +1896,7 @@ async def get_execution_detail(
                 flow_steps.append(
                     {
                         "step_number": flow_index,
-                        "task": "research",
+                        "task": attempt_task,
                         "label": _compact_desc(str(attempt.get("error", {}).get("reason", "Attempt failed"))),
                         "outcome": "error",
                         "source": "browser_execution",
@@ -1572,6 +1921,231 @@ async def get_execution_detail(
                 }
             )
             flow_index += 1
+
+    if audit_domain == "finance":
+        ingestion_flow_steps = _build_ingestion_flow_steps()
+        has_ingestion_labels = any("ingestion" in str(step.get("label", "")).lower() for step in flow_steps)
+        if ingestion_flow_steps and not has_ingestion_labels:
+            combined_steps = ingestion_flow_steps + flow_steps
+            flow_steps = []
+            for idx, step in enumerate(combined_steps, start=1):
+                next_step = dict(step)
+                next_step["step_number"] = idx
+                flow_steps.append(next_step)
+
+    growth_result_payload = (
+        growth_worker_task.result
+        if growth_worker_task and isinstance(growth_worker_task.result, dict)
+        else {}
+    )
+    growth_task_type = (
+        str(growth_worker_task.task_type or "").strip().lower()
+        if growth_worker_task
+        else ""
+    )
+    growth_history = (
+        growth_result_payload.get("history")
+        if isinstance(growth_result_payload, dict)
+        else None
+    )
+    if audit_domain == "growth":
+        if isinstance(growth_history, list) and growth_history:
+            timeline = []
+            for item in growth_history:
+                if isinstance(item, dict):
+                    description = _compact_desc(
+                        str(
+                            item.get("description")
+                            or item.get("action")
+                            or item.get("type")
+                            or "Growth action"
+                        )
+                    )
+                    event_type = str(item.get("type") or "action")
+                    timestamp = item.get("timestamp")
+                    timeline.append(
+                        {
+                            "type": event_type,
+                            "timestamp": timestamp,
+                            "description": description,
+                            "url": item.get("url"),
+                        }
+                    )
+                elif isinstance(item, str):
+                    timeline.append(
+                        {
+                            "type": "action",
+                            "description": _compact_desc(item),
+                        }
+                    )
+            timeline.sort(key=lambda x: x.get("timestamp") or "")
+            timeline_source = "browser_execution"
+            timeline_missing_reason = None
+            timeline_state = "has_attempt_data" if timeline else timeline_state
+            timeline_event_count = len(timeline)
+
+            flow_steps = []
+            flow_index = 1
+            for event in timeline:
+                flow_steps.append(
+                    {
+                        "step_number": flow_index,
+                        "task": _classify_growth_task(str(event.get("description", "")), growth_task_type),
+                        "label": _compact_desc(str(event.get("description", "Growth action"))),
+                        "outcome": "error" if str(event.get("type", "")).lower() == "error" else "success",
+                        "source": "browser_execution",
+                        "timestamp": event.get("timestamp"),
+                        "details": {"url": event.get("url")},
+                    }
+                )
+                flow_index += 1
+
+        raw_recordings = (
+            growth_result_payload.get("recording_urls")
+            if isinstance(growth_result_payload, dict)
+            else None
+        )
+        if isinstance(raw_recordings, list):
+            for index, recording_url in enumerate(raw_recordings, start=1):
+                _append_audit_video(
+                    worker="growth_worker",
+                    stage=f"{growth_task_type or 'growth_task'}_{index}",
+                    url=str(recording_url) if recording_url else None,
+                    duration_seconds=None,
+                )
+
+    def _growth_worker_key_from_task_type(task_type_value: str) -> str:
+        value = str(task_type_value or "").strip().lower()
+        if value == "radar_scan":
+            return "growth_signal_worker"
+        if value == "experiment_run":
+            return "growth_market_sim_worker"
+        if value == "lead_enrichment":
+            return "growth_leads_worker"
+        if value == "artifact_generation":
+            return "growth_playbook_worker"
+        if value == "signal_analysis":
+            return "growth_signal_worker"
+        return "growth_worker"
+
+    def _worker_label_for_key(worker_key: str) -> str:
+        labels = {
+            "ingestion_worker": "Ingestion Worker",
+            "research_worker": "Research Worker",
+            "bookkeeper_worker": "Bookkeeper Worker",
+            "growth_signal_worker": "Signal Worker",
+            "growth_market_sim_worker": "Market Sim Worker",
+            "growth_leads_worker": "Leads Worker",
+            "growth_playbook_worker": "Playbook Worker",
+            "growth_worker": "Growth Worker",
+        }
+        return labels.get(worker_key, "Worker")
+
+    def _worker_key_for_flow_step(step: dict) -> str:
+        task_name = str(step.get("task") or "").strip().lower()
+        label = str(step.get("label") or "").strip().lower()
+        if audit_domain == "growth":
+            growth_default = _growth_worker_key_from_task_type(growth_task_type)
+            if "experiment" in task_name or "market sim" in label:
+                return "growth_market_sim_worker"
+            if "lead" in task_name or "lead" in label:
+                return "growth_leads_worker"
+            if "artifact" in task_name or "playbook" in label:
+                return "growth_playbook_worker"
+            if "radar" in task_name or "signal" in task_name or "radar" in label or "signal" in label:
+                return "growth_signal_worker"
+            return growth_default
+
+        # Finance/other domains
+        if "ingestion" in task_name or "ingestion" in label:
+            return "ingestion_worker"
+        if (
+            "bookkeep" in task_name
+            or "bookkeep" in label
+            or "reconciliation" in task_name
+            or "reconcile" in label
+        ):
+            return "bookkeeper_worker"
+        return "research_worker"
+
+    def _worker_key_for_video(video: AuditVideoEntry) -> str:
+        worker_name = str(video.worker or "").strip().lower()
+        stage = str(video.stage or "").strip().lower()
+        merged = f"{worker_name} {stage}"
+        if audit_domain == "growth":
+            growth_default = _growth_worker_key_from_task_type(growth_task_type)
+            if "experiment" in merged or "market_sim" in merged or "market sim" in merged:
+                return "growth_market_sim_worker"
+            if "lead" in merged:
+                return "growth_leads_worker"
+            if "artifact" in merged or "playbook" in merged:
+                return "growth_playbook_worker"
+            if "radar" in merged or "signal" in merged:
+                return "growth_signal_worker"
+            return growth_default
+
+        if "ingestion" in merged:
+            return "ingestion_worker"
+        if "bookkeep" in merged or "reconciliation" in merged:
+            return "bookkeeper_worker"
+        return "research_worker"
+
+    worker_flow_map: dict[str, dict] = {}
+    worker_flow_order: list[str] = []
+
+    def _ensure_worker_section(worker_key: str, source_hint: Optional[str] = None) -> dict:
+        if worker_key not in worker_flow_map:
+            worker_flow_map[worker_key] = {
+                "worker": worker_key,
+                "worker_label": _worker_label_for_key(worker_key),
+                "source": source_hint or "none",
+                "flow_steps": [],
+                "videos": [],
+            }
+            worker_flow_order.append(worker_key)
+        section = worker_flow_map[worker_key]
+        if source_hint and str(section.get("source") or "none") == "none":
+            section["source"] = source_hint
+        return section
+
+    for step in flow_steps:
+        if not isinstance(step, dict):
+            continue
+        worker_key = _worker_key_for_flow_step(step)
+        source_hint = str(step.get("source") or timeline_source or "none")
+        section = _ensure_worker_section(worker_key, source_hint)
+        next_step = dict(step)
+        next_step["step_number"] = len(section["flow_steps"]) + 1
+        section["flow_steps"].append(next_step)
+
+    for video in audit_videos:
+        worker_key = _worker_key_for_video(video)
+        section = _ensure_worker_section(worker_key, timeline_source or "none")
+        section["videos"].append(video)
+
+    preferred_worker_order = (
+        [
+            "growth_signal_worker",
+            "growth_market_sim_worker",
+            "growth_leads_worker",
+            "growth_playbook_worker",
+            "growth_worker",
+        ]
+        if audit_domain == "growth"
+        else ["ingestion_worker", "research_worker", "bookkeeper_worker"]
+    )
+    ordered_worker_keys = [key for key in preferred_worker_order if key in worker_flow_map]
+    ordered_worker_keys.extend([key for key in worker_flow_order if key not in ordered_worker_keys])
+    worker_flows = [
+        WorkerFlowSection(
+            worker=worker_flow_map[key]["worker"],
+            worker_label=worker_flow_map[key]["worker_label"],
+            source=str(worker_flow_map[key]["source"] or "none"),
+            flow_steps=worker_flow_map[key]["flow_steps"],
+            videos=worker_flow_map[key]["videos"],
+        )
+        for key in ordered_worker_keys
+    ]
 
     # Graduation metadata for UI clarity (backward-compatible additive fields)
     research_results = extracted_data.get("research_results", {}) if isinstance(extracted_data, dict) else {}
@@ -1645,101 +2219,252 @@ async def get_execution_detail(
         )
         next_customer_step += 1
 
-    # Milestone 1: Research started
-    started_ts = task.leased_at.isoformat() if task.leased_at else first_event_ts
-    if started_ts or is_executing or timeline or flow_steps:
-        _push_customer_step("Research started", outcome="complete", timestamp=started_ts)
-
-    # Shared signal extraction from normalized flow/timeline.
     timeline_desc = " ".join(str(event.get("description", "")) for event in timeline).lower()
     flow_desc = " ".join(str(step.get("label", "")) for step in flow_steps).lower()
     all_desc = f"{timeline_desc} {flow_desc}"
 
-    opened_gmail_or_calendar = _contains_any(
-        all_desc,
-        ["mail.google.com", "calendar.google.com", "opened gmail", "opened calendar", "gmail", "calendar"],
-    ) or any(
-        _contains_any(str(event.get("url", "")), ["mail.google.com", "calendar.google.com"])
-        for event in timeline
-    )
-    if opened_gmail_or_calendar:
-        _push_customer_step("Opened Gmail/Calendar", outcome="complete", timestamp=first_event_ts)
+    if audit_domain == "finance" and bookkeeper_context:
+        started_ts = task.leased_at.isoformat() if task.leased_at else first_event_ts
+        _push_customer_step("Bookkeeper started", outcome="complete", timestamp=started_ts)
 
-    searched_invoice = _contains_any(
-        all_desc,
-        [
-            "searched for matching invoice",
-            "invoice search",
-            "gmail_invoice_search",
-            "find invoice",
-            "invoice found",
-            "open the email",
-            "extract invoice details",
-        ],
-    )
-    if searched_invoice:
-        _push_customer_step("Searched for matching invoice", outcome="complete", timestamp=first_event_ts)
+        if _contains_any(
+            all_desc,
+            [
+                "xero",
+                "bank rec",
+                "bank reconciliation",
+                "open reconciliation",
+                "reconcile",
+            ],
+        ):
+            _push_customer_step("Opened reconciliation workspace", outcome="complete", timestamp=first_event_ts)
 
-    has_comparison_signal = _contains_any(
-        all_desc,
-        [
-            "verify payment amount",
-            "match_quality",
-            "candidate_amount",
-            "compared amount",
-            "compared date",
-            "fx",
-            "currency",
-            "usd",
-            "gbp",
-        ],
-    ) or any(
-        key in (research_results or {})
-        for key in ["match_quality", "candidate_amounts", "candidate_matches", "currency_analysis"]
-    )
-    if has_comparison_signal:
-        fx_note = None
-        if _contains_any(all_desc, ["fx", "currency", "usd", "gbp"]) or "currency_analysis" in (research_results or {}):
-            fx_note = "FX/currency signal detected"
-        _push_customer_step(
-            "Compared amount/date (FX note if needed)",
-            outcome="complete",
-            timestamp=first_event_ts,
-            details={"fx_note": fx_note} if fx_note else {},
+        if _contains_any(
+            all_desc,
+            [
+                "statement line",
+                "selected reconciliation match",
+                "match",
+                "transaction",
+                "located statement line",
+            ],
+        ):
+            _push_customer_step("Matched statement line", outcome="complete", timestamp=first_event_ts)
+
+        if _contains_any(
+            all_desc,
+            [
+                "confirmed reconciliation",
+                "submitted reconciliation",
+                "clicked a \"reconcile\"",
+                "clicked a role=button \"reconcile\"",
+                "reconcile button",
+            ],
+        ) or _to_bool(extracted_data.get("bookkeeper_success")):
+            _push_customer_step(
+                "Submitted reconciliation",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+            )
+
+        completion_gate_value = str(extracted_data.get("bookkeeper_completion_gate") or "").strip().lower()
+        if completion_gate_value in {"browser_verification", "json", "evidence"}:
+            _push_customer_step(
+                "Completion evidence verified",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+                details={
+                    "summary": completion_gate_value.replace("_", " "),
+                    "gate_reason": extracted_data.get("bookkeeper_completion_gate_reason"),
+                },
+            )
+
+        manual_review_required = _to_bool(extracted_data.get("bookkeeper_manual_review_required"))
+        bookkeeper_error_meta = (
+            extracted_data.get("bookkeeper_error_meta")
+            if isinstance(extracted_data.get("bookkeeper_error_meta"), dict)
+            else {}
         )
-
-    # Milestone 5: result summary
-    result_label: Optional[str] = None
-    if _to_bool(research_results.get("invoice_found")):
-        result_label = "Result: matched"
+        blocked_reason_local = (
+            str(bookkeeper_error_meta.get("blocked_reason") or extracted_data.get("blocked_reason") or "").strip().lower()
+            if isinstance(extracted_data, dict)
+            else ""
+        )
+        if manual_review_required or blocked_reason_local or task.status in {
+            TaskStatus.FAILED.value,
+            TaskStatus.REJECTED.value,
+            TaskStatus.NEEDS_CONTEXT.value,
+        }:
+            _push_customer_step(
+                "Result: requires intervention",
+                outcome="error",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+                details={"blocked_reason": blocked_reason_local or None},
+            )
+        elif _to_bool(extracted_data.get("bookkeeper_success")) or task.status in {
+            TaskStatus.APPROVED.value,
+            TaskStatus.BOOKED.value,
+            TaskStatus.COMPLETED.value,
+        }:
+            _push_customer_step(
+                "Result: reconciled",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+            )
+        elif task.status in {TaskStatus.LEASED.value, TaskStatus.PENDING.value}:
+            _push_customer_step(
+                "Result: in progress",
+                outcome="start",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+            )
+        else:
+            _push_customer_step(
+                "Result: ready for review",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+            )
     else:
-        needs_context_flag = _to_bool(extracted_data.get("needs_context"))
-        tags = extracted_data.get("tags") if isinstance(extracted_data.get("tags"), list) else []
-        has_needs_context_tag = any(str(tag).lower() == "needs_context" for tag in tags)
-        if needs_context_flag or has_needs_context_tag or graduation_reason == "below_threshold":
-            result_label = "Result: needs context"
-        elif graduation_reason in {"threshold_met", "invoice_found"}:
+        # Milestone 1: Research started
+        started_ts = task.leased_at.isoformat() if task.leased_at else first_event_ts
+        if started_ts or is_executing or timeline or flow_steps:
+            _push_customer_step("Research started", outcome="complete", timestamp=started_ts)
+
+        opened_gmail_or_calendar = _contains_any(
+            all_desc,
+            ["mail.google.com", "calendar.google.com", "opened gmail", "opened calendar", "gmail", "calendar"],
+        ) or any(
+            _contains_any(str(event.get("url", "")), ["mail.google.com", "calendar.google.com"])
+            for event in timeline
+        )
+        if opened_gmail_or_calendar:
+            _push_customer_step("Opened Gmail/Calendar", outcome="complete", timestamp=first_event_ts)
+
+        searched_invoice = _contains_any(
+            all_desc,
+            [
+                "searched for matching invoice",
+                "invoice search",
+                "gmail_invoice_search",
+                "find invoice",
+                "invoice found",
+                "open the email",
+                "extract invoice details",
+            ],
+        )
+        if searched_invoice:
+            _push_customer_step("Searched for matching invoice", outcome="complete", timestamp=first_event_ts)
+
+        has_comparison_signal = _contains_any(
+            all_desc,
+            [
+                "verify payment amount",
+                "match_quality",
+                "candidate_amount",
+                "compared amount",
+                "compared date",
+                "fx",
+                "currency",
+                "usd",
+                "gbp",
+            ],
+        ) or any(
+            key in (research_results or {})
+            for key in ["match_quality", "candidate_amounts", "candidate_matches", "currency_analysis"]
+        )
+        if has_comparison_signal:
+            fx_note = None
+            if _contains_any(all_desc, ["fx", "currency", "usd", "gbp"]) or "currency_analysis" in (research_results or {}):
+                fx_note = "FX/currency signal detected"
+            _push_customer_step(
+                "Compared amount/date (FX note if needed)",
+                outcome="complete",
+                timestamp=first_event_ts,
+                details={"fx_note": fx_note} if fx_note else {},
+            )
+
+        # Milestone 5: result summary
+        result_label: Optional[str] = None
+        if _to_bool(research_results.get("invoice_found")):
             result_label = "Result: matched"
-        elif timeline or flow_steps:
-            result_label = "Result: no match"
+        else:
+            needs_context_flag = _to_bool(extracted_data.get("needs_context"))
+            tags = extracted_data.get("tags") if isinstance(extracted_data.get("tags"), list) else []
+            has_needs_context_tag = any(str(tag).lower() == "needs_context" for tag in tags)
+            if needs_context_flag or has_needs_context_tag or graduation_reason == "below_threshold":
+                result_label = "Result: needs context"
+            elif graduation_reason in {"threshold_met", "invoice_found"}:
+                result_label = "Result: matched"
+            elif timeline or flow_steps:
+                result_label = "Result: no match"
 
-    if result_label:
-        _push_customer_step(result_label, outcome="complete", timestamp=candidate_timestamps[-1] if candidate_timestamps else None)
+        if result_label:
+            _push_customer_step(result_label, outcome="complete", timestamp=candidate_timestamps[-1] if candidate_timestamps else None)
 
-    # Milestone 6: confidence + reason
-    if graduation_confidence is not None:
-        reason_value = graduation_reason or "computed"
-        threshold_value = graduation_threshold if graduation_threshold is not None else settings.GRADUATION_CONFIDENCE_THRESHOLD
+        # Milestone 6: confidence + reason
+        if graduation_confidence is not None:
+            reason_value = graduation_reason or "computed"
+            threshold_value = graduation_threshold if graduation_threshold is not None else settings.GRADUATION_CONFIDENCE_THRESHOLD
+            _push_customer_step(
+                "Confidence + reason",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+                details={
+                    "graduation_confidence": graduation_confidence,
+                    "graduation_threshold": threshold_value,
+                    "graduation_reason": reason_value,
+                    "summary": f"{graduation_confidence * 100:.0f}% ({reason_value})",
+                },
+            )
+
+    if audit_domain == "growth":
+        customer_flow_steps = []
+        next_customer_step = 1
+        growth_stage_label = {
+            "radar_scan": "Radar",
+            "lead_enrichment": "Lead Enrichment",
+            "artifact_generation": "Artifact",
+            "signal_analysis": "Signal Analysis",
+            "experiment_run": "Experiment",
+        }.get(growth_task_type or "", "Growth")
+        started_ts = task.leased_at.isoformat() if task.leased_at else first_event_ts
         _push_customer_step(
-            "Confidence + reason",
+            f"{growth_stage_label} worker started",
             outcome="complete",
+            timestamp=started_ts,
+        )
+        if flow_steps:
+            _push_customer_step(
+                "Worker action steps captured",
+                outcome="complete",
+                timestamp=first_event_ts,
+                details={"step_count": len(flow_steps)},
+            )
+        signals_captured = 0
+        if growth_worker_task and growth_worker_task.signals_captured:
+            signals_captured = int(growth_worker_task.signals_captured)
+        elif isinstance(growth_result_payload, dict):
+            raw_signals_captured = growth_result_payload.get("signals_captured")
+            if isinstance(raw_signals_captured, (int, float)):
+                signals_captured = int(raw_signals_captured)
+        if signals_captured > 0:
+            _push_customer_step(
+                "Signals captured",
+                outcome="complete",
+                timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
+                details={"signals_captured": signals_captured},
+            )
+        final_outcome = "complete"
+        final_label = "Result: ready for audit"
+        if task.status in {TaskStatus.FAILED.value, TaskStatus.REJECTED.value}:
+            final_outcome = "error"
+            final_label = "Result: worker failed"
+        elif task.status in {TaskStatus.LEASED.value, TaskStatus.PENDING.value}:
+            final_outcome = "start"
+            final_label = "Result: worker in progress"
+        _push_customer_step(
+            final_label,
+            outcome=final_outcome,
             timestamp=candidate_timestamps[-1] if candidate_timestamps else None,
-            details={
-                "graduation_confidence": graduation_confidence,
-                "graduation_threshold": threshold_value,
-                "graduation_reason": reason_value,
-                "summary": f"{graduation_confidence * 100:.0f}% ({reason_value})",
-            },
         )
 
     customer_flow_source: Literal["browser_execution", "execution_timeline", "durable_events", "none"] = timeline_source
@@ -1979,6 +2704,17 @@ async def get_execution_detail(
         if progress_at and (now - progress_at).total_seconds() > stall_seconds:
             stalled = True
 
+    has_retro_video = any(video.available for video in audit_videos)
+    audit_mode_effective, audit_fallback_applied, audit_fallback_reason = resolve_effective_audit_mode(
+        task.audit_mode_preference,
+        has_retro_video=has_retro_video,
+    )
+    if audit_fallback_applied and audit_fallback_reason == "retro_video_unavailable":
+        if audit_domain == "growth":
+            audit_fallback_reason = "Retro video unavailable for growth worker result"
+        else:
+            audit_fallback_reason = "Retro video unavailable for this task"
+
     return ExecutionDetailResponse(
         task_id=str(task.id),
         task_type=task.task_type,
@@ -2026,6 +2762,13 @@ async def get_execution_detail(
         last_durable_event_at=last_event_at.isoformat() if last_event_at else None,
         stalled=stalled,
         fork_created_by=fork_created_by,
+        audit_mode_preference=audit_mode_preference,
+        audit_mode_effective=audit_mode_effective,
+        audit_fallback_applied=audit_fallback_applied,
+        audit_fallback_reason=audit_fallback_reason,
+        audit_videos=audit_videos,
+        worker_flows=worker_flows,
+        audit_domain=audit_domain,
     )
 
 

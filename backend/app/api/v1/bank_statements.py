@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models.task import BusinessProfile, SourceStatus, Task, TaskStatus, TaskType
 from app.models.user import ProfileMember
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.supabase_storage import supabase_storage_service
 
 router = APIRouter()
@@ -229,6 +230,11 @@ async def ingest_job(
 
     created_tasks: list[Task] = []
     deduped = 0
+    audit_mode_preference = await resolve_audit_mode_for_new_task(
+        db,
+        business_profile_id,
+        "finance",
+    )
     for tx in tx_rows:
         if not isinstance(tx, dict):
             continue
@@ -253,6 +259,7 @@ async def ingest_job(
             business_profile_id=business_profile_id,
             source_connection_id=None,
             source_status=SourceStatus.ACTIVE.value,
+            audit_mode_preference=audit_mode_preference,
             extracted_data={
                 "source": "manual_bank_statement",
                 "doccli_job_id": job_id,

@@ -28,6 +28,7 @@ from app.models.integration import (
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.api import deps
 from app.services.nango import nango_service, NangoError
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
 from app.models.agent_trace import AgentChat
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent
@@ -2264,6 +2265,8 @@ async def set_worker_queue_pause(
             auto_approve_threshold=defaults["auto_approve_threshold"],
             auto_reject_threshold=defaults["auto_reject_threshold"],
             require_human_review=defaults["require_human_review"],
+            audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
+            audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
             worker_queue_paused=defaults["worker_queue_paused"],
         )
         db.add(settings)
@@ -2394,6 +2397,7 @@ async def inject_test_bank_transactions(
     ]
 
     created_tasks = []
+    audit_mode_preference = await resolve_audit_mode_for_new_task(db, business_id, "finance")
 
     for i in range(request.count):
         # Cycle through test transactions deterministically
@@ -2423,6 +2427,7 @@ async def inject_test_bank_transactions(
             business_profile_id=business_id,
             source_connection_id=None,  # No real integration
             source_status=SourceStatus.ACTIVE.value,
+            audit_mode_preference=audit_mode_preference,
             extracted_data={
                 "xero_transaction_id": test_txn_id,
                 "transaction_type": txn_type,
@@ -2584,6 +2589,7 @@ async def inject_custom_bank_transaction(
     }
 
     # Create the task (bank transaction type for direct reconciliation testing)
+    audit_mode_preference = await resolve_audit_mode_for_new_task(db, business_id, "finance")
     task = Task(
         task_type=TaskType.BANK_TRANSACTION.value,
         status=TaskStatus.VERIFIED.value,  # Auto-verify for testing
@@ -2592,6 +2598,7 @@ async def inject_custom_bank_transaction(
         business_profile_id=business_id,
         source_task_id=None,
         confidence_score=1.0,
+        audit_mode_preference=audit_mode_preference,
     )
     db.add(task)
     await db.commit()

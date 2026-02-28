@@ -16,28 +16,18 @@ import html
 import json as json_module
 import logging
 import re
-from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from datetime import datetime, timedelta
 from dataclasses import dataclass
-
-import yaml
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
-# Path to the YAML prompts file (fallback only)
-PROMPTS_YAML_PATH = Path(__file__).parent.parent.parent / "prompts" / "research_prompts.yaml"
-
 # In-memory cache for prompts loaded from database
 _DB_PROMPTS_CACHE: Dict[str, str] = {}
 _DB_CACHE_LOADED = False
-
-# Fallback YAML cache (used when database is unavailable)
-_YAML_PROMPTS_CACHE: Dict[str, str] = {}
-_YAML_CACHE_LOADED = False
 
 
 async def load_prompts_from_db(db: "AsyncSession") -> Dict[str, str]:
@@ -46,103 +36,63 @@ async def load_prompts_from_db(db: "AsyncSession") -> Dict[str, str]:
     Returns a dict mapping prompt key -> content.
     """
     global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED
-    
+
     try:
         from app.services.prompt_manager import PromptManager
-        
+
         manager = PromptManager(db)
         all_prompts = await manager.get_all_prompts(active_only=True)
-        
+
         _DB_PROMPTS_CACHE = {p.key: p.content for p in all_prompts}
         _DB_CACHE_LOADED = True
-        
+
         logger.info(f"Loaded {len(_DB_PROMPTS_CACHE)} prompts from database")
         return _DB_PROMPTS_CACHE
-        
+
     except Exception as e:
         logger.error(f"Error loading prompts from database: {e}")
         return {}
 
 
-def _load_prompts_from_yaml() -> Dict[str, str]:
-    """
-    Fallback: Load prompts from the YAML file.
-    Used when database is unavailable.
-    """
-    global _YAML_PROMPTS_CACHE, _YAML_CACHE_LOADED
-    
-    if _YAML_CACHE_LOADED:
-        return _YAML_PROMPTS_CACHE
-    
-    if not PROMPTS_YAML_PATH.exists():
-        logger.warning(f"Prompts YAML file not found: {PROMPTS_YAML_PATH}")
-        return {}
-    
-    try:
-        with open(PROMPTS_YAML_PATH, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f)
-        
-        if isinstance(data, list):
-            for prompt_def in data:
-                if 'key' in prompt_def and 'content' in prompt_def:
-                    _YAML_PROMPTS_CACHE[prompt_def['key']] = prompt_def['content']
-        
-        _YAML_CACHE_LOADED = True
-        logger.info(f"Loaded {len(_YAML_PROMPTS_CACHE)} prompts from YAML (fallback)")
-        
-    except Exception as e:
-        logger.error(f"Error loading prompts from YAML: {e}")
-    
-    return _YAML_PROMPTS_CACHE
-
-
 async def get_prompt_content_async(db: "AsyncSession", key: str) -> Optional[str]:
     """
     Get prompt content by key from database.
-    
+
     Args:
         db: Async database session
         key: Prompt key (e.g., 'gmail_invoice_search')
-        
+
     Returns:
         Prompt content string or None if not found
     """
     global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED
-    
+
     # Try database first
     if not _DB_CACHE_LOADED:
         await load_prompts_from_db(db)
-    
-    content = _DB_PROMPTS_CACHE.get(key)
-    if content:
-        return content
-    
-    # Fallback to YAML if not in database
-    yaml_prompts = _load_prompts_from_yaml()
-    return yaml_prompts.get(key)
+
+    return _DB_PROMPTS_CACHE.get(key)
 
 
 def get_prompt_content(key: str) -> Optional[str]:
     """
-    Synchronous fallback: Get prompt content from YAML cache.
-    Use get_prompt_content_async when database session is available.
+    Synchronous access to in-memory DB prompt cache only.
+
+    Strict mode: this does not attempt any filesystem/YAML fallback.
     """
-    # Check DB cache first (if loaded)
-    if _DB_CACHE_LOADED and key in _DB_PROMPTS_CACHE:
-        return _DB_PROMPTS_CACHE.get(key)
-    
-    # Fallback to YAML
-    prompts = _load_prompts_from_yaml()
-    return prompts.get(key)
+    if not _DB_CACHE_LOADED:
+        raise RuntimeError(
+            "Research prompt cache not loaded. Call load_prompts_from_db() "
+            "or use get_prompt_content_async() with a DB session."
+        )
+    return _DB_PROMPTS_CACHE.get(key)
 
 
 def reload_prompts():
     """Clear prompt caches to force reload on next access."""
-    global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED, _YAML_PROMPTS_CACHE, _YAML_CACHE_LOADED
+    global _DB_PROMPTS_CACHE, _DB_CACHE_LOADED
     _DB_PROMPTS_CACHE = {}
     _DB_CACHE_LOADED = False
-    _YAML_PROMPTS_CACHE = {}
-    _YAML_CACHE_LOADED = False
     logger.info("Prompt caches cleared")
 
 
@@ -166,14 +116,14 @@ def escape_xml(value: Any) -> str:
 def _render_prompt_template(template: str, variables: Dict[str, Any]) -> str:
     """
     Render a prompt template with variable substitution.
-    
+
     Supports {{variable_name}} syntax from YAML files.
     Preserves literal braces in JSON examples.
-    
+
     Args:
         template: The prompt template string
         variables: Dictionary of variable values
-        
+
     Returns:
         Rendered prompt string
     """
@@ -207,8 +157,7 @@ async def _get_gmail_invoice_search_async(db: "AsyncSession") -> str:
     content = await get_prompt_content_async(db, 'gmail_invoice_search')
     if content:
         return content
-    logger.warning("gmail_invoice_search prompt not found in database")
-    return "ERROR: Prompt 'gmail_invoice_search' not found. Please sync prompts in Overlord."
+    raise RuntimeError("Missing required prompt 'gmail_invoice_search' in PromptManager")
 
 
 async def _get_gmail_context_search_async(db: "AsyncSession") -> str:
@@ -216,8 +165,7 @@ async def _get_gmail_context_search_async(db: "AsyncSession") -> str:
     content = await get_prompt_content_async(db, 'gmail_context_search')
     if content:
         return content
-    logger.warning("gmail_context_search prompt not found in database")
-    return "ERROR: Prompt 'gmail_context_search' not found. Please sync prompts in Overlord."
+    raise RuntimeError("Missing required prompt 'gmail_context_search' in PromptManager")
 
 
 async def _get_calendar_event_search_async(db: "AsyncSession") -> str:
@@ -225,36 +173,32 @@ async def _get_calendar_event_search_async(db: "AsyncSession") -> str:
     content = await get_prompt_content_async(db, 'calendar_event_search')
     if content:
         return content
-    logger.warning("calendar_event_search prompt not found in database")
-    return "ERROR: Prompt 'calendar_event_search' not found. Please sync prompts in Overlord."
+    raise RuntimeError("Missing required prompt 'calendar_event_search' in PromptManager")
 
 
-# Synchronous fallbacks (use YAML cache)
+# Synchronous cached accessors (cache must be preloaded from DB)
 def _get_gmail_invoice_search() -> str:
-    """Get Gmail invoice search prompt (sync fallback)."""
+    """Get Gmail invoice search prompt (sync, no fallback)."""
     content = get_prompt_content('gmail_invoice_search')
     if content:
         return content
-    logger.warning("gmail_invoice_search prompt not found")
-    return "ERROR: Prompt not found"
+    raise RuntimeError("Missing required prompt 'gmail_invoice_search' in PromptManager cache")
 
 
 def _get_gmail_context_search() -> str:
-    """Get Gmail context search prompt (sync fallback)."""
+    """Get Gmail context search prompt (sync, no fallback)."""
     content = get_prompt_content('gmail_context_search')
     if content:
         return content
-    logger.warning("gmail_context_search prompt not found")
-    return "ERROR: Prompt not found"
+    raise RuntimeError("Missing required prompt 'gmail_context_search' in PromptManager cache")
 
 
 def _get_calendar_event_search() -> str:
-    """Get Calendar event search prompt (sync fallback)."""
+    """Get Calendar event search prompt (sync, no fallback)."""
     content = get_prompt_content('calendar_event_search')
     if content:
         return content
-    logger.warning("calendar_event_search prompt not found")
-    return "ERROR: Prompt not found"
+    raise RuntimeError("Missing required prompt 'calendar_event_search' in PromptManager cache")
 
 
 # =============================================================================
@@ -267,18 +211,18 @@ async def get_research_prompts_async(
 ) -> List[ResearchPrompt]:
     """
     Generate research prompts based on task data (async version).
-    
+
     Loads prompts from database via PromptManager.
-    
+
     Args:
         db: Async database session
         task_data: Dictionary containing transaction data
-        
+
     Returns:
         List of ResearchPrompt objects to execute
     """
     prompts = []
-    
+
     # Extract and escape data
     vendor_name = escape_xml(
         task_data.get('vendor_name') or
@@ -292,10 +236,10 @@ async def get_research_prompts_async(
     reference = escape_xml(task_data.get('reference', ''))
     description = escape_xml(task_data.get('description', ''))
     category = escape_xml(task_data.get('category', 'General'))
-    
+
     # Calculate date range
     date_range_start, date_range_end = format_date_range(transaction_date)
-    
+
     # Extract day of month
     transaction_day = ''
     if transaction_date:
@@ -306,7 +250,7 @@ async def get_research_prompts_async(
                 transaction_day = parts[2].lstrip('0')
         except Exception:
             pass
-    
+
     # Format common substitutions
     substitutions = {
         'vendor_name': vendor_name,
@@ -320,7 +264,7 @@ async def get_research_prompts_async(
         'date_range_start': date_range_start,
         'date_range_end': date_range_end,
     }
-    
+
     # 1. Always search Gmail for invoices
     gmail_invoice_prompt = await _get_gmail_invoice_search_async(db)
     gmail_invoice_prompt = _render_prompt_template(gmail_invoice_prompt, substitutions)
@@ -331,7 +275,7 @@ async def get_research_prompts_async(
         required_domains=[".google.com", "mail.google.com"],
         priority=10,
     ))
-    
+
     # 2. For amounts > 100, also search for context
     try:
         amount_float = float(str(amount).replace(',', ''))
@@ -347,7 +291,7 @@ async def get_research_prompts_async(
             ))
     except (ValueError, TypeError):
         pass
-    
+
     # 3. For travel category, search calendar
     travel_categories = ['travel', 'flight', 'hotel', 'accommodation', 'transport', 'conference']
     if any(cat in category.lower() for cat in travel_categories):
@@ -360,10 +304,10 @@ async def get_research_prompts_async(
             required_domains=[".google.com", "calendar.google.com"],
             priority=3,
         ))
-    
+
     # Sort by priority (highest first)
     prompts.sort(key=lambda p: p.priority, reverse=True)
-    
+
     return prompts
 
 

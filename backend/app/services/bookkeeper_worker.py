@@ -26,6 +26,7 @@ from app.core.database import get_async_session
 from app.models.task import Task, TaskStatus, TaskType
 from app.services import durable_sessions as ds
 from app.services.choreo_runtime import choreo
+from app.services.storage_state import normalize_cookies_for_playwright
 from app.services.worker_runtime import CleanupStats, DomainLease, DurableQueueRuntime, RunOutcome
 # Outbox removed - using direct Choreo event sending
 
@@ -153,28 +154,10 @@ def _ensure_xero_credentials():
 def _sanitize_cookies(cookies: list) -> list:
     """Sanitize cookies to be compatible with Playwright's storageState format.
 
-    Playwright expects:
-    - sameSite: "Strict" | "Lax" | "None" (capitalized, or omitted)
-    - All required fields present
+    Uses shared normalization logic so auth probe and execution always receive
+    Playwright-safe cookies.
     """
-    sanitized = []
-    for cookie in cookies:
-        if not isinstance(cookie, dict):
-            continue
-
-        # Fix sameSite value
-        same_site = cookie.get("sameSite", "").lower()
-        if same_site in ("strict", "lax", "none"):
-            cookie["sameSite"] = same_site.capitalize()
-        elif not same_site or same_site not in ("Strict", "Lax", "None"):
-            # Remove invalid sameSite field
-            cookie.pop("sameSite", None)
-
-        # Ensure required fields exist
-        if "name" in cookie and "value" in cookie and "domain" in cookie:
-            sanitized.append(cookie)
-
-    return sanitized
+    return normalize_cookies_for_playwright(cookies if isinstance(cookies, list) else [])
 
 
 def _classify_blocked_reason(text: str) -> str:
@@ -973,7 +956,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
         if stored and stored.cookies:
             age_seconds = (datetime.utcnow() - (stored.updated_at or stored.created_at)).total_seconds()
             fallback_context = {
-                "cookies": stored.cookies or [],
+                "cookies": _sanitize_cookies(stored.cookies or []),
                 "local_storage": [],
                 "extension_context": {},
                 "stored_context_id": str(stored.id),
@@ -990,7 +973,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     f"Task {task_id}: using stored browser context ({len(stored.cookies)} cookies, {age_seconds:.0f}s old)"
                 )
                 return {
-                    "cookies": stored.cookies or [],
+                    "cookies": _sanitize_cookies(stored.cookies or []),
                     "local_storage": [],
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
@@ -1007,7 +990,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                     stored.refresh_reason = f"stale_cookies: {age_seconds:.0f}s old"
                     await db.commit()
                 return {
-                    "cookies": stored.cookies or [],
+                    "cookies": _sanitize_cookies(stored.cookies or []),
                     "local_storage": [],
                     "extension_context": {},
                     "stored_context_id": str(stored.id),
@@ -1025,7 +1008,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                 stored.refresh_reason = f"ancient_cookies: {age_seconds:.0f}s old"
                 await db.commit()
             return {
-                "cookies": stored.cookies or [],
+                "cookies": _sanitize_cookies(stored.cookies or []),
                 "local_storage": [],
                 "extension_context": {},
                 "stored_context_id": str(stored.id),
@@ -1135,7 +1118,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
 
                 if encrypted_context.get("cookies"):
                     decrypted = crypto.decrypt(encrypted_context["cookies"])
-                    cookies = decrypted if isinstance(decrypted, list) else []
+                    cookies = _sanitize_cookies(decrypted if isinstance(decrypted, list) else [])
                     logger.info(f"Task {task_id}: decrypted {len(cookies)} cookies")
 
                 if encrypted_context.get("localStorage"):
@@ -1150,7 +1133,7 @@ async def _get_browser_context(task_data: Dict[str, Any]) -> Dict[str, Any]:
                         try:
                             parsed = json.loads(raw) if isinstance(raw, str) else raw
                             if key == "cookies":
-                                cookies = parsed if isinstance(parsed, list) else []
+                                cookies = _sanitize_cookies(parsed if isinstance(parsed, list) else [])
                             else:
                                 local_storage = parsed if isinstance(parsed, list) else []
                         except (json.JSONDecodeError, TypeError):
@@ -1252,7 +1235,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                 raw_cookies = takeover_storage_state.get("cookies")
                 raw_origins = takeover_storage_state.get("origins")
                 if isinstance(raw_cookies, list):
-                    cookies = [dict(c) for c in raw_cookies if isinstance(c, dict)]
+                    cookies = _sanitize_cookies(raw_cookies)
                 if isinstance(raw_origins, list):
                     origins = [dict(o) for o in raw_origins if isinstance(o, dict)]
                 if cookies:
@@ -1267,7 +1250,7 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
 
         if not cookies:
             browser_ctx = await _get_browser_context(task_data)
-            cookies = browser_ctx.get("cookies", []) if isinstance(browser_ctx, dict) else []
+            cookies = _sanitize_cookies(browser_ctx.get("cookies", [])) if isinstance(browser_ctx, dict) else []
             origins = []
 
         if isinstance(cookies, list) and cookies:

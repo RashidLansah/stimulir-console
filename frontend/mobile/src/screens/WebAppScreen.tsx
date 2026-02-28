@@ -56,9 +56,8 @@ function mapDeepLinkToConsolePath(url: string): string | null {
 
       if (!route) return `mobile/${domain}${u.search || ''}${u.hash || ''}`;
       if (route === 'context' && targetId) {
-        q.set('ask', '1');
         const qs = q.toString();
-        return `mobile/${domain}/task/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+        return `mobile/${domain}/context/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
       }
       if (route === 'task' && targetId) {
         const qs = q.toString();
@@ -78,9 +77,8 @@ function mapDeepLinkToConsolePath(url: string): string | null {
       const taskId = parts[1] || '';
       if (!taskId) return null;
       const q = new URLSearchParams(u.searchParams);
-      q.set('ask', '1');
       const qs = q.toString();
-      return `mobile/${normalizedDomain}/task/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
+      return `mobile/${normalizedDomain}/context/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ''}${u.hash || ''}`;
     }
 
     // Contract: stimulir://task/{id}

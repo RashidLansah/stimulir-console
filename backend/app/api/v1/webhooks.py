@@ -32,6 +32,7 @@ from app.models.integration import (
 )
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.services.nango import nango_service, NangoError
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.api.websocket import broadcast_task_created
 
 logger = logging.getLogger(__name__)
@@ -64,19 +65,19 @@ router = APIRouter()
 def verify_nango_signature(payload: bytes, signature: str, secret: str) -> bool:
     """
     Verify Nango webhook signature.
-    
+
     Nango signs webhooks using HMAC-SHA256.
     """
     if not secret:
         logger.warning("NANGO_WEBHOOK_SECRET not configured, skipping signature verification")
         return True
-    
+
     expected = hmac.new(
         secret.encode(),
         payload,
         hashlib.sha256
     ).hexdigest()
-    
+
     return hmac.compare_digest(expected, signature)
 
 
@@ -95,6 +96,11 @@ async def create_tasks_from_bank_transactions(
     """
     tasks_created = 0
     created_tasks = []  # Store tasks for broadcasting after commit
+    audit_mode_preference = await resolve_audit_mode_for_new_task(
+        db,
+        connection.business_profile_id,
+        "finance",
+    )
 
     try:
         # Fetch bank transactions from Xero via Nango
@@ -152,6 +158,7 @@ async def create_tasks_from_bank_transactions(
                 business_profile_id=connection.business_profile_id,
                 source_connection_id=connection.id,  # Track which integration created this
                 source_status=SourceStatus.ACTIVE.value,
+                audit_mode_preference=audit_mode_preference,
                 extracted_data={
                     "xero_transaction_id": txn_id,
                     "transaction_type": txn_type,
@@ -222,12 +229,12 @@ async def handle_nango_webhook(
 ):
     """
     Handle Nango webhook events.
-    
+
     Event types:
     - sync: Sync completed/failed
     - auth: Token refresh events
     - connection: Connection created/deleted
-    
+
     Webhook payload structure:
     {
         "type": "sync" | "auth" | "connection",
@@ -240,25 +247,25 @@ async def handle_nango_webhook(
     """
     # Get raw body for signature verification
     body = await request.body()
-    
+
     # Verify signature if secret is configured
     if settings.NANGO_WEBHOOK_SECRET and x_nango_signature:
         if not verify_nango_signature(body, x_nango_signature, settings.NANGO_WEBHOOK_SECRET):
             logger.warning("Invalid Nango webhook signature")
             raise HTTPException(status_code=401, detail="Invalid signature")
-    
+
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
-    
+
     event_type = payload.get("type")
     connection_id = payload.get("connectionId")
     provider = payload.get("providerConfigKey")
     success = payload.get("success", True)
-    
+
     logger.info(f"Nango webhook: type={event_type}, connection={connection_id}, success={success}")
-    
+
     # Find our local connection record
     connection = None
     if connection_id:
@@ -266,12 +273,12 @@ async def handle_nango_webhook(
             select(NangoConnection).where(NangoConnection.connection_id == connection_id)
         )
         connection = result.scalar_one_or_none()
-    
+
     if not connection and event_type not in ["connection.created"]:
         logger.warning(f"No local connection found for {connection_id}")
         # Return 200 to acknowledge receipt even if we can't process
         return {"received": True, "processed": False, "reason": "Connection not found locally"}
-    
+
     # Route to appropriate handler
     if event_type == "sync":
         await handle_sync_event(db, connection, payload)
@@ -281,19 +288,19 @@ async def handle_nango_webhook(
         await handle_connection_event(db, connection, payload)
     else:
         logger.info(f"Unhandled webhook type: {event_type}")
-    
+
     await db.commit()
-    
+
     return {"received": True, "processed": True}
 
 
 async def handle_sync_event(
-    db: AsyncSession, 
-    connection: NangoConnection, 
+    db: AsyncSession,
+    connection: NangoConnection,
     payload: Dict[str, Any]
 ):
     """Handle sync completion/failure events"""
-    
+
     success = payload.get("success", True)
     sync_type = payload.get("syncType", "unknown")
     nango_sync_id = payload.get("syncId")
@@ -301,7 +308,7 @@ async def handle_sync_event(
     records_updated = payload.get("recordsUpdated", 0)
     records_deleted = payload.get("recordsDeleted", 0)
     error = payload.get("error", {})
-    
+
     # Create telemetry record
     telemetry = SyncTelemetry(
         connection_id=connection.id,
@@ -318,14 +325,14 @@ async def handle_sync_event(
         error_code=error.get("type") if error else None
     )
     db.add(telemetry)
-    
+
     if success:
         # Update connection last sync time
         connection.last_sync_at = datetime.utcnow()
         connection.status = ConnectionStatus.ACTIVE.value
         connection.error_message = None
         connection.error_code = None
-        
+
         # Auto-resolve any sync_failed alerts
         await db.execute(
             select(IntegrationAlert)
@@ -359,7 +366,7 @@ async def handle_sync_event(
         connection.status = ConnectionStatus.ERROR.value
         connection.error_message = error.get("description")
         connection.error_code = error.get("type")
-        
+
         # Check for consecutive failures
         recent_failures = await db.execute(
             select(SyncTelemetry)
@@ -371,7 +378,7 @@ async def handle_sync_event(
             .limit(settings.ALERT_CONSECUTIVE_FAILURES_THRESHOLD)
         )
         failure_count = len(recent_failures.scalars().all())
-        
+
         if failure_count >= settings.ALERT_CONSECUTIVE_FAILURES_THRESHOLD:
             # Check if alert already exists
             existing_alert = await db.execute(
@@ -392,7 +399,7 @@ async def handle_sync_event(
                     auto_resolve_on_success=True
                 )
                 db.add(alert)
-    
+
     # Log audit
     audit = IntegrationAuditLog(
         business_profile_id=connection.business_profile_id,
@@ -408,27 +415,27 @@ async def handle_sync_event(
         }
     )
     db.add(audit)
-    
+
     logger.info(f"Processed sync event for {connection.provider}: success={success}")
 
 
 async def handle_auth_event(
-    db: AsyncSession, 
-    connection: NangoConnection, 
+    db: AsyncSession,
+    connection: NangoConnection,
     payload: Dict[str, Any]
 ):
     """Handle auth/token refresh events"""
-    
+
     operation = payload.get("operation")  # "refresh"
     success = payload.get("success", True)
     error = payload.get("error", {})
-    
+
     if not success and operation == "refresh":
         # Token refresh failed - mark as expired
         connection.status = ConnectionStatus.EXPIRED.value
         connection.error_message = error.get("description", "Token refresh failed")
         connection.error_code = error.get("type")
-        
+
         # Create alert
         existing_alert = await db.execute(
             select(IntegrationAlert).where(
@@ -448,7 +455,7 @@ async def handle_auth_event(
                 auto_resolve_on_success=False  # Requires re-auth
             )
             db.add(alert)
-        
+
         # Log audit
         audit = IntegrationAuditLog(
             business_profile_id=connection.business_profile_id,
@@ -458,26 +465,26 @@ async def handle_auth_event(
             details={"error": error}
         )
         db.add(audit)
-        
+
         logger.warning(f"Auth expired for {connection.provider}, connection {connection.id}")
 
 
 async def handle_connection_event(
-    db: AsyncSession, 
-    connection: Optional[NangoConnection], 
+    db: AsyncSession,
+    connection: Optional[NangoConnection],
     payload: Dict[str, Any]
 ):
     """Handle connection lifecycle events"""
-    
+
     operation = payload.get("operation")  # "creation", "deletion"
     connection_id = payload.get("connectionId")
     provider = payload.get("providerConfigKey")
-    
+
     if operation == "deletion" and connection:
         # Connection was deleted from Nango side
         connection.status = ConnectionStatus.DISCONNECTED.value
         connection.disconnected_at = datetime.utcnow()
-        
+
         # Log audit
         audit = IntegrationAuditLog(
             business_profile_id=connection.business_profile_id,
@@ -487,9 +494,9 @@ async def handle_connection_event(
             details={"source": "nango_webhook"}
         )
         db.add(audit)
-        
+
         logger.info(f"Connection {connection.id} marked as disconnected via webhook")
-    
+
     elif operation == "creation":
         # New connection created - this would typically be handled by our callback endpoint
         # but we log it here for completeness

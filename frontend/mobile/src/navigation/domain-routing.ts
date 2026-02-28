@@ -52,6 +52,9 @@ function parseMobilePathToDeepLink(path: string, search: string): ParsedDeepLink
     if (q.get('ask') === '1') return { kind: 'context', taskId, opsDomain: domain };
     return { kind: 'task', taskId, opsDomain: domain };
   }
+  if (section === 'context' && parts[3]) {
+    return { kind: 'context', taskId: decodeURIComponent(parts[3]), opsDomain: domain };
+  }
   return { kind: 'ops-home', opsDomain: domain };
 }
 

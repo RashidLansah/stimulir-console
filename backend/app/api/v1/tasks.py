@@ -16,6 +16,7 @@ import math
 
 from app.services import durable_sessions as ds
 from app.services.continuation import build_continuation_context
+from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_for_new_task
 
 router = APIRouter()
 
@@ -218,7 +219,16 @@ async def create_task(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
-    db_task = Task(**task.model_dump())
+    payload = task.model_dump()
+    business_profile_id = payload.get("business_profile_id")
+    if business_profile_id:
+        domain = infer_task_audit_domain(payload.get("task_type"), payload.get("extracted_data"))
+        payload["audit_mode_preference"] = await resolve_audit_mode_for_new_task(
+            db,
+            business_profile_id,
+            domain,
+        )
+    db_task = Task(**payload)
     db.add(db_task)
     await db.commit()
     await db.refresh(db_task)

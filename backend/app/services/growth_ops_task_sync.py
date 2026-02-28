@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.task import Task
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 
 
 def growth_worker_type_to_task_type(growth_task_type: str) -> str:
@@ -120,6 +121,11 @@ async def ensure_growth_ops_task(
             return task.id
 
     task = Task(
+        audit_mode_preference=await resolve_audit_mode_for_new_task(
+            db,
+            business_profile_id,
+            "growth",
+        ),
         task_type=mapped_type,
         summary=summary,
         status=mapped_status,
@@ -131,4 +137,3 @@ async def ensure_growth_ops_task(
     db.add(task)
     await db.flush()
     return task.id
-

@@ -75,27 +75,27 @@ variable "hybrie_image" {
 
 variable "accountingcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.1"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.2"
 }
 
 variable "accountingcli_worker_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.1-worker"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.2-worker"
 }
 
 variable "doccli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/doccli:v0.1.1"
+  default = "ghcr.io/tosi-n/doccli:v0.1.2"
 }
 
 variable "doccli_worker_image" {
   type    = string
-  default = "ghcr.io/tosi-n/doccli:v0.1.1-worker"
+  default = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
 }
 
 variable "mailcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/mailcli:v0.1.2"
+  default = "ghcr.io/tosi-n/mailcli:v0.1.3"
 }
 
 variable "environment" {

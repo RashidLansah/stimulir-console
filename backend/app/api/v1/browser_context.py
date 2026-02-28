@@ -25,6 +25,7 @@ from fastapi import Request
 from app.models.task import Task, TaskStatus, TaskType
 from app.models.context import ContextRequest, ContextType
 from app.services.crypto import ContextCrypto
+from app.services.storage_state import normalize_cookies_for_playwright
 from pydantic import BaseModel, Field
 from typing import List, Optional, Iterable
 from datetime import datetime, timedelta
@@ -904,26 +905,6 @@ async def complete_takeover(
             task_for_handoff.extracted_data.get("agent_auth_session_id") or ""
         ).strip()
 
-    def _normalize_cookie_urls(raw_cookies: list) -> list:
-        """Ensure cookies have a Playwright-compatible `url` field.
-
-        Some cookie sources only provide domain/path. browser-use/Playwright can accept either,
-        but we normalize here so the auth probe matches the worker's injection behavior.
-        """
-        normalized: list = []
-        for cookie in raw_cookies or []:
-            if not isinstance(cookie, dict):
-                continue
-            c = dict(cookie)
-            if "url" not in c and c.get("domain"):
-                domain = str(c.get("domain") or "")
-                if domain.startswith("."):
-                    domain = domain[1:]
-                if domain:
-                    c["url"] = f"https://{domain}/"
-            normalized.append(c)
-        return normalized
-
     # If takeover is already marked complete, allow "Resume automation" to be pressed again
     # without re-calling the managed auth service; the goal is to requeue Choreo deterministically.
     fresh_takeover_storage_state: Optional[dict] = None
@@ -948,7 +929,9 @@ async def complete_takeover(
                 origins = storage_state_payload.get("origins")
                 if not isinstance(origins, list):
                     origins = []
-                normalized_cookies = _normalize_cookie_urls(cookies if isinstance(cookies, list) else [])
+                normalized_cookies = normalize_cookies_for_playwright(
+                    cookies if isinstance(cookies, list) else []
+                )
                 storage_state = {"cookies": normalized_cookies, "origins": origins}
                 fresh_takeover_storage_state = storage_state
                 probe_payload: Optional[dict] = None
@@ -1040,11 +1023,12 @@ async def complete_takeover(
                 if stored:
                     # Preserve non-provider cookies so one provider's takeover refresh
                     # does not clobber sessions for other providers.
-                    stored.cookies = _merge_provider_cookies(
+                    merged = _merge_provider_cookies(
                         stored.cookies or [],
                         normalized_cookies,
                         provider,
                     )
+                    stored.cookies = normalize_cookies_for_playwright(merged)
                     stored.domains = list({*(stored.domains or []), *seed_domains})
                     stored.updated_at = now
                     stored.refresh_requested = False
@@ -1577,7 +1561,7 @@ async def push_cookies_direct(
 
     if stored_context:
         # Update existing
-        stored_context.cookies = push_data.cookies
+        stored_context.cookies = normalize_cookies_for_playwright(push_data.cookies)
         stored_context.domains = push_data.domains
         stored_context.user_agent = push_data.user_agent
         stored_context.updated_at = now
@@ -1591,7 +1575,7 @@ async def push_cookies_direct(
         # Create new
         stored_context = StoredBrowserContext(
             business_profile_id=business_profile_id,
-            cookies=push_data.cookies,
+            cookies=normalize_cookies_for_playwright(push_data.cookies),
             domains=push_data.domains,
             user_agent=push_data.user_agent,
             created_by=user_id,

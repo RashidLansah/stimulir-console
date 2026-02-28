@@ -24,6 +24,7 @@ from app.models.notification import NotificationPriority, NotificationType
 from app.models.context import ContextRequest, ContextType, ContextRequestStatus
 from app.core.config import settings
 from app.services.research_prompts import aggregate_research_results
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 
 logger = logging.getLogger(__name__)
 
@@ -585,6 +586,11 @@ async def graduate_to_reconciliation(
         summary = f"[Needs Context] {summary}"
 
     # Create reconciliation task
+    audit_mode_preference = await resolve_audit_mode_for_new_task(
+        db,
+        bank_transaction_task.business_profile_id,
+        "finance",
+    )
     reconciliation_task = Task(
         task_type='reconciliation',
         summary=summary,
@@ -603,6 +609,7 @@ async def graduate_to_reconciliation(
         execution_mode=bank_transaction_task.execution_mode,
         session_recording_url=bank_transaction_task.session_recording_url,
         session_recording_duration=bank_transaction_task.session_recording_duration,
+        audit_mode_preference=audit_mode_preference,
     )
 
     db.add(reconciliation_task)

@@ -19,6 +19,7 @@ from app.models.engineering_ops import (
     LinearSyncState,
 )
 from app.models.task import Task, TaskStatus
+from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.linear_api import linear_graphql
 
@@ -264,6 +265,11 @@ async def _ensure_task_for_issue(
         tags.append("needs_context")
     if status == TaskStatus.LEASED.value:
         tags.append("executing")
+    audit_mode_preference = await resolve_audit_mode_for_new_task(
+        db,
+        business_profile_id,
+        "engineering",
+    )
 
     if not link:
         task = Task(
@@ -272,6 +278,7 @@ async def _ensure_task_for_issue(
             status=status,
             confidence_score=None,
             business_profile_id=business_profile_id,
+            audit_mode_preference=audit_mode_preference,
             extracted_data=extracted,
             tags=tags,
         )
@@ -299,6 +306,7 @@ async def _ensure_task_for_issue(
             status=status,
             confidence_score=None,
             business_profile_id=business_profile_id,
+            audit_mode_preference=audit_mode_preference,
             extracted_data=extracted,
             tags=tags,
         )

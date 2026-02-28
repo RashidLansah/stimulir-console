@@ -18,6 +18,7 @@ import type {
   UseAgentChatReturn,
   MessageStatus,
   ActionProposal,
+  ToolCall,
 } from '../types/agent-chat';
 import { parseSessionSummaryResponse } from '../agent-chat/session-summary';
 import { stripArtifactMarkupFromText } from '../artifacts/parser';
@@ -26,6 +27,9 @@ import type { ContextPack } from '../agent-chat/context-pack';
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
+const STREAM_CONNECT_TIMEOUT_MS = 30_000;
+const STREAM_IDLE_TIMEOUT_MS = 180_000;
+const NON_STREAM_TIMEOUT_MS = 300_000;
 
 interface StoredSession {
   id: string;
@@ -44,6 +48,8 @@ interface StoredSession {
     summary?: string;
     topicId?: string;
     businessProfileId?: string;
+    businessProfileName?: string;
+    businessIndustry?: string;
     toolsIntended?: string[];
     contextPack?: ContextPack;
   };
@@ -108,18 +114,29 @@ function sanitizeSessionTitle(title: string): string {
     .trim();
 }
 
-function inferArtifactPreferences(userText: string): {
+function inferArtifactPreferences(
+  userText: string,
+  taskCount: number = 0,
+): {
   artifactType: 'text/html' | 'text/markdown';
   visualizationRequired: boolean;
   outputStyle: 'dashboard' | 'document';
 } {
   const text = (userText || '').toLowerCase();
   const visualizationRequired = /(chart|graph|dashboard|visual|distribution|stacked|plot|matrix)/.test(text);
-  const artifactType = visualizationRequired ? 'text/html' : 'text/markdown';
+  const presentationDeliverable =
+    /(presentation|deck|slides?|board\s+readout|board\s+update|executive\s+brief|exec\s+brief|one[-\s]?pager)/.test(text);
+
+  // Reports/analysis with attached tasks benefit from styled HTML output
+  const analysisWithData =
+    taskCount >= 2 &&
+    /(analy[sz]e|summar|prioriti[sz]e|rank|report|review|overview|breakdown|assess)/.test(text);
+
+  const needsHtml = visualizationRequired || presentationDeliverable || analysisWithData;
   return {
-    artifactType,
+    artifactType: needsHtml ? 'text/html' : 'text/markdown',
     visualizationRequired,
-    outputStyle: visualizationRequired ? 'dashboard' : 'document',
+    outputStyle: needsHtml ? 'dashboard' : 'document',
   };
 }
 
@@ -177,6 +194,40 @@ function buildArtifactBlock(eventArtifact: {
   return `<antArtifact identifier="${identifier}" type="${type}" title="${title}">\n${content}\n</antArtifact>`;
 }
 
+function composeContentWithArtifact(
+  chatContent: string,
+  artifact: {
+    id?: string;
+    identifier?: string;
+    title?: string;
+    type?: string;
+    content?: string;
+  } | null,
+  trailingChatContent = '',
+): string {
+  if (!artifact) {
+    return trailingChatContent ? `${chatContent}${trailingChatContent}` : chatContent;
+  }
+  const artifactBlock = buildArtifactBlock(artifact);
+  const head = chatContent ? `${chatContent}\n\n${artifactBlock}` : artifactBlock;
+  return trailingChatContent ? `${head}\n\n${trailingChatContent}` : head;
+}
+
+function formatStrictFailure(input: any, fallbackMessage: string): string {
+  const message = String(input?.error || input?.message || fallbackMessage || 'Request failed');
+  const code = String(input?.error_code || '').trim();
+  const traceId = String(input?.trace_id || '').trim();
+  const failures = Array.isArray(input?.quality_failures)
+    ? input.quality_failures.map((v: any) => String(v)).filter(Boolean)
+    : [];
+
+  const lines = [message];
+  if (code) lines.push(`code: ${code}`);
+  if (traceId) lines.push(`trace: ${traceId}`);
+  if (failures.length > 0) lines.push(`quality: ${failures.join(', ')}`);
+  return lines.join('\n');
+}
+
 // Generate title from first message (fallback)
 function generateSessionTitleFallback(messages: ChatMessage[]): string {
   const firstUserMsg = messages.find(m => m.role === 'user');
@@ -198,7 +249,7 @@ function saveConversationToStorage(
 ) {
   // Save messages
   saveStoredMessages(sessionId, messages);
-  
+
   // Update session metadata
   const sessions = getStoredSessions();
   const sessionIndex = sessions.findIndex(s => s.id === sessionId);
@@ -224,7 +275,7 @@ async function saveConversationWithGeneratedTitle(
   userContent: string,
   assistantContent: string,
   isFirstResponse: boolean,
-  transport: 'finance' | 'growth' = 'finance'
+  transport: 'finance' | 'engineering' | 'growth' = 'finance'
 ) {
   if (!isFirstResponse) {
     saveConversationToStorage(sessionId, allMessages);
@@ -320,7 +371,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     results: NotionTarget[];
   };
   const [notionPicker, setNotionPicker] = useState<NotionPickerState | null>(null);
-  
+
   // Auto mode state
   const [autoModeSessionId, setAutoModeSessionId] = useState<string | null>(null);
   const [autoExecuteEnabled, setAutoExecuteEnabled] = useState(false);
@@ -479,7 +530,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   ): Promise<ChatSession> => {
     setIsLoading(true);
     setError(null);
-    
+
     // In simple mode, create a local session and persist to localStorage
     if (useSimpleMode) {
       const sessionId = `local-${Date.now()}`;
@@ -493,7 +544,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         createdAt: now,
         updatedAt: now,
       };
-      
+
       // Save to local storage
       const sessions = getStoredSessions();
       sessions.unshift({
@@ -512,6 +563,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           taskCount: context?.metadata?.taskCount,
           topicId: context?.topicId,
           businessProfileId: context?.metadata?.businessProfileId,
+          businessProfileName: context?.metadata?.businessProfileName,
+          businessIndustry: context?.metadata?.businessIndustry,
           toolsIntended: Array.isArray(context?.metadata?.toolsIntended) ? context?.metadata?.toolsIntended : undefined,
           contextPack: context?.metadata?.contextPack as ContextPack | undefined,
         },
@@ -529,7 +582,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       onSessionChange?.(localSession);
       return localSession;
     }
-    
+
     try {
       const response = await agentChatApi.sessions.create({ mode, context });
       sessionRef.current = response.session;
@@ -537,11 +590,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setMessages(response.session.messages || []);
       pinnedAttachmentsHashRef.current = null;
       systemPreambleHashRef.current = null;
-      
+
       if (autoConnect) {
         connectStream(response.session.id);
       }
-      
+
       onSessionChange?.(response.session);
       return response.session;
     } catch (err: any) {
@@ -566,7 +619,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
     setIsLoading(true);
     setError(null);
-    
+
     // In simple mode, load from local storage when available
     if (useSimpleMode) {
       const storedSessions = getStoredSessions();
@@ -601,7 +654,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         return;
       }
     }
-    
+
     try {
       const loadedSession = await agentChatApi.sessions.get(sessionId);
       sessionRef.current = loadedSession;
@@ -609,11 +662,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setMessages(loadedSession.messages || []);
       pinnedAttachmentsHashRef.current = null;
       systemPreambleHashRef.current = null;
-      
+
       if (autoConnect) {
         connectStream(sessionId);
       }
-      
+
       onSessionChange?.(loadedSession);
     } catch (err: any) {
       const errorMsg = err.response?.data?.detail || 'Failed to load session';
@@ -976,18 +1029,30 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       abortControllerRef.current = new AbortController();
       requestTimedOutRef.current = false;
       const localController = abortControllerRef.current;
-      // Avoid infinite "sending" hangs when backend/cloud is unreachable.
-      // Only abort if this controller is still the active one when the timer fires.
-      window.setTimeout(() => {
-        if (abortControllerRef.current !== localController) return;
-        requestTimedOutRef.current = true;
-        try {
-          localController.abort();
-        } catch {
-          // ignore
+      let timeoutHandle: number | null = null;
+      const clearRequestTimeout = () => {
+        if (timeoutHandle !== null) {
+          window.clearTimeout(timeoutHandle);
+          timeoutHandle = null;
         }
-      }, 90_000);
-      
+      };
+      const armRequestTimeout = (ms: number) => {
+        clearRequestTimeout();
+        timeoutHandle = window.setTimeout(() => {
+          if (abortControllerRef.current !== localController) return;
+          requestTimedOutRef.current = true;
+          try {
+            localController.abort();
+          } catch {
+            // ignore
+          }
+        }, ms);
+      };
+      const markStreamActivity = () => {
+        if (abortControllerRef.current !== localController) return;
+        armRequestTimeout(STREAM_IDLE_TIMEOUT_MS);
+      };
+
       // Create a placeholder assistant message
       const assistantMsgId = `assistant-${Date.now()}`;
       const sessionId = currentSession?.id || 'local';
@@ -997,14 +1062,33 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         role: 'assistant',
         content: '',
         status: 'streaming',
+        activity: 'Starting',
+        activityStartedAt: new Date().toISOString(),
+        thinking: 'Reasoning...',
+        thinkingStartedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
       setMessages(prev => [...prev, assistantMessage]);
       setIsStreaming(true);
       setStreamingMessageId(assistantMsgId);
-      
+
       // Track accumulated content for conversation history
       let accumulatedContent = '';
+      let accumulatedReasoning = '';
+      let currentPhase = '';
+      let currentActivityLabel = 'Starting';
+      let latestStreamErrorCode = '';
+      let latestStreamTraceId = '';
+      let latestStreamErrorMessage = '';
+      let streamingArtifact: {
+        id?: string;
+        identifier?: string;
+        title?: string;
+        type?: string;
+        content: string;
+      } | null = null;
+      let artifactStreamStarted = false;
+      let trailingContentAfterArtifact = '';
 
       // Check mode and route accordingly
       const isAutoMode = initialMode === 'auto';
@@ -1391,7 +1475,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         }
       }
 
-      const artifactPreferences = inferArtifactPreferences(content);
+      const taskAttachmentCount = (attachments || []).filter((att) => att.type === 'task').length;
+      const artifactPreferences = inferArtifactPreferences(content, taskAttachmentCount);
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
       const financeContext = {
@@ -1402,6 +1487,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         month_key: sessionMetadata.monthKey,
         task_id: sessionTopicId,
         business_profile_id: sessionMetadata.businessProfileId,
+        business_profile_name: sessionMetadata.businessProfileName,
+        business_industry: sessionMetadata.businessIndustry,
         chat_session_id: currentSession?.id || session?.id,
         tools_intended: sessionMetadata.toolsIntended,
         artifact_type: artifactPreferences.artifactType,
@@ -1433,7 +1520,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
           if (actionResponse.success) {
             accumulatedContent = actionResponse.content || '';
-            
+
             // Check for proposed actions
             if (actionResponse.proposed_actions && actionResponse.proposed_actions.length > 0) {
               setPendingActions(actionResponse.proposed_actions);
@@ -1494,6 +1581,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } else if (useStreaming) {
         // Use streaming API (no attachments)
         try {
+          // First event should arrive quickly; once streaming starts we switch to idle watchdog.
+          armRequestTimeout(STREAM_CONNECT_TIMEOUT_MS);
           const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
           await simpleApi.chatStream(
             {
@@ -1503,38 +1592,95 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onChunk - append content as it streams
             (chunk: string) => {
-              accumulatedContent += chunk;
+              markStreamActivity();
+              if (artifactStreamStarted) {
+                trailingContentAfterArtifact += chunk;
+              } else {
+                accumulatedContent += chunk;
+              }
+              const nextContent = composeContentWithArtifact(
+                accumulatedContent,
+                streamingArtifact,
+                trailingContentAfterArtifact
+              );
               setMessages(prev => prev.map(msg =>
                 msg.id === assistantMsgId
-                  ? { ...msg, content: accumulatedContent }
+                  ? { ...msg, content: nextContent }
                   : msg
               ));
             },
             // onDone - mark message complete and save to storage
             async () => {
-              // Build final messages list
-              const completedAssistantMessage: ChatMessage = {
-                ...assistantMessage,
-                content: accumulatedContent,
-                status: 'complete' as MessageStatus,
-              };
-              
-              // Get current messages and update
+              clearRequestTimeout();
+              const completedAtMs = Date.now();
+              const completedAt = new Date(completedAtMs).toISOString();
+              let completedAssistantMessage: ChatMessage | null = null;
+
               setMessages(prev => {
-                const withoutStreaming = prev.filter(m => m.status !== 'streaming');
-                return [...withoutStreaming, completedAssistantMessage];
+                const next = prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const updated: ChatMessage = {
+                    ...msg,
+                    content: accumulatedContent || msg.content || '',
+                    status: 'complete' as MessageStatus,
+                    thinking: msg.thinking || accumulatedReasoning || undefined,
+                    thinkingDurationMs:
+                      msg.thinkingStartedAt
+                        ? Math.max(0, completedAtMs - Date.parse(msg.thinkingStartedAt))
+                        : msg.thinkingDurationMs,
+                    activity: undefined,
+                    activityStartedAt: undefined,
+                    completedAt,
+                  };
+                  completedAssistantMessage = updated;
+                  return updated;
+                });
+
+                if (!completedAssistantMessage) {
+                  completedAssistantMessage = {
+                    ...assistantMessage,
+                    content: accumulatedContent,
+                    status: 'complete' as MessageStatus,
+                    thinking: accumulatedReasoning || undefined,
+                    thinkingDurationMs:
+                      assistantMessage.thinkingStartedAt
+                        ? Math.max(0, completedAtMs - Date.parse(assistantMessage.thinkingStartedAt))
+                        : undefined,
+                    activity: undefined,
+                    activityStartedAt: undefined,
+                    completedAt,
+                  };
+                  next.push(completedAssistantMessage);
+                }
+                return next;
               });
-              
+
+              const finalizedAssistantMessage =
+                completedAssistantMessage ||
+                ({
+                  ...assistantMessage,
+                  content: accumulatedContent,
+                  status: 'complete' as MessageStatus,
+                  thinking: accumulatedReasoning || undefined,
+                  thinkingDurationMs:
+                    assistantMessage.thinkingStartedAt
+                      ? Math.max(0, completedAtMs - Date.parse(assistantMessage.thinkingStartedAt))
+                      : undefined,
+                  activity: undefined,
+                  activityStartedAt: undefined,
+                  completedAt,
+                } as ChatMessage);
+
               // Add to conversation history
               if (accumulatedContent) {
                 conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
               }
-              
+
                 // Do not block input re-enable on title/summary generation.
                 if (sessionId && sessionId.startsWith('local-') && useSimpleMode) {
                   const existingMessages = getStoredMessages(sessionId);
                   const isFirstResponse = existingMessages.filter(m => m.role === 'assistant').length === 0;
-                  const allMessagesToSave = [...existingMessages, userMessage, completedAssistantMessage];
+                  const allMessagesToSave = [...existingMessages, userMessage, finalizedAssistantMessage];
                   void saveConversationWithGeneratedTitle(
                     sessionId,
                     allMessagesToSave,
@@ -1545,7 +1691,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   );
                 }
 
-              
+
               setIsLoading(false);
               setIsStreaming(false);
               setStreamingMessageId(null);
@@ -1553,13 +1699,50 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onError
             (error: string) => {
-              setError(error);
-              onError?.(error);
+              clearRequestTimeout();
+              const code = latestStreamErrorCode.trim().toLowerCase();
+              const traceId = latestStreamTraceId.trim();
+              const renderedOnError = composeContentWithArtifact(
+                accumulatedContent,
+                streamingArtifact,
+                trailingContentAfterArtifact
+              );
+              const hasContent = Boolean((renderedOnError || '').trim());
+              const isArtifactLaneFailure = code === 'artifact_contract_violation' || code === 'artifact_error';
+              const shouldShowGlobalError = !(hasContent && isArtifactLaneFailure);
+
+              if (shouldShowGlobalError) {
+                setError(error);
+                onError?.(error);
+              }
+
+              const finalStatus: MessageStatus =
+                hasContent && isArtifactLaneFailure ? ('complete' as MessageStatus) : ('error' as MessageStatus);
+              const artifactFailureSuffix =
+                hasContent && isArtifactLaneFailure
+                  ? `\n\nArtifact error: ${latestStreamErrorMessage || error}`
+                  : '';
+
               setMessages(prev => prev.map(msg =>
                 msg.id === assistantMsgId
-                  ? { ...msg, content: error || 'An error occurred', status: 'error' as MessageStatus }
+                  ? {
+                      ...msg,
+                      content:
+                        hasContent
+                          ? `${renderedOnError}${artifactFailureSuffix}`
+                          : (error || 'An error occurred'),
+                      status: finalStatus,
+                      activity: undefined,
+                      activityStartedAt: undefined,
+                      traceId: msg.traceId || traceId || undefined,
+                    }
                   : msg
               ));
+
+              if (hasContent) {
+                conversationRef.current.push({ role: 'assistant', content: renderedOnError });
+              }
+
               setIsLoading(false);
               setIsStreaming(false);
               setStreamingMessageId(null);
@@ -1567,27 +1750,252 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onEvent
             (event: Record<string, any>) => {
+              markStreamActivity();
+              const eventType = String(event.type || '').trim();
+              const phaseText = String(event.phase || '').trim();
+              if (eventType === 'error' || eventType === 'artifact_error') {
+                latestStreamErrorCode = String(event.error_code || '').trim();
+                latestStreamTraceId = String(event.trace_id || '').trim();
+                latestStreamErrorMessage = String(event.error || '').trim();
+              }
+              const toolCallId = String(event.tool_call_id || event.toolCall?.id || '').trim();
+              const toolCallName = String(event.tool_name || event.toolCall?.name || 'tool').trim() || 'tool';
+              const formatPhase = (value: string): string => {
+                if (!value) return '';
+                const normalized = value.trim().toLowerCase();
+                if (normalized === 'analyzing') return 'Retrieving Data';
+                if (normalized === 'tooling') return 'Using Tools';
+                if (normalized === 'writing') return 'Writing Response';
+                if (normalized === 'validating_artifact') return 'Generating Artifact';
+                if (normalized === 'finalizing') return 'Finalizing';
+                return normalized
+                  .replace(/_/g, ' ')
+                  .replace(/\b\w/g, (c) => c.toUpperCase());
+              };
+
+              const upsertToolCall = (
+                status: ToolCall['status'],
+                extras?: Partial<ToolCall>,
+              ) => {
+                if (!toolCallId) return;
+                setMessages(prev => prev.map(msg => {
+                  if (msg.id !== assistantMsgId) return msg;
+                  const existing = [...(msg.toolCalls || [])];
+                  const index = existing.findIndex(tc => tc.id === toolCallId);
+                  const base: ToolCall = index >= 0
+                    ? existing[index]
+                    : {
+                        id: toolCallId,
+                        name: toolCallName,
+                        arguments: {},
+                        status: 'pending',
+                      };
+                  const updated: ToolCall = {
+                    ...base,
+                    name: toolCallName,
+                    status,
+                    ...extras,
+                  };
+                  if (index >= 0) {
+                    existing[index] = updated;
+                  } else {
+                    existing.push(updated);
+                  }
+                  return {
+                    ...msg,
+                    toolCalls: existing,
+                  };
+                }));
+              };
+
               // Cloud streaming can emit status/ping events before content.
               // Use them to make UI feel responsive and avoid "silent hangs".
               if (event.type === 'status' && event.status === 'starting') {
+                const nowIso = new Date().toISOString();
+                currentActivityLabel = 'Starting';
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
-                    ? { ...msg, status: 'streaming' as MessageStatus }
+                    ? { ...msg, status: 'streaming' as MessageStatus, activity: 'Starting', activityStartedAt: nowIso }
                     : msg
                 ));
               }
 
-              if (event.type === 'artifact_complete' && event.artifact?.content) {
-                const artifactBlock = buildArtifactBlock(event.artifact);
-                accumulatedContent = accumulatedContent
-                  ? `${accumulatedContent}\n\n${artifactBlock}`
-                  : artifactBlock;
+              if (eventType === 'phase') {
+                currentPhase = phaseText || currentPhase;
+                const phaseLabel = formatPhase(currentPhase);
+                if (phaseLabel) {
+                  const changed = currentActivityLabel !== phaseLabel;
+                  if (changed) currentActivityLabel = phaseLabel;
+                  const nowIso = new Date().toISOString();
+                  setMessages(prev => prev.map(msg =>
+                    msg.id === assistantMsgId
+                      ? {
+                          ...msg,
+                          activity: phaseLabel,
+                          activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                        }
+                      : msg
+                  ));
+                }
+              }
+
+              if (eventType === 'reasoning_start' && !accumulatedReasoning) {
+                const nowIso = new Date().toISOString();
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
-                    ? { ...msg, content: accumulatedContent }
+                    ? {
+                        ...msg,
+                        thinking: msg.thinking || 'Reasoning...',
+                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                      }
                     : msg
                 ));
               }
+
+              if (eventType === 'reasoning_delta') {
+                const reasoningDelta = String(event.reasoning || event.content || '');
+                if (!reasoningDelta) return;
+                // Preserve provider-emitted whitespace/newlines so tokenized reasoning
+                // does not collapse into unreadable text in the ThinkingBlock.
+                if (!accumulatedReasoning && !reasoningDelta.trim()) return;
+                const nowIso = new Date().toISOString();
+                accumulatedReasoning += reasoningDelta;
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        thinking: accumulatedReasoning,
+                        thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                      }
+                    : msg
+                ));
+              }
+
+              if (eventType === 'tool_call_start') {
+                const nextActivity = `Using Tool: ${toolCallName}`;
+                const changed = currentActivityLabel !== nextActivity;
+                if (changed) currentActivityLabel = nextActivity;
+                const nowIso = new Date().toISOString();
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        activity: nextActivity,
+                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                      }
+                    : msg
+                ));
+                upsertToolCall('running', {
+                  arguments: (event.arguments && typeof event.arguments === 'object') ? event.arguments : {},
+                });
+              } else if (eventType === 'tool_call_result') {
+                upsertToolCall('completed', {
+                  output: event.result ?? event.output ?? null,
+                });
+              } else if (eventType === 'tool_call_error') {
+                upsertToolCall('error', {
+                  error: String(event.error || 'Tool call failed'),
+                });
+              }
+
+              if (eventType === 'artifact_complete' && event.artifact?.content) {
+                const artifact = {
+                  ...(event.artifact || {}),
+                  content: String(event.artifact?.content || streamingArtifact?.content || ''),
+                };
+                accumulatedContent = composeContentWithArtifact(
+                  accumulatedContent,
+                  artifact,
+                  trailingContentAfterArtifact
+                );
+                trailingContentAfterArtifact = '';
+                artifactStreamStarted = false;
+                const nextActivity = 'Finalizing';
+                const changed = currentActivityLabel !== nextActivity;
+                if (changed) currentActivityLabel = nextActivity;
+                const nowIso = new Date().toISOString();
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        content: accumulatedContent,
+                        activity: nextActivity,
+                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                      }
+                    : msg
+                ));
+                streamingArtifact = null;
+              } else if (eventType === 'artifact_start') {
+                artifactStreamStarted = true;
+                const nextActivity = 'Generating Artifact';
+                const changed = currentActivityLabel !== nextActivity;
+                if (changed) currentActivityLabel = nextActivity;
+                const nowIso = new Date().toISOString();
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        activity: nextActivity,
+                        activityStartedAt: changed ? nowIso : (msg.activityStartedAt || nowIso),
+                      }
+                    : msg
+                ));
+                streamingArtifact = {
+                  id: event.artifact?.id,
+                  identifier: event.artifact?.identifier || event.artifact?.id,
+                  title: event.artifact?.title || 'Generated artifact',
+                  type: event.artifact?.type || 'text/markdown',
+                  content: '',
+                };
+                const artifactPreview = composeContentWithArtifact(
+                  accumulatedContent,
+                  streamingArtifact,
+                  trailingContentAfterArtifact
+                );
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? { ...msg, content: artifactPreview }
+                    : msg
+                ));
+              } else if (eventType === 'artifact_delta') {
+                if (!streamingArtifact) {
+                  streamingArtifact = {
+                    id: event.artifact?.id,
+                    identifier: event.artifact?.identifier || event.artifact?.id,
+                    title: event.artifact?.title || 'Generated artifact',
+                    type: event.artifact?.type || 'text/markdown',
+                    content: '',
+                  };
+                }
+                streamingArtifact.content += String(event.artifact?.content || '');
+                const artifactPreview = composeContentWithArtifact(
+                  accumulatedContent,
+                  streamingArtifact,
+                  trailingContentAfterArtifact
+                );
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? { ...msg, content: artifactPreview }
+                    : msg
+                ));
+              }
+
+              const eventToolCall: ToolCall | undefined =
+                toolCallId && (eventType === 'tool_call_start' || eventType === 'tool_call_result' || eventType === 'tool_call_error')
+                  ? {
+                      id: toolCallId,
+                      name: toolCallName,
+                      arguments: (event.arguments && typeof event.arguments === 'object') ? event.arguments : {},
+                      status:
+                        eventType === 'tool_call_start'
+                          ? 'running'
+                          : eventType === 'tool_call_result'
+                          ? 'completed'
+                          : 'error',
+                      output: eventType === 'tool_call_result' ? (event.result ?? event.output ?? null) : undefined,
+                      error: eventType === 'tool_call_error' ? String(event.error || 'Tool call failed') : undefined,
+                    }
+                  : undefined;
 
               onStreamEvent?.({
                 type: event.type,
@@ -1595,8 +2003,16 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 messageId: event.messageId || assistantMsgId,
                 data: {
                   content: event.content,
+                  toolCall: eventToolCall,
                   error: event.error,
                   artifact: event.artifact,
+                  error_code: event.error_code,
+                  trace_id: event.trace_id,
+                  provider: event.provider,
+                  model: event.model,
+                  quality_failures: event.quality_failures,
+                  reasoning: event.reasoning,
+                  phase: event.phase,
                 },
                 timestamp: event.timestamp || new Date().toISOString(),
               });
@@ -1604,10 +2020,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             abortControllerRef.current.signal
           );
         } catch (err: any) {
+          clearRequestTimeout();
           // Handle abort
           if (err.name === 'AbortError') {
             if (requestTimedOutRef.current) {
-              const timeoutMsg = 'Request timed out. Check that the backend/API URL is reachable and try again.';
+              const timeoutMsg = 'Request timed out due to inactivity. Check backend/provider health and retry.';
               setError(timeoutMsg);
               onError?.(timeoutMsg);
               setMessages(prev => prev.map(msg =>
@@ -1628,6 +2045,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } else {
         // Use non-streaming API (fallback)
         try {
+          armRequestTimeout(NON_STREAM_TIMEOUT_MS);
           const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
           const response = await simpleApi.chat(
             {
@@ -1649,7 +2067,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             conversationRef.current.push({ role: 'assistant', content: response.content });
           } else {
             // Error response
-            const errorMsg = response.error || 'Failed to get response';
+            const errorMsg = formatStrictFailure(response, 'Failed to get response');
             setError(errorMsg);
             onError?.(errorMsg);
             setMessages(prev => prev.map(msg =>
@@ -1659,11 +2077,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             ));
           }
         } catch (err: any) {
+          clearRequestTimeout();
           // Check if it was cancelled
           if (err.name === 'CanceledError' || err.name === 'AbortError') {
             // Remove the streaming message or mark as cancelled
             if (requestTimedOutRef.current) {
-              const timeoutMsg = 'Request timed out. Check that the backend/API URL is reachable and try again.';
+              const timeoutMsg = 'Request timed out due to inactivity. Check backend/provider health and retry.';
               setError(timeoutMsg);
               onError?.(timeoutMsg);
               setMessages(prev => prev.map(msg =>
@@ -1677,11 +2096,12 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               conversationRef.current.pop();
             }
           } else {
-            const errorMsg = err.response?.data?.detail || err.message || 'Failed to send message';
+            const errorMsg = formatStrictFailure(err?.response?.data || { error: err.message }, 'Failed to send message');
             setError(errorMsg);
             onError?.(errorMsg);
           }
         } finally {
+          clearRequestTimeout();
           setIsLoading(false);
           setIsStreaming(false);
           setStreamingMessageId(null);
@@ -1697,7 +2117,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       if (!currentSession) {
         currentSession = await createSession(initialMode);
       }
-      
+
       await agentChatApi.messages.send({
         sessionId: currentSession.id,
         content,
@@ -1764,7 +2184,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
       return;
     }
-    
+
     // In WebSocket mode, call the cancel API
     if (streamingMessageId) {
       agentChatApi.messages.cancel(streamingMessageId).catch(console.error);
@@ -1814,7 +2234,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const filtered = sessions.filter(s => s.id !== sessionId);
       saveStoredSessions(filtered);
       deleteStoredMessages(sessionId);
-      
+
       if (session?.id === sessionId) {
         sessionRef.current = null;
         setSession(null);
@@ -1825,7 +2245,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       }
       return;
     }
-    
+
     try {
       await agentChatApi.sessions.delete(sessionId);
       if (session?.id === sessionId) {
@@ -1938,7 +2358,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   // Cancel/dismiss a proposed action
   const dismissAction = useCallback((action: ActionProposal) => {
     setPendingActions((prev) => prev.filter((a) => a !== action));
-    
+
     // Add cancellation message to chat
     const cancelMessage: ChatMessage = {
       id: `action-cancel-${Date.now()}`,
@@ -1976,7 +2396,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         id: `auto-action-result-${Date.now()}`,
         sessionId: session?.id || 'local',
         role: 'assistant',
-        content: response.success 
+        content: response.success
           ? `${autoExecuted ? '▶▶ Auto-executed: ' : ''}${action.title} completed successfully. ${response.message || ''}`
           : `Action failed: ${response.error || 'Unknown error'}`,
         status: 'complete',
@@ -1999,7 +2419,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const cancelAutoModeAction = useCallback(async (action: AutoModeActionProposal) => {
     try {
       await autoModeApi.cancelAction(action.id);
-      
+
       // Add cancellation message to chat
       const cancelMessage: ChatMessage = {
         id: `auto-action-cancel-${Date.now()}`,
@@ -2010,7 +2430,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         createdAt: new Date().toISOString(),
       };
       setMessages(prev => [...prev, cancelMessage]);
-      
+
       // Clear the action proposal
       setAutoModeAction(null);
     } catch (err: any) {
@@ -2031,7 +2451,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         chat_session_id: autoModeSessionId,
         enabled,
       });
-      
+
       if (response.success) {
         setAutoExecuteEnabled(response.auto_execute);
       }

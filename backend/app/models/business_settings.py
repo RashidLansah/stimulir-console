@@ -24,19 +24,19 @@ class BusinessSettings(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     business_profile_id = Column(
-        UUID(as_uuid=True), 
-        ForeignKey("business_profiles.id", ondelete="CASCADE"), 
+        UUID(as_uuid=True),
+        ForeignKey("business_profiles.id", ondelete="CASCADE"),
         nullable=False,
         unique=True  # One settings record per business
     )
-    
+
     # ============================================
     # FIREWALL SETTINGS
     # ============================================
     firewall_enabled = Column(Boolean, default=True)
     firewall_allow_list = Column(JSON, default=[])  # List of allowed domains/URLs
     firewall_deny_list = Column(JSON, default=[])   # List of blocked domains/URLs
-    
+
     # ============================================
     # AGENT GENERAL SETTINGS
     # ============================================
@@ -49,7 +49,7 @@ class BusinessSettings(Base):
     agent_display_highlights = Column(Boolean, default=False)
     agent_min_wait_page_load = Column(Integer, default=250)  # milliseconds
     agent_replay_historical_tasks = Column(Boolean, default=False)
-    
+
     # ============================================
     # LLM PROVIDER SETTINGS (per business)
     # These override global defaults if set
@@ -74,7 +74,7 @@ class BusinessSettings(Base):
         }
     }
     """
-    
+
     # ============================================
     # AGENT MODEL SELECTION
     # ============================================
@@ -96,7 +96,7 @@ class BusinessSettings(Base):
         }
     }
     """
-    
+
     # ============================================
     # TASK AUTOMATION SETTINGS
     # ============================================
@@ -105,19 +105,25 @@ class BusinessSettings(Base):
     require_human_review = Column(Boolean, default=True)  # Always require human for certain task types
 
     # ============================================
+    # AUDIT MODE SETTINGS (PER DOMAIN)
+    # ============================================
+    audit_mode_finance = Column(String, default="timeline", nullable=False)
+    audit_mode_growth = Column(String, default="timeline", nullable=False)
+
+    # ============================================
     # WORKER QUEUE SETTINGS
     # ============================================
     worker_queue_paused = Column(Boolean, default=False)
-    
+
     # ============================================
     # METADATA
     # ============================================
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    
+
     # Relationship
     business_profile = relationship(
-        "app.models.task.BusinessProfile", 
+        "app.models.task.BusinessProfile",
         backref="settings",
         uselist=False  # One-to-one relationship
     )
@@ -184,5 +190,7 @@ def get_default_settings() -> dict:
         "auto_approve_threshold": 0.95,
         "auto_reject_threshold": 0.1,
         "require_human_review": True,
+        "audit_mode_finance": "timeline",
+        "audit_mode_growth": "timeline",
         "worker_queue_paused": False
     }

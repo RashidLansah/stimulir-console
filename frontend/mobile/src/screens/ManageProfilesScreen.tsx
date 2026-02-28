@@ -27,6 +27,7 @@ import {
   fetchEngineeringIntegrations,
   fetchIntegrationProviders,
   fetchIntegrations,
+  fetchBusinessAuditSettings,
   fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
@@ -36,7 +37,9 @@ import {
   syncEngineeringLinear,
   startMailOAuth,
   type BusinessProfileMutation,
+  type BusinessAuditSettingsMutation,
   updateBusinessProfile,
+  updateBusinessAuditSettings,
   updateEngineeringIntegration,
   validateEngineeringIntegration,
   verifyNangoIntegration,
@@ -48,6 +51,7 @@ import type { MoreStackParamList } from '../navigation/types';
 import { useAuth } from '../state/auth';
 import { useProfiles } from '../state/profile';
 import type {
+  BusinessAuditSettings,
   BusinessProfile,
   BusinessProfileMember,
   BusinessProfileStats,
@@ -368,7 +372,7 @@ function BusinessProfileEditorModal({
   onSaved: (profile: BusinessProfile) => Promise<void>;
 }) {
   const isCreating = mode === 'create';
-  const { isOverlord } = useAuth();
+  const { isOverlord, user } = useAuth();
   const tabs = isCreating ? CREATE_TABS : EDIT_TABS;
 
   const [activeTab, setActiveTab] = useState<EditorTab>('general');
@@ -380,6 +384,7 @@ function BusinessProfileEditorModal({
   const [optionPicker, setOptionPicker] = useState<'industry' | 'size' | null>(null);
   const [stats, setStats] = useState<BusinessProfileStats | null>(null);
   const [members, setMembers] = useState<BusinessProfileMember[]>([]);
+  const [currentMemberRole, setCurrentMemberRole] = useState<string | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -389,6 +394,12 @@ function BusinessProfileEditorModal({
   const [approvalThreshold, setApprovalThreshold] = useState('1000');
   const [requiresApproval, setRequiresApproval] = useState(true);
   const [workflowApprovers, setWorkflowApprovers] = useState('');
+  const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
+  const [auditSettings, setAuditSettings] = useState<BusinessAuditSettings>({
+    finance_mode: 'timeline',
+    growth_mode: 'timeline',
+  });
+  const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [activeIntegration, setActiveIntegration] = useState<IntegrationConnection | null>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
@@ -451,6 +462,12 @@ function BusinessProfileEditorModal({
       ? workflow.approvers.map((item) => String(item)).join(', ')
       : '';
     setWorkflowApprovers(approvers);
+    setCurrentMemberRole(null);
+    setAuditSettings({
+      finance_mode: 'timeline',
+      growth_mode: 'timeline',
+    });
+    setAuditSettingsDirty(false);
   }, [profile, visible]);
 
   useEffect(() => {
@@ -461,6 +478,13 @@ function BusinessProfileEditorModal({
     setMembers([]);
     setLoadingStats(false);
     setLoadingMembers(false);
+    setCurrentMemberRole(null);
+    setLoadingAuditSettings(false);
+    setAuditSettings({
+      finance_mode: 'timeline',
+      growth_mode: 'timeline',
+    });
+    setAuditSettingsDirty(false);
     setIntegrationProviders([]);
     setActiveIntegration(null);
     setLoadingIntegrations(false);
@@ -517,7 +541,12 @@ function BusinessProfileEditorModal({
         })
         .finally(() => setLoadingStats(false));
     }
-  }, [activeTab, isCreating, profile?.id, stats, visible]);
+
+    if (activeTab === 'workflows') {
+      void loadAuditSettingsData();
+      void loadCurrentMemberRole();
+    }
+  }, [activeTab, isCreating, profile?.id, stats, user?.email, user?.id, visible]);
 
   const loadIntegrationData = async () => {
     if (!profile?.id) return;
@@ -634,6 +663,53 @@ function BusinessProfileEditorModal({
         gmail: { status: 'not_connected', connected_email: null },
         outlook: { status: 'not_connected', connected_email: null },
       });
+    }
+  };
+
+  const loadAuditSettingsData = async () => {
+    if (!profile?.id || isCreating) return;
+    if (fixturesEnabled) {
+      setAuditSettings({
+        finance_mode: 'timeline',
+        growth_mode: 'timeline',
+      });
+      setAuditSettingsDirty(false);
+      return;
+    }
+
+    setLoadingAuditSettings(true);
+    try {
+      const incoming = await fetchBusinessAuditSettings(profile.id);
+      setAuditSettings({
+        finance_mode: incoming.finance_mode === 'retro_video' ? 'retro_video' : 'timeline',
+        growth_mode: incoming.growth_mode === 'retro_video' ? 'retro_video' : 'timeline',
+      });
+      setAuditSettingsDirty(false);
+    } catch (error: any) {
+      const message = typeof error?.message === 'string' ? error.message : 'Unable to load audit settings';
+      Alert.alert('Unable to load audit settings', message);
+    } finally {
+      setLoadingAuditSettings(false);
+    }
+  };
+
+  const loadCurrentMemberRole = async () => {
+    if (!profile?.id || isCreating) return;
+    if (fixturesEnabled) {
+      setCurrentMemberRole('owner');
+      return;
+    }
+
+    try {
+      const rows = await fetchBusinessProfileMembers(profile.id);
+      const currentEmail = String(user?.email || '').toLowerCase();
+      const me =
+        rows.find((row) => row.id === user?.id) ||
+        rows.find((row) => currentEmail.length > 0 && String(row.email || '').toLowerCase() === currentEmail) ||
+        null;
+      setCurrentMemberRole(me?.role || null);
+    } catch {
+      setCurrentMemberRole(null);
     }
   };
 
@@ -907,6 +983,12 @@ function BusinessProfileEditorModal({
     }
   };
 
+  const normalizedMemberRole = String(currentMemberRole || '').toLowerCase();
+  const canEditAuditSettings =
+    normalizedMemberRole === 'owner' ||
+    normalizedMemberRole === 'accountant' ||
+    normalizedMemberRole === 'admin';
+
   const submitDisabled = !name.trim() || saving;
 
   const save = async () => {
@@ -962,6 +1044,14 @@ function BusinessProfileEditorModal({
           throw new Error('No profile id provided');
         }
         next = await updateBusinessProfile(profileId, payload);
+      }
+
+      if (!fixturesEnabled && !isCreating && profile?.id && auditSettingsDirty && canEditAuditSettings) {
+        const auditPayload: BusinessAuditSettingsMutation = {
+          finance_mode: auditSettings.finance_mode === 'retro_video' ? 'retro_video' : 'timeline',
+          growth_mode: auditSettings.growth_mode === 'retro_video' ? 'retro_video' : 'timeline',
+        };
+        await updateBusinessAuditSettings(profile.id, auditPayload);
       }
 
       await onSaved(next);
@@ -1618,42 +1708,97 @@ function BusinessProfileEditorModal({
             ) : null}
 
             {activeTab === 'workflows' ? (
-              <View style={styles.inlineSection}>
-                <Text style={styles.inlineSectionTitle}>Approval Workflow</Text>
-                <View style={styles.doubleFieldRow}>
-                  <View style={[styles.fieldGroup, styles.halfField]}>
-                    <Text style={styles.fieldLabel}>Threshold</Text>
+              <>
+                <View style={styles.inlineSection}>
+                  <Text style={styles.inlineSectionTitle}>Approval Workflow</Text>
+                  <View style={styles.doubleFieldRow}>
+                    <View style={[styles.fieldGroup, styles.halfField]}>
+                      <Text style={styles.fieldLabel}>Threshold</Text>
+                      <TextInput
+                        value={approvalThreshold}
+                        onChangeText={setApprovalThreshold}
+                        placeholder="1000"
+                        placeholderTextColor={colors.mutedForeground}
+                        style={styles.input}
+                        keyboardType="numeric"
+                      />
+                    </View>
+                    <View style={[styles.fieldGroup, styles.halfField]}>
+                      <Text style={styles.fieldLabel}>Requires Approval</Text>
+                      <TouchableOpacity
+                        style={[styles.selectField, !requiresApproval && styles.selectFieldInactive]}
+                        onPress={() => setRequiresApproval((prev) => !prev)}
+                      >
+                        <Text style={styles.selectText}>{requiresApproval ? 'Enabled' : 'Disabled'}</Text>
+                        <Icon name={requiresApproval ? 'check' : 'minus'} size={14} color={colors.mutedForeground} />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Approvers (comma-separated)</Text>
                     <TextInput
-                      value={approvalThreshold}
-                      onChangeText={setApprovalThreshold}
-                      placeholder="1000"
+                      value={workflowApprovers}
+                      onChangeText={setWorkflowApprovers}
+                      placeholder="finance@company.com, owner@company.com"
                       placeholderTextColor={colors.mutedForeground}
                       style={styles.input}
-                      keyboardType="numeric"
                     />
                   </View>
-                  <View style={[styles.fieldGroup, styles.halfField]}>
-                    <Text style={styles.fieldLabel}>Requires Approval</Text>
-                    <TouchableOpacity
-                      style={[styles.selectField, !requiresApproval && styles.selectFieldInactive]}
-                      onPress={() => setRequiresApproval((prev) => !prev)}
-                    >
-                      <Text style={styles.selectText}>{requiresApproval ? 'Enabled' : 'Disabled'}</Text>
-                      <Icon name={requiresApproval ? 'check' : 'minus'} size={14} color={colors.mutedForeground} />
-                    </TouchableOpacity>
-                  </View>
                 </View>
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>Approvers (comma-separated)</Text>
-                  <TextInput
-                    value={workflowApprovers}
-                    onChangeText={setWorkflowApprovers}
-                    placeholder="finance@company.com, owner@company.com"
-                    placeholderTextColor={colors.mutedForeground}
-                    style={styles.input}
-                  />
+
+                <View style={styles.inlineSection}>
+                  <Text style={styles.inlineSectionTitle}>Audit Mode by Domain</Text>
+                  <Text style={styles.tabPlaceholderBody}>
+                    Choose whether new tasks default to timeline audit or retro video audit.
+                  </Text>
+                  {!isCreating && loadingAuditSettings ? (
+                    <Text style={styles.tabPlaceholderBody}>Loading audit settings...</Text>
+                  ) : null}
+
+                  {([
+                    { key: 'finance_mode' as const, label: 'Finance' },
+                    { key: 'growth_mode' as const, label: 'Growth' },
+                  ]).map(({ key, label }) => {
+                    const disabled = isCreating || loadingAuditSettings || !canEditAuditSettings;
+                    return (
+                      <View key={key} style={styles.auditModeRow}>
+                        <Text style={styles.auditModeLabel}>{label}</Text>
+                        <View style={styles.auditModeGroup}>
+                          {(['timeline', 'retro_video'] as const).map((mode) => {
+                            const active = auditSettings[key] === mode;
+                            return (
+                              <TouchableOpacity
+                                key={mode}
+                                style={[
+                                  styles.auditModeBtn,
+                                  active && styles.auditModeBtnActive,
+                                  disabled && styles.auditModeBtnDisabled,
+                                ]}
+                                disabled={disabled}
+                                onPress={() => {
+                                  setAuditSettings((prev) => ({ ...prev, [key]: mode }));
+                                  setAuditSettingsDirty(true);
+                                }}
+                              >
+                                <Text style={[styles.auditModeBtnText, active && styles.auditModeBtnTextActive]}>
+                                  {mode === 'timeline' ? 'Timeline' : 'Retro Video'}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    );
+                  })}
+
+                  {isCreating ? (
+                    <Text style={styles.auditHintText}>Audit mode settings become available after creating profile.</Text>
+                  ) : null}
+                  {!isCreating && !canEditAuditSettings ? (
+                    <Text style={styles.auditHintText}>Only owner/accountant can change audit mode.</Text>
+                  ) : null}
                 </View>
-              </View>
+              </>
             ) : null}
 
             {activeTab === 'patterns' ? (
@@ -2396,6 +2541,56 @@ const styles = StyleSheet.create({
   inlineSectionTitle: {
     ...typography.bodyStrong,
     color: colors.foreground,
+  },
+  auditModeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  auditModeLabel: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  auditModeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    backgroundColor: colors.secondarySoft,
+    padding: 2,
+    gap: 2,
+  },
+  auditModeBtn: {
+    minHeight: 28,
+    borderRadius: radii.xs,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  auditModeBtnActive: {
+    backgroundColor: colors.primary,
+  },
+  auditModeBtnDisabled: {
+    opacity: 0.6,
+  },
+  auditModeBtnText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  auditModeBtnTextActive: {
+    color: colors.primaryForeground,
+  },
+  auditHintText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
   },
   integrationCardsStack: {
     gap: spacing.sm,

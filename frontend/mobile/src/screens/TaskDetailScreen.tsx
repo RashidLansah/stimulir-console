@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   ActivityIndicator,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -20,7 +22,7 @@ import type { RouteProp } from '@react-navigation/native';
 
 import type { OpsDomain } from '../lib/ops-domain';
 import type { RootStackParamList } from '../navigation/types';
-import type { Task, TaskExecutionDetail } from '../types/api';
+import type { AuditVideoEntry, Task, TaskExecutionDetail, TaskExecutionFlowStep, WorkerFlowSection } from '../types/api';
 import {
   dismissGrowthSignal,
   fetchTaskExecutionDetail,
@@ -72,6 +74,14 @@ type ExecutionStepRow = {
   summary: string;
   outcome: string;
   timestamp?: string | null;
+};
+
+type ExecutionWorkerSectionRow = {
+  key: string;
+  workerLabel: string;
+  sourceLabel: string | null;
+  rows: ExecutionStepRow[];
+  videos: AuditVideoEntry[];
 };
 
 type TaskDetailsWorkspace = 'finance' | 'engineering' | 'growth-lead' | 'growth-signal' | 'growth-other';
@@ -450,7 +460,18 @@ function formatStepTime(value?: string | null): string {
   });
 }
 
+function formatVideoDuration(seconds?: number | null): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 function executionWorkerLabel(task: Task | null, execution: TaskExecutionDetail | null): string {
+  if (String(execution?.audit_domain || '').toLowerCase() === 'growth') {
+    return 'Growth Worker';
+  }
   const leasedBy = String(execution?.leased_by || '').toLowerCase();
   const forkCreatedBy = String(execution?.fork_created_by || '').toLowerCase();
   const taskType = String(task?.task_type || '').toLowerCase();
@@ -465,42 +486,33 @@ function executionSourceLabel(workerLabel: string, source?: string | null): stri
   if (s === 'durable_events') return `Source: ${workerLabel} (durable trace)`;
   if (s === 'execution_timeline') return `Source: ${workerLabel} (execution timeline)`;
   if (s === 'browser_execution') return `Source: ${workerLabel} (browser execution)`;
+  if (s === 'ingestion') return `Source: ${workerLabel} (ingestion pipeline)`;
   return null;
 }
 
-function executionRows(execution: TaskExecutionDetail | null): ExecutionStepRow[] {
-  if (!execution) return [];
-
-  const customerSteps = Array.isArray(execution.customer_flow_steps) ? execution.customer_flow_steps : [];
-  if (customerSteps.length > 0) {
-    return [...customerSteps]
-      .sort((a, b) => Number(a.step_number || 0) - Number(b.step_number || 0))
-      .map((step, idx) => {
-        const details = step.details && typeof step.details === 'object' ? (step.details as Record<string, unknown>) : null;
-        const summary = typeof details?.summary === 'string' ? details.summary : '';
-        return {
-          key: `customer-${step.step_number}-${idx}`,
-          stepNumber: Number(step.step_number || idx + 1),
-          label: String(step.label || `Step ${idx + 1}`),
-          summary,
-          outcome: String(step.outcome || ''),
-          timestamp: step.timestamp || null,
-        };
-      });
-  }
-
-  const flowSteps = Array.isArray(execution.flow_steps) ? execution.flow_steps : [];
+function flowStepsToRows(flowSteps: TaskExecutionFlowStep[], keyPrefix: string): ExecutionStepRow[] {
+  if (!Array.isArray(flowSteps) || flowSteps.length === 0) return [];
   if (flowSteps.length > 0) {
     return [...flowSteps]
       .sort((a, b) => Number(a.step_number || 0) - Number(b.step_number || 0))
       .map((step, idx) => ({
-        key: `flow-${step.step_number}-${idx}`,
+        key: `${keyPrefix}-${step.step_number}-${idx}`,
         stepNumber: Number(step.step_number || idx + 1),
         label: String(step.label || `Step ${idx + 1}`),
         summary: String(step.task || ''),
         outcome: String(step.outcome || ''),
         timestamp: step.timestamp || null,
       }));
+  }
+  return [];
+}
+
+function executionRows(execution: TaskExecutionDetail | null): ExecutionStepRow[] {
+  if (!execution) return [];
+
+  const flowSteps = Array.isArray(execution.flow_steps) ? execution.flow_steps : [];
+  if (flowSteps.length > 0) {
+    return flowStepsToRows(flowSteps, 'flow');
   }
 
   const timelineSteps = Array.isArray(execution.execution_timeline) ? execution.execution_timeline : [];
@@ -521,7 +533,74 @@ function executionRows(execution: TaskExecutionDetail | null): ExecutionStepRow[
       });
   }
 
+  const customerSteps = Array.isArray(execution.customer_flow_steps) ? execution.customer_flow_steps : [];
+  if (customerSteps.length > 0) {
+    return [...customerSteps]
+      .sort((a, b) => Number(a.step_number || 0) - Number(b.step_number || 0))
+      .map((step, idx) => {
+        const details = step.details && typeof step.details === 'object' ? (step.details as Record<string, unknown>) : null;
+        const summary = typeof details?.summary === 'string' ? details.summary : '';
+        return {
+          key: `customer-${step.step_number}-${idx}`,
+          stepNumber: Number(step.step_number || idx + 1),
+          label: String(step.label || `Step ${idx + 1}`),
+          summary,
+          outcome: String(step.outcome || ''),
+          timestamp: step.timestamp || null,
+        };
+      });
+  }
+
   return [];
+}
+
+function executionWorkerSections(task: Task | null, execution: TaskExecutionDetail | null): ExecutionWorkerSectionRow[] {
+  if (!execution) return [];
+
+  const configuredSections = Array.isArray(execution.worker_flows)
+    ? execution.worker_flows.filter((section) => {
+        const sectionSteps = Array.isArray(section?.flow_steps) ? section.flow_steps : [];
+        const sectionVideos = Array.isArray(section?.videos) ? section.videos : [];
+        return sectionSteps.length > 0 || sectionVideos.length > 0;
+      })
+    : [];
+
+  if (configuredSections.length > 0) {
+    return configuredSections.map((section: WorkerFlowSection, sectionIndex: number) => {
+      const workerLabel = String(section.worker_label || section.worker || 'Worker');
+      const sectionSteps = Array.isArray(section.flow_steps) ? section.flow_steps : [];
+      const rows = flowStepsToRows(sectionSteps, `worker-${section.worker}-${sectionIndex}`);
+      const videos = Array.isArray(section.videos)
+        ? section.videos.filter(
+            (video) => Boolean(video?.available && typeof video.url === 'string' && video.url.trim().length > 0)
+          )
+        : [];
+      return {
+        key: `${section.worker}-${sectionIndex}`,
+        workerLabel,
+        sourceLabel: executionSourceLabel(workerLabel, section.source || null),
+        rows,
+        videos,
+      };
+    });
+  }
+
+  const fallbackWorkerLabel = executionWorkerLabel(task, execution);
+  const fallbackVideos = Array.isArray(execution.audit_videos)
+    ? execution.audit_videos.filter(
+        (video) => Boolean(video?.available && typeof video.url === 'string' && video.url.trim().length > 0)
+      )
+    : [];
+  const fallbackRows = executionRows(execution);
+  return [
+    {
+      key: 'fallback',
+      workerLabel: fallbackWorkerLabel,
+      sourceLabel: executionSourceLabel(fallbackWorkerLabel, execution.timeline_source),
+      rows: fallbackRows,
+      videos: fallbackVideos,
+    },
+  ];
 }
 
 export function TaskDetailScreen() {
@@ -846,20 +925,48 @@ export function TaskDetailScreen() {
   const authState = String(extracted.auth_state ?? 'Unknown');
   const authProfile = String(extracted.auth_profile ?? extracted.profile ?? 'unknown');
   const authPolicy = String(extracted.auth_policy ?? extracted.policy ?? 'session_only');
-  const flowRows = executionRows(executionDetail);
+  const workerSections = executionWorkerSections(task, executionDetail);
+  const flowRows = workerSections.flatMap((section) => section.rows);
+  const auditModePreference = executionDetail?.audit_mode_preference || 'timeline';
+  const auditModeEffective = executionDetail?.audit_mode_effective || 'timeline';
+  const auditVideos = workerSections.flatMap((section) => section.videos);
+  const hasRetroAuditVideo = auditVideos.length > 0;
+  const showVideoFirstAudit = auditModeEffective === 'retro_video' && hasRetroAuditVideo;
+  const showAuditFallbackBadge = Boolean(executionDetail?.audit_fallback_applied);
   const hasExecutionTimeline =
-    flowRows.length > 0 ||
+    workerSections.some((section) => section.rows.length > 0 || section.videos.length > 0) ||
     (executionDetail?.timeline_event_count || 0) > 0 ||
     (Array.isArray(executionDetail?.execution_timeline) && (executionDetail?.execution_timeline?.length || 0) > 0);
   const isWaitingForFirstStep = String(executionDetail?.timeline_state || '') === 'waiting_for_first_step';
-  const workerLabel = executionWorkerLabel(task, executionDetail);
-  const timelineSource = executionSourceLabel(workerLabel, executionDetail?.timeline_source);
+  const workerLabel =
+    workerSections.length > 1
+      ? 'Multi Worker'
+      : workerSections.length === 1
+        ? workerSections[0].workerLabel
+        : executionWorkerLabel(task, executionDetail);
+  const timelineSource = workerSections.length > 1 ? null : workerSections[0]?.sourceLabel || null;
+  const openAuditVideo = useCallback(async (url: string) => {
+    const target = String(url || '').trim();
+    if (!target) return;
+    try {
+      const supported = await Linking.canOpenURL(target);
+      if (!supported) {
+        Alert.alert('Cannot open video link', target);
+        return;
+      }
+      await Linking.openURL(target);
+    } catch {
+      Alert.alert('Cannot open video link', 'Please try again.');
+    }
+  }, []);
   const showExecutionFlowSection =
     entity.kind === 'task' &&
     (loadingExecution ||
       hasExecutionTimeline ||
       isWaitingForFirstStep ||
-      String(executionDetail?.timeline_source || '') === 'durable_events');
+      String(executionDetail?.timeline_source || '') === 'durable_events' ||
+      showVideoFirstAudit ||
+      showAuditFallbackBadge);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -979,6 +1086,15 @@ export function TaskDetailScreen() {
                   </View>
                 ) : (
                   <View style={styles.executionRowsWrap}>
+                    {showAuditFallbackBadge ? (
+                      <View style={styles.executionFallbackCard}>
+                        <Text style={styles.executionFallbackText}>
+                          Retro video unavailable, showing timeline.
+                          {executionDetail?.audit_fallback_reason ? ` ${executionDetail.audit_fallback_reason}` : ''}
+                        </Text>
+                      </View>
+                    ) : null}
+
                     {isWaitingForFirstStep ? (
                       <View style={styles.executionWaitingCard}>
                         <Text style={styles.executionWaitingText}>
@@ -987,36 +1103,81 @@ export function TaskDetailScreen() {
                       </View>
                     ) : null}
 
-                    {flowRows.map((step) => {
-                      const isError = step.outcome === 'error';
-                      const isStart = step.outcome === 'start';
-                      return (
-                        <View
-                          key={step.key}
-                          style={[
-                            styles.executionRow,
-                            isError ? styles.executionRowError : isStart ? styles.executionRowStart : styles.executionRowNeutral,
-                          ]}
-                        >
-                          <View style={styles.executionStepCircle}>
-                            <Text style={styles.executionStepCircleText}>{step.stepNumber}</Text>
-                          </View>
-                          <View style={styles.executionStepBody}>
-                            <Text style={styles.executionStepLabel} numberOfLines={1}>
-                              {step.label}
+                    {workerSections.map((section) => (
+                      <View key={section.key} style={styles.executionWorkerSectionCard}>
+                        <View style={styles.executionWorkerSectionHeader}>
+                          <Text style={styles.executionWorkerSectionTitle}>{section.workerLabel}</Text>
+                          {section.sourceLabel ? (
+                            <Text style={styles.executionWorkerSectionSource} numberOfLines={1}>
+                              {section.sourceLabel}
                             </Text>
-                            {step.summary ? (
-                              <Text style={styles.executionStepSummary} numberOfLines={1}>
-                                {step.summary}
-                              </Text>
-                            ) : null}
-                          </View>
-                          {step.timestamp ? (
-                            <Text style={styles.executionStepTime}>{formatStepTime(step.timestamp)}</Text>
                           ) : null}
                         </View>
-                      );
-                    })}
+
+                        {showVideoFirstAudit && section.videos.length > 0 ? (
+                          <View style={styles.executionVideoCard}>
+                            <View style={styles.executionVideoHeader}>
+                              <Text style={styles.executionVideoTitle}>RETRO AUDIT VIDEOS</Text>
+                              <Text style={styles.executionVideoMeta}>
+                                Preferred: {auditModePreference === 'retro_video' ? 'retro video' : 'timeline'}
+                              </Text>
+                            </View>
+                            <View style={styles.executionVideoList}>
+                              {section.videos.map((video, index) => (
+                                <TouchableOpacity
+                                  key={`${section.key}-${video.worker}-${video.stage}-${index}`}
+                                  style={styles.executionVideoRow}
+                                  onPress={() => void openAuditVideo(String(video.url || ''))}
+                                >
+                                  <View style={styles.executionVideoRowBody}>
+                                    <Text style={styles.executionVideoRowTitle} numberOfLines={1}>
+                                      {`${String(video.worker || 'worker').replace(/_/g, ' ')} · ${String(video.stage || 'session').replace(/_/g, ' ')}`}
+                                    </Text>
+                                    {typeof video.duration_seconds === 'number' ? (
+                                      <Text style={styles.executionVideoRowMeta}>
+                                        {formatVideoDuration(video.duration_seconds)}
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                  <Icon name="chevron-right" size={14} color={colors.mutedForeground} />
+                                </TouchableOpacity>
+                              ))}
+                            </View>
+                          </View>
+                        ) : null}
+
+                        {section.rows.map((step) => {
+                          const isError = step.outcome === 'error';
+                          const isStart = step.outcome === 'start';
+                          return (
+                            <View
+                              key={step.key}
+                              style={[
+                                styles.executionRow,
+                                isError ? styles.executionRowError : isStart ? styles.executionRowStart : styles.executionRowNeutral,
+                              ]}
+                            >
+                              <View style={styles.executionStepCircle}>
+                                <Text style={styles.executionStepCircleText}>{step.stepNumber}</Text>
+                              </View>
+                              <View style={styles.executionStepBody}>
+                                <Text style={styles.executionStepLabel} numberOfLines={1}>
+                                  {step.label}
+                                </Text>
+                                {step.summary ? (
+                                  <Text style={styles.executionStepSummary} numberOfLines={1}>
+                                    {step.summary}
+                                  </Text>
+                                ) : null}
+                              </View>
+                              {step.timestamp ? (
+                                <Text style={styles.executionStepTime}>{formatStepTime(step.timestamp)}</Text>
+                              ) : null}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    ))}
 
                     {!isWaitingForFirstStep && flowRows.length === 0 ? (
                       <View style={styles.executionEmptyCard}>
@@ -1636,6 +1797,107 @@ const styles = StyleSheet.create({
   },
   executionRowsWrap: {
     gap: spacing.xs,
+  },
+  executionWorkerSectionCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  executionWorkerSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  executionWorkerSectionTitle: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  executionWorkerSectionSource: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 10,
+    lineHeight: 14,
+    flex: 1,
+    textAlign: 'right',
+  },
+  executionFallbackCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+  },
+  executionFallbackText: {
+    ...typography.caption,
+    color: colors.warning,
+  },
+  executionVideoCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  executionVideoHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  executionVideoTitle: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  executionVideoMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  executionVideoList: {
+    gap: spacing.xs,
+  },
+  executionVideoRow: {
+    minHeight: 42,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  executionVideoRowBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  executionVideoRowTitle: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  executionVideoRowMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
   },
   executionWaitingCard: {
     borderRadius: radii.sm,

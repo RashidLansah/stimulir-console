@@ -3,7 +3,7 @@
  * Renders a single chat message with support for streaming, tool calls, and attachments
  */
 
-import React, { useState, memo } from 'react';
+import React, { useEffect, useMemo, useState, memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -24,6 +24,8 @@ import {
   EyeOff,
   Code,
   FileCode2,
+  Database,
+  Sparkles,
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
@@ -60,19 +62,68 @@ export function ChatMessage({
 }: ChatMessageProps) {
   const [copied, setCopied] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
   const isError = message.status === 'error';
   const userAvatarText = (userInitials || 'U').trim().slice(0, 2).toUpperCase() || 'U';
-  const inlineArtifacts = isAssistant ? parseArtifactsFromText(message.content || '') : [];
+  const activityLabel = String(message.activity || '').trim();
+  const inlineArtifacts = useMemo(() => {
+    if (!isAssistant) return [];
+    const parsed = parseArtifactsFromText(message.content || '');
+    const artifactStreamingNow = isStreaming && /artifact/i.test(String(message.activity || ''));
+    return parsed.filter((artifact) => {
+      const content = String(artifact.content || '').trim();
+      const identifier = String(artifact.identifier || artifact.id || '').trim().toLowerCase();
+      const title = String(artifact.title || '').trim().toLowerCase();
+      if (content.length > 0) return true;
+      if (artifactStreamingNow) return true;
+      // Suppress transient/placeholder shells while artifact content is still streaming.
+      if (identifier === 'generated-artifact' || title === '' || title === 'generated artifact') return false;
+      return false;
+    });
+  }, [isAssistant, isStreaming, message.activity, message.content]);
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
   const artifactOnlyNotice =
     isAssistant && !isStreaming && !visibleContent?.trim() && inlineArtifacts.length > 0
       ? `Artifact ready. Open from the card below.`
       : '';
+  const parseIsoMs = (value?: string): number | null => {
+    if (!value) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  };
 
+  const activityElapsedSeconds = useMemo(() => {
+    const startMs = parseIsoMs(message.activityStartedAt);
+    if (startMs === null) return null;
+    return Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  }, [message.activityStartedAt, nowMs]);
+
+  const thinkingElapsedSeconds = useMemo(() => {
+    const startMs = parseIsoMs(message.thinkingStartedAt);
+    if (startMs === null) return null;
+    return Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  }, [message.thinkingStartedAt, nowMs]);
+
+  useEffect(() => {
+    if (!isStreaming) return;
+    const hasLiveLatency = Boolean(message.activityStartedAt || message.thinkingStartedAt);
+    if (!hasLiveLatency) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [isStreaming, message.activityStartedAt, message.thinkingStartedAt]);
+
+  const activityIcon = (() => {
+    const normalized = activityLabel.toLowerCase();
+    if (!normalized) return null;
+    if (normalized.includes('artifact')) return FileCode2;
+    if (normalized.includes('tool')) return Wrench;
+    if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return Database;
+    return Sparkles;
+  })();
   const handleCopy = () => {
     navigator.clipboard.writeText(message.content);
     setCopied(true);
@@ -137,12 +188,6 @@ export function ChatMessage({
             <span className="text-[11px] font-medium text-[hsl(var(--chat-muted,30_10%_55%))]/60">
               {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
             </span>
-            {isStreaming && (
-              <span className="ml-1 inline-flex items-center gap-1.5 text-[11px] font-medium text-[hsl(var(--chat-accent,27_55%_63%))]">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[hsl(var(--chat-accent,27_55%_63%))]" />
-                Thinking
-              </span>
-            )}
             {/* Browser View Toggle */}
             {isBrowserMode && onToggleBrowserView && (
               <button
@@ -180,6 +225,18 @@ export function ChatMessage({
             </div>
           )}
 
+          {/* Reasoning block stays anchored above response text while streaming */}
+          {(message.thinking || message.browserSteps) && (
+            <ThinkingBlock
+              thinking={message.thinking}
+              thinkingDurationMs={message.thinkingDurationMs}
+              liveDurationSeconds={isStreaming ? (thinkingElapsedSeconds ?? undefined) : undefined}
+              steps={message.browserSteps}
+              traceId={message.traceId}
+              isExecuting={isStreaming}
+            />
+          )}
+
           {/* Message content */}
           <div className="chat-prose prose prose-neutral max-w-none prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:tracking-tight prose-p:my-3 prose-p:leading-[1.75] prose-ul:my-3 prose-ol:my-3 prose-li:my-1 prose-li:marker:text-[hsl(var(--chat-muted,30_10%_55%))]/40 prose-strong:font-semibold prose-code:rounded-md prose-code:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] prose-code:px-1.5 prose-code:py-0.5 prose-code:text-[0.875em] prose-code:font-medium prose-code:before:content-none prose-code:after:content-none prose-pre:my-4 prose-pre:overflow-x-auto prose-pre:rounded-xl prose-pre:border prose-pre:border-[hsl(var(--chat-border,30_15%_90%))] prose-a:text-[hsl(var(--chat-accent,27_55%_63%))] prose-a:no-underline hover:prose-a:underline prose-blockquote:border-l-[hsl(var(--chat-accent,27_55%_63%))]/30">
             {visibleContent ? (
@@ -188,27 +245,22 @@ export function ChatMessage({
               <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">Generating visual artifact...</p>
             ) : artifactOnlyNotice ? (
               <p className="text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">{artifactOnlyNotice}</p>
-            ) : isStreaming ? (
-              <div className="flex items-center gap-1 text-[hsl(var(--chat-muted,30_10%_55%))]">
-                <span className="animate-pulse">...</span>
-              </div>
             ) : null}
 
-            {/* Streaming cursor */}
-            {isStreaming && message.content && (
-              <span className="inline-block h-[1.1em] w-[3px] translate-y-[2px] animate-pulse rounded-full bg-[hsl(var(--chat-accent,27_55%_63%))] ml-0.5" />
-            )}
+            {/* No inline cursor/icon here: transient activity row below communicates stream progress. */}
           </div>
 
-          {/* Browser Thinking/Steps Block */}
-          {(message.thinking || message.browserSteps) && (
-            <ThinkingBlock
-              thinking={message.thinking}
-              thinkingDurationMs={message.thinkingDurationMs}
-              steps={message.browserSteps}
-              traceId={message.traceId}
-              isExecuting={isStreaming && !message.content}
-            />
+          {/* Transient activity tracks live cursor/progress below response body */}
+          {isAssistant && isStreaming && activityLabel && activityIcon && (
+            <div className="my-2 flex items-center gap-2.5 rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3.5 py-2.5 text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">
+              {React.createElement(activityIcon, {
+                className: 'h-4 w-4 flex-shrink-0 animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]',
+              })}
+              <span className="text-[hsl(var(--chat-accent,27_55%_63%))]">{activityLabel}...</span>
+              {typeof activityElapsedSeconds === 'number' && (
+                <span className="text-xs text-[hsl(var(--chat-muted,30_10%_55%))]">{activityElapsedSeconds}s</span>
+              )}
+            </div>
           )}
 
           {/* Inline Artifact Cards */}
@@ -255,7 +307,7 @@ export function ChatMessage({
           )}
 
           {/* Actions (hover-reveal) */}
-          {isAssistant && !isStreaming && (
+          {(isAssistant || isUser) && !isStreaming && (
             <div className="mt-3 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
               <button
                 onClick={handleCopy}

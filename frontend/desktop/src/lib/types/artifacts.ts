@@ -5,6 +5,14 @@ export type ArtifactType =
   | 'image/svg+xml'
   | 'application/vnd.ant.mermaid';
 
+export interface ArtifactVersionSnapshot {
+  version: number;
+  title: string;
+  type: ArtifactType;
+  content: string;
+  updatedAt: string;
+}
+
 export interface ArtifactRecord {
   id: string;
   taskId: string;
@@ -17,6 +25,7 @@ export interface ArtifactRecord {
   createdAt: string;
   updatedAt: string;
   sourceMessageId?: string;
+  history?: ArtifactVersionSnapshot[];
 }
 
 export type StudioMode = 'chat_only' | 'split_artifact' | 'artifact_fullscreen';
