@@ -1583,7 +1583,21 @@ async def _execute_browser_step(task_data: Dict[str, Any], step_name: str) -> Di
                     task.extracted_data = merged
                     await db.commit()
 
-        prompt = await get_bookkeeper_prompt_async(step_name, task_data)
+        try:
+            prompt = await get_bookkeeper_prompt_async(step_name, task_data)
+        except Exception as prompt_exc:
+            logger.warning(
+                "Task %s: failed to load prompt from PromptManager, using minimal fallback prompt: %s",
+                task_id,
+                prompt_exc,
+            )
+            extracted = task_data.get("extracted_data") if isinstance(task_data.get("extracted_data"), dict) else {}
+            prompt = (
+                "Reconcile this bank transaction in Xero and return structured JSON output.\n"
+                f"Vendor: {extracted.get('vendor_name') or extracted.get('contact_name') or ''}\n"
+                f"Amount: {extracted.get('amount') or ''} {extracted.get('currency') or ''}\n"
+                f"Description: {extracted.get('description') or extracted.get('reference') or ''}"
+            )
 
         logger.info(f"Task {task_id}: executing step '{step_name}' with bookkeeper_browser_agent")
 

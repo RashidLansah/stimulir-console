@@ -22,7 +22,7 @@ router = APIRouter()
 
 def _internal_headers() -> dict[str, str]:
     if not settings.MAILCLI_INTERNAL_API_KEY:
-        return {}
+        raise HTTPException(status_code=500, detail="MAILCLI_INTERNAL_API_KEY not configured")
     return {"X-Internal-API-Key": settings.MAILCLI_INTERNAL_API_KEY}
 
 

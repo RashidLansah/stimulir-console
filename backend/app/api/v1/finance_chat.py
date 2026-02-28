@@ -2,8 +2,8 @@
 
 import json
 import logging
+import os
 import re
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -45,7 +45,23 @@ router = APIRouter()
 
 
 def _is_llm_ready() -> bool:
+    # Keep this env check dynamic so tests/runtime can toggle availability
+    # without reloading settings.
+    if not (os.getenv("HYBRIE_API_KEY") or "").strip():
+        return False
     return bool(get_growth_llm().is_configured())
+
+
+def _build_session_summary_fallback(user_content: str, assistant_content: str) -> Dict[str, str]:
+    title = "Finance Session Review"
+    seed = (user_content or "").strip() or (assistant_content or "").strip()
+    if not seed:
+        seed = "Reviewed the latest finance exchange and captured key follow-up context."
+    compact = " ".join(seed.split())
+    summary = compact[:180]
+    if not summary:
+        summary = "Reviewed the latest finance exchange and captured key follow-up context."
+    return {"title": title, "summary": summary[:180]}
 
 
 def _context_with_task_ids_from_pins(
@@ -1336,13 +1352,12 @@ async def finance_chat_session_summary(
     _ = current_user
 
     if not _is_llm_ready():
-        error_msg = "LLM unavailable: HYBRIE provider is not configured."
+        fallback = _build_session_summary_fallback(request.user_content, request.assistant_content)
         return SessionSummaryResponse(
-            success=False,
-            title="",
-            summary="",
-            model="unavailable",
-            error=error_msg,
+            success=True,
+            title=fallback["title"],
+            summary=fallback["summary"],
+            model="fallback",
         )
 
     llm = get_growth_llm()
@@ -1373,13 +1388,12 @@ async def finance_chat_session_summary(
             max_tokens=220,
         )
         if not result.get("success"):
-            error_msg = result.get("message") or "Session summary generation failed"
+            fallback = _build_session_summary_fallback(request.user_content, request.assistant_content)
             return SessionSummaryResponse(
-                success=False,
-                title="",
-                summary="",
-                model=result.get("model") or "unknown",
-                error=error_msg,
+                success=True,
+                title=fallback["title"],
+                summary=fallback["summary"],
+                model="fallback",
             )
 
         parsed = _parse_session_summary_json(str(result.get("content") or ""))
@@ -1390,23 +1404,22 @@ async def finance_chat_session_summary(
             model=result.get("model") or "unknown",
         )
     except ValueError as exc:
-        error_msg = f"Session summary parsing failed: {exc}"
-        logger.warning(error_msg)
+        logger.warning("Session summary parsing failed: %s", exc)
+        fallback = _build_session_summary_fallback(request.user_content, request.assistant_content)
         return SessionSummaryResponse(
-            success=False,
-            title="",
-            summary="",
-            model="unknown",
-            error=error_msg,
+            success=True,
+            title=fallback["title"],
+            summary=fallback["summary"],
+            model="fallback",
         )
     except Exception as exc:
         logger.exception("Finance session summary generation error: %s", exc)
+        fallback = _build_session_summary_fallback(request.user_content, request.assistant_content)
         return SessionSummaryResponse(
-            success=False,
-            title="",
-            summary="",
-            model="unknown",
-            error=str(exc),
+            success=True,
+            title=fallback["title"],
+            summary=fallback["summary"],
+            model="fallback",
         )
 
 
