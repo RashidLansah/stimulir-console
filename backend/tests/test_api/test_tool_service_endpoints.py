@@ -120,6 +120,31 @@ def test_internal_media_upload_allows_doccli_without_key(monkeypatch):
         assert resp.json()["url"] == "https://example.com/doc"
 
 
+def test_internal_media_upload_allows_mailcli_without_key(monkeypatch):
+    from app.api.v1 import internal_media
+
+    monkeypatch.setattr(internal_media.settings, "MAILCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(internal_media.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+    monkeypatch.setattr(internal_media.settings, "DOCCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(
+        internal_media.supabase_storage_service,
+        "upload_generic",
+        AsyncMock(return_value="https://example.com/mail"),
+    )
+
+    app = FastAPI()
+    app.include_router(internal_media.router, prefix="/api/v1/internal/media")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/internal/media/upload",
+            files={"file": ("invoice.pdf", b"pdf", "application/pdf")},
+            data={"business_profile_id": "bp-1", "provider": "mailcli"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["url"] == "https://example.com/mail"
+
+
 def test_tool_mail_authorize_url_proxies(monkeypatch):
     from app.api.v1 import tool_mail
 
@@ -216,10 +241,41 @@ def test_tool_doc_create_job_proxies(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_allows_empty_internal_key(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "")
+
+    expected = [("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url")]
+    responses = {
+        ("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url"): ({"authorize_url": "ok"}, 200)
+    }
+
+    def _fake_ctor(*args, **kwargs):
+        return _FakeAsyncClient(expected=expected.copy(), responses=responses.copy())
+
+    monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/oauth/gmail/authorize-url",
+            headers={"Authorization": "Bearer test"},
+            json={"business_profile_id": "bp-1"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["authorize_url"] == "ok"
+
+    app.dependency_overrides.clear()
+
+
 @pytest.mark.parametrize(
     "module_path,attr",
     [
-        ("app.api.v1.tool_mail", "MAILCLI_INTERNAL_API_KEY"),
         ("app.api.v1.tool_accounting", "ACCOUNTINGCLI_INTERNAL_API_KEY"),
     ],
 )
