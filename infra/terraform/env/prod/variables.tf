@@ -148,29 +148,9 @@ variable "api_desired_count" {
   default = 1
 }
 
-variable "worker_research_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "worker_bookkeeper_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "worker_growth_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "scheduler_desired_count" {
-  type    = number
-  default = 0
-}
-
 variable "sandbox_agent_desired_count" {
   type    = number
-  default = 0
+  default = 1
 }
 
 variable "choreo_desired_count" {

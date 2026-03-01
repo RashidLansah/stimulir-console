@@ -148,13 +148,9 @@ jobs:
               "$context_path"
           }
 
-          # Backend: same image used for API + worker roles; build once and multi-tag.
+          # Backend: build/push API image.
           build_and_push_multi backend backend/Dockerfile \
-            stimulir-api \
-            stimulir-worker-research \
-            stimulir-worker-bookkeeper \
-            stimulir-worker-growth \
-            stimulir-scheduler
+            stimulir-api
 
           build_and_push_one "stimulir-sandbox-agent" . docker/sandbox-agent/Dockerfile
           build_and_push_one "stimulir-agent-auth-service" docker/agent-auth-service docker/agent-auth-service/Dockerfile

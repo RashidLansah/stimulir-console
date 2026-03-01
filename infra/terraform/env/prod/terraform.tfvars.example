@@ -36,11 +36,7 @@ ecs_log_retention_days = 14
 
 # Service scale
 api_desired_count               = 1
-worker_research_desired_count   = 1
-worker_bookkeeper_desired_count = 1
-worker_growth_desired_count     = 1
-scheduler_desired_count         = 1
-sandbox_agent_desired_count     = 0
+sandbox_agent_desired_count     = 1
 choreo_desired_count            = 1
 agent_auth_desired_count        = 1
 execution_engine_desired_count  = 1
