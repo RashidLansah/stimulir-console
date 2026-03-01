@@ -163,8 +163,8 @@ locals {
         APP_ROLE = "worker-research"
       })
       autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 2
+        min_capacity       = 0
+        max_capacity       = 1
         cpu_target         = 65
         memory_target      = 75
         scale_in_cooldown  = 120
@@ -180,8 +180,8 @@ locals {
         APP_ROLE = "worker-bookkeeper"
       })
       autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 3
+        min_capacity       = 0
+        max_capacity       = 1
         cpu_target         = 65
         memory_target      = 75
         scale_in_cooldown  = 120
@@ -200,8 +200,8 @@ locals {
         EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
       }
       autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 2
+        min_capacity       = 0
+        max_capacity       = 1
         cpu_target         = 65
         memory_target      = 75
         scale_in_cooldown  = 120
@@ -218,8 +218,8 @@ locals {
         NOTIFICATION_DISPATCHER_ENABLED = "true"
       })
       autoscaling = {
-        min_capacity       = 1
-        max_capacity       = 2
+        min_capacity       = 0
+        max_capacity       = 1
         cpu_target         = 65
         memory_target      = 75
         scale_in_cooldown  = 120

@@ -150,22 +150,22 @@ variable "api_desired_count" {
 
 variable "worker_research_desired_count" {
   type    = number
-  default = 1
+  default = 0
 }
 
 variable "worker_bookkeeper_desired_count" {
   type    = number
-  default = 1
+  default = 0
 }
 
 variable "worker_growth_desired_count" {
   type    = number
-  default = 1
+  default = 0
 }
 
 variable "scheduler_desired_count" {
   type    = number
-  default = 1
+  default = 0
 }
 
 variable "sandbox_agent_desired_count" {
