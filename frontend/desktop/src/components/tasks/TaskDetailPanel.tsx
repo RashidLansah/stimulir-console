@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   X,
   FileText,
+  Image as ImageIcon,
   Receipt,
   RefreshCw,
   Clock,
@@ -33,6 +34,7 @@ import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
 import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
+import { createDocumentAccessUrl, type DocumentAccessUrlResponse } from '@/lib/api/documents';
 
 const formatExtractedValue = (value: any) => {
   if (value === null || value === undefined) return '';
@@ -46,6 +48,56 @@ const formatExtractedValue = (value: any) => {
     return String(value);
   }
 };
+
+function collectEvidenceDocumentIds(extracted: Record<string, any>): string[] {
+  const ids: string[] = [];
+  const pushIfPresent = (value: unknown) => {
+    const id = String(value || '').trim();
+    if (id) ids.push(id);
+  };
+
+  for (const key of ['input_document_id', 'output_csv_document_id', 'output_json_document_id']) {
+    pushIfPresent(extracted?.[key]);
+  }
+
+  const evidence = extracted?.evidence_doc_ids;
+  if (Array.isArray(evidence)) {
+    evidence.forEach((value) => pushIfPresent(value));
+  }
+
+  for (const key of ['matched_invoice', 'invoice_details']) {
+    const value = extracted?.[key];
+    if (value && typeof value === 'object') {
+      const maybeDoc = value as Record<string, unknown>;
+      pushIfPresent(maybeDoc.document_id);
+      pushIfPresent(maybeDoc.doc_id);
+      pushIfPresent(maybeDoc.id);
+    }
+  }
+
+  return Array.from(new Set(ids));
+}
+
+function attachmentDisplayName(doc: DocumentAccessUrlResponse): string {
+  const key = String(doc.storage_key || '').trim();
+  if (!key) return `Document ${doc.document_id.slice(0, 8)}`;
+  const base = key.split('/').pop() || key;
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+
+function isImageAttachment(doc: DocumentAccessUrlResponse): boolean {
+  return String(doc.content_type || '').toLowerCase().startsWith('image/');
+}
+
+function isPdfAttachment(doc: DocumentAccessUrlResponse): boolean {
+  const contentType = String(doc.content_type || '').toLowerCase();
+  const key = String(doc.storage_key || '').toLowerCase();
+  return contentType.includes('pdf') || key.endsWith('.pdf');
+}
 
 export interface TaskEditableDraft {
   summary: string;
@@ -413,6 +465,9 @@ export function TaskDetailPanel({
   const [isSavingDetails, setIsSavingDetails] = useState(false);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [detailForm, setDetailForm] = useState<TaskEditFormState | null>(task ? buildFormFromTask(task) : null);
+  const [attachmentsLoading, setAttachmentsLoading] = useState(false);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<DocumentAccessUrlResponse[]>([]);
 
   useEffect(() => {
     // Reset managed-auth UI when switching tasks.
@@ -441,6 +496,8 @@ export function TaskDetailPanel({
     : null;
   const confidenceColor = getConfidenceColor(confidenceValue);
   const extracted = (task?.extractedData || {}) as Record<string, any>;
+  const attachmentDocIds = collectEvidenceDocumentIds(extracted);
+  const attachmentSignature = attachmentDocIds.join('|');
   const detailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
   const isGrowthTask =
     detailsWorkspace === 'growth-lead' ||
@@ -472,6 +529,60 @@ export function TaskDetailPanel({
     (growthComments.length > 0 ? growthComments.length : null);
   const shouldFetchExecutionDetail =
     Boolean(task) && !String(task?.id || '').includes(':');
+
+  useEffect(() => {
+    let cancelled = false;
+    const docIds = attachmentSignature ? attachmentSignature.split('|').filter(Boolean) : [];
+
+    const run = async () => {
+      if (!task) {
+        setAttachments([]);
+        setAttachmentsError(null);
+        setAttachmentsLoading(false);
+        return;
+      }
+      if (docIds.length === 0) {
+        setAttachments([]);
+        setAttachmentsError(null);
+        setAttachmentsLoading(false);
+        return;
+      }
+
+      setAttachmentsLoading(true);
+      setAttachmentsError(null);
+      try {
+        const resolved = await Promise.all(
+          docIds.map(async (documentId) => {
+            try {
+              return await createDocumentAccessUrl(documentId);
+            } catch {
+              return null;
+            }
+          })
+        );
+        if (cancelled) return;
+
+        const available = resolved.filter(
+          (item): item is DocumentAccessUrlResponse => Boolean(item && item.access_url)
+        );
+        setAttachments(available);
+        if (available.length === 0) {
+          setAttachmentsError('Attachment references were found, but no accessible files could be loaded.');
+        }
+      } catch {
+        if (cancelled) return;
+        setAttachments([]);
+        setAttachmentsError('Failed to load attachments.');
+      } finally {
+        if (!cancelled) setAttachmentsLoading(false);
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentSignature, task?.id]);
 
   // Fetch execution details when task changes
   useEffect(() => {
@@ -1608,6 +1719,97 @@ export function TaskDetailPanel({
                 </div>
               );
             })()}
+
+            {/* Attachments */}
+            {!isEngineeringTask && attachmentDocIds.length > 0 && (
+              <div>
+                <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                  Attachments
+                </h4>
+                <div className="space-y-3">
+                  {attachmentsLoading && (
+                    <div className="rounded-xl border border-border bg-secondary/20 px-4 py-4 flex items-center gap-2 text-sm text-muted-foreground">
+                      <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-primary" />
+                      Loading attachments...
+                    </div>
+                  )}
+
+                  {!attachmentsLoading && attachmentsError && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                      {attachmentsError}
+                    </div>
+                  )}
+
+                  {!attachmentsLoading &&
+                    !attachmentsError &&
+                    attachments.map((doc) => {
+                      const image = isImageAttachment(doc);
+                      const pdf = isPdfAttachment(doc);
+                      return (
+                        <div
+                          key={doc.document_id}
+                          className="rounded-xl border border-border bg-card p-3 space-y-3"
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0 flex items-center gap-2">
+                              {image ? (
+                                <ImageIcon className="h-4 w-4 text-muted-foreground" />
+                              ) : (
+                                <FileText className="h-4 w-4 text-muted-foreground" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-foreground truncate">
+                                  {attachmentDisplayName(doc)}
+                                </p>
+                                <p className="text-xs text-muted-foreground truncate">
+                                  {doc.content_type || doc.document_kind || 'document'}
+                                </p>
+                              </div>
+                            </div>
+                            <a
+                              href={doc.access_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70"
+                            >
+                              <Link2 className="h-3 w-3" />
+                              Open
+                            </a>
+                          </div>
+
+                          {image && (
+                            <a href={doc.access_url} target="_blank" rel="noreferrer" className="block">
+                              <img
+                                src={doc.access_url}
+                                alt={attachmentDisplayName(doc)}
+                                className="w-full max-h-72 object-contain rounded-md border border-border bg-secondary/20"
+                                loading="lazy"
+                              />
+                            </a>
+                          )}
+
+                          {!image && pdf && (
+                            <object
+                              data={doc.access_url}
+                              type="application/pdf"
+                              className="w-full h-64 rounded-md border border-border bg-secondary/20"
+                            >
+                              <a
+                                href={doc.access_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-sm text-primary underline"
+                              >
+                                Open PDF
+                              </a>
+                            </object>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
 
             {/* Execution Timeline - For research and bookkeeping workers */}
             {showExecutionFlowSection ? (

@@ -2,7 +2,7 @@
 Nango Integration Service
 
 Handles all interactions with Nango API for unified accounting integrations.
-Currently supports: Xero (QuickBooks and Sage planned for future)
+Currently supports: Xero and QuickBooks
 
 Key Functions:
 - OAuth flow management (get auth URL, handle callback)
@@ -70,28 +70,16 @@ class NangoService:
             "display_name": "QuickBooks",
             "integration_id": "quickbooks",
             "logo": "/assets/integrations/quickbooks.svg",
-            "available": False,  # Not available yet
-            "scopes": []
-        },
-        "sage": {
-            "display_name": "Sage",
-            "integration_id": "sage",
-            "logo": "/assets/integrations/sage.svg",
-            "available": False,  # Not available yet
-            "scopes": []
-        },
-        "meta": {
-            "display_name": "Meta Ads",
-            "integration_id": "facebook",  # Nango uses 'facebook' for Meta/Meta Business API
-            "logo": "/assets/integrations/meta.svg",
             "available": True,
-            "scopes": [
-                "ads_management",
-                "ads_read",
-                "business_management",
-                "read_insights",
-            ]
-        }
+            "scopes": []
+        },
+        "free_agent": {
+            "display_name": "FreeAgent",
+            "integration_id": "free_agent",
+            "logo": "/assets/integrations/free-agent.svg",
+            "available": True,
+            "scopes": []
+        },
     }
 
     def __init__(self):

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useBusiness } from '@/lib/business-context';
 import {
   Building2,
@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -30,9 +31,29 @@ export function BusinessSwitcher({
   const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const hasRestoredContinuityRef = useRef(false);
   const navigate = useNavigate();
   const location = useLocation();
   const isMobile = useIsMobile();
+  const continuityKey = useMemo(
+    () => `stimulir:popover:business_switcher:v1:${variant}:${location.pathname}`,
+    [location.pathname, variant]
+  );
+
+  useEffect(() => {
+    const persisted = readOverlayState<{ is_open?: boolean }>(continuityKey);
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+    }
+    hasRestoredContinuityRef.current = true;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredContinuityRef.current) return;
+    writeOverlayState(continuityKey, {
+      is_open: isOpen,
+    });
+  }, [continuityKey, isOpen]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {

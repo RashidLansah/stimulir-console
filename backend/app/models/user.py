@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, JSON
+from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, JSON, Integer
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -34,6 +34,10 @@ class User(Base):
     signup_job_role = Column(String, nullable=True)
     signup_requested_at = Column(DateTime, nullable=True)
     approval_requested_at = Column(DateTime, nullable=True)
+    details_reminder_count = Column(Integer, nullable=False, default=0)
+    details_last_reminder_at = Column(DateTime, nullable=True)
+    admin_nudge_count = Column(Integer, nullable=False, default=0)
+    admin_last_nudged_at = Column(DateTime, nullable=True)
     approved_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     approved_at = Column(DateTime, nullable=True)
     approval_notes = Column(String, nullable=True)
@@ -52,11 +56,11 @@ class ProfileMember(Base):
     profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
     role = Column(String, default=UserRole.STAFF.value)
-    
+
     # Granular permissions (stored as JSON for flexibility)
     # e.g., {"tasks": "write", "profiles": "read", "users": "none"}
     permissions = Column(JSON, default={})
-    
+
     joined_at = Column(DateTime, default=datetime.utcnow)
 
     user = relationship("User", back_populates="memberships")

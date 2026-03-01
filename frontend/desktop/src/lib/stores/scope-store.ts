@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 
 export interface MonthScope {
   year: number;
@@ -15,28 +16,35 @@ interface ScopeStore {
 
 const now = new Date();
 
-export const useScopeStore = create<ScopeStore>((set, get) => ({
-  monthScope: {
-    year: now.getFullYear(),
-    month: now.getMonth() + 1,
-  },
-  setMonthScope: (monthScope) => set({ monthScope }),
-  setMonth: (month) =>
-    set((state) => ({
+export const useScopeStore = create<ScopeStore>()(
+  persist(
+    (set, get) => ({
       monthScope: {
-        ...state.monthScope,
-        month: Math.max(1, Math.min(12, month)),
+        year: now.getFullYear(),
+        month: now.getMonth() + 1,
       },
-    })),
-  setYear: (year) =>
-    set((state) => ({
-      monthScope: {
-        ...state.monthScope,
-        year,
+      setMonthScope: (monthScope) => set({ monthScope }),
+      setMonth: (month) =>
+        set((state) => ({
+          monthScope: {
+            ...state.monthScope,
+            month: Math.max(1, Math.min(12, month)),
+          },
+        })),
+      setYear: (year) =>
+        set((state) => ({
+          monthScope: {
+            ...state.monthScope,
+            year,
+          },
+        })),
+      toKey: () => {
+        const { year, month } = get().monthScope;
+        return `${year}-${String(month).padStart(2, '0')}`;
       },
-    })),
-  toKey: () => {
-    const { year, month } = get().monthScope;
-    return `${year}-${String(month).padStart(2, '0')}`;
-  },
-}));
+    }),
+    {
+      name: 'stimulir-month-scope:v1',
+    }
+  )
+);

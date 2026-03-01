@@ -48,6 +48,8 @@ interface BrowserContextRequestItem {
   reauth_message?: string | null;
 }
 
+type EditorTab = 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
+
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -57,6 +59,7 @@ export function BusinessProfiles() {
   const [contextLoading, setContextLoading] = useState(false);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
+  const [editorTab, setEditorTab] = useState<EditorTab>('general');
   const [searchQuery, setSearchQuery] = useState('');
 
   const { addToast } = useToast();
@@ -64,6 +67,8 @@ export function BusinessProfiles() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const location = useLocation();
+  const editorStateKey = 'stimulir:business_profiles_editor:v1';
+  const [editorRestoreDone, setEditorRestoreDone] = useState(false);
 
   const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
     const isOverlord = Boolean((user as any)?.is_superadmin);
@@ -109,6 +114,73 @@ export function BusinessProfiles() {
   useEffect(() => {
     fetchProfiles();
   }, []);
+
+  useEffect(() => {
+    if (editorRestoreDone || profiles.length === 0) return;
+    try {
+      const raw = localStorage.getItem(editorStateKey);
+      if (!raw) {
+        setEditorRestoreDone(true);
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        open?: boolean;
+        is_creating?: boolean;
+        selected_profile_id?: string | null;
+        active_tab?: EditorTab;
+      };
+      if (parsed.active_tab) {
+        setEditorTab(parsed.active_tab);
+      }
+      if (!parsed.open) {
+        setEditorRestoreDone(true);
+        return;
+      }
+
+      const creating = Boolean(parsed.is_creating);
+      setIsCreating(creating);
+
+      if (creating) {
+        setIsEditorOpen(true);
+        setEditorRestoreDone(true);
+        return;
+      }
+
+      const selectedProfileId = String(parsed.selected_profile_id || '').trim();
+      if (!selectedProfileId) {
+        setEditorRestoreDone(true);
+        return;
+      }
+      const match = profiles.find((item) => item.id === selectedProfileId);
+      if (match) {
+        setSelectedProfile(match);
+        void fetchProfileStats(match.id);
+        void fetchBrowserContextRequests(match.id);
+        setIsEditorOpen(true);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setEditorRestoreDone(true);
+    }
+  }, [editorRestoreDone, profiles]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        editorStateKey,
+        JSON.stringify({
+          open: isEditorOpen,
+          is_creating: isCreating,
+          selected_profile_id: selectedProfile?.id || null,
+          active_tab: editorTab,
+          updated_at: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [editorTab, isCreating, isEditorOpen, selectedProfile?.id]);
 
   const fetchProfiles = async () => {
     try {
@@ -230,7 +302,7 @@ export function BusinessProfiles() {
               </div>
             </div>
             <button
-              onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
+              onClick={() => { setEditorTab('general'); setIsCreating(true); setIsEditorOpen(true); }}
               className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
               aria-label="New profile"
               title="New profile"
@@ -265,7 +337,7 @@ export function BusinessProfiles() {
               <BusinessSwitcher />
               <div className="h-6 w-px bg-border" />
               <button
-                onClick={() => { setIsCreating(true); setIsEditorOpen(true); }}
+                onClick={() => { setEditorTab('general'); setIsCreating(true); setIsEditorOpen(true); }}
                 className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
               >
                 <Plus className="w-4 h-4" />
@@ -314,7 +386,7 @@ export function BusinessProfiles() {
                       profile={profile}
                       isSelected={selectedProfile?.id === profile.id}
                       onClick={() => handleProfileSelect(profile)}
-                      onSettings={() => { setSelectedProfile(profile); setIsCreating(false); setIsEditorOpen(true); }}
+                      onSettings={() => { setSelectedProfile(profile); setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
                     />
                   </motion.div>
                 ))}
@@ -346,7 +418,7 @@ export function BusinessProfiles() {
                     )}
                   </div>
                   <button
-                    onClick={() => { setIsCreating(false); setIsEditorOpen(true); }}
+                    onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
                     className="w-full sm:w-auto px-4 py-2 border border-border rounded-xl hover:bg-secondary transition-colors font-semibold"
                   >
                     Edit Profile
@@ -466,7 +538,7 @@ export function BusinessProfiles() {
                       Accounting Integration
                     </h3>
                     <button
-                      onClick={() => { setIsCreating(false); setIsEditorOpen(true); }}
+                      onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
                       className="text-xs text-primary hover:underline"
                     >
                       Manage →
@@ -590,8 +662,19 @@ export function BusinessProfiles() {
           <BusinessProfileEditor
             profile={isCreating ? null : selectedProfile}
             onSave={isCreating ? handleCreateProfile : handleUpdateProfile}
-            onClose={() => { setIsEditorOpen(false); setIsCreating(false); }}
+            onClose={() => {
+              setIsEditorOpen(false);
+              setIsCreating(false);
+              setEditorTab('general');
+              try {
+                localStorage.removeItem(editorStateKey);
+              } catch {
+                // ignore
+              }
+            }}
             isCreating={isCreating}
+            initialTab={editorTab}
+            onTabChange={setEditorTab}
           />
         )}
       </AnimatePresence>

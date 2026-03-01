@@ -127,6 +127,18 @@ export type IngestionWorkerStatus = {
   } | null;
 };
 
+export type DocumentAccessUrlResponse = {
+  document_id: string;
+  access_url: string;
+  expires_at: string;
+  bucket: string;
+  storage_key: string;
+  document_kind: string;
+  content_type: string;
+  size_bytes: number;
+  source: string;
+};
+
 export type GrowthWorkerActivity = {
   success: boolean;
   has_activity: boolean;
@@ -289,6 +301,30 @@ export async function fetchTasksPage(params: {
 
 export async function fetchTaskById(taskId: string): Promise<Task> {
   return authFetch(`/api/v1/tasks/${encodeURIComponent(taskId)}`);
+}
+
+export async function createDocumentAccessUrl(
+  documentId: string,
+  options?: {
+    expiresInSeconds?: number;
+    download?: boolean;
+  }
+): Promise<DocumentAccessUrlResponse> {
+  const id = String(documentId || '').trim();
+  if (!id) throw new Error('Missing document id');
+
+  const payload: Record<string, unknown> = {};
+  if (typeof options?.expiresInSeconds === 'number') {
+    payload.expires_in_seconds = options.expiresInSeconds;
+  }
+  if (typeof options?.download === 'boolean') {
+    payload.download = options.download;
+  }
+
+  return authFetch(`/api/v1/documents/${encodeURIComponent(id)}/access-url`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function updateTaskDetails(params: {
@@ -558,6 +594,46 @@ export async function fetchTaskExecutionDetail(taskId: string): Promise<TaskExec
   return authFetch(`/api/v1/worker/execution/${encodeURIComponent(taskId)}`);
 }
 
+export type BrowserContextTakeoverStartResponse = {
+  request_id: string;
+  takeover_session_id: string;
+  status: string;
+  expires_at: string;
+  viewer_url?: string | null;
+  agent_auth_session_id?: string | null;
+};
+
+export type BrowserContextTakeoverCompleteResponse = {
+  request_id: string;
+  status: string;
+  resumed: boolean;
+};
+
+export async function startBrowserContextTakeover(
+  requestId: string
+): Promise<BrowserContextTakeoverStartResponse> {
+  const id = String(requestId || '').trim();
+  if (!id) throw new Error('Missing browser context request id');
+  return authFetch(`/api/v1/browser-context/${encodeURIComponent(id)}/takeover/start`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function completeBrowserContextTakeover(
+  requestId: string,
+  contextMetadata: Record<string, unknown> = {}
+): Promise<BrowserContextTakeoverCompleteResponse> {
+  const id = String(requestId || '').trim();
+  if (!id) throw new Error('Missing browser context request id');
+  return authFetch(`/api/v1/browser-context/${encodeURIComponent(id)}/takeover/complete`, {
+    method: 'POST',
+    body: JSON.stringify({
+      context_metadata: contextMetadata,
+    }),
+  });
+}
+
 export async function fetchNotifications(params?: {
   businessProfileId?: string;
   unreadOnly?: boolean;
@@ -590,6 +666,12 @@ export async function openNotification(
 
 export async function fetchIntegrationProviders(): Promise<IntegrationProvider[]> {
   return authFetch('/api/v1/integrations/providers');
+}
+
+export async function fetchAdminIntegrationProviderToggles(): Promise<
+  Array<{ provider: string; enabled: boolean; is_preview: boolean }>
+> {
+  return authFetch('/api/v1/admin/integrations/providers');
 }
 
 export async function fetchIntegrations(params?: {

@@ -5,6 +5,8 @@ export interface Provider {
   display_name: string;
   logo: string;
   available: boolean;
+  platform_enabled?: boolean;
+  is_preview?: boolean;
   scopes: string[];
   source?: 'nango' | 'tool_accounting';
 }
@@ -63,8 +65,6 @@ export const PROVIDER_ICONS: Record<string, string> = {
   free_agent: '/assets/integrations/free-agent.svg',
   gmail: '/assets/integrations/gmail.svg',
   outlook: '/assets/integrations/outlook.svg',
-  sage: '/assets/integrations/sage.svg',
-  meta: '/assets/integrations/meta.svg',
 };
 
 // Status display helpers

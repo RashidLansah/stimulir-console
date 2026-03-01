@@ -67,6 +67,8 @@ async def _get_or_create_business_settings(
         audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
         audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
         worker_queue_paused=defaults["worker_queue_paused"],
+        integrations_enabled=defaults.get("integrations_enabled", True),
+        integration_provider_overrides=defaults.get("integration_provider_overrides", {}),
     )
     db.add(settings)
     await db.flush()

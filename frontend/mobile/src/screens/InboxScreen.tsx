@@ -8,6 +8,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
@@ -47,6 +48,9 @@ export function InboxScreen() {
   const { opsDomain } = useOpsDomain();
   const { profiles, selectedProfileId } = useProfiles();
   const { monthScope } = useMonthScope();
+  const { width: screenWidth } = useWindowDimensions();
+  const compactUi = screenWidth <= 390;
+  const horizontalPad = compactUi ? spacing.md : spacing.lg;
   const [tab, setTab] = useState<Tab>('chats');
   const [search, setSearch] = useState('');
   const [sessions, setSessions] = useState<LocalChatSession[]>([]);
@@ -112,24 +116,41 @@ export function InboxScreen() {
     if (!q) return sessions;
     return sessions.filter((s) => `${s.title}\n${s.preview}`.toLowerCase().includes(q));
   }, [search, sessions]);
+  const listContentStyle = useMemo(
+    () => ({
+      paddingHorizontal: horizontalPad,
+      paddingTop: spacing.xs,
+      paddingBottom: spacing.xxl,
+      gap: spacing.sm,
+    }),
+    [horizontalPad]
+  );
 
   return (
     <SafeAreaView style={styles.safe}>
-      <View style={styles.header}>
+      <View style={[styles.header, compactUi && styles.headerCompact, { paddingHorizontal: horizontalPad }]}>
         <View style={styles.headerLeft}>
           <Text style={styles.title}>Inbox</Text>
-          <Text style={styles.subtitle}>{activeProfileName} · {monthKey}</Text>
+          <Text style={styles.subtitle} numberOfLines={1} ellipsizeMode="tail">
+            {activeProfileName} · {monthKey}
+          </Text>
         </View>
-        <TouchableOpacity style={styles.newButton} onPress={() => navigation.navigate('ChatThreadNew', { opsDomain })}>
+        <TouchableOpacity
+          style={[styles.newButton, compactUi && styles.newButtonCompact]}
+          onPress={() => navigation.navigate('ChatThreadNew', { opsDomain })}
+        >
           <Text style={styles.newButtonPlus}>+</Text>
-          <Text style={styles.newButtonText}>New chat</Text>
+          <Text style={styles.newButtonText} numberOfLines={1}>
+            New chat
+          </Text>
         </TouchableOpacity>
       </View>
 
-      <View style={styles.tabRow}>
+      <View style={[styles.tabRow, { paddingHorizontal: horizontalPad }]}>
         <MobileSegmentedControl<Tab>
           value={tab}
           onChange={setTab}
+          compact={compactUi}
           items={[
             { value: 'chats', label: `Chats (${sessions.length})` },
             { value: 'notifications', label: `Notifications (${unreadCount})` },
@@ -138,9 +159,9 @@ export function InboxScreen() {
       </View>
 
       {tab === 'chats' ? (
-        <View style={styles.searchWrap}>
+        <View style={[styles.searchWrap, { paddingHorizontal: horizontalPad }]}>
           <TextInput
-            style={styles.searchInput}
+            style={[styles.searchInput, compactUi && styles.searchInputCompact]}
             value={search}
             onChangeText={setSearch}
             placeholder="Search chats"
@@ -150,7 +171,7 @@ export function InboxScreen() {
         </View>
       ) : null}
 
-      {error ? <Text style={styles.inlineError}>{error}</Text> : null}
+      {error ? <Text style={[styles.inlineError, { paddingHorizontal: horizontalPad }]}>{error}</Text> : null}
 
       {loading ? (
         <View style={styles.center}>
@@ -160,7 +181,7 @@ export function InboxScreen() {
         <FlatList
           data={filteredChats}
           keyExtractor={(c) => c.id}
-          contentContainerStyle={styles.list}
+          contentContainerStyle={listContentStyle}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
           renderItem={({ item }) => (
             <View style={styles.card}>
@@ -214,7 +235,7 @@ export function InboxScreen() {
         <FlatList
           data={notifications}
           keyExtractor={(n) => n.id}
-          contentContainerStyle={styles.list}
+          contentContainerStyle={listContentStyle}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
           renderItem={({ item }) => (
             <TouchableOpacity
@@ -278,18 +299,20 @@ export function InboxScreen() {
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
   header: {
-    paddingHorizontal: spacing.lg,
     paddingTop: spacing.sm,
     paddingBottom: spacing.md,
     flexDirection: 'row',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
   },
+  headerCompact: {
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.sm,
+  },
   headerLeft: { flex: 1 },
   title: { ...typography.h2, color: colors.foreground },
   subtitle: { ...typography.caption, color: colors.mutedForeground, marginTop: spacing.xs },
   tabRow: {
-    paddingHorizontal: spacing.lg,
     paddingBottom: spacing.sm,
     flexDirection: 'row',
     alignItems: 'center',
@@ -305,9 +328,14 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.xs,
   },
+  newButtonCompact: {
+    minHeight: 34,
+    paddingHorizontal: spacing.sm,
+    gap: 4,
+  },
   newButtonPlus: { color: colors.primaryForeground, fontSize: 16, lineHeight: 20, fontWeight: '400' },
   newButtonText: { ...typography.caption, color: colors.primaryForeground, fontWeight: '700' },
-  searchWrap: { paddingHorizontal: spacing.lg, paddingBottom: spacing.sm },
+  searchWrap: { paddingBottom: spacing.sm },
   searchInput: {
     height: 38,
     borderRadius: radii.md,
@@ -318,9 +346,11 @@ const styles = StyleSheet.create({
     color: colors.foreground,
     ...typography.body,
   },
-  inlineError: { color: colors.destructive, paddingHorizontal: spacing.lg, paddingBottom: spacing.sm },
+  searchInputCompact: {
+    height: 36,
+  },
+  inlineError: { color: colors.destructive, paddingBottom: spacing.sm },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  list: { paddingHorizontal: spacing.lg, paddingTop: spacing.xs, paddingBottom: spacing.xxl, gap: spacing.sm },
   card: {
     borderRadius: radii.lg,
     borderWidth: 1,
@@ -329,10 +359,10 @@ const styles = StyleSheet.create({
     padding: spacing.md,
   },
   cardRead: { opacity: 0.82 },
-  cardTitle: { ...typography.bodyStrong, color: colors.foreground },
+  cardTitle: { ...typography.bodyStrong, color: colors.foreground, flex: 1, minWidth: 0 },
   cardBody: { ...typography.body, color: colors.mutedForeground, marginTop: spacing.sm },
   cardMeta: { ...typography.caption, color: colors.mutedForeground, marginTop: spacing.sm },
-  cardTitleRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm },
+  cardTitleRow: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: spacing.sm },
   deleteButtonInline: {
     width: 28,
     height: 28,
@@ -342,6 +372,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.secondary,
+    flexShrink: 0,
   },
   deleteButtonText: { ...typography.caption, color: colors.mutedForeground, fontSize: 16 },
   tagRow: {

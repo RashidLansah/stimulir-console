@@ -10,11 +10,12 @@ from sqlalchemy.future import select
 
 from app.api.deps import get_current_user
 from app.core.database import get_async_session, get_db
-from app.models.notification import NotificationType
 from app.models.user import SignupStatus, User
 from app.services.avatar_sync import avatar_sync_service
-from app.api.v1.notifications import create_notification
-from app.core.config import settings
+from app.services.signup_onboarding import (
+    has_required_signup_details,
+    queue_admin_signup_review_notifications,
+)
 from pydantic import BaseModel
 from fastapi import BackgroundTasks
 
@@ -42,6 +43,10 @@ class UserOut(BaseModel):
     signup_job_role: str | None
     signup_requested_at: datetime | None
     approval_requested_at: datetime | None
+    details_reminder_count: int
+    details_last_reminder_at: datetime | None
+    admin_nudge_count: int
+    admin_last_nudged_at: datetime | None
     approved_by: uuid.UUID | None
     approved_at: datetime | None
     approval_notes: str | None
@@ -69,50 +74,6 @@ def _normalize_signup_field(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
-
-
-async def _request_signup_admin_review(db: AsyncSession, user: User) -> None:
-    """Queue one-time approval request notifications for all superadmins."""
-    if user.approval_requested_at is not None:
-        return
-
-    result = await db.execute(select(User).where(User.is_superadmin.is_(True)))
-    superadmins = result.scalars().all()
-
-    if not superadmins:
-        logger.info("No superadmins found to notify for signup request user_id=%s", user.id)
-        return
-
-    user.approval_requested_at = datetime.utcnow()
-
-    for admin in superadmins:
-        if admin.id == user.id:
-            continue
-        try:
-            await create_notification(
-                db=db,
-                user_id=admin.id,
-                notification_type=NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value,
-                title="New user signup waiting for approval",
-                message=f"{user.email} requested access to Stimulir.",
-                data={
-                    "signup_user_id": str(user.id),
-                    "signup_email": user.email,
-                    "signup_business_name": user.signup_business_name,
-                    "signup_industry": user.signup_industry,
-                    "signup_job_role": user.signup_job_role,
-                    "signup_requested_at": user.signup_requested_at.isoformat() if user.signup_requested_at else None,
-                    "app_url": str(settings.APP_BASE_URL).rstrip("/"),
-                    "admin_url": "/admin/signup-requests",
-                },
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to queue signup request notification for admin=%s user=%s: %s",
-                admin.id,
-                user.id,
-                exc,
-            )
 
 
 async def _sync_avatar_background(user_id: uuid.UUID, original_url: str):
@@ -223,17 +184,16 @@ async def sync_user(
     # Only notify superadmins once we have the minimum context needed to review.
     # This prevents OAuth users (Google) from triggering an incomplete approval request
     # before they fill in business details.
-    has_required_signup_details = bool(
-        (db_user.signup_business_name or "").strip()
-        and (db_user.signup_industry or "").strip()
-        and (db_user.signup_job_role or "").strip()
-    )
+    should_notify_admin_review = has_required_signup_details(db_user)
     if (
-        has_required_signup_details
+        should_notify_admin_review
         and db_user.signup_status == SignupStatus.PENDING_APPROVAL.value
         and db_user.approval_requested_at is None
     ):
-        await _request_signup_admin_review(db, db_user)
+        await queue_admin_signup_review_notifications(db, db_user, reminder=False)
+
+    db_user.details_reminder_count = int(db_user.details_reminder_count or 0)
+    db_user.admin_nudge_count = int(db_user.admin_nudge_count or 0)
 
     await db.commit()
     await db.refresh(db_user)

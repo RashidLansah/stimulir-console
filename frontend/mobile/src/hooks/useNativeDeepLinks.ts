@@ -83,6 +83,14 @@ export function useNativeDeepLinks(params: {
           opsDomain: parsed.opsDomain,
           focusAsk: true,
         });
+        return;
+      }
+      if (parsed.kind === 'managed-auth') {
+        navigationRef.navigate('ManagedAuth', { url: parsed.url });
+        return;
+      }
+      if (parsed.kind === 'webapp') {
+        navigationRef.navigate('WebApp', { url: parsed.url });
       }
     },
     [isAuthenticated, navReady, navigationRef, setOpsDomain]

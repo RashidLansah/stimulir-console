@@ -25,6 +25,7 @@ import {
   disconnectMailOAuth,
   disconnectIntegration,
   fetchEngineeringIntegrations,
+  fetchAdminIntegrationProviderToggles,
   fetchIntegrationProviders,
   fetchIntegrations,
   fetchBusinessAuditSettings,
@@ -96,26 +97,28 @@ const CREATE_TABS: Array<{ key: EditorTab; label: string; icon: 'building-2' | '
 
 type McpProvider = EngineeringIntegrationProvider;
 type MailProvider = 'gmail' | 'outlook';
-type AccountingPreviewProvider = 'quickbooks' | 'free_agent';
 
 interface MailOAuthStatus {
   status: string;
   connected_email?: string | null;
 }
 
+interface PlatformProviderToggleState {
+  provider: string;
+  enabled: boolean;
+  is_preview: boolean;
+}
+
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
   quickbooks: { blurb: 'Banking, bills and invoices' },
   free_agent: { blurb: 'Transactions, bills and expenses' },
-  sage: { blurb: 'Accounts and ledger sync' },
 };
 
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
-
-const ACCOUNTING_PREVIEW_PROVIDER_SET = new Set<AccountingPreviewProvider>(['quickbooks', 'free_agent']);
 
 const MCP_ITEMS: Array<{ key: McpProvider; label: string; blurb: string; domains: string[] }> = [
   { key: 'github_mcp', label: 'GitHub', blurb: 'Repos and pull requests', domains: ['engineering'] },
@@ -129,7 +132,6 @@ const PROVIDER_LOGO_URI: Record<string, string> = {
   free_agent: 'https://console.stimulir.com/assets/integrations/free-agent.svg',
   gmail: 'https://console.stimulir.com/assets/integrations/gmail.svg',
   outlook: 'https://console.stimulir.com/assets/integrations/outlook.svg',
-  sage: 'https://console.stimulir.com/assets/integrations/sage.svg',
 };
 
 async function openInAppAuthUrl(url: string): Promise<void> {
@@ -401,6 +403,7 @@ function BusinessProfileEditorModal({
   });
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
+  const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [activeIntegration, setActiveIntegration] = useState<IntegrationConnection | null>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
@@ -486,6 +489,7 @@ function BusinessProfileEditorModal({
     });
     setAuditSettingsDirty(false);
     setIntegrationProviders([]);
+    setPlatformProviderToggles({});
     setActiveIntegration(null);
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
@@ -574,11 +578,27 @@ function BusinessProfileEditorModal({
 
     setLoadingIntegrations(true);
     try {
-      const [providers, integrations] = await Promise.all([
+      const [providers, integrations, platformToggles] = await Promise.all([
         fetchIntegrationProviders(),
         fetchIntegrations({ businessProfileId: profile.id }),
+        isOverlord ? fetchAdminIntegrationProviderToggles() : Promise.resolve([]),
       ]);
       setIntegrationProviders(providers || []);
+      if (isOverlord) {
+        const next: Record<string, PlatformProviderToggleState> = {};
+        for (const row of platformToggles || []) {
+          const provider = String((row as any)?.provider || '').trim();
+          if (!provider) continue;
+          next[provider] = {
+            provider,
+            enabled: Boolean((row as any)?.enabled),
+            is_preview: Boolean((row as any)?.is_preview),
+          };
+        }
+        setPlatformProviderToggles(next);
+      } else {
+        setPlatformProviderToggles({});
+      }
       const next = (integrations || []).find((row) => row.status !== 'disconnected') || null;
       setActiveIntegration(next);
     } catch (error: any) {
@@ -727,10 +747,7 @@ function BusinessProfileEditorModal({
       if (activeIntegration.status === 'expired') return { label: 'Needs Re-auth', dotColor: colors.warning };
       return { label: 'Connected', dotColor: colors.success };
     }
-    if (ACCOUNTING_PREVIEW_PROVIDER_SET.has(provider.key as AccountingPreviewProvider)) {
-      return { label: 'Coming Soon', dotColor: colors.mutedForeground };
-    }
-    if (!provider.available) return { label: 'Coming Soon', dotColor: colors.mutedForeground };
+    if (!provider.available) return { label: 'Disabled', dotColor: colors.mutedForeground };
     return { label: 'Not Connected', dotColor: colors.mutedForeground };
   };
 
@@ -1306,13 +1323,11 @@ function BusinessProfileEditorModal({
                       {integrationProviders.map((provider) => {
                         const isCurrent =
                           activeIntegration?.provider === provider.key && activeIntegration.status !== 'disconnected';
-                        const isPreview = ACCOUNTING_PREVIEW_PROVIDER_SET.has(
-                          provider.key as AccountingPreviewProvider
-                        );
+                        const isPreview = Boolean(provider.is_preview);
                         const status = getAccountingProviderStatus(provider);
                         const isNango = (provider.source || 'nango') === 'nango';
-                        const canConnect = Boolean(provider.available && !activeIntegration && !isPreview);
-                        const canSwitch = Boolean(provider.available && activeIntegration && !isCurrent && !isPreview);
+                        const canConnect = Boolean(provider.available && !activeIntegration);
+                        const canSwitch = Boolean(provider.available && activeIntegration && !isCurrent);
                         const canSync = Boolean(isCurrent && activeIntegration?.status === 'active');
 
                         return (
@@ -1428,7 +1443,7 @@ function BusinessProfileEditorModal({
                                   disabled
                                 >
                                   <Text style={styles.integrationActionDisabledText}>
-                                    {isPreview ? 'Connect' : 'Coming Soon'}
+                                    {provider.available ? 'Connect' : 'Disabled'}
                                   </Text>
                                 </TouchableOpacity>
                               )}
@@ -1445,15 +1460,17 @@ function BusinessProfileEditorModal({
                 <View style={styles.inlineSection}>
                   <Text style={styles.inlineSectionTitle}>Mail Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    Gmail is enabled via mailcli. Outlook remains in preview.
+                    Provider availability and preview labels are inherited from Overlord platform toggles.
                   </Text>
 
                   <View style={styles.integrationCardsStack}>
                     {(['gmail', 'outlook'] as const).map((providerKey) => {
                       const meta = MAIL_PROVIDER_META[providerKey];
-                      const isPreview = meta.preview;
+                      const providerToggle = platformProviderToggles[providerKey];
+                      const isPreview = providerToggle?.is_preview ?? meta.preview;
+                      const providerEnabled = providerToggle?.enabled ?? (providerKey === 'gmail');
                       const mailStatus = mailStatuses[providerKey] || { status: 'not_connected', connected_email: null };
-                      const isConnected = !isPreview && mailStatus.status === 'connected';
+                      const isConnected = providerEnabled && mailStatus.status === 'connected';
                       const isConnectingMail = connectingMailProvider === providerKey;
                       return (
                         <View
@@ -1495,7 +1512,7 @@ function BusinessProfileEditorModal({
                           <View style={styles.integrationChipRow}>
                             <IntegrationChip label="mail" />
                             <IntegrationChip label="source: mailcli" />
-                            <IntegrationChip label={isPreview ? 'Coming soon' : isConnected ? 'Connected' : 'Not connected'} />
+                            <IntegrationChip label={!providerEnabled ? 'Disabled' : isConnected ? 'Connected' : 'Not connected'} />
                           </View>
                           {!isPreview && mailStatus.connected_email ? (
                             <View style={styles.integrationMetaRow}>
@@ -1505,9 +1522,9 @@ function BusinessProfileEditorModal({
                           ) : null}
 
                           <View style={styles.integrationActionsWrap}>
-                            {isPreview ? (
+                            {!providerEnabled ? (
                               <TouchableOpacity style={[styles.integrationActionBtn, styles.integrationActionBtnDisabled]} disabled>
-                                <Text style={styles.integrationActionDisabledText}>Connect</Text>
+                                <Text style={styles.integrationActionDisabledText}>Disabled</Text>
                               </TouchableOpacity>
                             ) : isConnected ? (
                               <TouchableOpacity

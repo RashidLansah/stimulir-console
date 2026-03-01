@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import html
+from email.utils import formataddr
 from typing import Iterable
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
@@ -51,9 +52,52 @@ def _build_cta_link(path: str | None) -> str | None:
     return f"{base}{safe_path}"
 
 
-def _build_email_shell(title: str, preheader: str, body: str, cta_label: str | None = None, cta_url: str | None = None) -> str:
+def _build_ses_source() -> str:
+    from_email = (settings.AWS_SES_FROM_EMAIL or "").strip()
+    if not from_email:
+        raise RuntimeError("AWS_SES_FROM_EMAIL is not configured")
+    from_name = (getattr(settings, "AWS_SES_FROM_NAME", "") or "").strip()
+    return formataddr((from_name, from_email)) if from_name else from_email
+
+
+def _build_email_shell(
+    title: str,
+    preheader: str,
+    body: str,
+    cta_label: str | None = None,
+    cta_url: str | None = None,
+    action_buttons: list[dict[str, Any]] | None = None,
+) -> str:
     button = ""
-    if cta_label and cta_url:
+    if action_buttons:
+        button_rows = []
+        for action in action_buttons:
+            label = str(action.get("label") or "Open")
+            url = str(action.get("url") or "").strip()
+            variant = str(action.get("variant") or "primary")
+            if not url:
+                continue
+            if variant == "danger":
+                style = "background:#ef4444;color:#ffffff;"
+            else:
+                style = "background:linear-gradient(135deg,#c9a07a 0%,#FFC800 45%,#f97316 100%);color:#1d1d1d;"
+            button_rows.append(
+                f'<a href="{html.escape(url)}" style="display:inline-block;padding:12px 20px;{style}font-weight:700;border-radius:10px;text-decoration:none;font-size:14px;">{html.escape(label)}</a>'
+            )
+        if button_rows:
+            button = f"""
+            <tr>
+              <td align="center" style="padding: 18px 0;">
+                <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                  <tr>
+                    <td style="padding-right:8px;">{button_rows[0]}</td>
+                    <td style="padding-left:8px;">{button_rows[1] if len(button_rows) > 1 else ""}</td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+            """
+    elif cta_label and cta_url:
         button = f"""
         <tr>
           <td align="center" style="padding: 18px 0;">
@@ -105,8 +149,12 @@ def _build_signup_notification_html(notification: Notification) -> tuple[str, st
     if not isinstance(data, dict):
         data = {}
 
-    if notification.type == NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value:
+    if notification.type in {
+        NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value,
+        NotificationType.ADMIN_SIGNUP_REVIEW_REMINDER.value,
+    }:
         signup_user_id = data.get("signup_user_id")
+        is_reminder = notification.type == NotificationType.ADMIN_SIGNUP_REVIEW_REMINDER.value
         details = [
             f"Email: {data.get('signup_email', '—')}",
             f"Business: {data.get('signup_business_name', '—')}",
@@ -118,22 +166,54 @@ def _build_signup_notification_html(notification: Notification) -> tuple[str, st
         body = f"""
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
             <tr>
-              <td style="padding:4px 0;font-size:14px;color:#374151;">A new user is requesting access.</td>
+              <td style="padding:4px 0;font-size:14px;color:#374151;">{"A pending signup still needs review." if is_reminder else "A new user is requesting access."}</td>
             </tr>
             <tr>
               <td style="padding:16px 0 0;"><ul style="margin:0;padding-left:18px;line-height:1.7;color:#1f2937;">{_to_line_items(details)}</ul></td>
             </tr>
           </table>
         """
-        cta_url = _build_cta_link(data.get("admin_url") or "/admin/signup-requests")
-        cta_label = "Open signup review" if cta_url else None
+        approve_url = _build_cta_link(data.get("approve_url"))
+        reject_url = _build_cta_link(data.get("reject_url"))
+        cta_url = _build_cta_link(data.get("admin_url") or "/admin/users")
+        action_buttons = []
+        if approve_url:
+            action_buttons.append({"label": "Approve", "url": approve_url, "variant": "primary"})
+        if reject_url:
+            action_buttons.append({"label": "Reject", "url": reject_url, "variant": "danger"})
         return (
-            "New signup request needs approval",
+            "Pending signup needs approval",
             _build_email_shell(
-                title="New signup request",
-                preheader="A new user is waiting for account approval.",
+                title="Pending signup review",
+                preheader="A user is waiting for account approval.",
                 body=body,
-                cta_label=cta_label,
+                cta_label="Open signup review" if cta_url else None,
+                cta_url=cta_url,
+                action_buttons=action_buttons,
+            ),
+        )
+
+    if notification.type == NotificationType.USER_SIGNUP_DETAILS_REMINDER.value:
+        missing_fields = data.get("missing_fields") if isinstance(data.get("missing_fields"), list) else []
+        pretty_missing = [
+            "Business name" if field == "business_name" else
+            "Industry" if field == "industry" else
+            "Role" if field == "job_role" else str(field)
+            for field in missing_fields
+        ]
+        body = f"""
+          <p style="margin:0 0 16px;color:#111827;">Your signup is almost done. Add your business details so an admin can review your request.</p>
+          <p style="margin:0 0 10px;color:#374151;">Missing fields:</p>
+          <ul style="margin:0;padding-left:18px;line-height:1.7;color:#1f2937;">{_to_line_items(pretty_missing or ["Business details"])}</ul>
+        """
+        cta_url = _build_cta_link(data.get("details_url") or "/signup/details")
+        return (
+            "Complete your Stimulir signup details",
+            _build_email_shell(
+                title="Finish your signup details",
+                preheader="Add your business details to continue.",
+                body=body,
+                cta_label="Complete details" if cta_url else None,
                 cta_url=cta_url,
             ),
         )
@@ -268,11 +348,10 @@ async def _send_apns(notification: Notification, endpoint: NotificationEndpoint)
 
 
 async def _send_email(notification: Notification, user: User) -> Dict[str, Any]:
-    if not settings.AWS_SES_FROM_EMAIL:
-        raise RuntimeError("AWS_SES_FROM_EMAIL is not configured")
     if not user.email:
         raise RuntimeError("User has no email for fallback delivery")
 
+    source = _build_ses_source()
     subject, html_body = _build_signup_notification_html(notification)
 
     if html_body is None:
@@ -285,7 +364,7 @@ async def _send_email(notification: Notification, user: User) -> Dict[str, Any]:
     def _send():
         ses = _get_boto3_client("ses")
         return ses.send_email(
-            Source=settings.AWS_SES_FROM_EMAIL,
+            Source=source,
             Destination={"ToAddresses": [user.email]},
             Message={
                 "Subject": {"Data": subject, "Charset": "UTF-8"},

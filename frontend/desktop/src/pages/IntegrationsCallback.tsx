@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, Loader2 } from 'lucide-react';
+import { publishOAuthEvent } from '@/lib/integrations/oauth-events';
+import { sanitizeInternalPath } from '@/lib/navigation/continuity';
 
 type CallbackStatus = 'loading' | 'success' | 'error';
 
@@ -27,43 +29,112 @@ export function IntegrationsCallback() {
       const statusParam = params.get('status');
       const error = params.get('error');
       const errorDescription = params.get('error_description');
+      const source = params.get('source') || undefined;
+      const businessProfileId = params.get('business_profile_id') || undefined;
+      const returnTo = params.get('return_to') || undefined;
+      const pendingId = params.get('pending_id') || undefined;
+      const safeReturnTo = sanitizeInternalPath(returnTo);
+      const navigateBackToReturn = () => {
+        if (!safeReturnTo) return;
+        setTimeout(() => {
+          window.location.replace(safeReturnTo);
+        }, 1200);
+      };
 
       if (provider && statusParam) {
         const ok = statusParam === 'success';
         if (ok) {
           setStatus('success');
           setMessage('Connection successful! This window will close automatically.');
+          const payloadBase = {
+            provider,
+            source,
+            business_profile_id: businessProfileId,
+            return_to: returnTo,
+            pending_id: pendingId,
+          };
           if (window.opener) {
             if (connectionId) {
+              publishOAuthEvent({
+                type: 'OAUTH_SUCCESS',
+                connection_id: connectionId,
+                ...payloadBase,
+              });
               window.opener.postMessage(
                 {
                   type: 'OAUTH_SUCCESS',
                   connectionId,
                   provider,
+                  source,
+                  businessProfileId,
+                  returnTo,
+                  pendingId,
                 },
                 window.location.origin
               );
             }
+            publishOAuthEvent({
+              type: 'MCP_OAUTH_SUCCESS',
+              ...payloadBase,
+            });
             window.opener.postMessage(
               {
                 // Back-compat: older listeners used ENGINEERING_OAUTH_*.
                 type: 'MCP_OAUTH_SUCCESS',
                 provider,
+                source,
+                businessProfileId,
+                returnTo,
+                pendingId,
               },
               window.location.origin
             );
             setTimeout(() => window.close(), 1500);
+          } else {
+            if (connectionId) {
+              publishOAuthEvent({
+                type: 'OAUTH_SUCCESS',
+                connection_id: connectionId,
+                ...payloadBase,
+              });
+            }
+            publishOAuthEvent({
+              type: 'MCP_OAUTH_SUCCESS',
+              ...payloadBase,
+            });
+            navigateBackToReturn();
           }
           return;
         }
 
         setStatus('error');
         setMessage(error || errorDescription || 'Authorization failed');
+        const payloadBase = {
+          provider,
+          source,
+          business_profile_id: businessProfileId,
+          return_to: returnTo,
+          pending_id: pendingId,
+          error: errorDescription || error || 'Authorization failed',
+        };
+        publishOAuthEvent({
+          type: 'OAUTH_ERROR',
+          ...payloadBase,
+        });
+        publishOAuthEvent({
+          type: 'MCP_OAUTH_ERROR',
+          ...payloadBase,
+        });
         if (window.opener) {
           window.opener.postMessage(
             {
               type: 'OAUTH_ERROR',
               error: errorDescription || error || 'Authorization failed',
+              provider,
+              source,
+              businessProfileId,
+              returnTo,
+              pendingId,
             },
             window.location.origin
           );
@@ -72,9 +143,15 @@ export function IntegrationsCallback() {
               type: 'MCP_OAUTH_ERROR',
               provider,
               error: errorDescription || error || 'Authorization failed',
+              source,
+              businessProfileId,
+              returnTo,
+              pendingId,
             },
             window.location.origin
           );
+        } else {
+          navigateBackToReturn();
         }
         return;
       }
@@ -83,13 +160,29 @@ export function IntegrationsCallback() {
         // OAuth failed
         setStatus('error');
         setMessage(errorDescription || error || 'Authorization failed');
+        publishOAuthEvent({
+          type: 'OAUTH_ERROR',
+          error: errorDescription || error || 'Authorization failed',
+          provider: provider || undefined,
+          source,
+          business_profile_id: businessProfileId,
+          return_to: returnTo,
+          pending_id: pendingId,
+        });
 
         // Notify parent window
         if (window.opener) {
           window.opener.postMessage({
             type: 'OAUTH_ERROR',
-            error: errorDescription || error
+            error: errorDescription || error,
+            provider,
+            source,
+            businessProfileId,
+            returnTo,
+            pendingId,
           }, window.location.origin);
+        } else {
+          navigateBackToReturn();
         }
         return;
       }
@@ -98,18 +191,34 @@ export function IntegrationsCallback() {
         // OAuth successful
         setStatus('success');
         setMessage('Connection successful! This window will close automatically.');
+        publishOAuthEvent({
+          type: 'OAUTH_SUCCESS',
+          connection_id: connectionId,
+          provider: provider || undefined,
+          source,
+          business_profile_id: businessProfileId,
+          return_to: returnTo,
+          pending_id: pendingId,
+        });
 
         // Notify parent window
         if (window.opener) {
           window.opener.postMessage({
             type: 'OAUTH_SUCCESS',
-            connectionId
+            connectionId,
+            provider,
+            source,
+            businessProfileId,
+            returnTo,
+            pendingId,
           }, window.location.origin);
 
           // Auto-close after a short delay
           setTimeout(() => {
             window.close();
           }, 1500);
+        } else {
+          navigateBackToReturn();
         }
         return;
       }

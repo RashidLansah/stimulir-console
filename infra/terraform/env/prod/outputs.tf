@@ -79,12 +79,21 @@ output "service_discovery_namespace" {
 
 output "internal_service_urls" {
   value = {
-    sandbox_agent = local.sandbox_agent_internal_url
-    choreo        = local.choreo_internal_url
-    agent_ping    = local.agent_ping_internal_url
-    mailcli       = local.mailcli_internal_url
-    accountingcli = local.accountingcli_internal_url
-    doccli        = local.doccli_internal_url
+    sandbox_agent     = local.sandbox_agent_internal_url
+    choreo            = local.choreo_internal_url
+    execution_engine  = local.execution_engine_internal_url
+    execution_browser = local.execution_engine_browser_url
+    agent_ping        = local.execution_engine_agent_ping_url
+    mailcli           = local.execution_engine_mailcli_url
+    accountingcli     = local.execution_engine_accounting_url
+    doccli            = local.execution_engine_doccli_url
+  }
+}
+
+output "vpc_endpoint_ids" {
+  value = {
+    interface = { for svc, ep in aws_vpc_endpoint.interface : svc => ep.id }
+    s3        = try(one(aws_vpc_endpoint.s3_gateway[*].id), null)
   }
 }
 

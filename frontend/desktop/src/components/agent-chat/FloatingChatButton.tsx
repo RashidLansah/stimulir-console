@@ -3,13 +3,15 @@
  * Global floating button to open the Agent Chat from anywhere
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import {
   Sparkles,
 } from 'lucide-react';
 import { AgentChat } from './AgentChat';
 import type { AgentMode } from '@/lib/types/agent-chat';
+import { useLocation } from 'react-router-dom';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 interface FloatingChatButtonProps {
   /** Default agent mode */
@@ -29,8 +31,29 @@ export function FloatingChatButton({
   position = 'bottom-right',
   context,
 }: FloatingChatButtonProps) {
+  const location = useLocation();
   const [isOpen, setIsOpen] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
+  const continuityKey = useMemo(
+    () => `stimulir:popover:floating_chat:v1:${location.pathname}`,
+    [location.pathname]
+  );
+  const hasRestoredContinuityRef = useRef(false);
+
+  useEffect(() => {
+    const persisted = readOverlayState<{ is_open?: boolean }>(continuityKey);
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+    }
+    hasRestoredContinuityRef.current = true;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredContinuityRef.current) return;
+    writeOverlayState(continuityKey, {
+      is_open: isOpen,
+    });
+  }, [continuityKey, isOpen]);
 
   return (
     <>
@@ -69,7 +92,7 @@ export function FloatingChatButton({
           )}
         >
           <Sparkles className="w-6 h-6 text-white" />
-          
+
           {/* Pulse animation */}
           <span className="absolute inset-0 rounded-full bg-purple-500/30 animate-ping" />
         </button>

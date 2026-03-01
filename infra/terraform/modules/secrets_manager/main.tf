@@ -18,5 +18,7 @@ resource "aws_secretsmanager_secret_version" "placeholder" {
   # without Terraform forcing rollbacks on subsequent applies.
   lifecycle {
     ignore_changes = [secret_string]
+    # Guard against accidental recreation/replacement of managed versions.
+    prevent_destroy = true
   }
 }

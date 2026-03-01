@@ -15,7 +15,7 @@ const EXTENSION_IDS: string[] = [
  */
 const broadcastSessionToExtension = (session: Session | null) => {
   if (!session) return;
-  
+
   try {
     // Method 1: Try chrome.runtime.sendMessage if extension is installed
     // This requires the extension to have externally_connectable in manifest
@@ -49,7 +49,7 @@ const broadcastSessionToExtension = (session: Session | null) => {
         }
       });
     }
-    
+
     // Method 2: Store in localStorage for extension content script to read
     localStorage.setItem('stimulir_extension_session', JSON.stringify({
       type: 'CONSOLE_SESSION_UPDATE',
@@ -67,7 +67,7 @@ const broadcastSessionToExtension = (session: Session | null) => {
         }
       }
     }));
-    
+
     // Method 3: Dispatch custom event for content script
     window.dispatchEvent(new CustomEvent('stimulir-session-update', {
       detail: {
@@ -85,7 +85,7 @@ const broadcastSessionToExtension = (session: Session | null) => {
         }
       }
     }));
-    
+
     console.log('Session broadcast to extension via localStorage and event');
   } catch (error) {
     console.error('Failed to broadcast session to extension:', error);
@@ -117,15 +117,15 @@ const broadcastLogoutToExtension = () => {
         }
       });
     }
-    
+
     // Method 2: Clear localStorage
     localStorage.removeItem('stimulir_extension_session');
-    
+
     // Method 3: Dispatch logout event for content script
     window.dispatchEvent(new CustomEvent('stimulir-session-logout', {
       detail: { timestamp: Date.now() }
     }));
-    
+
     console.log('Logout broadcast to extension');
   } catch (error) {
     console.error('Failed to broadcast logout to extension:', error);
@@ -200,6 +200,10 @@ interface SyncedUser extends User {
   signup_job_role: string | null
   signup_requested_at: string | null
   approval_requested_at: string | null
+  details_reminder_count: number | null
+  details_last_reminder_at: string | null
+  admin_nudge_count: number | null
+  admin_last_nudged_at: string | null
   approved_by: string | null
   approved_at: string | null
   approval_notes: string | null
@@ -220,6 +224,10 @@ const buildSyncedUser = (authUser: User, previous: SyncedUser | null = null): Sy
   signup_job_role: previous?.signup_job_role ?? null,
   signup_requested_at: previous?.signup_requested_at ?? null,
   approval_requested_at: previous?.approval_requested_at ?? null,
+  details_reminder_count: previous?.details_reminder_count ?? null,
+  details_last_reminder_at: previous?.details_last_reminder_at ?? null,
+  admin_nudge_count: previous?.admin_nudge_count ?? null,
+  admin_last_nudged_at: previous?.admin_last_nudged_at ?? null,
   approved_by: previous?.approved_by ?? null,
   approved_at: previous?.approved_at ?? null,
   approval_notes: previous?.approval_notes ?? null,
@@ -234,6 +242,10 @@ const mergeSyncedFields = (authUser: User, syncedUser: SyncedBackendData): Synce
   signup_job_role: toNullableString(syncedUser.signup_job_role),
   signup_requested_at: toNullableString(syncedUser.signup_requested_at),
   approval_requested_at: toNullableString(syncedUser.approval_requested_at),
+  details_reminder_count: typeof syncedUser.details_reminder_count === 'number' ? syncedUser.details_reminder_count : null,
+  details_last_reminder_at: toNullableString(syncedUser.details_last_reminder_at),
+  admin_nudge_count: typeof syncedUser.admin_nudge_count === 'number' ? syncedUser.admin_nudge_count : null,
+  admin_last_nudged_at: toNullableString(syncedUser.admin_last_nudged_at),
   approved_by: toNullableString(syncedUser.approved_by),
   approved_at: toNullableString(syncedUser.approved_at),
   approval_notes: toNullableString(syncedUser.approval_notes),
@@ -330,7 +342,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return false;
     };
 
-    
+
     const initAuthState = async () => {
       const callbackHandled = await handleOAuthCallback();
       if (callbackHandled || !isMounted) {
@@ -357,7 +369,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!isMounted) return;
       setSession(session)
-      
+
       // IMPORTANT: Preserve is_superadmin when updating user from auth state changes
       // to prevent the "Initializing Overlord" screen from flashing on token refresh
       setUser(prevUser => {
@@ -365,12 +377,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return buildSyncedUser(session.user, prevUser);
       })
       setLoading(false)
-      
+
       if (session?.user && event === 'SIGNED_IN') {
         // Only sync on initial sign-in, not on token refresh
         setIsSynced(false);
         syncUserWithBackend();
-        
+
         // Broadcast session to Stimulir Browser Extension
         broadcastSessionToExtension(session);
         registerClientNotificationEndpoint(session);
@@ -505,7 +517,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInWithGoogle = async () => {
     const w = window as any
     const redirectTo = w.__STIMULIR_NATIVE__ ? 'stimulir://auth/callback' : `${window.location.origin}/auth/callback`
-    const { error } = await supabase.auth.signInWithOAuth({ 
+    const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
             redirectTo,
@@ -529,7 +541,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = async () => {
     // Notify extension BEFORE signing out (while we still have context)
     broadcastLogoutToExtension()
-    
+
     await supabase.auth.signOut()
     setSession(null)
     setUser(null)
@@ -541,19 +553,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ 
-        user, 
-        session, 
-        loading, 
+    <AuthContext.Provider value={{
+        user,
+        session,
+        loading,
         isSynced,
         signInWithPassword,
-        signUpWithPassword, 
+        signUpWithPassword,
         completeSignupBusinessDetails,
         syncUserWithBackend,
-        signInWithGoogle, 
+        signInWithGoogle,
         signInWithMagicLink,
-        signOut, 
-        getToken 
+        signOut,
+        getToken
     }}>
       {children}
     </AuthContext.Provider>

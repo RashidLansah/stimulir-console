@@ -15,8 +15,6 @@ class IntegrationProvider(str, enum.Enum):
     XERO = "xero"
     QUICKBOOKS = "quickbooks"
     FREE_AGENT = "free_agent"
-    SAGE = "sage"
-    META = "meta"
 
 
 class ConnectionStatus(str, enum.Enum):
@@ -61,6 +59,27 @@ class AlertStatus(str, enum.Enum):
 
 
 # =============================================================================
+# PLATFORM INTEGRATION SETTINGS
+# =============================================================================
+
+
+class PlatformIntegrationSetting(Base):
+    """
+    Workspace-wide provider switch controlled by Overlord admin.
+    Missing rows are resolved via provider defaults in API/service layers.
+    """
+
+    __tablename__ = "platform_integration_settings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider = Column(String, nullable=False, unique=True, index=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    is_preview = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# =============================================================================
 # NANGO CONNECTION
 # =============================================================================
 
@@ -80,7 +99,7 @@ class NangoConnection(Base):
     business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=False)
 
     # Nango identifiers
-    provider = Column(String, nullable=False)  # "xero", "quickbooks", "free_agent", "sage"
+    provider = Column(String, nullable=False)  # "xero", "quickbooks", "free_agent"
     connection_id = Column(String, nullable=False, unique=True)  # From Nango
 
     # Multi-tenant support (e.g., Xero organizations)
@@ -99,6 +118,7 @@ class NangoConnection(Base):
     disconnected_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
 
     # Sync configuration
+    enabled = Column(Boolean, default=True, nullable=False)
     last_sync_at = Column(DateTime, nullable=True)
     sync_frequency = Column(String, default="realtime")  # realtime, hourly, daily
     enabled_syncs = Column(JSON, default=["bank-transactions"])
@@ -189,7 +209,7 @@ class IntegrationAuditLog(Base):
     # Actions: connected, disconnected, sync_triggered, sync_failed,
     #          data_accessed, settings_changed, admin_resync, admin_disconnect
 
-    provider = Column(String, nullable=True)  # xero, quickbooks, sage
+    provider = Column(String, nullable=True)  # xero, quickbooks, free_agent
     connection_id = Column(UUID(as_uuid=True), ForeignKey("nango_connections.id", ondelete="SET NULL"), nullable=True)
 
     # Additional context

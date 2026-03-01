@@ -135,6 +135,8 @@ class BusinessSettingsOut(BaseModel):
     audit: AuditSettingsOut
 
     # Meta
+    integrations_enabled: bool
+    integration_provider_overrides: Dict[str, bool]
     created_at: datetime
     updated_at: datetime
 
@@ -290,6 +292,8 @@ async def get_or_create_settings(
             audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
             audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
             worker_queue_paused=defaults["worker_queue_paused"],
+            integrations_enabled=defaults.get("integrations_enabled", True),
+            integration_provider_overrides=defaults.get("integration_provider_overrides", {}),
         )
         db.add(settings)
         await db.commit()
@@ -329,6 +333,10 @@ def serialize_business_settings(settings: BusinessSettings) -> BusinessSettingsO
         audit_mode_finance=str(settings.audit_mode_finance or "timeline"),  # type: ignore[arg-type]
         audit_mode_growth=str(settings.audit_mode_growth or "timeline"),  # type: ignore[arg-type]
         audit=serialize_audit_settings(settings),
+        integrations_enabled=bool(getattr(settings, "integrations_enabled", True)),
+        integration_provider_overrides={
+            str(k): bool(v) for k, v in dict(getattr(settings, "integration_provider_overrides", {}) or {}).items()
+        },
         created_at=settings.created_at,
         updated_at=settings.updated_at,
     )

@@ -5,6 +5,7 @@ from app.models.context import ContextRequest, ContextResponse, ContextType, Con
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus, BrowserContextAuditLog
 from app.models.integration import (
     NangoConnection,
+    PlatformIntegrationSetting,
     SyncTelemetry,
     IntegrationAuditLog,
     IntegrationAlert,
@@ -50,6 +51,7 @@ from app.models.notification_delivery import (
     NotificationOutboxStatus,
     NotificationPreference,
 )
+from app.models.signup_action_token import SignupActionToken, SignupActionType
 from app.models.ops_outbox import OpsOutboxEvent, OpsOutboxStatus
 
 # Durable session (append-only session log + forks)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -15,6 +16,32 @@ from app.models.finance_documents import IngestionRun
 from app.models.task import Task
 
 logger = logging.getLogger(__name__)
+
+_KNOWN_CURRENCIES = {"USD", "GBP", "EUR", "SGD", "AUD", "CAD"}
+_CURRENCY_BY_SYMBOL = {"$": "USD", "£": "GBP", "€": "EUR"}
+_MAIL_INVOICE_TERMS = (
+    "invoice",
+    "receipt",
+    "credit note",
+    "bill",
+    "payment due",
+    "payment received",
+    "tax invoice",
+)
+_AMOUNT_CURRENCY_PATTERN = re.compile(
+    r"(?:(?P<currency>usd|gbp|eur|sgd|aud|cad)\s*|(?P<symbol>[$£€])\s*)(?P<amount>[0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)|(?P<decimal>[0-9]{1,6}\.[0-9]{2})",
+    re.IGNORECASE,
+)
+_FX_RATIO_HINTS: dict[tuple[str, str], tuple[float, float]] = {
+    ("GBP", "USD"): (1.10, 1.45),
+    ("USD", "GBP"): (0.68, 0.95),
+    ("EUR", "USD"): (1.00, 1.30),
+    ("USD", "EUR"): (0.75, 1.00),
+}
+_PLANNER_VERSION = "ingestion-mail-planner-v1"
+_PLANNER_PERSONA = "forensic_invoice_retrieval"
+_MAX_PLANNED_QUERIES = 4
+_ACCOUNTING_INVOICE_MATCH_THRESHOLD = 0.55
 
 
 def _to_float(value: Any) -> float | None:
@@ -93,6 +120,136 @@ def _mail_query(extracted: dict[str, Any]) -> str:
     return " OR ".join(tokens[:4])
 
 
+def _sanitize_query_token(value: Any, *, max_words: int = 8) -> str:
+    text = _to_text(value)
+    if not text:
+        return ""
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = re.sub(r"[\"'`]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    words = text.split(" ")
+    if len(words) > max_words:
+        text = " ".join(words[:max_words])
+    return text
+
+
+def _normalize_date_hint(value: Any) -> str | None:
+    raw = _to_text(value)
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.date().isoformat()
+    except Exception:
+        pass
+    trimmed = raw[:10]
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", trimmed):
+        return trimmed
+    return None
+
+
+def _build_mail_planner_context(extracted: dict[str, Any]) -> dict[str, Any]:
+    vendor = (
+        extracted.get("vendor_name")
+        or extracted.get("vendor")
+        or extracted.get("contact_name")
+        or extracted.get("description")
+    )
+    reference = extracted.get("reference")
+    description = extracted.get("description")
+    amount = _parse_amount_value(extracted.get("amount"))
+    currency = _normalize_currency(extracted.get("currency"))
+    date_hint = _normalize_date_hint(extracted.get("date"))
+    provider_hint = _to_text(extracted.get("provider")).lower() or None
+    transaction_ref = (
+        _to_text(extracted.get("provider_transaction_id"))
+        or _to_text(extracted.get("xero_transaction_id"))
+        or None
+    )
+    return {
+        "vendor": _sanitize_query_token(vendor, max_words=8) or None,
+        "reference": _sanitize_query_token(reference, max_words=6) or None,
+        "description": _sanitize_query_token(description, max_words=10) or None,
+        "amount": round(amount, 2) if amount is not None else None,
+        "currency": currency,
+        "date": date_hint,
+        "provider_hint": provider_hint,
+        "transaction_ref": transaction_ref,
+    }
+
+
+def _build_mail_planner_prompt(context: dict[str, Any]) -> str:
+    return (
+        "Role: Finance ingestion mail planner.\n"
+        "Personality: forensic, skeptical, evidence-first, low false-positive bias.\n"
+        "Goal: generate high-precision mail search queries for invoice or receipt retrieval.\n"
+        "Rules:\n"
+        "- prioritize vendor + amount + reference anchors.\n"
+        "- include invoice terms (invoice, receipt, credit note) in early queries.\n"
+        "- date range is passed separately as timestamps; do not rely on date text only.\n"
+        "- preserve currency signals and allow FX possibilities when currency differs.\n"
+        f"Context: {context}"
+    )
+
+
+def _build_mail_query_plan(extracted: dict[str, Any]) -> dict[str, Any]:
+    context = _build_mail_planner_context(extracted)
+    prompt = _build_mail_planner_prompt(context)
+    fallback_query = _mail_query(extracted)
+
+    vendor = context.get("vendor")
+    reference = context.get("reference")
+    description = context.get("description")
+    amount = context.get("amount")
+    currency = context.get("currency")
+
+    amount_token = None
+    if isinstance(amount, (int, float)):
+        amount_token = f"{float(amount):.2f}"
+    currency_amount_token = f"{currency} {amount_token}" if currency and amount_token else None
+
+    candidates: list[dict[str, str]] = []
+    if vendor and amount_token:
+        q = f"\"{vendor}\" invoice OR receipt \"{amount_token}\""
+        if reference:
+            q = f"{q} \"{reference}\""
+        candidates.append({"query": q, "reason": "vendor_amount_anchor"})
+    if vendor and currency_amount_token:
+        q = f"\"{vendor}\" invoice OR receipt \"{currency_amount_token}\""
+        candidates.append({"query": q, "reason": "vendor_currency_amount_anchor"})
+    if reference:
+        candidates.append({"query": f"\"{reference}\" invoice OR receipt", "reason": "reference_anchor"})
+    if vendor:
+        candidates.append({"query": f"\"{vendor}\" invoice OR receipt OR credit note", "reason": "vendor_anchor"})
+    if description:
+        candidates.append({"query": f"{description} invoice OR receipt", "reason": "description_anchor"})
+    candidates.append({"query": fallback_query, "reason": "fallback_rule_query"})
+
+    deduped: list[dict[str, str]] = []
+    seen_queries: set[str] = set()
+    for candidate in candidates:
+        query = _to_text(candidate.get("query"))
+        if not query:
+            continue
+        key = query.lower()
+        if key in seen_queries:
+            continue
+        seen_queries.add(key)
+        deduped.append({"query": query, "reason": _to_text(candidate.get("reason")) or "planned"})
+        if len(deduped) >= _MAX_PLANNED_QUERIES:
+            break
+
+    return {
+        "version": _PLANNER_VERSION,
+        "persona": _PLANNER_PERSONA,
+        "mode": "prompt_scaffold_deterministic",
+        "context": context,
+        "prompt": prompt,
+        "queries": deduped,
+        "primary_query": deduped[0]["query"] if deduped else fallback_query,
+    }
+
+
 def _extract_existing_doc_ids(extracted: dict[str, Any]) -> list[str]:
     out: list[str] = []
     for key in ("input_document_id", "output_csv_document_id", "output_json_document_id"):
@@ -136,6 +293,452 @@ def _extract_invoice_details(extracted: dict[str, Any]) -> dict[str, Any] | None
     return details or None
 
 
+def _normalize_currency(value: Any) -> str | None:
+    raw = _to_text(value).upper()
+    if not raw:
+        return None
+    if raw in _KNOWN_CURRENCIES:
+        return raw
+    if raw in _CURRENCY_BY_SYMBOL:
+        return _CURRENCY_BY_SYMBOL[raw]
+    for code in _KNOWN_CURRENCIES:
+        if code in raw:
+            return code
+    return None
+
+
+def _parse_amount_value(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = _to_text(raw)
+    if not text:
+        return None
+    cleaned = re.sub(r"[^0-9.,-]", "", text).replace(",", "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_reference_token(value: Any) -> str:
+    text = _to_text(value).upper()
+    if not text:
+        return ""
+    return re.sub(r"[^A-Z0-9]", "", text)
+
+
+def _collect_reference_tokens(extracted: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    for key in ("reference", "provider_transaction_id", "xero_transaction_id"):
+        token = _normalize_reference_token(extracted.get(key))
+        if len(token) >= 4:
+            tokens.add(token)
+    return tokens
+
+
+def _parse_iso_date(value: Any) -> datetime | None:
+    raw = _to_text(value)
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed
+    except Exception:
+        pass
+    try:
+        return datetime.strptime(raw[:10], "%Y-%m-%d").replace(tzinfo=UTC)
+    except Exception:
+        return None
+
+
+def _extract_invoice_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if not isinstance(payload, dict):
+        return []
+
+    direct = payload.get("invoices")
+    if isinstance(direct, list):
+        return [row for row in direct if isinstance(row, dict)]
+    direct = payload.get("Invoices")
+    if isinstance(direct, list):
+        return [row for row in direct if isinstance(row, dict)]
+
+    nested_data = payload.get("data")
+    if isinstance(nested_data, dict):
+        rows = _extract_invoice_rows(nested_data)
+        if rows:
+            return rows
+    if isinstance(nested_data, list):
+        return [row for row in nested_data if isinstance(row, dict)]
+    return []
+
+
+def _extract_invoice_contact_name(row: dict[str, Any]) -> str | None:
+    for key in ("contact_name", "contactName", "supplier_name", "vendor_name"):
+        val = _to_text(row.get(key))
+        if val:
+            return val
+    contact = row.get("contact") or row.get("Contact")
+    if isinstance(contact, dict):
+        for key in ("name", "Name"):
+            val = _to_text(contact.get(key))
+            if val:
+                return val
+    return None
+
+
+def _normalize_accounting_invoice_row(row: dict[str, Any], *, provider: str) -> dict[str, Any] | None:
+    invoice_id = _to_text(
+        row.get("id")
+        or row.get("invoice_id")
+        or row.get("invoiceId")
+        or row.get("InvoiceID")
+    )
+    invoice_number = _to_text(
+        row.get("invoice_number")
+        or row.get("invoiceNumber")
+        or row.get("InvoiceNumber")
+        or row.get("number")
+        or row.get("Number")
+    )
+    reference = _to_text(row.get("reference") or row.get("Reference"))
+    amount = _parse_amount_value(
+        row.get("amount")
+        or row.get("total")
+        or row.get("Total")
+        or row.get("amount_due")
+        or row.get("AmountDue")
+        or row.get("sub_total")
+        or row.get("SubTotal")
+    )
+    currency = _normalize_currency(
+        row.get("currency")
+        or row.get("currency_code")
+        or row.get("currencyCode")
+        or row.get("CurrencyCode")
+    )
+    invoice_date = _to_text(
+        row.get("invoice_date")
+        or row.get("date")
+        or row.get("DateString")
+        or row.get("Date")
+    )
+    due_date = _to_text(row.get("due_date") or row.get("DueDate"))
+    status = _to_text(row.get("status") or row.get("Status"))
+    contact_name = _extract_invoice_contact_name(row)
+
+    if not (invoice_id or invoice_number or reference or amount is not None):
+        return None
+
+    return {
+        "provider": provider,
+        "invoice_id": invoice_id or None,
+        "invoice_number": invoice_number or None,
+        "reference": reference or None,
+        "amount_found": round(amount, 2) if amount is not None else None,
+        "currency": currency,
+        "invoice_date": invoice_date or None,
+        "due_date": due_date or None,
+        "status": status or None,
+        "vendor_name": contact_name,
+    }
+
+
+def _score_accounting_invoice_match(
+    *,
+    extracted: dict[str, Any],
+    candidate: dict[str, Any],
+) -> tuple[float, list[str]]:
+    score = 0.0
+    reasons: list[str] = []
+
+    ref_tokens = _collect_reference_tokens(extracted)
+    candidate_refs = {
+        _normalize_reference_token(candidate.get("invoice_number")),
+        _normalize_reference_token(candidate.get("reference")),
+        _normalize_reference_token(candidate.get("invoice_id")),
+    }
+    candidate_refs.discard("")
+    if ref_tokens and ref_tokens.intersection(candidate_refs):
+        score += 0.55
+        reasons.append("reference_match")
+
+    expected_amount = _parse_amount_value(extracted.get("amount"))
+    candidate_amount = _parse_amount_value(candidate.get("amount_found"))
+    expected_currency = _normalize_currency(extracted.get("currency"))
+    candidate_currency = _normalize_currency(candidate.get("currency"))
+    if expected_amount is not None and candidate_amount is not None and expected_amount > 0:
+        same_currency = (
+            expected_currency is None
+            or candidate_currency is None
+            or expected_currency == candidate_currency
+        )
+        if same_currency and abs(expected_amount - candidate_amount) <= 0.01:
+            score += 0.25
+            reasons.append("amount_exact")
+        elif same_currency and abs(expected_amount - candidate_amount) / expected_amount <= 0.35:
+            score += 0.12
+            reasons.append("amount_near")
+        elif _is_plausible_fx_amount(
+            expected_amount=expected_amount,
+            observed_amount=candidate_amount,
+            expected_currency=expected_currency,
+            observed_currency=candidate_currency,
+        ):
+            score += 0.10
+            reasons.append("amount_fx")
+
+    expected_vendor = _sanitize_query_token(
+        extracted.get("vendor_name")
+        or extracted.get("vendor")
+        or extracted.get("contact_name")
+        or extracted.get("description"),
+        max_words=10,
+    ).lower()
+    candidate_vendor = _sanitize_query_token(candidate.get("vendor_name"), max_words=10).lower()
+    if expected_vendor and candidate_vendor:
+        if expected_vendor in candidate_vendor or candidate_vendor in expected_vendor:
+            score += 0.12
+            reasons.append("vendor_match")
+        else:
+            expected_tokens = {
+                token for token in re.split(r"\W+", expected_vendor) if len(token) >= 4
+            }
+            candidate_tokens = {
+                token for token in re.split(r"\W+", candidate_vendor) if len(token) >= 4
+            }
+            if expected_tokens.intersection(candidate_tokens):
+                score += 0.08
+                reasons.append("vendor_token_match")
+
+    expected_date = _parse_iso_date(extracted.get("date"))
+    candidate_date = _parse_iso_date(candidate.get("invoice_date") or candidate.get("due_date"))
+    if expected_date and candidate_date:
+        day_gap = abs((expected_date.date() - candidate_date.date()).days)
+        if day_gap <= 7:
+            score += 0.08
+            reasons.append("date_close")
+        elif day_gap <= 31:
+            score += 0.04
+            reasons.append("date_near")
+
+    status = _to_text(candidate.get("status")).lower()
+    if status in {"authorised", "authorized", "paid", "submitted"}:
+        score += 0.02
+        reasons.append("status_active")
+
+    return round(min(score, 0.99), 2), reasons
+
+
+def _match_accounting_invoice_rows(
+    *,
+    rows: list[dict[str, Any]],
+    extracted: dict[str, Any],
+    provider: str,
+) -> dict[str, Any]:
+    scored: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        candidate = _normalize_accounting_invoice_row(row, provider=provider)
+        if not candidate:
+            continue
+        match_score, reasons = _score_accounting_invoice_match(
+            extracted=extracted,
+            candidate=candidate,
+        )
+        scored.append(
+            {
+                **candidate,
+                "match_score": match_score,
+                "match_reasons": reasons,
+                "source": "accounting_sync",
+            }
+        )
+
+    scored.sort(
+        key=lambda item: (
+            float(item.get("match_score") or 0.0),
+            _to_text(item.get("invoice_date") or item.get("due_date")),
+        ),
+        reverse=True,
+    )
+    top_candidates = scored[:3]
+    best = top_candidates[0] if top_candidates else None
+    matched = bool(best and float(best.get("match_score") or 0.0) >= _ACCOUNTING_INVOICE_MATCH_THRESHOLD)
+    return {
+        "matched": matched,
+        "best_match": best if matched else None,
+        "candidates": top_candidates,
+    }
+
+
+def _extract_amount_currency_candidates(text: str) -> list[tuple[float, str | None]]:
+    if not text:
+        return []
+    out: list[tuple[float, str | None]] = []
+    seen: set[tuple[float, str | None]] = set()
+    for found in _AMOUNT_CURRENCY_PATTERN.finditer(text):
+        amount_text = found.group("amount") or found.group("decimal")
+        if not amount_text:
+            continue
+        parsed = _parse_amount_value(amount_text)
+        if parsed is None:
+            continue
+        currency = _normalize_currency(found.group("currency") or found.group("symbol"))
+        key = (round(parsed, 2), currency)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((key[0], key[1]))
+    return out
+
+
+def _is_invoice_like_text(text: str) -> bool:
+    lowered = text.lower()
+    return any(term in lowered for term in _MAIL_INVOICE_TERMS)
+
+
+def _is_plausible_fx_amount(
+    *,
+    expected_amount: float | None,
+    observed_amount: float | None,
+    expected_currency: str | None,
+    observed_currency: str | None,
+) -> bool:
+    if (
+        expected_amount is None
+        or observed_amount is None
+        or expected_amount <= 0
+        or not expected_currency
+        or not observed_currency
+        or expected_currency == observed_currency
+    ):
+        return False
+    ratio = observed_amount / expected_amount
+    low, high = _FX_RATIO_HINTS.get((expected_currency, observed_currency), (0.5, 2.0))
+    return low <= ratio <= high
+
+
+def _summarize_mail_provider_matches(
+    *,
+    extracted: dict[str, Any],
+    provider: str,
+    matches: list[dict[str, Any]],
+) -> dict[str, Any]:
+    expected_amount = _to_float(extracted.get("amount"))
+    expected_currency = _normalize_currency(extracted.get("currency"))
+    candidate_amounts: list[float] = []
+    fx_instances: list[dict[str, Any]] = []
+    fx_seen: set[str] = set()
+
+    total_matches = 0
+    total_attachments = 0
+    relevant_matches = 0
+    relevant_attachments = 0
+    amount_exact_matches = 0
+    amount_near_matches = 0
+
+    for match in matches:
+        if not isinstance(match, dict):
+            continue
+        total_matches += 1
+        attachments = [att for att in (match.get("attachments") or []) if isinstance(att, dict)]
+        total_attachments += len(attachments)
+
+        text_parts = [_to_text(match.get("subject")), _to_text(match.get("snippet"))]
+        for att in attachments:
+            filename = _to_text(att.get("filename"))
+            if filename:
+                text_parts.append(filename)
+        raw_text = " ".join([part for part in text_parts if part]).strip()
+        invoice_like = _is_invoice_like_text(raw_text)
+        parsed_candidates = _extract_amount_currency_candidates(raw_text)
+
+        match_exact = False
+        match_near = False
+        match_fx = False
+        for observed_amount, observed_currency in parsed_candidates:
+            candidate_amounts.append(round(observed_amount, 2))
+            if expected_amount is not None and expected_amount > 0:
+                relative_gap = abs(observed_amount - expected_amount) / expected_amount
+                same_currency = (
+                    observed_currency is None
+                    or expected_currency is None
+                    or observed_currency == expected_currency
+                )
+                if same_currency and abs(observed_amount - expected_amount) <= 0.01:
+                    match_exact = True
+                elif same_currency and relative_gap <= 0.35:
+                    match_near = True
+                if _is_plausible_fx_amount(
+                    expected_amount=expected_amount,
+                    observed_amount=observed_amount,
+                    expected_currency=expected_currency,
+                    observed_currency=observed_currency,
+                ):
+                    match_fx = True
+                    fx_key = "|".join(
+                        [
+                            provider,
+                            _to_text(match.get("provider_message_id")),
+                            str(round(observed_amount, 2)),
+                            str(observed_currency),
+                        ]
+                    )
+                    if fx_key not in fx_seen:
+                        fx_seen.add(fx_key)
+                        fx_instances.append(
+                            {
+                                "provider": provider,
+                                "provider_message_id": _to_text(match.get("provider_message_id")) or None,
+                                "subject": _to_text(match.get("subject"))[:200] or None,
+                                "expected_currency": expected_currency,
+                                "observed_currency": observed_currency,
+                                "expected_amount": round(expected_amount, 2),
+                                "observed_amount": round(observed_amount, 2),
+                                "relative_gap": round(relative_gap, 4),
+                            }
+                        )
+
+        if match_exact:
+            amount_exact_matches += 1
+        if match_near:
+            amount_near_matches += 1
+
+        relevant = bool(invoice_like or match_exact or match_near or match_fx or attachments)
+        if relevant:
+            relevant_matches += 1
+            relevant_attachments += len(attachments)
+
+    deduped_candidate_amounts: list[float] = []
+    seen_amounts: set[float] = set()
+    for amount in candidate_amounts:
+        rounded = round(float(amount), 2)
+        if rounded in seen_amounts:
+            continue
+        seen_amounts.add(rounded)
+        deduped_candidate_amounts.append(rounded)
+
+    return {
+        "matches": total_matches,
+        "attachments": total_attachments,
+        "relevant_matches": relevant_matches,
+        "relevant_attachments": relevant_attachments,
+        "amount_exact_matches": amount_exact_matches,
+        "amount_near_matches": amount_near_matches,
+        "candidate_amounts": deduped_candidate_amounts[:10],
+        "fx_instances": fx_instances[:10],
+    }
+
+
 def _build_ingestion_decision(
     *,
     extracted: dict[str, Any],
@@ -147,28 +750,84 @@ def _build_ingestion_decision(
 
     total_matches = 0
     total_attachments = 0
+    amount_exact_matches = 0
+    amount_near_matches = 0
+    fx_instances: list[dict[str, Any]] = []
+    candidate_amounts: list[float] = []
+    fx_seen: set[str] = set()
     for data in provider_meta.values():
         if not isinstance(data, dict):
             continue
         try:
-            total_matches += int(data.get("matches") or 0)
+            total_matches += int(data.get("relevant_matches") or data.get("matches") or 0)
         except Exception:
             pass
         try:
-            total_attachments += int(data.get("attachments") or 0)
+            total_attachments += int(data.get("relevant_attachments") or data.get("attachments") or 0)
         except Exception:
             pass
+        try:
+            amount_exact_matches += int(data.get("amount_exact_matches") or 0)
+        except Exception:
+            pass
+        try:
+            amount_near_matches += int(data.get("amount_near_matches") or 0)
+        except Exception:
+            pass
+        raw_candidate_amounts = data.get("candidate_amounts")
+        if isinstance(raw_candidate_amounts, list):
+            for amount in raw_candidate_amounts:
+                parsed = _parse_amount_value(amount)
+                if parsed is not None:
+                    candidate_amounts.append(round(parsed, 2))
+        raw_fx_instances = data.get("fx_instances")
+        if isinstance(raw_fx_instances, list):
+            for fx in raw_fx_instances:
+                if not isinstance(fx, dict):
+                    continue
+                key = "|".join(
+                    [
+                        _to_text(fx.get("provider")),
+                        _to_text(fx.get("provider_message_id")),
+                        _to_text(fx.get("observed_currency")),
+                        _to_text(fx.get("observed_amount")),
+                    ]
+                )
+                if key in fx_seen:
+                    continue
+                fx_seen.add(key)
+                fx_instances.append(fx)
+
+    deduped_candidate_amounts: list[float] = []
+    seen_amounts: set[float] = set()
+    for amount in candidate_amounts:
+        rounded = round(float(amount), 2)
+        if rounded in seen_amounts:
+            continue
+        seen_amounts.add(rounded)
+        deduped_candidate_amounts.append(rounded)
 
     accounting_meta = result_meta.get("accounting") if isinstance(result_meta.get("accounting"), dict) else {}
     doc_meta = result_meta.get("doccli") if isinstance(result_meta.get("doccli"), dict) else {}
 
-    accounting_matched = bool(accounting_meta.get("matched"))
+    accounting_matched = bool(accounting_meta.get("matched") or accounting_meta.get("invoice_matched"))
     doc_found = bool(doc_meta.get("found"))
-    invoice_details = _extract_invoice_details(extracted)
-    has_invoice_details = bool(invoice_details)
+    explicit_invoice_details = None
+    for key in ("matched_invoice", "invoice_details"):
+        candidate = extracted.get(key)
+        if isinstance(candidate, dict) and candidate:
+            explicit_invoice_details = candidate
+            break
+    invoice_details = explicit_invoice_details or _extract_invoice_details(extracted)
+    has_invoice_details = bool(explicit_invoice_details)
 
     invoice_found = bool(has_invoice_details or total_attachments > 0 or total_matches > 0)
-    invoice_extracted = bool(has_invoice_details or total_attachments > 0)
+    invoice_extracted = bool(
+        has_invoice_details
+        or total_attachments > 0
+        or amount_exact_matches > 0
+        or (fx_instances and total_matches > 0)
+    )
 
     confidence = 0.0
     if invoice_found:
@@ -183,6 +842,12 @@ def _build_ingestion_decision(
         confidence += 0.20
     if doc_found:
         confidence += 0.10
+    if amount_exact_matches > 0:
+        confidence += 0.08
+    elif amount_near_matches > 0:
+        confidence += 0.04
+    if fx_instances:
+        confidence += 0.03
     if len(evidence_doc_ids) >= 3:
         confidence += 0.05
     confidence = round(min(confidence, 0.98), 2)
@@ -197,14 +862,31 @@ def _build_ingestion_decision(
         reason_bits.append("accounting_context")
     if doc_found:
         reason_bits.append("doccli_context")
+    if amount_exact_matches > 0:
+        reason_bits.append("amount_exact")
+    elif amount_near_matches > 0:
+        reason_bits.append("amount_near")
+    if fx_instances:
+        reason_bits.append("fx_signal")
     decision_reason = ",".join(reason_bits) if reason_bits else "no_evidence"
 
-    match_quality = "exact" if invoice_extracted else ("near" if invoice_found else "no_match")
+    if invoice_extracted and (has_invoice_details or amount_exact_matches > 0):
+        match_quality = "exact"
+    elif fx_instances:
+        match_quality = "currency_adjusted"
+    elif invoice_found:
+        match_quality = "near"
+    else:
+        match_quality = "no_match"
     tags: list[str] = []
     if invoice_found:
         tags.append("invoice_found")
     if invoice_extracted:
         tags.append("auto_matched")
+    if amount_exact_matches > 0:
+        tags.append("amount_verified")
+    if fx_instances:
+        tags.append("currency_adjusted_match")
     if accounting_matched:
         tags.append("context_found")
     if not invoice_found:
@@ -222,7 +904,8 @@ def _build_ingestion_decision(
         "all_results": [],
         "match_quality": match_quality,
         "match_reason": decision_reason,
-        "candidate_amounts": [],
+        "candidate_amounts": deduped_candidate_amounts[:5],
+        "fx_instances": fx_instances[:5],
         "source": "ingestion_agent",
     }
 
@@ -234,6 +917,8 @@ def _build_ingestion_decision(
         "decision_reason": decision_reason,
         "mail_matches": total_matches,
         "mail_attachments": total_attachments,
+        "candidate_amounts": deduped_candidate_amounts[:5],
+        "fx_instances": fx_instances[:5],
         "aggregated_result": aggregated_result,
     }
 
@@ -294,7 +979,7 @@ async def _mail_search(
         "query": query,
         "from_ts": from_ts,
         "to_ts": to_ts,
-        "max_results": 5,
+        "max_results": 15,
     }
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -332,6 +1017,10 @@ async def _accounting_context(
     if date_hint:
         params["since"] = date_hint[:10]
 
+    matched_bank_row: dict[str, Any] | None = None
+    invoice_match: dict[str, Any] | None = None
+    invoice_candidates: list[dict[str, Any]] = []
+
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.get(
@@ -342,7 +1031,7 @@ async def _accounting_context(
         resp.raise_for_status()
         rows = resp.json()
         if not isinstance(rows, list):
-            return None
+            rows = []
 
         provider_tx_id = _to_text(extracted.get("provider_transaction_id")) or _to_text(extracted.get("xero_transaction_id"))
         date = _to_text(extracted.get("date"))[:10]
@@ -361,15 +1050,46 @@ async def _accounting_context(
 
         for row in rows:
             if isinstance(row, dict) and _row_match(row):
-                return {
-                    "provider": provider,
-                    "matched": True,
-                    "match": row,
-                }
+                matched_bank_row = row
+                break
     except Exception as exc:
         logger.warning("Accounting ingestion context failed provider=%s error=%s", provider, exc)
+        matched_bank_row = None
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            invoices_resp = await client.get(
+                f"{base}/internal/data/invoices",
+                headers=_accounting_headers(),
+                params={
+                    "business_profile_id": business_profile_id,
+                    "provider": provider,
+                },
+            )
+        if invoices_resp.status_code < 400:
+            invoice_rows = _extract_invoice_rows(invoices_resp.json())
+            invoice_match_result = _match_accounting_invoice_rows(
+                rows=invoice_rows,
+                extracted=extracted,
+                provider=provider,
+            )
+            if invoice_match_result.get("matched"):
+                invoice_match = invoice_match_result.get("best_match")
+            invoice_candidates = invoice_match_result.get("candidates") or []
+    except Exception as exc:
+        logger.warning("Accounting invoice sync failed provider=%s error=%s", provider, exc)
+
+    if not matched_bank_row and not invoice_match and not invoice_candidates:
         return None
-    return None
+
+    return {
+        "provider": provider,
+        "matched": bool(matched_bank_row),
+        "match": matched_bank_row,
+        "invoice_matched": bool(invoice_match),
+        "invoice_match": invoice_match,
+        "invoice_candidates": invoice_candidates,
+    }
 
 
 async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_profile_id: str) -> dict[str, Any]:
@@ -437,8 +1157,8 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
 
     evidence_doc_ids = _extract_existing_doc_ids(extracted)
     result_meta: dict[str, Any] = {
-        "mail": {"providers": {}, "query": None},
-        "accounting": {"provider": None, "matched": False},
+        "mail": {"providers": {}, "query": None, "queries": [], "planner": {}},
+        "accounting": {"provider": None, "matched": False, "invoice_matched": False},
         "doccli": {"job_id": None, "found": False},
     }
 
@@ -466,37 +1186,128 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             )
             if ctx:
                 extracted["accounting_context"] = ctx
-                result_meta["accounting"]["matched"] = True
+                result_meta["accounting"]["matched"] = bool(ctx.get("matched"))
+                result_meta["accounting"]["invoice_matched"] = bool(ctx.get("invoice_matched"))
+                invoice_match = ctx.get("invoice_match") if isinstance(ctx.get("invoice_match"), dict) else None
+                if invoice_match:
+                    extracted["accounting_invoice_context"] = invoice_match
+                    existing_invoice = extracted.get("matched_invoice")
+                    if not isinstance(existing_invoice, dict) or not existing_invoice:
+                        extracted["matched_invoice"] = {
+                            **invoice_match,
+                            "source": "accounting_sync",
+                            "evidence_doc_ids": evidence_doc_ids[:5],
+                        }
+                    if not isinstance(extracted.get("invoice_details"), dict):
+                        extracted["invoice_details"] = {
+                            **invoice_match,
+                            "source": "accounting_sync",
+                            "evidence_doc_ids": evidence_doc_ids[:5],
+                        }
+                invoice_candidates = ctx.get("invoice_candidates")
+                if isinstance(invoice_candidates, list) and invoice_candidates:
+                    result_meta["accounting"]["invoice_candidates"] = invoice_candidates
 
-        query = _mail_query(extracted)
-        result_meta["mail"]["query"] = query
+        planner = _build_mail_query_plan(extracted)
+        planner_queries = planner.get("queries") if isinstance(planner.get("queries"), list) else []
+        if not planner_queries:
+            fallback_query = _mail_query(extracted)
+            planner_queries = [{"query": fallback_query, "reason": "fallback_rule_query"}]
+            planner["primary_query"] = fallback_query
+            planner["queries"] = planner_queries
+        primary_query = _to_text(planner.get("primary_query")) or _to_text(planner_queries[0].get("query"))
+        result_meta["mail"]["query"] = primary_query
+        result_meta["mail"]["queries"] = [
+            {"query": _to_text(item.get("query")), "reason": _to_text(item.get("reason"))}
+            for item in planner_queries
+        ]
+        result_meta["mail"]["planner"] = {
+            "version": planner.get("version"),
+            "persona": planner.get("persona"),
+            "mode": planner.get("mode"),
+            "context": planner.get("context"),
+            "prompt": planner.get("prompt"),
+        }
         from_ts = _normalize_ts(extracted.get("date"))
         to_ts = _normalize_ts(extracted.get("date"), end_of_day=True)
+        result_meta["mail"]["from_ts"] = from_ts
+        result_meta["mail"]["to_ts"] = to_ts
         for provider_name in ("gmail", "outlook"):
-            search_payload = await _mail_search(
-                business_profile_id=business_profile_id,
-                provider=provider_name,
-                query=query,
-                from_ts=from_ts,
-                to_ts=to_ts,
-            )
-            matches = search_payload.get("matches") if isinstance(search_payload, dict) else []
-            attachments_count = 0
-            if isinstance(matches, list):
-                for match in matches:
+            merged_matches: list[dict[str, Any]] = []
+            seen_match_keys: set[str] = set()
+            query_attempts: list[dict[str, Any]] = []
+
+            for step in planner_queries:
+                planned_query = _to_text(step.get("query"))
+                if not planned_query:
+                    continue
+                search_payload = await _mail_search(
+                    business_profile_id=business_profile_id,
+                    provider=provider_name,
+                    query=planned_query,
+                    from_ts=from_ts,
+                    to_ts=to_ts,
+                )
+                step_matches = search_payload.get("matches") if isinstance(search_payload, dict) else []
+                if not isinstance(step_matches, list):
+                    step_matches = []
+                new_matches = 0
+                for match in step_matches:
                     if not isinstance(match, dict):
                         continue
-                    for att in match.get("attachments") or []:
-                        if not isinstance(att, dict):
-                            continue
-                        doc_id = att.get("document_id")
-                        if doc_id:
-                            evidence_doc_ids.append(str(doc_id))
-                            attachments_count += 1
+                    match_key = "|".join(
+                        [
+                            _to_text(match.get("provider_message_id")),
+                            _to_text(match.get("subject")),
+                            _to_text(match.get("received_at")),
+                        ]
+                    ).strip("|")
+                    if not match_key:
+                        match_key = str(hash(str(match)))
+                    if match_key in seen_match_keys:
+                        continue
+                    seen_match_keys.add(match_key)
+                    merged_matches.append(match)
+                    new_matches += 1
+                query_attempts.append(
+                    {
+                        "query": planned_query,
+                        "reason": _to_text(step.get("reason")) or "planned",
+                        "status": search_payload.get("status") if isinstance(search_payload, dict) else "unknown",
+                        "matches": len(step_matches),
+                        "new_matches": new_matches,
+                    }
+                )
+
+            provider_summary = _summarize_mail_provider_matches(
+                extracted=extracted,
+                provider=provider_name,
+                matches=merged_matches,
+            )
+            doc_evidence_attachments = 0
+            for match in merged_matches:
+                if not isinstance(match, dict):
+                    continue
+                for att in match.get("attachments") or []:
+                    if not isinstance(att, dict):
+                        continue
+                    doc_id = att.get("document_id")
+                    if doc_id:
+                        evidence_doc_ids.append(str(doc_id))
+                        doc_evidence_attachments += 1
+
             result_meta["mail"]["providers"][provider_name] = {
                 "status": search_payload.get("status") if isinstance(search_payload, dict) else "unknown",
-                "matches": len(matches) if isinstance(matches, list) else 0,
-                "attachments": attachments_count,
+                "matches": provider_summary["matches"],
+                "attachments": provider_summary["attachments"],
+                "relevant_matches": provider_summary["relevant_matches"],
+                "relevant_attachments": provider_summary["relevant_attachments"],
+                "amount_exact_matches": provider_summary["amount_exact_matches"],
+                "amount_near_matches": provider_summary["amount_near_matches"],
+                "candidate_amounts": provider_summary["candidate_amounts"],
+                "fx_instances": provider_summary["fx_instances"],
+                "doc_evidence_attachments": doc_evidence_attachments,
+                "query_attempts": query_attempts,
             }
 
         deduped_ids: list[str] = []
@@ -520,10 +1331,12 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             "decision_reason": decision["decision_reason"],
             "mail_matches": decision["mail_matches"],
             "mail_attachments": decision["mail_attachments"],
+            "candidate_amounts": decision.get("candidate_amounts") or [],
+            "fx_instances": decision.get("fx_instances") or [],
             "aggregated_result": decision["aggregated_result"],
         }
 
-        status = "completed" if evidence_doc_ids or result_meta["accounting"]["matched"] else "no_match"
+        status = "completed" if (decision["invoice_found"] or result_meta["accounting"]["matched"]) else "no_match"
         extracted["ingestion_status"] = status
         extracted["ingestion_run_id"] = str(run.id)
         extracted["evidence_doc_ids"] = evidence_doc_ids
@@ -533,6 +1346,8 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         extracted["ingestion_invoice_extracted"] = decision["invoice_extracted"]
         extracted["ingestion_skip_research"] = decision["skip_research"]
         extracted["ingestion_decision_reason"] = decision["decision_reason"]
+        extracted["ingestion_candidate_amounts"] = decision.get("candidate_amounts") or []
+        extracted["ingestion_fx_instances"] = decision.get("fx_instances") or []
         extracted["ingestion_aggregated_result"] = decision["aggregated_result"]
 
         task.extracted_data = extracted

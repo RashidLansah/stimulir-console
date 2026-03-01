@@ -3,6 +3,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Loader2, Mail } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
 
 export function Login() {
   const [email, setEmail] = useState('');
@@ -43,7 +44,7 @@ export function Login() {
     ],
     []
   );
-  
+
   const {
     signInWithPassword,
     signUpWithPassword,
@@ -55,16 +56,11 @@ export function Login() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const from = useMemo(() => {
-    const candidate = (location.state as any)?.from?.pathname || '/ops/finance';
-    if (!candidate || candidate === '/login') {
-      return '/ops/finance';
-    }
-    return candidate;
-  }, [location.state]);
+  const from = useMemo(() => resolvePostAuthPath(location.state), [location.state]);
 
   useEffect(() => {
     if (!loading && user) {
+      clearReturnTo();
       navigate(from, { replace: true });
     }
   }, [from, loading, navigate, user]);
@@ -88,6 +84,7 @@ export function Login() {
         // Don't navigate immediately - user needs to verify email
       } else {
         await signInWithPassword(email.trim(), password);
+        clearReturnTo();
         navigate(from, { replace: true });
       }
     } catch (err: any) {
@@ -131,9 +128,9 @@ export function Login() {
     <div className="min-h-screen bg-secondary/30 flex items-center justify-center p-4">
       <div className="bg-card border border-border rounded-xl shadow-lg w-full max-w-md p-8">
         <div className="flex flex-col items-center mb-8">
-            <img 
-              src="/icon-48.png" 
-              alt="Stimulir" 
+            <img
+              src="/icon-48.png"
+              alt="Stimulir"
               className="w-12 h-12 mb-4"
             />
           <h1 className="text-2xl font-bold text-foreground">Stimulir Console</h1>
@@ -161,10 +158,10 @@ export function Login() {
             </div>
             <h3 className="text-lg font-medium">Check your email</h3>
             <p className="text-muted-foreground">
-              We've sent a magic link to <span className="font-medium text-foreground">{email}</span>. 
+              We've sent a magic link to <span className="font-medium text-foreground">{email}</span>.
               Click the link to sign in.
             </p>
-            <button 
+            <button
               onClick={() => {
                 setMagicLinkSent(false);
                 setError(null);
@@ -229,7 +226,7 @@ export function Login() {
                   required
                 />
               </div>
-              
+
 	                {!isMagicLink && (
                   <div>
                     <label className="block text-sm font-medium text-foreground mb-1.5">
@@ -344,7 +341,7 @@ export function Login() {
               >
                 {isMagicLink ? 'Sign in with password instead' : 'Sign in with magic link instead'}
               </button>
-              
+
               {!isMagicLink && (
                 <button
                   type="button"

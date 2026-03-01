@@ -3,7 +3,7 @@
  * Clean, modern chat interface inspired by Claude/ChatGPT
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import {
   X,
@@ -45,6 +45,8 @@ import { ActionProposalCard } from './ActionProposalCard';
 import { AutoModeActionCard } from './AutoModeActionCard';
 import { BrowserViewPopover } from './BrowserViewPopover';
 import { AgentPingChatPanel } from './AgentPingChatPanel';
+import { useLocation } from 'react-router-dom';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 interface AgentChatProps {
   isOpen?: boolean;
@@ -132,6 +134,7 @@ export function AgentChat({
   embedded = false,
   context,
 }: AgentChatProps) {
+  const location = useLocation();
   const [mode, setMode] = useState<AgentMode>(initialMode);
   const [showSidebar, setShowSidebar] = useState(false);
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
@@ -143,12 +146,32 @@ export function AgentChat({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentSelectorType, setAttachmentSelectorType] = useState<'lead' | 'signal' | 'playbook' | 'artifact' | null>(null);
   const [showBrowserPopover, setShowBrowserPopover] = useState(false);
+  const browserPopoverContinuityKey = useMemo(
+    () => `stimulir:popover:agent_chat_browser_view:v1:${embedded ? 'embedded' : 'panel'}:${location.pathname}`,
+    [embedded, location.pathname]
+  );
+  const hasRestoredBrowserPopoverRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const browserEyeButtonRef = useRef<HTMLButtonElement>(null);
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+
+  useEffect(() => {
+    const persisted = readOverlayState<{ is_open?: boolean }>(browserPopoverContinuityKey);
+    if (persisted) {
+      setShowBrowserPopover(Boolean(persisted.is_open));
+    }
+    hasRestoredBrowserPopoverRef.current = true;
+  }, [browserPopoverContinuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredBrowserPopoverRef.current) return;
+    writeOverlayState(browserPopoverContinuityKey, {
+      is_open: showBrowserPopover,
+    });
+  }, [browserPopoverContinuityKey, showBrowserPopover]);
 
   const {
     session,

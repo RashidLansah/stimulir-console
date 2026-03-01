@@ -197,6 +197,7 @@ docker-compose.override.yml
 *.tfstate
 *.tfstate.*
 tfplan
+tfplan*
 crash.log
 *.tfvars
 !*.tfvars.example

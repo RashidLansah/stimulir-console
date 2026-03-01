@@ -66,7 +66,6 @@ class Settings(BaseSettings):
     ACCOUNTING_XERO_SOURCE: str = "nango"
     ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE: str = "tool"
     ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE: str = "tool"
-    ACCOUNTING_ENABLE_SAGE: bool = False
 
     # Alert Configuration
     ALERT_STALE_DATA_THRESHOLD_HOURS: int = 24
@@ -221,6 +220,20 @@ class Settings(BaseSettings):
             return ""
         return s.rstrip("/")
 
+    @field_validator("APP_BASE_URL", mode="before")
+    @classmethod
+    def _normalize_app_base_url(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        if not s or s == "REPLACE_ME":
+            return ""
+        return s.rstrip("/")
+
+    @field_validator("AWS_SES_FROM_NAME", mode="before")
+    @classmethod
+    def _normalize_ses_from_name(cls, v: object) -> str:
+        s = ("" if v is None else str(v)).strip()
+        return s or "Stimulir Team"
+
     @model_validator(mode="after")
     def _fill_backend_public_origin(self) -> "Settings":
         # Default to CONSOLE_PUBLIC_ORIGIN in prod (single origin), else localhost:8000 for dev.
@@ -234,6 +247,8 @@ class Settings(BaseSettings):
                 self.BACKEND_PUBLIC_ORIGIN = console
             else:
                 self.BACKEND_PUBLIC_ORIGIN = "http://localhost:8000"
+        if not self.APP_BASE_URL:
+            self.APP_BASE_URL = self.CONSOLE_PUBLIC_ORIGIN or "http://localhost:5174"
         return self
     # ============================================
     # Choreo server URL for durable workflow orchestration
@@ -281,6 +296,7 @@ class Settings(BaseSettings):
     AWS_REGION: str = "eu-west-2"
     AWS_SNS_APNS_PLATFORM_ARN: str = ""
     AWS_SES_FROM_EMAIL: str = "hello@stimulir.com"
+    AWS_SES_FROM_NAME: str = "Stimulir Team"
     USE_AWS_SECRETS_MANAGER: bool = False
     AWS_SECRETS_MANAGER_SECRET_IDS: str = ""
     NOTIFICATION_DISPATCHER_ENABLED: bool = False
@@ -289,7 +305,15 @@ class Settings(BaseSettings):
     NOTIFICATION_DISPATCHER_MAX_ATTEMPTS: int = 6
     NOTIFICATION_DISPATCHER_RETRY_BASE_SECONDS: int = 10
     NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK: bool = True
-    APP_BASE_URL: str = "http://localhost:5174"
+    SIGNUP_ONBOARDING_SCHEDULER_ENABLED: bool = True
+    SIGNUP_ONBOARDING_SCHEDULER_POLL_INTERVAL_SECONDS: int = 3600
+    SIGNUP_ONBOARDING_MAX_USERS_PER_PASS: int = 250
+    SIGNUP_DETAILS_REMINDER_FIRST_DAYS: int = 2
+    SIGNUP_DETAILS_REMINDER_SECOND_DAYS: int = 5
+    SIGNUP_ADMIN_NUDGE_AFTER_HOURS: int = 48
+    SIGNUP_ADMIN_NUDGE_MAX_COUNT: int = 3
+    SIGNUP_ACTION_TOKEN_TTL_HOURS: int = 72
+    APP_BASE_URL: str = ""
 
     # ============================================
     # Worker Concurrency (legacy - use Choreo instead)

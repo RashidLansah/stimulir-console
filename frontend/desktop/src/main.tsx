@@ -3,7 +3,6 @@ import ReactDOM from 'react-dom/client'
 import { createBrowserRouter, createHashRouter, RouterProvider, Navigate, useLocation, useParams } from 'react-router-dom'
 import App from './App'
 import { TaskFeed } from './pages/TaskFeed'
-import { DesktopSplitView } from './pages/DesktopSplitView'
 import { SessionReplay } from './pages/SessionReplay'
 import { BusinessProfiles } from './pages/BusinessProfiles'
 import { AdminDashboard } from './pages/AdminDashboard'
@@ -13,8 +12,6 @@ import { ContextStudio } from './pages/ContextStudio'
 import { Login } from './pages/Login'
 import { AuthCallback } from './pages/AuthCallback'
 import { IntegrationsCallback } from './pages/IntegrationsCallback'
-import { SignupRequests } from './pages/admin/SignupRequests'
-import { ConsoleUsers } from './pages/admin/ConsoleUsers'
 import { AuthProvider } from './lib/auth/auth-context'
 import { BusinessProvider } from './lib/business-context'
 import { ToastProvider } from './components/ui/toaster'
@@ -23,6 +20,7 @@ import { RequireOverlord } from './components/auth/RequireOverlord'
 import { ErrorBoundary } from './components/errors/ErrorBoundary'
 import { installNativeBridge } from './lib/native/native-bridge'
 import apiClient from './lib/api/client'
+import { readLastRoute, resolveLaunchPath } from './lib/navigation/continuity'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
@@ -48,8 +46,18 @@ function GrowthOpsContextRoute() {
 
 function MobileAppRedirect() {
   const location = useLocation();
-  // Preserve any query string (e.g. deep links from native app).
+  const lastRoute = readLastRoute();
+  if (lastRoute && lastRoute.startsWith('/mobile/')) {
+    if (location.search && !lastRoute.includes('?')) {
+      return <Navigate to={`${lastRoute}${location.search}`} replace />;
+    }
+    return <Navigate to={lastRoute} replace />;
+  }
   return <Navigate to={`/mobile/finance${location.search || ''}`} replace />;
+}
+
+function IndexRouteRedirect() {
+  return <Navigate to={resolveLaunchPath()} replace />;
 }
 
 function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' }) {
@@ -85,7 +93,7 @@ const routes = [
     children: [
       {
         index: true,
-        element: <Navigate to="/ops/finance" replace />,
+        element: <IndexRouteRedirect />,
       },
       {
         path: "ops/finance/*",
@@ -175,11 +183,11 @@ const routes = [
       },
       {
         path: "admin/signup-requests",
-        element: <RequireAuth><RequireOverlord><SignupRequests /></RequireOverlord></RequireAuth>,
+        element: <Navigate to="/admin/users" replace />,
       },
       {
         path: "admin/console-users",
-        element: <RequireAuth><RequireOverlord><ConsoleUsers /></RequireOverlord></RequireAuth>,
+        element: <Navigate to="/admin/users" replace />,
       },
       {
         path: "admin/:tab?",

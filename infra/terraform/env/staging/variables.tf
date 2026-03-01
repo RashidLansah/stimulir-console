@@ -63,11 +63,6 @@ variable "choreo_image" {
   default = ""
 }
 
-variable "agent_ping_image" {
-  type    = string
-  default = ""
-}
-
 variable "hybrie_image" {
   type    = string
   default = ""
@@ -133,11 +128,6 @@ variable "choreo_desired_count" {
   default = 1
 }
 
-variable "agent_ping_desired_count" {
-  type    = number
-  default = 1
-}
-
 variable "hybrie_desired_count" {
   type    = number
   default = 1
@@ -166,6 +156,61 @@ variable "bookkeeper_browser_service_desired_count" {
 variable "research_browser_service_desired_count" {
   type    = number
   default = 1
+}
+
+variable "execution_engine_desired_count" {
+  type    = number
+  default = 1
+}
+
+variable "accountingcli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.2"
+}
+
+variable "accountingcli_worker_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.2-worker"
+}
+
+variable "doccli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/doccli:v0.1.2"
+}
+
+variable "doccli_worker_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
+}
+
+variable "mailcli_api_image" {
+  type    = string
+  default = "ghcr.io/tosi-n/mailcli:v0.1.3"
+}
+
+variable "quickbooks_env" {
+  type    = string
+  default = "sandbox"
+}
+
+variable "quickbooks_base_url" {
+  type    = string
+  default = "https://sandbox-quickbooks.api.intuit.com"
+}
+
+variable "free_agent_authorization_url" {
+  type    = string
+  default = "https://api.sandbox.freeagent.com/v2/approve_app"
+}
+
+variable "free_agent_token_url" {
+  type    = string
+  default = "https://api.sandbox.freeagent.com/v2/token_endpoint"
+}
+
+variable "free_agent_base_url" {
+  type    = string
+  default = "https://api.sandbox.freeagent.com"
 }
 
 variable "enable_choreo" {

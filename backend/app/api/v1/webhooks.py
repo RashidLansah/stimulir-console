@@ -20,6 +20,7 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.models.integration import (
     NangoConnection,
+    PlatformIntegrationSetting,
     SyncTelemetry,
     IntegrationAuditLog,
     IntegrationAlert,
@@ -31,6 +32,7 @@ from app.models.integration import (
     AlertStatus
 )
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
+from app.models.business_settings import BusinessSettings
 from app.services.nango import nango_service, NangoError
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.api.websocket import broadcast_task_created
@@ -56,6 +58,22 @@ def task_to_broadcast_dict(task: Task) -> dict:
     }
 
 router = APIRouter()
+
+DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
+PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
+    "xero": {"enabled": True},
+    "quickbooks": {"enabled": True},
+    "free_agent": {"enabled": True},
+    "gmail": {"enabled": True},
+    "outlook": {"enabled": False},
+    "github_mcp": {"enabled": True},
+    "linear_mcp": {"enabled": True},
+    "notion_mcp": {"enabled": True},
+}
+
+
+def _default_provider_enabled(provider: str) -> bool:
+    return bool(PROVIDER_DEFAULTS.get(provider, {}).get("enabled", False))
 
 
 # =============================================================================
@@ -85,6 +103,47 @@ def verify_nango_signature(payload: bytes, signature: str, secret: str) -> bool:
 # TASK CREATION FROM BANK TRANSACTIONS
 # =============================================================================
 
+async def _business_integrations_enabled(db: AsyncSession, business_profile_id) -> bool:
+    result = await db.execute(
+        select(BusinessSettings.integrations_enabled).where(
+            BusinessSettings.business_profile_id == business_profile_id
+        )
+    )
+    enabled_value = result.scalar_one_or_none()
+    return True if enabled_value is None else bool(enabled_value)
+
+
+def _normalize_provider_overrides(raw_value: Any) -> Dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    cleaned: Dict[str, bool] = {}
+    for key, value in raw_value.items():
+        provider = str(key).strip()
+        if not provider or provider in DEPRECATED_PROVIDER_KEYS:
+            continue
+        cleaned[provider] = bool(value)
+    return cleaned
+
+
+async def _business_provider_enabled(db: AsyncSession, business_profile_id, provider: str) -> bool:
+    result = await db.execute(
+        select(BusinessSettings.integration_provider_overrides).where(
+            BusinessSettings.business_profile_id == business_profile_id
+        )
+    )
+    raw_value = result.scalar_one_or_none()
+    overrides = _normalize_provider_overrides(raw_value)
+    return overrides.get(provider, _default_provider_enabled(provider))
+
+
+async def _platform_provider_enabled(db: AsyncSession, provider: str) -> bool:
+    result = await db.execute(
+        select(PlatformIntegrationSetting.enabled).where(PlatformIntegrationSetting.provider == provider)
+    )
+    enabled_value = result.scalar_one_or_none()
+    return _default_provider_enabled(provider) if enabled_value is None else bool(enabled_value)
+
+
 async def create_tasks_from_bank_transactions(
     db: AsyncSession,
     connection: NangoConnection
@@ -94,6 +153,46 @@ async def create_tasks_from_bank_transactions(
 
     Returns the number of tasks created.
     """
+    if connection.provider in DEPRECATED_PROVIDER_KEYS:
+        logger.info(
+            "Skipping task creation for deprecated integration provider=%s connection=%s",
+            connection.provider,
+            connection.id,
+        )
+        return 0
+
+    if not bool(getattr(connection, "enabled", True)):
+        logger.info(
+            "Skipping task creation for disabled integration connection=%s business=%s",
+            connection.id,
+            connection.business_profile_id,
+        )
+        return 0
+
+    if not await _business_integrations_enabled(db, connection.business_profile_id):
+        logger.info(
+            "Skipping task creation because business integrations are disabled connection=%s business=%s",
+            connection.id,
+            connection.business_profile_id,
+        )
+        return 0
+
+    if not await _business_provider_enabled(db, connection.business_profile_id, connection.provider):
+        logger.info(
+            "Skipping task creation because provider is disabled for business connection=%s provider=%s",
+            connection.id,
+            connection.provider,
+        )
+        return 0
+
+    if not await _platform_provider_enabled(db, connection.provider):
+        logger.info(
+            "Skipping task creation because provider is disabled at platform level connection=%s provider=%s",
+            connection.id,
+            connection.provider,
+        )
+        return 0
+
     tasks_created = 0
     created_tasks = []  # Store tasks for broadcasting after commit
     audit_mode_preference = await resolve_audit_mode_for_new_task(

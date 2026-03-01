@@ -49,6 +49,12 @@ function getMentionBounds(text: string, cursor: number): { start: number; end: n
   return { start, end };
 }
 
+function appendCommand(text: string, command: string): string {
+  if (!text.trim()) return `${command} `;
+  if (text.endsWith(' ')) return `${text}${command} `;
+  return `${text} ${command} `;
+}
+
 export function TaskValidationChatBar({
   opsDomain = 'finance',
   viewMode,
@@ -74,6 +80,7 @@ export function TaskValidationChatBar({
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const suppressNextSuggestionClickRef = useRef(false);
   const statementFileInputRef = useRef<HTMLInputElement | null>(null);
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
   const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -189,6 +196,31 @@ export function TaskValidationChatBar({
     [caretPos, input]
   );
 
+  const applySuggestionSelection = useCallback(
+    (suggestion: MentionSuggestion, idx: number, mode: 'tools' | 'mention') => {
+      setMentionSelectedIndex(idx);
+      if (mode === 'tools') {
+        setInput((prev) => appendCommand(prev, suggestion.command).replace(/\s{2,}/g, ' '));
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          try {
+            el.focus();
+            const nextPos = el.value.length;
+            setCaretPos(nextPos);
+            el.setSelectionRange(nextPos, nextPos);
+          } catch {
+            // ignore
+          }
+        });
+      } else {
+        insertMention(suggestion.command);
+      }
+      setToolsMenuOpen(false);
+    },
+    [insertMention]
+  );
+
   const buildSuggestions = useCallback(
     (needleRaw: string): MentionSuggestion[] => {
       if (!needleRaw.startsWith('@')) return [];
@@ -247,6 +279,19 @@ export function TaskValidationChatBar({
         icon: (
           <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
             <Link2 className="h-4 w-4" />
+          </span>
+        ),
+      });
+    }
+    if (intended.has('xero') && '@xero'.startsWith(needle)) {
+      suggestions.push({
+        key: 'xero',
+        command: '@xero',
+        label: 'Xero',
+        description: 'Accounting and invoices',
+        icon: (
+          <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
+            <FileText className="h-4 w-4" />
           </span>
         ),
       });
@@ -525,11 +570,23 @@ export function TaskValidationChatBar({
                        <button
                          key={suggestion.key}
                          type="button"
-                         onMouseDown={(e) => e.preventDefault()}
-                         onClick={() => {
-                           setMentionSelectedIndex(idx);
-                           insertMention(suggestion.command);
-                           setToolsMenuOpen(false);
+                         onPointerDown={(e) => {
+                           e.preventDefault();
+                           suppressNextSuggestionClickRef.current = true;
+                           applySuggestionSelection(suggestion, idx, toolsOpen ? 'tools' : 'mention');
+                         }}
+                         onClick={(e) => {
+                           e.preventDefault();
+                           if (suppressNextSuggestionClickRef.current) {
+                             suppressNextSuggestionClickRef.current = false;
+                             return;
+                           }
+                           applySuggestionSelection(suggestion, idx, toolsOpen ? 'tools' : 'mention');
+                         }}
+                         onKeyDown={(e) => {
+                           if (e.key !== 'Enter' && e.key !== ' ') return;
+                           e.preventDefault();
+                           applySuggestionSelection(suggestion, idx, toolsOpen ? 'tools' : 'mention');
                          }}
                         className={cn(
                           'flex w-full items-center gap-3 px-3 py-2 text-left transition-colors',
@@ -576,22 +633,29 @@ export function TaskValidationChatBar({
                     setToolsMenuOpen(false);
                     return;
                   }
-                  if (suggestionsOpen) {
+                  const activeSuggestions = toolsOpen ? toolsSuggestions : mentionSuggestions;
+                  if ((toolsOpen || suggestionsOpen) && activeSuggestions.length > 0) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
-                      setMentionSelectedIndex((prev) => (prev + 1) % mentionSuggestions.length);
+                      setMentionSelectedIndex((prev) => (prev + 1) % activeSuggestions.length);
                       return;
                     }
                     if (e.key === 'ArrowUp') {
                       e.preventDefault();
-                      setMentionSelectedIndex((prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+                      setMentionSelectedIndex((prev) => (prev - 1 + activeSuggestions.length) % activeSuggestions.length);
                       return;
                     }
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      const picked = mentionSuggestions[mentionSelectedIndex];
-                      if (picked) insertMention(picked.command);
-                      setToolsMenuOpen(false);
+                      const picked = activeSuggestions[mentionSelectedIndex] ?? activeSuggestions[0];
+                      if (picked) {
+                        const nextIdx = activeSuggestions.findIndex((item) => item.key === picked.key);
+                        applySuggestionSelection(
+                          picked,
+                          nextIdx >= 0 ? nextIdx : mentionSelectedIndex,
+                          toolsOpen ? 'tools' : 'mention'
+                        );
+                      }
                       return;
                     }
                   if (e.key === 'Escape') {
@@ -601,7 +665,7 @@ export function TaskValidationChatBar({
                     setToolsMenuOpen(false);
                     return;
                   }
-                }
+                  }
 
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();

@@ -228,3 +228,202 @@ def test_reject_signup_request_marks_rejected():
     notification_mock.assert_awaited_once()
     assert notification_mock.await_args.kwargs["user_id"] == candidate.id
     assert notification_mock.await_args.kwargs["notification_type"] == NotificationType.USER_SIGNUP_REJECTED.value
+
+
+def test_delete_console_user_pending_request():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        is_superadmin=False,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=candidate),  # user lookup
+            _QueryResult(scalar=0),  # memberships count
+            _QueryResult(scalar=0),  # integration refs count
+            _QueryResult(),  # clear approved_by references
+            _QueryResult(),  # delete notification preferences
+            _QueryResult(),  # delete notification endpoints
+            _QueryResult(all_rows=[]),  # notification ids
+            _QueryResult(all_rows=[]),  # outbox ids
+            _QueryResult(),  # delete outbox by user
+            _QueryResult(),  # delete notifications by user
+            _QueryResult(),  # delete user
+        ]
+    )
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.delete(f"/api/v1/admin/console-users/{candidate_id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "deleted"
+    assert payload["user_id"] == str(candidate_id)
+    fake_db.commit.assert_awaited_once()
+
+
+def test_delete_console_user_allows_non_approved_superadmin():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="rejected-superadmin@example.com",
+        signup_status=SignupStatus.REJECTED.value,
+        is_superadmin=True,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=candidate),  # user lookup
+            _QueryResult(scalar=0),  # memberships count
+            _QueryResult(scalar=0),  # integration refs count
+            _QueryResult(),  # clear approved_by references
+            _QueryResult(),  # delete notification preferences
+            _QueryResult(),  # delete notification endpoints
+            _QueryResult(all_rows=[]),  # notification ids
+            _QueryResult(all_rows=[]),  # outbox ids
+            _QueryResult(),  # delete outbox by user
+            _QueryResult(),  # delete notifications by user
+            _QueryResult(),  # delete user
+        ]
+    )
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.delete(f"/api/v1/admin/console-users/{candidate_id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "deleted"
+    assert payload["user_id"] == str(candidate_id)
+    fake_db.commit.assert_awaited_once()
+
+
+def test_delete_console_user_rejects_approved_user():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="approved-user@example.com",
+        signup_status=SignupStatus.APPROVED.value,
+        is_superadmin=False,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.delete(f"/api/v1/admin/console-users/{candidate_id}")
+
+    assert response.status_code == 400
+    assert "Approved users" in response.json()["detail"]
+    fake_db.commit.assert_not_called()
+
+
+def test_signup_action_link_rejects_invalid_action():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock()
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/admin/signup-actions/demo-token/not-a-real-action")
+
+    assert response.status_code == 400
+    assert "Invalid action" in response.text
+
+
+def test_signup_action_link_reports_token_error():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock()
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    original_consume = admin.consume_signup_action_token
+    admin.consume_signup_action_token = AsyncMock(return_value=(None, "token_expired"))
+
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/admin/signup-actions/demo-token/approve")
+    finally:
+        admin.consume_signup_action_token = original_consume
+
+    assert response.status_code == 400
+    assert "expired" in response.text.lower()
+
+
+def test_signup_action_link_approves_user_when_token_valid():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        signup_business_name="Acme",
+        signup_industry="Agency",
+        signup_job_role="Founder / Operator",
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=candidate),  # lookup signup user
+            _QueryResult(scalar_one_or_none=superadmin_user),  # lookup actor
+        ]
+    )
+    fake_db.commit = AsyncMock()
+    fake_db.rollback = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    original_consume = admin.consume_signup_action_token
+    original_apply = admin._apply_signup_approval
+    admin.consume_signup_action_token = AsyncMock(
+        return_value=(
+            SimpleNamespace(
+                signup_user_id=candidate_id,
+                admin_user_id=superadmin_id,
+            ),
+            None,
+        )
+    )
+    admin._apply_signup_approval = AsyncMock(return_value={"status": "approved"})
+
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/v1/admin/signup-actions/demo-token/approve")
+    finally:
+        admin.consume_signup_action_token = original_consume
+        admin._apply_signup_approval = original_apply
+
+    assert response.status_code == 200
+    assert "Signup approved" in response.text

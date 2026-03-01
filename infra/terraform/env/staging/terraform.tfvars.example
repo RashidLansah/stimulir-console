@@ -18,8 +18,6 @@ cloudfront_certificate_arn = ""
 image_tag = "latest"
 # Optional override for Choreo server image (full image URI)
 choreo_image = ""
-# Optional override for Agent-Ping daemon image (full image URI)
-agent_ping_image = ""
 
 # Optional explicit namespace (defaults to "<environment>.stimulir.internal")
 service_discovery_namespace = ""
@@ -32,7 +30,6 @@ worker_growth_desired_count     = 1
 scheduler_desired_count         = 1
 sandbox_agent_desired_count     = 1
 choreo_desired_count            = 1
-agent_ping_desired_count        = 1
 agent_auth_desired_count        = 1
 growth_browser_service_desired_count     = 1
 agent_browser_service_desired_count      = 1

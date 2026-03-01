@@ -14,7 +14,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
@@ -29,6 +29,7 @@ import {
   getLocalChatHistorySessions,
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -122,6 +123,7 @@ export function InboxPopover({
   onOpenTask: (taskId: string) => void;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { addToast } = useToast();
   const { activeProfile } = useBusiness();
   const { user } = useAuth();
@@ -131,6 +133,11 @@ export function InboxPopover({
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'chats' | 'notifications'>('chats');
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const continuityKey = useMemo(
+    () => `stimulir:popover:inbox:v1:${activeProfile?.id || 'none'}:${location.pathname}`,
+    [activeProfile?.id, location.pathname]
+  );
+  const hasRestoredContinuityRef = useRef(false);
 
   // Chats
   const [historySessions, setHistorySessions] = useState<LocalChatHistorySession[]>([]);
@@ -138,6 +145,42 @@ export function InboxPopover({
     'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'
   >('all');
   const [seenMap, setSeenMap] = useState<SeenMap>(() => readSeenMap());
+
+  useEffect(() => {
+    const persisted = readOverlayState<{
+      is_open?: boolean;
+      active_tab?: 'chats' | 'notifications';
+      history_operation_filter?: 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates';
+    }>(continuityKey);
+
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+      if (persisted.active_tab === 'chats' || persisted.active_tab === 'notifications') {
+        setActiveTab(persisted.active_tab);
+      }
+      const nextFilter = persisted.history_operation_filter;
+      if (
+        nextFilter === 'all' ||
+        nextFilter === 'month_end_close' ||
+        nextFilter === 'reporting' ||
+        nextFilter === 'forecasting' ||
+        nextFilter === 'board_updates'
+      ) {
+        setHistoryOperationFilter(nextFilter);
+      }
+    }
+
+    hasRestoredContinuityRef.current = true;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredContinuityRef.current) return;
+    writeOverlayState(continuityKey, {
+      is_open: isOpen,
+      active_tab: activeTab,
+      history_operation_filter: historyOperationFilter,
+    });
+  }, [activeTab, continuityKey, historyOperationFilter, isOpen]);
 
   const filteredHistorySessions = useMemo(() => {
     if (historyOperationFilter === 'all') return historySessions;

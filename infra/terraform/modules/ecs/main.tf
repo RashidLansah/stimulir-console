@@ -30,10 +30,56 @@ resource "aws_security_group" "ecs_services" {
 
 locals {
   enable_service_discovery = var.service_discovery_namespace_name != null && trimspace(var.service_discovery_namespace_name) != ""
+  service_container_defs = {
+    for service_name, service in var.service_definitions :
+    service_name => jsondecode(
+      lookup(service, "containers", null) != null ? jsonencode(service.containers) : jsonencode([
+        {
+          name        = service_name
+          image       = service.image
+          command     = lookup(service, "command", null)
+          environment = lookup(service, "environment", {})
+          secrets     = lookup(service, "secrets", {})
+          port_mappings = (
+            lookup(service, "port_mappings", null) != null ? service.port_mappings : (
+              lookup(service, "ports", null) != null ? [
+                for p in service.ports : {
+                  containerPort = p
+                  protocol      = "tcp"
+                }
+                ] : (
+                lookup(service, "port", null) == null ? [] : [
+                  {
+                    containerPort = service.port
+                    protocol      = "tcp"
+                  }
+                ]
+              )
+            )
+          )
+        }
+      ])
+    )
+  }
   service_discovery_services = {
     for service_name, service in var.service_definitions :
     service_name => service
     if local.enable_service_discovery && lookup(service, "port", null) != null
+  }
+  autoscaling_services = {
+    for service_name, service in var.service_definitions :
+    service_name => lookup(service, "autoscaling", null)
+    if lookup(service, "autoscaling", null) != null
+  }
+  autoscaling_cpu_services = {
+    for service_name, cfg in local.autoscaling_services :
+    service_name => cfg
+    if lookup(cfg, "cpu_target", null) != null
+  }
+  autoscaling_memory_services = {
+    for service_name, cfg in local.autoscaling_services :
+    service_name => cfg
+    if lookup(cfg, "memory_target", null) != null
   }
 }
 
@@ -80,43 +126,34 @@ resource "aws_ecs_task_definition" "service" {
   execution_role_arn       = var.execution_role_arn
   task_role_arn            = var.task_role_arn
 
+  dynamic "ephemeral_storage" {
+    for_each = lookup(each.value, "ephemeral_storage_gib", null) == null ? [] : [lookup(each.value, "ephemeral_storage_gib", 21)]
+
+    content {
+      size_in_gib = ephemeral_storage.value
+    }
+  }
+
   container_definitions = jsonencode([
-    {
-      name      = each.key
-      image     = each.value.image
-      essential = true
-      command   = lookup(each.value, "command", null)
-      environment = [for k, v in lookup(each.value, "environment", {}) : {
+    for container in local.service_container_defs[each.key] : {
+      name      = lookup(container, "name", each.key)
+      image     = container.image
+      essential = lookup(container, "essential", true)
+      command   = lookup(container, "command", null)
+      environment = [for k, v in lookup(container, "environment", {}) : {
         name  = k
         value = v
       }]
       # Drop empty secrets to support incremental imports/migrations where not all
       # Secrets Manager resources have been imported into state yet.
       secrets = [
-        for k, v in lookup(each.value, "secrets", {}) : {
+        for k, v in lookup(container, "secrets", {}) : {
           name      = k
           valueFrom = v
         }
         if v != null && trimspace(tostring(v)) != ""
       ]
-      # Allow single-port services (port) and multi-port services (port_mappings/ports).
-      portMappings = (
-        lookup(each.value, "port_mappings", null) != null ? each.value.port_mappings : (
-          lookup(each.value, "ports", null) != null ? [
-            for p in each.value.ports : {
-              containerPort = p
-              protocol      = "tcp"
-            }
-            ] : (
-            lookup(each.value, "port", null) == null ? [] : [
-              {
-                containerPort = each.value.port
-                protocol      = "tcp"
-              }
-            ]
-          )
-        )
-      )
+      portMappings = lookup(container, "port_mappings", [])
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -137,7 +174,7 @@ resource "aws_cloudwatch_log_group" "service" {
   for_each = var.service_definitions
 
   name              = "/ecs/${var.cluster_name}/${each.key}"
-  retention_in_days = 30
+  retention_in_days = var.log_retention_days
 
   tags = var.tags
 }
@@ -177,7 +214,7 @@ resource "aws_ecs_service" "service" {
     )
     content {
       target_group_arn = load_balancer.value.target_group_arn
-      container_name   = each.key
+      container_name   = lookup(load_balancer.value, "container_name", each.key)
       container_port   = load_balancer.value.container_port
     }
   }
@@ -192,6 +229,54 @@ resource "aws_ecs_service" "service" {
   tags = merge(var.tags, {
     Name = each.key
   })
+}
+
+resource "aws_appautoscaling_target" "ecs_service" {
+  for_each = local.autoscaling_services
+
+  max_capacity       = lookup(each.value, "max_capacity", 2)
+  min_capacity       = lookup(each.value, "min_capacity", 1)
+  resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.service[each.key].name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "cpu_target" {
+  for_each = local.autoscaling_cpu_services
+
+  name               = "${each.key}-cpu-target"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.ecs_service[each.key].resource_id
+  scalable_dimension = aws_appautoscaling_target.ecs_service[each.key].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.ecs_service[each.key].service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value       = lookup(each.value, "cpu_target", 60)
+    scale_in_cooldown  = lookup(each.value, "scale_in_cooldown", 120)
+    scale_out_cooldown = lookup(each.value, "scale_out_cooldown", 60)
+  }
+}
+
+resource "aws_appautoscaling_policy" "memory_target" {
+  for_each = local.autoscaling_memory_services
+
+  name               = "${each.key}-memory-target"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.ecs_service[each.key].resource_id
+  scalable_dimension = aws_appautoscaling_target.ecs_service[each.key].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.ecs_service[each.key].service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageMemoryUtilization"
+    }
+    target_value       = lookup(each.value, "memory_target", 70)
+    scale_in_cooldown  = lookup(each.value, "scale_in_cooldown", 120)
+    scale_out_cooldown = lookup(each.value, "scale_out_cooldown", 60)
+  }
 }
 
 data "aws_region" "current" {}

@@ -9,6 +9,7 @@ import { TaskDetailScreen } from '../screens/TaskDetailScreen';
 import { LoadingScreen } from '../screens/LoadingScreen';
 import { WebAppScreen } from '../screens/WebAppScreen';
 import { ChatThreadScreen } from '../screens/ChatThreadScreen';
+import { ManagedAuthScreen } from '../screens/ManagedAuthScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -32,6 +33,7 @@ export function RootNavigator() {
         component={TaskDetailScreen}
         options={{ headerShown: false }}
       />
+      <Stack.Screen name="ManagedAuth" component={ManagedAuthScreen} options={{ headerShown: false }} />
       <Stack.Screen name="ChatThreadNew" component={ChatThreadScreen} options={{ headerShown: false }} />
       <Stack.Screen name="ChatThreadSession" component={ChatThreadScreen} options={{ headerShown: false }} />
       <Stack.Screen name="WebApp" component={WebAppScreen} />

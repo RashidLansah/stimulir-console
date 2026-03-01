@@ -1,23 +1,46 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { useAuth } from '@/lib/auth/auth-context';
-import { useNavigate } from 'react-router-dom';
-import { 
-  LogOut, 
-  User as UserIcon, 
-  Settings, 
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  LogOut,
+  User as UserIcon,
+  Settings,
   ChevronDown,
   ShieldAlert
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 export function UserProfile() {
   const { user, signOut } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const hasRestoredContinuityRef = useRef(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const userKey = String((user as any)?.id || user?.email || 'anonymous');
+  const continuityKey = useMemo(
+    () => `stimulir:popover:user_profile:v1:${userKey}:${location.pathname}`,
+    [location.pathname, userKey]
+  );
   const avatarUrl = (user as any)?.user_metadata?.avatar_url || (user as any)?.user_metadata?.picture || null;
+
+  useEffect(() => {
+    const persisted = readOverlayState<{ is_open?: boolean }>(continuityKey);
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+    }
+    hasRestoredContinuityRef.current = true;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredContinuityRef.current) return;
+    writeOverlayState(continuityKey, {
+      is_open: isOpen,
+    });
+  }, [continuityKey, isOpen]);
 
   // Close on click outside
   useEffect(() => {
@@ -86,10 +109,10 @@ export function UserProfile() {
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">Free Plan</p>
             </div>
-            
+
             <div className="p-1">
               {(user as any).is_superadmin && (
-                <button 
+                <button
                   onClick={() => { setIsOpen(false); navigate('/admin/businesses'); }}
                   className="w-full flex items-center gap-2 px-3 py-2 text-sm text-primary font-bold hover:bg-primary/5 rounded-lg transition-colors"
                 >
@@ -115,7 +138,7 @@ export function UserProfile() {
             </div>
 
             <div className="p-1 border-t border-border mt-1">
-              <button 
+              <button
                 onClick={handleSignOut}
                 className="w-full flex items-center gap-2 px-3 py-2 text-sm text-destructive hover:bg-destructive/10 rounded-lg transition-colors"
               >

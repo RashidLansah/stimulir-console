@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Filter, RefreshCw, ChevronDown, List, Columns3, Layers, CheckSquare, Square, X, Building2, Check } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -53,6 +53,10 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const [monthOpen, setMonthOpen] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const ignoreNextClickRef = useRef(false);
+  const viewModeStorageKey = useMemo(
+    () => `stimulir:mobile_home_view_mode:v1:${opsDomain}:${activeProfile?.id || 'none'}`,
+    [activeProfile?.id, opsDomain]
+  );
 
   const {
     monthKey,
@@ -226,6 +230,28 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   };
 
   const headerTitle = activeProfile?.name || 'Business';
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(viewModeStorageKey);
+      const value = String(raw || '').trim();
+      if (value === 'swipe' || value === 'list' || value === 'kanban') {
+        setViewMode(value);
+      } else {
+        setViewMode(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
+      }
+    } catch {
+      setViewMode(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
+    }
+  }, [opsDomain, viewModeStorageKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(viewModeStorageKey, viewMode);
+    } catch {
+      // ignore
+    }
+  }, [viewMode, viewModeStorageKey]);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">

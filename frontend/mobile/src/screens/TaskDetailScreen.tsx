@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -24,6 +25,9 @@ import type { OpsDomain } from '../lib/ops-domain';
 import type { RootStackParamList } from '../navigation/types';
 import type { AuditVideoEntry, Task, TaskExecutionDetail, TaskExecutionFlowStep, WorkerFlowSection } from '../types/api';
 import {
+  completeBrowserContextTakeover,
+  createDocumentAccessUrl,
+  startBrowserContextTakeover,
   dismissGrowthSignal,
   fetchTaskExecutionDetail,
   fetchTaskById,
@@ -36,6 +40,7 @@ import {
   updateGrowthSignal,
   updateTaskDetails,
   updateTaskStatus,
+  type DocumentAccessUrlResponse,
 } from '../lib/api';
 import { fixturesEnabled, getFixtureTaskById } from '../lib/parity-fixtures';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
@@ -242,6 +247,56 @@ function buildExtractedRows(task: Task): DetailFieldRow[] {
     { key: 'task_type', label: 'Task Type', value: titleCaseFromSnake(String(task.task_type || 'task')) },
   ].filter((row) => row.value);
   return fallback;
+}
+
+function collectEvidenceDocumentIds(extracted: Record<string, unknown>): string[] {
+  const ids: string[] = [];
+  const pushIfPresent = (value: unknown) => {
+    const id = String(value || '').trim();
+    if (id) ids.push(id);
+  };
+
+  for (const key of ['input_document_id', 'output_csv_document_id', 'output_json_document_id']) {
+    pushIfPresent(extracted?.[key]);
+  }
+
+  const evidence = extracted?.evidence_doc_ids;
+  if (Array.isArray(evidence)) {
+    evidence.forEach((value) => pushIfPresent(value));
+  }
+
+  for (const key of ['matched_invoice', 'invoice_details']) {
+    const value = extracted?.[key];
+    if (value && typeof value === 'object') {
+      const maybeDoc = value as Record<string, unknown>;
+      pushIfPresent(maybeDoc.document_id);
+      pushIfPresent(maybeDoc.doc_id);
+      pushIfPresent(maybeDoc.id);
+    }
+  }
+
+  return Array.from(new Set(ids));
+}
+
+function attachmentDisplayName(doc: DocumentAccessUrlResponse): string {
+  const key = String(doc.storage_key || '').trim();
+  if (!key) return `Document ${String(doc.document_id || '').slice(0, 8)}`;
+  const base = key.split('/').pop() || key;
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+
+function isImageAttachment(doc: DocumentAccessUrlResponse): boolean {
+  return String(doc.content_type || '').toLowerCase().startsWith('image/');
+}
+
+function isPdfAttachment(doc: DocumentAccessUrlResponse): boolean {
+  const contentType = String(doc.content_type || '').toLowerCase();
+  const key = String(doc.storage_key || '').toLowerCase();
+  return contentType.includes('pdf') || key.endsWith('.pdf');
 }
 
 function getTaskDetailsWorkspace(task: Task): TaskDetailsWorkspace {
@@ -630,6 +685,12 @@ export function TaskDetailScreen() {
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<TaskEditFormState | null>(null);
+  const [takeoverLoading, setTakeoverLoading] = useState(false);
+  const [takeoverMessage, setTakeoverMessage] = useState<string | null>(null);
+  const [takeoverError, setTakeoverError] = useState<string | null>(null);
+  const [attachmentsLoading, setAttachmentsLoading] = useState(false);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<DocumentAccessUrlResponse[]>([]);
   const askInputRef = useRef<TextInput | null>(null);
 
   const toolItems = useMemo(() => buildToolItems(activeDomain, toolQuery), [activeDomain, toolQuery]);
@@ -703,6 +764,12 @@ export function TaskDetailScreen() {
     const t = setTimeout(() => askInputRef.current?.focus(), 150);
     return () => clearTimeout(t);
   }, [focusAsk, loading, task]);
+
+  useEffect(() => {
+    setTakeoverLoading(false);
+    setTakeoverMessage(null);
+    setTakeoverError(null);
+  }, [entity.id]);
 
   const taskWorkspace: TaskDetailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
 
@@ -922,9 +989,59 @@ export function TaskDetailScreen() {
   const eventTime = formatDateTime(task?.created_at || task?.verified_at || null);
   const extractedRows = task ? buildExtractedRows(task) : [];
   const extracted = (task?.extracted_data || {}) as Record<string, unknown>;
-  const authState = String(extracted.auth_state ?? 'Unknown');
-  const authProfile = String(extracted.auth_profile ?? extracted.profile ?? 'unknown');
-  const authPolicy = String(extracted.auth_policy ?? extracted.policy ?? 'session_only');
+  const attachmentDocIds = collectEvidenceDocumentIds(extracted);
+  const attachmentSignature = attachmentDocIds.join('|');
+  const authState = String(executionDetail?.auth_state || extracted.auth_state || 'unknown')
+    .trim()
+    .toLowerCase();
+  const authStateLabel = authState.replace(/_/g, ' ');
+  const authProfileState = String(
+    executionDetail?.auth_profile_state ||
+      extracted.auth_profile_state ||
+      extracted.auth_profile ||
+      extracted.profile ||
+      'unknown'
+  )
+    .trim()
+    .toLowerCase();
+  const authPolicy = String(executionDetail?.auth_policy || extracted.auth_policy || extracted.policy || 'session_only')
+    .trim()
+    .toLowerCase();
+  const blockedReason = String(executionDetail?.blocked_reason || extracted.blocked_reason || '').trim();
+  const reauthRequired = Boolean(executionDetail?.reauth_handoff_required || extracted.reauth_handoff_required);
+  const graduationReason = String(executionDetail?.graduation_reason || extracted.graduation_reason || '').trim();
+  const graduationConfidenceRaw = executionDetail?.graduation_confidence ?? extracted.graduation_confidence;
+  const graduationThresholdRaw = executionDetail?.graduation_threshold ?? extracted.graduation_threshold;
+  const graduationConfidence =
+    typeof graduationConfidenceRaw === 'number'
+      ? graduationConfidenceRaw
+      : Number.isFinite(Number(graduationConfidenceRaw))
+        ? Number(graduationConfidenceRaw)
+        : null;
+  const graduationThreshold =
+    typeof graduationThresholdRaw === 'number'
+      ? graduationThresholdRaw
+      : Number.isFinite(Number(graduationThresholdRaw))
+        ? Number(graduationThresholdRaw)
+        : null;
+  const contextQualityRaw = executionDetail?.context_quality_score ?? extracted.context_quality_score;
+  const contextQualityScore =
+    typeof contextQualityRaw === 'number'
+      ? contextQualityRaw
+      : Number.isFinite(Number(contextQualityRaw))
+        ? Number(contextQualityRaw)
+        : null;
+  const reauthRequestedAt = String(executionDetail?.reauth_requested_at || extracted.reauth_requested_at || '').trim();
+  const authProbeFinalUrl = String(executionDetail?.auth_probe_final_url || extracted.auth_probe_final_url || '').trim();
+  const needsContextReasonText = reauthRequired
+    ? 'Session refresh is required to continue automation. Start takeover to refresh your Xero session.'
+    : graduationReason === 'below_threshold'
+      ? 'Graduation score is below the configured threshold.'
+      : graduationReason === 'invoice_found'
+        ? 'Invoice evidence found but additional review is still required.'
+        : graduationReason
+          ? 'Graduation score policy requested human context.'
+          : String(extracted.needs_context_reason || '').trim() || 'Additional context is required to proceed.';
   const workerSections = executionWorkerSections(task, executionDetail);
   const flowRows = workerSections.flatMap((section) => section.rows);
   const auditModePreference = executionDetail?.audit_mode_preference || 'timeline';
@@ -945,20 +1062,153 @@ export function TaskDetailScreen() {
         ? workerSections[0].workerLabel
         : executionWorkerLabel(task, executionDetail);
   const timelineSource = workerSections.length > 1 ? null : workerSections[0]?.sourceLabel || null;
-  const openAuditVideo = useCallback(async (url: string) => {
+  const openExternalUrl = useCallback(async (url: string, title: string) => {
     const target = String(url || '').trim();
     if (!target) return;
     try {
       const supported = await Linking.canOpenURL(target);
       if (!supported) {
-        Alert.alert('Cannot open video link', target);
+        Alert.alert(title, target);
         return;
       }
       await Linking.openURL(target);
     } catch {
-      Alert.alert('Cannot open video link', 'Please try again.');
+      Alert.alert(title, 'Please try again.');
     }
   }, []);
+  const openInAppWebViewViaDeepLink = useCallback(
+    async (url: string): Promise<boolean> => {
+      const target = String(url || '').trim();
+      if (!target) return false;
+      try {
+        navigation.navigate('ManagedAuth', { url: target, title: 'Managed Auth' });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [navigation]
+  );
+  const fetchExecutionDetail = useCallback(async (): Promise<TaskExecutionDetail | null> => {
+    if (fixturesEnabled || entity.kind !== 'task' || !entity.id) return null;
+    try {
+      const detail = await fetchTaskExecutionDetail(entity.id);
+      setExecutionDetail(detail);
+      return detail;
+    } catch {
+      return null;
+    }
+  }, [entity.id, entity.kind]);
+
+  const runTakeoverAction = useCallback(
+    async (action: 'start' | 'complete') => {
+      if (fixturesEnabled || entity.kind !== 'task' || !entity.id) return;
+
+      let current = executionDetail;
+      for (let i = 0; i < 3; i += 1) {
+        const reqId = String(current?.browser_context_request_id || '').trim();
+        if (reqId) break;
+        // Worker may set reauth flags before creating BrowserContextRequest row.
+        // Retry a couple times so mobile does not dead-end on missing request id.
+        // eslint-disable-next-line no-await-in-loop
+        current = await fetchExecutionDetail();
+        if (String(current?.browser_context_request_id || '').trim()) break;
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+
+      const requestId = String(current?.browser_context_request_id || '').trim();
+      if (!requestId) {
+        setTakeoverError('No takeover request id available yet. Please wait a moment and retry.');
+        setTakeoverMessage(null);
+        return;
+      }
+
+      setTakeoverLoading(true);
+      setTakeoverError(null);
+      setTakeoverMessage(action === 'start' ? 'Starting takeover...' : 'Resuming automation...');
+
+      try {
+        if (action === 'start') {
+          const response = await startBrowserContextTakeover(requestId);
+          const viewerUrl = String(response?.viewer_url || '').trim();
+          if (viewerUrl) {
+            const openedInApp = await openInAppWebViewViaDeepLink(viewerUrl);
+            if (openedInApp) {
+              setTakeoverMessage('Takeover started in-app. Complete login, then tap Resume Automation.');
+            } else {
+              setTakeoverMessage('Takeover started. Unable to open managed auth view automatically; complete login, then tap Resume Automation.');
+            }
+          } else {
+            setTakeoverMessage('Takeover started. Open the managed auth session, then tap Resume Automation.');
+          }
+        } else {
+          await completeBrowserContextTakeover(requestId, {});
+          setTakeoverMessage('Resume requested. If session is refreshed, automation will re-queue shortly.');
+        }
+        await fetchExecutionDetail();
+      } catch (error) {
+        const message =
+          error && typeof error === 'object' && 'message' in error
+            ? String((error as any).message)
+            : 'Takeover request failed';
+        setTakeoverError(message);
+        setTakeoverMessage(null);
+      } finally {
+        setTakeoverLoading(false);
+      }
+    },
+    [entity.id, entity.kind, executionDetail, fetchExecutionDetail, openInAppWebViewViaDeepLink]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const docIds = attachmentSignature ? attachmentSignature.split('|').filter(Boolean) : [];
+
+    const run = async () => {
+      if (!task || docIds.length === 0) {
+        setAttachments([]);
+        setAttachmentsError(null);
+        setAttachmentsLoading(false);
+        return;
+      }
+
+      setAttachmentsLoading(true);
+      setAttachmentsError(null);
+      try {
+        const resolved = await Promise.all(
+          docIds.map(async (documentId) => {
+            try {
+              return await createDocumentAccessUrl(documentId);
+            } catch {
+              return null;
+            }
+          })
+        );
+
+        if (cancelled) return;
+        const available = resolved.filter(
+          (item): item is DocumentAccessUrlResponse => Boolean(item && item.access_url)
+        );
+        setAttachments(available);
+        if (available.length === 0) {
+          setAttachmentsError('Attachment references were found, but no accessible files could be loaded.');
+        }
+      } catch {
+        if (cancelled) return;
+        setAttachments([]);
+        setAttachmentsError('Failed to load attachments.');
+      } finally {
+        if (!cancelled) setAttachmentsLoading(false);
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentSignature, task?.id]);
+
   const showExecutionFlowSection =
     entity.kind === 'task' &&
     (loadingExecution ||
@@ -1034,14 +1284,110 @@ export function TaskDetailScreen() {
             </View>
           </View>
 
+          {task.status === 'needs_context' ? (
+            <View style={styles.needsContextCard}>
+              <Text style={styles.needsContextTitle}>NEEDS CONTEXT REASON</Text>
+              <Text style={styles.needsContextBody}>{needsContextReasonText}</Text>
+              {!reauthRequired && graduationReason ? (
+                <Text style={styles.needsContextMeta}>
+                  Graduation score:{' '}
+                  {typeof graduationConfidence === 'number' ? `${(graduationConfidence * 100).toFixed(0)}%` : 'N/A'}
+                  {typeof graduationThreshold === 'number' ? `, threshold: ${(graduationThreshold * 100).toFixed(0)}%` : ''}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
           <View style={styles.authCard}>
             <Text style={styles.sectionLabel}>AUTH STATE</Text>
-            <View style={styles.authRow}>
-              <View style={styles.authPill}>
-                <Text style={styles.authPillText}>{authState}</Text>
+            <View style={styles.authStateRow}>
+              <View
+                style={[
+                  styles.authPill,
+                  authState === 'authenticated'
+                    ? styles.authPillSuccess
+                    : authState === 'unauthenticated'
+                      ? styles.authPillWarning
+                      : styles.authPillNeutral,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.authPillText,
+                    authState === 'authenticated'
+                      ? styles.authPillTextSuccess
+                      : authState === 'unauthenticated'
+                        ? styles.authPillTextWarning
+                        : styles.authPillTextNeutral,
+                  ]}
+                >
+                  {authStateLabel}
+                </Text>
               </View>
-              <Text style={styles.authMetaText}>profile: {authProfile}  policy: {authPolicy}</Text>
+              {blockedReason ? <Text style={styles.authMetaInline}>blocked: {blockedReason}</Text> : null}
             </View>
+            <View style={styles.authMetaWrap}>
+              <Text style={styles.authMetaInline}>profile: {authProfileState}</Text>
+              <Text style={styles.authMetaInline}>policy: {authPolicy}</Text>
+              {typeof contextQualityScore === 'number' ? (
+                <Text style={styles.authMetaInline}>quality: {contextQualityScore}</Text>
+              ) : null}
+            </View>
+
+            {reauthRequired ? (
+              <View style={styles.takeoverWrap}>
+                <Text style={styles.takeoverNotice}>
+                  Session refresh required. Automation is paused until takeover is completed.
+                </Text>
+
+                <View style={styles.takeoverButtonRow}>
+                  <TouchableOpacity
+                    style={[styles.takeoverButton, styles.takeoverStartButton, takeoverLoading && styles.takeoverButtonDisabled]}
+                    disabled={takeoverLoading}
+                    onPress={() => void runTakeoverAction('start')}
+                  >
+                    <Text style={[styles.takeoverButtonText, styles.takeoverStartButtonText]}>Start Takeover</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.takeoverButton, styles.takeoverResumeButton, takeoverLoading && styles.takeoverButtonDisabled]}
+                    disabled={takeoverLoading}
+                    onPress={() => void runTakeoverAction('complete')}
+                  >
+                    <Text style={[styles.takeoverButtonText, styles.takeoverResumeButtonText]}>Resume Automation</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {takeoverMessage || takeoverError ? (
+                  <Text
+                    style={[
+                      styles.takeoverFeedback,
+                      takeoverError ? styles.takeoverFeedbackError : styles.takeoverFeedbackInfo,
+                    ]}
+                  >
+                    {takeoverError || takeoverMessage}
+                  </Text>
+                ) : null}
+
+                {reauthRequestedAt || authProbeFinalUrl ? (
+                  <View style={styles.takeoverMetaWrap}>
+                    <Text style={styles.takeoverMetaText}>
+                      {reauthRequestedAt ? `Requested: ${formatDateTime(reauthRequestedAt)}` : 'Requested: -'}
+                    </Text>
+                    {authProbeFinalUrl ? (
+                      <TouchableOpacity
+                        style={styles.takeoverProbeLink}
+                        onPress={() => void openExternalUrl(authProbeFinalUrl, 'Cannot open probe URL')}
+                      >
+                        <Icon name="link" size={12} color={colors.mutedForeground} />
+                        <Text style={styles.takeoverProbeLinkText} numberOfLines={1}>
+                          Probe URL: {authProbeFinalUrl}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </View>
 
           <Text style={styles.sectionLabel}>EXTRACTED DATA</Text>
@@ -1056,6 +1402,69 @@ export function TaskDetailScreen() {
               </View>
             ))}
           </View>
+
+          {attachmentDocIds.length > 0 ? (
+            <>
+              <Text style={styles.sectionLabel}>ATTACHMENTS</Text>
+              <View style={styles.attachmentsCard}>
+                {attachmentsLoading ? (
+                  <View style={styles.attachmentsLoadingRow}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                    <Text style={styles.attachmentsLoadingText}>Loading attachments...</Text>
+                  </View>
+                ) : null}
+
+                {!attachmentsLoading && attachmentsError ? (
+                  <View style={styles.attachmentsWarningCard}>
+                    <Text style={styles.attachmentsWarningText}>{attachmentsError}</Text>
+                  </View>
+                ) : null}
+
+                {!attachmentsLoading &&
+                  !attachmentsError &&
+                  attachments.map((doc) => {
+                    const image = isImageAttachment(doc);
+                    const pdf = isPdfAttachment(doc);
+                    const name = attachmentDisplayName(doc);
+                    return (
+                      <View key={doc.document_id} style={styles.attachmentItem}>
+                        <View style={styles.attachmentHeader}>
+                          <View style={styles.attachmentMeta}>
+                            <Icon
+                              name={image ? 'image' : 'file-text'}
+                              size={16}
+                              color={colors.mutedForeground}
+                            />
+                            <View style={styles.attachmentTextWrap}>
+                              <Text style={styles.attachmentName} numberOfLines={1}>
+                                {name}
+                              </Text>
+                              <Text style={styles.attachmentType} numberOfLines={1}>
+                                {doc.content_type || doc.document_kind || 'document'}
+                              </Text>
+                            </View>
+                          </View>
+                          <TouchableOpacity
+                            style={styles.attachmentOpenBtn}
+                            onPress={() => void openExternalUrl(doc.access_url, 'Cannot open attachment')}
+                          >
+                            <Text style={styles.attachmentOpenBtnText}>{pdf ? 'Open PDF' : 'Open'}</Text>
+                          </TouchableOpacity>
+                        </View>
+
+                        {image ? (
+                          <Image
+                            source={{ uri: doc.access_url }}
+                            style={styles.attachmentImage}
+                            resizeMode="contain"
+                          />
+                        ) : null}
+                      </View>
+                    );
+                  })}
+              </View>
+            </>
+          ) : null}
 
           {showExecutionFlowSection ? (
             <View style={styles.executionSection}>
@@ -1127,7 +1536,7 @@ export function TaskDetailScreen() {
                                 <TouchableOpacity
                                   key={`${section.key}-${video.worker}-${video.stage}-${index}`}
                                   style={styles.executionVideoRow}
-                                  onPress={() => void openAuditVideo(String(video.url || ''))}
+                                  onPress={() => void openExternalUrl(String(video.url || ''), 'Cannot open video link')}
                                 >
                                   <View style={styles.executionVideoRowBody}>
                                     <Text style={styles.executionVideoRowTitle} numberOfLines={1}>
@@ -1724,25 +2133,107 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     gap: spacing.sm,
   },
+  needsContextCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  needsContextTitle: {
+    ...typography.caption,
+    color: colors.warning,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  needsContextBody: {
+    ...typography.body,
+    color: colors.warning,
+    fontWeight: '500',
+  },
+  needsContextMeta: {
+    ...typography.caption,
+    color: colors.warning,
+  },
   sectionLabel: {
     ...typography.caption,
     color: colors.mutedForeground,
     letterSpacing: 0.6,
     fontWeight: '700',
   },
-  authRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' },
+  authStateRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' },
   authPill: {
     borderRadius: radii.pill,
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.secondary,
     paddingHorizontal: spacing.sm,
     minHeight: 30,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  authPillText: { ...typography.body, color: colors.foreground, fontWeight: '500' },
-  authMetaText: { ...typography.body, color: colors.mutedForeground, fontSize: 15, lineHeight: 22 },
+  authPillSuccess: { borderColor: colors.successBorder, backgroundColor: colors.successSoft },
+  authPillWarning: { borderColor: colors.warningBorder, backgroundColor: colors.warningSoft },
+  authPillNeutral: { borderColor: colors.border, backgroundColor: colors.secondary },
+  authPillText: { ...typography.caption, fontWeight: '700', textTransform: 'capitalize' },
+  authPillTextSuccess: { color: colors.success },
+  authPillTextWarning: { color: colors.warning },
+  authPillTextNeutral: { color: colors.mutedForeground },
+  authMetaWrap: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flexWrap: 'wrap' },
+  authMetaInline: { ...typography.caption, color: colors.mutedForeground, fontSize: 12, lineHeight: 16 },
+  takeoverWrap: { gap: spacing.xs },
+  takeoverNotice: {
+    ...typography.caption,
+    color: colors.warning,
+    borderRadius: radii.xs,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  takeoverButtonRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  takeoverButton: {
+    minHeight: 28,
+    borderRadius: radii.xs,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  takeoverButtonDisabled: { opacity: 0.6 },
+  takeoverStartButton: {
+    backgroundColor: colors.warningSoft,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+  },
+  takeoverResumeButton: {
+    backgroundColor: colors.successSoft,
+    borderWidth: 1,
+    borderColor: colors.successBorder,
+  },
+  takeoverButtonText: { ...typography.caption, fontWeight: '700' },
+  takeoverStartButtonText: { color: colors.warning },
+  takeoverResumeButtonText: { color: colors.success },
+  takeoverFeedback: {
+    ...typography.caption,
+    borderRadius: radii.xs,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderWidth: 1,
+  },
+  takeoverFeedbackInfo: { color: colors.mutedForeground, backgroundColor: colors.secondary, borderColor: colors.border },
+  takeoverFeedbackError: { color: colors.reject, backgroundColor: colors.rejectSoft, borderColor: colors.rejectBorder },
+  takeoverMetaWrap: { gap: 2 },
+  takeoverMetaText: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 14 },
+  takeoverProbeLink: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, minWidth: 0 },
+  takeoverProbeLinkText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+    textDecorationLine: 'underline',
+    flex: 1,
+  },
 
   dataCard: {
     borderRadius: radii.lg,
@@ -1766,6 +2257,88 @@ const styles = StyleSheet.create({
   dataRowLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 },
   dataRowLabel: { ...typography.body, color: colors.mutedForeground, fontSize: 17, lineHeight: 24, flexShrink: 1 },
   dataRowValue: { ...typography.bodyStrong, color: colors.foreground, fontSize: 17, lineHeight: 24, textAlign: 'right', maxWidth: '55%' },
+
+  attachmentsCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.sm,
+  },
+  attachmentsLoadingRow: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.xs,
+  },
+  attachmentsLoadingText: { ...typography.caption, color: colors.mutedForeground },
+  attachmentsWarningCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.warningBorder,
+    backgroundColor: colors.warningSoft,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+  },
+  attachmentsWarningText: { ...typography.caption, color: colors.warning },
+  attachmentItem: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    overflow: 'hidden',
+  },
+  attachmentHeader: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  attachmentMeta: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  attachmentTextWrap: { flex: 1, minWidth: 0 },
+  attachmentName: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  attachmentType: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  attachmentOpenBtn: {
+    minHeight: 28,
+    borderRadius: radii.xs,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  attachmentOpenBtnText: { ...typography.caption, color: colors.foreground, fontWeight: '700' },
+  attachmentImage: {
+    width: '100%',
+    height: 220,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.card,
+  },
 
   executionSection: { gap: spacing.xs },
   executionHeader: {

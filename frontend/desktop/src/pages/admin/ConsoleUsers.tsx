@@ -5,11 +5,13 @@ import {
   MailQuestion,
   ShieldCheck,
   ShieldX,
+  Trash2,
   Users,
   UserCog,
 } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
+import { useAppDialog } from '@/components/ui/app-dialog';
 
 type SignupStatusFilter = 'all' | 'pending_approval' | 'approved' | 'rejected';
 
@@ -30,6 +32,11 @@ interface ConsoleUser {
   signup_industry: string | null;
   signup_job_role: string | null;
   signup_requested_at: string | null;
+  approval_requested_at: string | null;
+  details_reminder_count: number;
+  details_last_reminder_at: string | null;
+  admin_nudge_count: number;
+  admin_last_nudged_at: string | null;
   approved_by: string | null;
   approved_by_email: string | null;
   approved_at: string | null;
@@ -39,8 +46,13 @@ interface ConsoleUser {
   memberships: ConsoleUserMembership[];
 }
 
-export function ConsoleUsers() {
+interface ConsoleUsersProps {
+  embedded?: boolean;
+}
+
+export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
   const { addToast } = useToast();
+  const { confirm } = useAppDialog();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<SignupStatusFilter>('all');
@@ -130,8 +142,14 @@ export function ConsoleUsers() {
   const handleReject = async (userId: string) => {
     try {
       setActiveUserId(userId);
-      const reason = window.confirm('Reject this user signup? They can be approved later if needed.');
-      if (!reason) {
+      const shouldReject = await confirm({
+        title: 'Reject user signup?',
+        message: 'This will set the user status to rejected. They can be approved again only by submitting a new request.',
+        confirmText: 'Reject',
+        cancelText: 'Cancel',
+        destructive: true,
+      });
+      if (!shouldReject) {
         setActiveUserId(null);
         return;
       }
@@ -148,29 +166,30 @@ export function ConsoleUsers() {
     }
   };
 
-  return (
-    <div className="min-h-screen bg-gradient-to-b from-[#fffaf0] via-background to-background">
-      <header className="sticky top-0 z-10 border-b border-border bg-card/90 px-4 md:px-8 py-4 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between">
-          <div>
-            <h1 className="text-xl font-semibold text-foreground">Console Users</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Manage all Console users and signup approvals.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => navigate('/admin/businesses')}
-              className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-muted-foreground hover:text-foreground"
-            >
-              ← Back to Admin
-            </button>
-          </div>
-        </div>
-      </header>
+  const handleDelete = async (userId: string) => {
+    const shouldDelete = await confirm({
+      title: 'Delete user record?',
+      message: 'This removes the user from console-level onboarding records. They can sign up again later.',
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      destructive: true,
+    });
+    if (!shouldDelete) return;
 
-      <div className="mx-auto max-w-7xl space-y-4 px-4 md:px-8 py-6">
-        <div className="rounded-xl border border-[#c9a07a]/30 bg-card/95 p-4 shadow-sm">
+    try {
+      setActiveUserId(userId);
+      await apiClient.delete(`/api/v1/admin/console-users/${userId}`);
+      addToast('User deleted', 'success');
+      await loadUsers();
+    } catch (error: any) {
+      addToast(error?.response?.data?.detail || 'Failed to delete user', 'error');
+    } finally {
+      setActiveUserId(null);
+    }
+  };
+
+  const usersTableSection = (
+    <div className="rounded-xl border border-[#c9a07a]/30 bg-card/95 p-4 shadow-sm">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <label htmlFor="console-users-status-filter" className="text-sm text-muted-foreground">
@@ -221,6 +240,11 @@ export function ConsoleUsers() {
                         <p className="text-xs text-muted-foreground">
                           {user.full_name || 'No name'} {user.signup_business_name ? `• ${user.signup_business_name}` : ''}
                         </p>
+                        {(user.details_reminder_count > 0 || user.admin_nudge_count > 0) && (
+                          <p className="text-[11px] text-muted-foreground">
+                            reminders: {user.details_reminder_count || 0}, nudges: {user.admin_nudge_count || 0}
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-muted-foreground">{userRole(user)}</td>
                       <td className="px-4 py-3">{ownerMemberships(user.memberships)}</td>
@@ -251,6 +275,27 @@ export function ConsoleUsers() {
                               <CheckCircle2 className="h-3 w-3" />
                               Approve
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(user.id)}
+                              disabled={activeUserId === user.id}
+                              className="inline-flex items-center gap-1 rounded bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Delete
+                            </button>
+                          </div>
+                        ) : user.signup_status === 'rejected' ? (
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(user.id)}
+                              disabled={activeUserId === user.id}
+                              className="inline-flex items-center gap-1 rounded bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Delete
+                            </button>
                           </div>
                         ) : (
                           <button
@@ -269,14 +314,57 @@ export function ConsoleUsers() {
               </table>
             </div>
           )}
-        </div>
+    </div>
+  );
 
-        <div className="rounded-xl border border-[#ffc800]/40 bg-[#fff9e6] p-4">
-          <p className="text-xs text-muted-foreground">
-            <Users className="mr-2 inline-block h-3.5 w-3.5" />
-            Business owners can add/remove team members from Business Profiles, while console-level approval ensures account onboarding is validated.
+  const ownershipNoteSection = (
+    <div className="rounded-xl border border-[#ffc800]/40 bg-[#fff9e6] p-4">
+      <p className="text-xs text-muted-foreground">
+        <Users className="mr-2 inline-block h-3.5 w-3.5" />
+        Business owners can add/remove team members from Business Profiles, while console-level approval ensures account onboarding is validated.
+      </p>
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <section className="space-y-4">
+        <div>
+          <h2 className="text-xl font-semibold text-foreground">Console Users</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Manage all Console users and owner-level approval state.
           </p>
         </div>
+        {usersTableSection}
+        {ownershipNoteSection}
+      </section>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-[#fffaf0] via-background to-background">
+      <header className="sticky top-0 z-10 border-b border-border bg-card/90 px-4 md:px-8 py-4 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between">
+          <div>
+            <h1 className="text-xl font-semibold text-foreground">Console Users</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Manage all Console users and signup approvals.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => navigate('/admin/businesses')}
+              className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-muted-foreground hover:text-foreground"
+            >
+              ← Back to Admin
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-7xl space-y-4 px-4 md:px-8 py-6">
+        {usersTableSection}
+        {ownershipNoteSection}
       </div>
     </div>
   );

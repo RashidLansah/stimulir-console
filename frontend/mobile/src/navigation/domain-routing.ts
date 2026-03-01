@@ -21,7 +21,9 @@ export type ParsedDeepLink =
   | { kind: 'ops-live'; opsDomain: OpsDomain }
   | { kind: 'ops-more'; opsDomain: OpsDomain }
   | { kind: 'task'; taskId: string; opsDomain: OpsDomain }
-  | { kind: 'context'; taskId: string; opsDomain: OpsDomain };
+  | { kind: 'context'; taskId: string; opsDomain: OpsDomain }
+  | { kind: 'managed-auth'; url: string }
+  | { kind: 'webapp'; url: string };
 
 function normalizeUrlPathParts(u: URL): string[] {
   const host = (u.host || '').trim();
@@ -119,6 +121,18 @@ export function parseDeepLink(url: string): ParsedDeepLink | null {
     if (parts[0] === 'context' && parts[1]) {
       const domain = normalizeOpsDomain(u.searchParams.get('domain') || 'finance');
       return { kind: 'context', taskId: decodeURIComponent(parts[1]), opsDomain: domain };
+    }
+
+    if (parts[0] === 'webapp') {
+      const target = String(u.searchParams.get('url') || '').trim();
+      if (target) return { kind: 'webapp', url: target };
+      return null;
+    }
+
+    if (parts[0] === 'managed-auth') {
+      const target = String(u.searchParams.get('url') || '').trim();
+      if (target) return { kind: 'managed-auth', url: target };
+      return null;
     }
   } catch {
     // ignore

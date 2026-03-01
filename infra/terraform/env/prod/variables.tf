@@ -63,11 +63,6 @@ variable "choreo_image" {
   default = ""
 }
 
-variable "agent_ping_image" {
-  type    = string
-  default = ""
-}
-
 variable "hybrie_image" {
   type    = string
   default = ""
@@ -118,6 +113,31 @@ variable "private_subnet_cidrs" {
   default = ["10.32.11.0/24", "10.32.12.0/24"]
 }
 
+variable "enable_nat_gateway" {
+  type    = bool
+  default = true
+}
+
+variable "nat_gateway_mode" {
+  type    = string
+  default = "single"
+
+  validation {
+    condition     = contains(["single", "per_az"], var.nat_gateway_mode)
+    error_message = "nat_gateway_mode must be one of: single, per_az."
+  }
+}
+
+variable "enable_vpc_endpoints" {
+  type    = bool
+  default = true
+}
+
+variable "ecs_log_retention_days" {
+  type    = number
+  default = 14
+}
+
 variable "service_discovery_namespace" {
   type    = string
   default = ""
@@ -125,7 +145,7 @@ variable "service_discovery_namespace" {
 
 variable "api_desired_count" {
   type    = number
-  default = 2
+  default = 1
 }
 
 variable "worker_research_desired_count" {
@@ -150,15 +170,10 @@ variable "scheduler_desired_count" {
 
 variable "sandbox_agent_desired_count" {
   type    = number
-  default = 1
+  default = 0
 }
 
 variable "choreo_desired_count" {
-  type    = number
-  default = 1
-}
-
-variable "agent_ping_desired_count" {
   type    = number
   default = 1
 }
@@ -193,29 +208,39 @@ variable "research_browser_service_desired_count" {
   default = 1
 }
 
+variable "execution_engine_desired_count" {
+  type    = number
+  default = 1
+}
+
+variable "execution_engine_enable_tool_sidecars" {
+  type    = bool
+  default = false
+}
+
 variable "accountingcli_api_desired_count" {
   type    = number
-  default = 2
+  default = 0
 }
 
 variable "accountingcli_worker_desired_count" {
   type    = number
-  default = 2
+  default = 0
 }
 
 variable "doccli_api_desired_count" {
   type    = number
-  default = 2
+  default = 0
 }
 
 variable "doccli_worker_desired_count" {
   type    = number
-  default = 2
+  default = 0
 }
 
 variable "mailcli_api_desired_count" {
   type    = number
-  default = 2
+  default = 0
 }
 
 variable "quickbooks_env" {

@@ -586,6 +586,83 @@ interface DesktopSplitViewProps {
   opsDomain?: OpsDomain;
 }
 
+const DEFAULT_TASK_FILTERS = (): TaskFiltersState => ({
+  status: [],
+  type: [],
+  confidenceRange: [0, 100],
+});
+
+function defaultViewModeForDomain(opsDomain: OpsDomain): ViewMode {
+  return opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe';
+}
+
+function sanitizeViewModeForDomain(mode: unknown, opsDomain: OpsDomain): ViewMode {
+  const value = String(mode || '').trim().toLowerCase();
+  if (value === 'list') return 'list';
+  if (value === 'kanban') return 'kanban';
+  if (value === 'swipe' && opsDomain === 'finance') return 'swipe';
+  return defaultViewModeForDomain(opsDomain);
+}
+
+type PersistedDesktopUiState = {
+  viewMode?: ViewMode;
+  filters?: TaskFiltersState;
+  focusedTaskId?: string | null;
+  showLivePopover?: boolean;
+  filtersOpen?: boolean;
+};
+
+function desktopUiStateKey(opsDomain: OpsDomain, activeProfileId?: string): string {
+  return `stimulir:desktop_ui_state:v1:${opsDomain}:${activeProfileId || 'none'}`;
+}
+
+function sanitizeFilters(value: unknown): TaskFiltersState {
+  const fallback = DEFAULT_TASK_FILTERS();
+  if (!value || typeof value !== 'object') return fallback;
+  const raw = value as Partial<TaskFiltersState>;
+  const status = Array.isArray(raw.status)
+    ? raw.status.map((item) => String(item || '').trim()).filter(Boolean)
+    : fallback.status;
+  const type = Array.isArray(raw.type)
+    ? raw.type.map((item) => String(item || '').trim()).filter(Boolean)
+    : fallback.type;
+  const min = Number(Array.isArray(raw.confidenceRange) ? raw.confidenceRange[0] : fallback.confidenceRange[0]);
+  const max = Number(Array.isArray(raw.confidenceRange) ? raw.confidenceRange[1] : fallback.confidenceRange[1]);
+  return {
+    status,
+    type,
+    confidenceRange: [
+      Number.isFinite(min) ? Math.max(0, Math.min(100, min)) : fallback.confidenceRange[0],
+      Number.isFinite(max) ? Math.max(0, Math.min(100, max)) : fallback.confidenceRange[1],
+    ],
+  };
+}
+
+function readDesktopUiState(key: string, opsDomain: OpsDomain): PersistedDesktopUiState | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedDesktopUiState;
+    return {
+      viewMode: sanitizeViewModeForDomain(parsed.viewMode, opsDomain),
+      filters: sanitizeFilters(parsed.filters),
+      focusedTaskId: parsed.focusedTaskId ? String(parsed.focusedTaskId) : null,
+      showLivePopover: Boolean(parsed.showLivePopover),
+      filtersOpen: Boolean(parsed.filtersOpen),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeDesktopUiState(key: string, value: PersistedDesktopUiState): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore
+  }
+}
+
 export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProps) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [allTasks, setAllTasks] = useState<Task[]>([]);
@@ -598,17 +675,13 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   const [isValidationChatOpen, setIsValidationChatOpen] = useState(false);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
   const [lastSelectedTaskId, setLastSelectedTaskId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
+  const [viewMode, setViewMode] = useState<ViewMode>(defaultViewModeForDomain(opsDomain));
   const [showLivePopover, setShowLivePopover] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
   const [dragOverLane, setDragOverLane] = useState<BoardLane | null>(null);
   const [isKanbanPanning, setIsKanbanPanning] = useState(false);
-  const [filters, setFilters] = useState<TaskFiltersState>({
-    status: [],
-    type: [],
-    confidenceRange: [0, 100],
-  });
+  const [filters, setFilters] = useState<TaskFiltersState>(DEFAULT_TASK_FILTERS);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
   const [keyboardHintPhase, setKeyboardHintPhase] = useState<'show' | 'fade' | 'hidden'>('show');
@@ -618,6 +691,11 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
 
   const { session } = useAuth();
   const { activeProfile } = useBusiness();
+  const continuityStateKey = useMemo(
+    () => desktopUiStateKey(opsDomain, activeProfile?.id),
+    [opsDomain, activeProfile?.id]
+  );
+  const skipNextUiPersistRef = useRef(true);
   const { addToast } = useToast();
   const navigate = useNavigate();
   const monthScope = useScopeStore((state) => state.monthScope);
@@ -660,8 +738,28 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
   }, []);
 
   useEffect(() => {
-    setViewMode(opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe');
-  }, [opsDomain]);
+    const persisted = readDesktopUiState(continuityStateKey, opsDomain);
+    setViewMode(persisted?.viewMode || defaultViewModeForDomain(opsDomain));
+    setFilters(persisted?.filters || DEFAULT_TASK_FILTERS());
+    setFocusedTaskId(persisted?.focusedTaskId || null);
+    setShowLivePopover(Boolean(persisted?.showLivePopover));
+    setIsFiltersOpen(Boolean(persisted?.filtersOpen));
+    skipNextUiPersistRef.current = true;
+  }, [continuityStateKey, opsDomain]);
+
+  useEffect(() => {
+    if (skipNextUiPersistRef.current) {
+      skipNextUiPersistRef.current = false;
+      return;
+    }
+    writeDesktopUiState(continuityStateKey, {
+      viewMode: sanitizeViewModeForDomain(viewMode, opsDomain),
+      filters,
+      focusedTaskId,
+      showLivePopover,
+      filtersOpen: isFiltersOpen,
+    });
+  }, [continuityStateKey, filters, focusedTaskId, isFiltersOpen, opsDomain, showLivePopover, viewMode]);
 
   useEffect(() => {
     const update = () => {

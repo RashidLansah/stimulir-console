@@ -45,6 +45,12 @@ interface Notification {
   created_at: string;
 }
 
+type MobileInboxPersistedState = {
+  tab?: Tab;
+  operationFilter?: 'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates';
+  search?: string;
+};
+
 export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
@@ -71,6 +77,44 @@ export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [loadingNotifications, setLoadingNotifications] = useState(false);
+  const inboxStateStorageKey = useMemo(
+    () => `stimulir:mobile_inbox_state:v1:${opsDomain}:${activeProfile?.id || 'none'}`,
+    [activeProfile?.id, opsDomain]
+  );
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(inboxStateStorageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as MobileInboxPersistedState;
+      if (parsed.tab === 'chats' || parsed.tab === 'notifications') {
+        setTab(parsed.tab);
+      }
+      if (
+        parsed.operationFilter === 'all' ||
+        parsed.operationFilter === 'month_end_close' ||
+        parsed.operationFilter === 'reporting' ||
+        parsed.operationFilter === 'forecasting' ||
+        parsed.operationFilter === 'board_updates'
+      ) {
+        setOperationFilter(parsed.operationFilter);
+      }
+      if (typeof parsed.search === 'string') {
+        setSearch(parsed.search);
+      }
+    } catch {
+      // ignore
+    }
+  }, [inboxStateStorageKey]);
+
+  useEffect(() => {
+    const next: MobileInboxPersistedState = { tab, operationFilter, search };
+    try {
+      localStorage.setItem(inboxStateStorageKey, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, [inboxStateStorageKey, operationFilter, search, tab]);
 
   const fetchNotifications = useCallback(async () => {
     setLoadingNotifications(true);

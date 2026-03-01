@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/lib/auth/auth-context';
 import { Loader2, CheckCircle } from 'lucide-react';
+import { clearReturnTo, resolvePostAuthPath } from '@/lib/navigation/continuity';
 
 export function AuthCallback() {
   const { user, loading } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [callbackError, setCallbackError] = useState<string | null>(null);
   const [graceElapsed, setGraceElapsed] = useState(false);
+  const targetPath = useMemo(() => resolvePostAuthPath(location.state), [location.state]);
 
   const parsedCallbackError = useMemo(() => {
     const searchParams = new URLSearchParams(window.location.search);
@@ -55,14 +58,15 @@ export function AuthCallback() {
     // Wait for auth state to resolve
     if (!loading) {
       if (user) {
-        // Successfully authenticated, redirect to home
-        navigate('/', { replace: true });
+        // Successfully authenticated, redirect to previous location.
+        clearReturnTo();
+        navigate(targetPath, { replace: true });
       } else if (!callbackError && (!hasOAuthPayload || graceElapsed)) {
         // Auth failed, redirect to login
         navigate('/login', { replace: true });
       }
     }
-  }, [callbackError, graceElapsed, hasOAuthPayload, user, loading, navigate]);
+  }, [callbackError, graceElapsed, hasOAuthPayload, targetPath, user, loading, navigate]);
 
   const showLoadingState = !callbackError && (loading || (hasOAuthPayload && !graceElapsed));
 

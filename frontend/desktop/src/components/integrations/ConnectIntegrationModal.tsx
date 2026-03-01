@@ -1,11 +1,18 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, ExternalLink, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { cn } from '@/lib/utils';
-import { Provider, PROVIDER_ICONS, ConnectResponse } from '@/lib/types/integration';
+import { Provider, ConnectResponse } from '@/lib/types/integration';
+import {
+  isFreshOAuthEvent,
+  OAUTH_EVENT_KEY,
+  readOAuthEvent,
+  readLatestOAuthEvent,
+  type OAuthEventPayload,
+} from '@/lib/integrations/oauth-events';
 
 interface ConnectIntegrationModalProps {
   isOpen: boolean;
@@ -16,6 +23,31 @@ interface ConnectIntegrationModalProps {
 }
 
 type Step = 'select' | 'connecting' | 'callback' | 'success' | 'error';
+
+type PersistedModalFlow = {
+  selected_provider_key?: string | null;
+  step?: Step;
+  connection_id?: string | null;
+  pending_id?: string | null;
+  error?: string | null;
+  updated_at?: string;
+};
+
+function modalFlowKey(businessProfileId: string): string {
+  return `stimulir:connect_integration_modal:v1:${businessProfileId}`;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function makePendingId(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `pending-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  }
+}
 
 export function ConnectIntegrationModal({
   isOpen,
@@ -28,10 +60,210 @@ export function ConnectIntegrationModal({
   const [step, setStep] = useState<Step>('select');
   const [error, setError] = useState<string | null>(null);
   const [connectionId, setConnectionId] = useState<string | null>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+  const popupRef = useRef<Window | null>(null);
+  const popupCheckRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const processedEventIdsRef = useRef<Set<string>>(new Set());
+  const flowStorageKey = useMemo(() => modalFlowKey(businessProfileId), [businessProfileId]);
 
   const availableProviders = providers.filter(p => p.available);
+
+  const clearPopupWatcher = useCallback(() => {
+    if (popupCheckRef.current) {
+      clearInterval(popupCheckRef.current);
+      popupCheckRef.current = null;
+    }
+  }, []);
+
+  const clearPersistedFlow = useCallback(() => {
+    try {
+      localStorage.removeItem(flowStorageKey);
+    } catch {
+      // ignore
+    }
+  }, [flowStorageKey]);
+
+  const persistFlow = useCallback((next: PersistedModalFlow) => {
+    try {
+      localStorage.setItem(flowStorageKey, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, [flowStorageKey]);
+
+  const finalizeConnection = useCallback(
+    async (providerKey: string, connId: string) => {
+      await apiClient.post('/api/v1/integrations/callback', null, {
+        params: {
+          provider: providerKey,
+          connection_id: connId,
+          business_profile_id: businessProfileId,
+        },
+      });
+    },
+    [businessProfileId]
+  );
+
+  const resetModal = useCallback(() => {
+    clearPopupWatcher();
+    popupRef.current = null;
+    setSelectedProvider(null);
+    setStep('select');
+    setError(null);
+    setConnectionId(null);
+    setPendingId(null);
+    clearPersistedFlow();
+    processedEventIdsRef.current.clear();
+  }, [clearPersistedFlow, clearPopupWatcher]);
+
+  const handleOAuthSuccess = useCallback(async (
+    providerKey: string,
+    connId: string,
+    options?: { skipFinalize?: boolean }
+  ) => {
+    if (!options?.skipFinalize) {
+      try {
+        await finalizeConnection(providerKey, connId);
+      } catch (err: any) {
+        const detail = err?.response?.data?.detail || 'Connected, but verification is still processing.';
+        addToast(String(detail), 'warning');
+      }
+    }
+
+    setStep('success');
+    setError(null);
+    clearPopupWatcher();
+    clearPersistedFlow();
+
+    setTimeout(() => {
+      onSuccess();
+      resetModal();
+    }, 2000);
+  }, [addToast, clearPersistedFlow, clearPopupWatcher, finalizeConnection, onSuccess, resetModal]);
+
+  const handleOAuthError = useCallback((errorMessage: string) => {
+    setError(errorMessage || 'OAuth authorization failed. Please try again.');
+    setStep('error');
+    clearPopupWatcher();
+  }, [clearPopupWatcher]);
+
+  const handlePopupClosed = useCallback(async (providerKey: string, connId: string) => {
+    try {
+      await finalizeConnection(providerKey, connId);
+      await handleOAuthSuccess(providerKey, connId, { skipFinalize: true });
+    } catch {
+      setError('Connection window was closed before completion. Please try again.');
+      setStep('error');
+    }
+  }, [finalizeConnection, handleOAuthSuccess]);
+
+  const processOAuthEvent = useCallback(async (payload: OAuthEventPayload | null) => {
+    if (!payload || !isFreshOAuthEvent(payload)) return;
+
+    const eventId = payload.event_id || `${payload.type}:${payload.connection_id || ''}:${payload.provider || ''}:${payload.error || ''}`;
+    if (processedEventIdsRef.current.has(eventId)) return;
+    processedEventIdsRef.current.add(eventId);
+
+    const source = String(payload.source || '').trim();
+    if (source && source !== 'connect_integration_modal') return;
+
+    const profileId = String(payload.business_profile_id || '').trim();
+    if (profileId && profileId !== businessProfileId) return;
+
+    const providerKey = String(payload.provider || selectedProvider?.key || '').trim();
+    const connId = String(payload.connection_id || connectionId || '').trim();
+
+    if (payload.type === 'OAUTH_SUCCESS') {
+      if (!providerKey || !connId) return;
+      await handleOAuthSuccess(providerKey, connId);
+      return;
+    }
+
+    if (payload.type === 'OAUTH_ERROR') {
+      handleOAuthError(String(payload.error || 'OAuth authorization failed.'));
+    }
+  }, [businessProfileId, connectionId, handleOAuthError, handleOAuthSuccess, selectedProvider?.key]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    try {
+      const raw = localStorage.getItem(flowStorageKey);
+      const parsed = raw ? (JSON.parse(raw) as PersistedModalFlow) : null;
+      if (parsed?.updated_at) {
+        const ts = Date.parse(parsed.updated_at);
+        if (Number.isFinite(ts) && Date.now() - ts <= 15 * 60 * 1000) {
+          const provider = availableProviders.find((p) => p.key === parsed.selected_provider_key) || null;
+          setSelectedProvider(provider);
+          setStep(parsed.step || 'select');
+          setConnectionId(parsed.connection_id || null);
+          setPendingId(parsed.pending_id || null);
+          setError(parsed.error || null);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    void processOAuthEvent(readLatestOAuthEvent());
+  }, [availableProviders, flowStorageKey, isOpen, processOAuthEvent]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    persistFlow({
+      selected_provider_key: selectedProvider?.key || null,
+      step,
+      connection_id: connectionId,
+      pending_id: pendingId,
+      error,
+      updated_at: nowIso(),
+    });
+  }, [connectionId, error, isOpen, pendingId, persistFlow, selectedProvider?.key, step]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      const type = String(data.type || '').trim() as OAuthEventPayload['type'];
+      if (type !== 'OAUTH_SUCCESS' && type !== 'OAUTH_ERROR') return;
+      const payload: OAuthEventPayload = {
+        type,
+        event_id: String(data.event_id || `msg-${Date.now()}-${Math.random()}`),
+        emitted_at: nowIso(),
+        source: data.source,
+        provider: data.provider,
+        connection_id: data.connectionId || data.connection_id,
+        business_profile_id: data.businessProfileId || data.business_profile_id,
+        return_to: data.returnTo || data.return_to,
+        pending_id: data.pendingId || data.pending_id,
+        error: data.error,
+      };
+      void processOAuthEvent(payload);
+    };
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== OAUTH_EVENT_KEY) return;
+      const payload = readOAuthEvent(event.newValue);
+      void processOAuthEvent(payload);
+    };
+
+    window.addEventListener('message', onMessage);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [isOpen, processOAuthEvent]);
+
+  useEffect(() => {
+    if (isOpen) return;
+    clearPopupWatcher();
+    popupRef.current = null;
+  }, [clearPopupWatcher, isOpen]);
 
   const handleProviderSelect = (provider: Provider) => {
     setSelectedProvider(provider);
@@ -39,118 +271,68 @@ export function ConnectIntegrationModal({
 
   const handleConnect = async () => {
     if (!selectedProvider) return;
-    
+
     setStep('connecting');
     setError(null);
-    
+
     try {
+      const nextPendingId = makePendingId();
+      setPendingId(nextPendingId);
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const callbackParams = new URLSearchParams({
+        source: 'connect_integration_modal',
+        business_profile_id: businessProfileId,
+        provider: selectedProvider.key,
+        return_to: returnTo,
+        pending_id: nextPendingId,
+      });
+      const redirectUri = `${window.location.origin}/integrations/callback?${callbackParams.toString()}`;
+
       // Get auth URL from backend
       const response = await apiClient.post<ConnectResponse>('/api/v1/integrations/connect', {
         provider: selectedProvider.key,
         business_profile_id: businessProfileId,
-        redirect_uri: window.location.origin + '/integrations/callback'
+        redirect_uri: redirectUri,
       });
-      
+
       const { auth_url, connection_id } = response.data;
       setConnectionId(connection_id);
-      
+
       // Open OAuth popup
       const width = 600;
       const height = 700;
       const left = window.screenX + (window.outerWidth - width) / 2;
       const top = window.screenY + (window.outerHeight - height) / 2;
-      
+
       const popup = window.open(
         auth_url,
         'Connect Integration',
         `width=${width},height=${height},left=${left},top=${top},toolbar=no,menubar=no`
       );
-      
+
       if (!popup) {
         // Popup blocked - fallback to redirect
         window.location.href = auth_url;
         return;
       }
-      
+      popupRef.current = popup;
+
       // Listen for popup close or message
       setStep('callback');
-      
-      const checkPopup = setInterval(() => {
-        if (popup.closed) {
-          clearInterval(checkPopup);
-          handlePopupClosed(connection_id);
+
+      clearPopupWatcher();
+      popupCheckRef.current = setInterval(() => {
+        if (popupRef.current?.closed) {
+          clearPopupWatcher();
+          void handlePopupClosed(selectedProvider.key, connection_id);
         }
       }, 500);
-      
-      // Also listen for postMessage from callback page
-      const handleMessage = (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
-        
-        if (event.data.type === 'OAUTH_SUCCESS') {
-          clearInterval(checkPopup);
-          popup.close();
-          handleOAuthSuccess(connection_id);
-        } else if (event.data.type === 'OAUTH_ERROR') {
-          clearInterval(checkPopup);
-          popup.close();
-          handleOAuthError(event.data.error);
-        }
-      };
-      
-      window.addEventListener('message', handleMessage);
-      
-      // Cleanup listener after 5 minutes
-      setTimeout(() => {
-        window.removeEventListener('message', handleMessage);
-        clearInterval(checkPopup);
-      }, 300000);
-      
+
     } catch (err: any) {
       console.error('Failed to initiate connection:', err);
       setError(err.response?.data?.detail || 'Failed to start connection. Please try again.');
       setStep('error');
     }
-  };
-
-  const handlePopupClosed = async (connId: string) => {
-    // Check if connection was successful by calling callback endpoint
-    try {
-      await apiClient.post('/api/v1/integrations/callback', null, {
-        params: {
-          provider: selectedProvider?.key,
-          connection_id: connId,
-          business_profile_id: businessProfileId
-        }
-      });
-      
-      handleOAuthSuccess(connId);
-    } catch (err: any) {
-      // Connection might not be complete - show error
-      setError('Connection window was closed. Please try again to complete the connection.');
-      setStep('error');
-    }
-  };
-
-  const handleOAuthSuccess = (connId: string) => {
-    setStep('success');
-    
-    // Auto-close after short delay
-    setTimeout(() => {
-      onSuccess();
-      resetModal();
-    }, 2000);
-  };
-
-  const handleOAuthError = (errorMessage: string) => {
-    setError(errorMessage || 'OAuth authorization failed. Please try again.');
-    setStep('error');
-  };
-
-  const resetModal = () => {
-    setSelectedProvider(null);
-    setStep('select');
-    setError(null);
-    setConnectionId(null);
   };
 
   const handleClose = async () => {
@@ -214,7 +396,7 @@ export function ConnectIntegrationModal({
                     <p className="text-slate-600 dark:text-slate-400 mb-6">
                       Select your accounting software to connect and sync your data.
                     </p>
-                    
+
                     <div className="space-y-3">
                       {availableProviders.map((provider) => (
                         <button
@@ -246,7 +428,7 @@ export function ConnectIntegrationModal({
                         </button>
                       ))}
                     </div>
-                    
+
                     <button
                       onClick={handleConnect}
                       disabled={!selectedProvider}
@@ -274,12 +456,12 @@ export function ConnectIntegrationModal({
                       {step === 'connecting' ? 'Connecting...' : 'Waiting for Authorization'}
                     </h3>
                     <p className="text-slate-600 dark:text-slate-400">
-                      {step === 'connecting' 
+                      {step === 'connecting'
                         ? `Opening ${selectedProvider?.display_name} authorization...`
                         : 'Please complete the authorization in the popup window.'
                       }
                     </p>
-                    
+
                     <p className="text-sm text-slate-500 mt-4">
                       Don't see the popup? Check if it was blocked by your browser.
                     </p>
@@ -326,7 +508,7 @@ export function ConnectIntegrationModal({
                     <p className="text-slate-600 dark:text-slate-400 mb-6">
                       {error}
                     </p>
-                    
+
                     <div className="flex gap-3 justify-center">
                       <button
                         onClick={resetModal}

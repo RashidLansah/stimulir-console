@@ -48,6 +48,8 @@ import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 import { PromptsManager, TracesViewer } from '@/components/admin';
+import { SignupRequests } from '@/pages/admin/SignupRequests';
+import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
 import {
   GrowthOverview,
   DemandRadar,
@@ -69,12 +71,12 @@ interface AdminStats {
 
 interface BusinessIntegration {
   provider: string;
-  status: 'active' | 'expired' | 'error' | 'disconnected' | 'pending';
+  status: string;
+  enabled: boolean;
   tenant_name: string | null;
   last_sync_at: string | null;
 }
 const ACCOUNTING_PROVIDER_SET = new Set(['xero', 'quickbooks', 'free_agent']);
-const PREVIEW_PROVIDER_SET = new Set(['outlook', 'quickbooks', 'free_agent']);
 
 interface BusinessSummary {
   id: string;
@@ -83,7 +85,55 @@ interface BusinessSummary {
   member_count: number;
   task_count: number;
   created_at: string;
+  integrations_enabled: boolean;
   integration: BusinessIntegration | null;
+}
+
+interface AdminIntegrationConnection {
+  id: string;
+  business_profile_id: string;
+  business_name: string | null;
+  provider: string;
+  source: string;
+  connection_id: string;
+  tenant_name: string | null;
+  status: string;
+  enabled: boolean;
+  business_integrations_enabled: boolean;
+  business_provider_enabled: boolean;
+  platform_provider_enabled: boolean;
+  effective_enabled: boolean;
+  error_message: string | null;
+  connected_at: string | null;
+  last_sync_at: string | null;
+  connected_by_email: string | null;
+}
+
+interface PlatformProviderToggle {
+  provider: string;
+  enabled: boolean;
+  is_preview: boolean;
+}
+
+interface BusinessProviderToggle {
+  provider: string;
+  business_enabled: boolean;
+  platform_enabled: boolean;
+  effective_enabled: boolean;
+}
+
+function normalizeBusinessSummary(raw: any): BusinessSummary {
+  const integration = raw?.integration
+    ? {
+        ...raw.integration,
+        enabled: raw.integration.enabled !== false,
+      }
+    : null;
+  return {
+    ...raw,
+    integrations_enabled: raw?.integrations_enabled !== false,
+    integration,
+  };
 }
 
 interface IntegrationHealth {
@@ -183,6 +233,20 @@ const PROVIDER_LABELS: Record<string, string> = {
   notion_mcp: 'Notion',
 };
 const PROVIDER_ORDER = ['xero', 'quickbooks', 'free_agent', 'gmail', 'outlook', 'github_mcp', 'linear_mcp', 'notion_mcp'] as const;
+const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview: boolean }> = {
+  xero: { enabled: true, is_preview: false },
+  quickbooks: { enabled: true, is_preview: true },
+  free_agent: { enabled: true, is_preview: true },
+  gmail: { enabled: true, is_preview: false },
+  outlook: { enabled: false, is_preview: true },
+  github_mcp: { enabled: true, is_preview: false },
+  linear_mcp: { enabled: true, is_preview: false },
+  notion_mcp: { enabled: true, is_preview: false },
+};
+
+function getProviderDefaults(provider: string): { enabled: boolean; is_preview: boolean } {
+  return PLATFORM_PROVIDER_DEFAULTS[provider] || { enabled: false, is_preview: false };
+}
 
 function formatProviderLabel(provider: string): string {
   if (PROVIDER_LABELS[provider]) return PROVIDER_LABELS[provider];
@@ -238,7 +302,7 @@ interface WorkerOverview {
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
+const ADMIN_TABS = ['businesses', 'users', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
@@ -253,7 +317,7 @@ export function AdminDashboard() {
   const [businesses, setBusinesses] = useState<BusinessSummary[]>(() => {
     try {
       const cached = sessionStorage.getItem(CACHE_KEY_BUSINESSES);
-      return cached ? JSON.parse(cached) : [];
+      return cached ? (JSON.parse(cached) as any[]).map(normalizeBusinessSummary) : [];
     } catch { return []; }
   });
   const [loading, setLoading] = useState(!sessionStorage.getItem(CACHE_KEY_STATS));
@@ -268,6 +332,14 @@ export function AdminDashboard() {
   const [telemetry, setTelemetry] = useState<SyncTelemetry | null>(null);
   const [alerts, setAlerts] = useState<AdminAlert[]>([]);
   const [recentFailures, setRecentFailures] = useState<RecentFailure[]>([]);
+  const [integrationConnections, setIntegrationConnections] = useState<AdminIntegrationConnection[]>([]);
+  const [platformProviderToggles, setPlatformProviderToggles] = useState<PlatformProviderToggle[]>([]);
+  const [togglingPlatformProvider, setTogglingPlatformProvider] = useState<string | null>(null);
+  const [togglingPlatformProviderPreview, setTogglingPlatformProviderPreview] = useState<string | null>(null);
+  const [togglingBusinessId, setTogglingBusinessId] = useState<string | null>(null);
+  const [businessProviderToggles, setBusinessProviderToggles] = useState<BusinessProviderToggle[]>([]);
+  const [loadingBusinessProviderToggles, setLoadingBusinessProviderToggles] = useState(false);
+  const [togglingBusinessProvider, setTogglingBusinessProvider] = useState<string | null>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
 
   // Worker oversight state
@@ -408,12 +480,13 @@ export function AdminDashboard() {
         apiClient.get('/api/v1/admin/stats'),
         apiClient.get('/api/v1/admin/businesses')
       ]);
+      const normalizedBusinesses = (bizRes.data || []).map(normalizeBusinessSummary);
       setStats(statsRes.data);
-      setBusinesses(bizRes.data);
+      setBusinesses(normalizedBusinesses);
       // Cache for instant display on next visit
       try {
         sessionStorage.setItem(CACHE_KEY_STATS, JSON.stringify(statsRes.data));
-        sessionStorage.setItem(CACHE_KEY_BUSINESSES, JSON.stringify(bizRes.data));
+        sessionStorage.setItem(CACHE_KEY_BUSINESSES, JSON.stringify(normalizedBusinesses));
       } catch { /* Ignore storage errors */ }
     } catch (error) {
       console.error('Failed to fetch admin data:', error);
@@ -426,16 +499,52 @@ export function AdminDashboard() {
   const fetchIntegrationData = async () => {
     setLoadingIntegrations(true);
     try {
-      const [healthRes, telemetryRes, alertsRes, failuresRes] = await Promise.all([
+      const [
+        healthRes,
+        telemetryRes,
+        alertsRes,
+        failuresRes,
+        connectionsRes,
+        platformProvidersRes,
+      ] = await Promise.allSettled([
         apiClient.get('/api/v1/admin/integrations/health'),
         apiClient.get('/api/v1/admin/telemetry'),
         apiClient.get('/api/v1/admin/alerts', { params: { status: 'active' } }),
-        apiClient.get('/api/v1/admin/telemetry/failures', { params: { limit: 10 } })
+        apiClient.get('/api/v1/admin/telemetry/failures', { params: { limit: 10 } }),
+        apiClient.get('/api/v1/admin/integrations'),
+        apiClient.get('/api/v1/admin/integrations/providers'),
       ]);
-      setIntegrationHealth(healthRes.data);
-      setTelemetry(telemetryRes.data);
-      setAlerts(alertsRes.data);
-      setRecentFailures(failuresRes.data);
+
+      if (healthRes.status === 'fulfilled') {
+        setIntegrationHealth(healthRes.value.data);
+      } else {
+        console.error('Failed to fetch integration health:', healthRes.reason);
+      }
+      if (telemetryRes.status === 'fulfilled') {
+        setTelemetry(telemetryRes.value.data);
+      } else {
+        console.error('Failed to fetch integration telemetry:', telemetryRes.reason);
+      }
+      if (alertsRes.status === 'fulfilled') {
+        setAlerts(alertsRes.value.data || []);
+      } else {
+        console.error('Failed to fetch integration alerts:', alertsRes.reason);
+      }
+      if (failuresRes.status === 'fulfilled') {
+        setRecentFailures(failuresRes.value.data || []);
+      } else {
+        console.error('Failed to fetch integration failures:', failuresRes.reason);
+      }
+      if (connectionsRes.status === 'fulfilled') {
+        setIntegrationConnections(connectionsRes.value.data || []);
+      } else {
+        console.error('Failed to fetch integration connections:', connectionsRes.reason);
+      }
+      if (platformProvidersRes.status === 'fulfilled') {
+        setPlatformProviderToggles(platformProvidersRes.value.data || []);
+      } else {
+        console.error('Failed to fetch platform provider toggles:', platformProvidersRes.reason);
+      }
     } catch (error) {
       console.error('Failed to fetch integration data:', error);
     } finally {
@@ -536,6 +645,123 @@ export function AdminDashboard() {
       }
     } catch (error: any) {
       addToast(error.response?.data?.detail || 'Failed to disconnect', 'error');
+    }
+  };
+
+  const fetchBusinessProviderToggles = async (businessId: string) => {
+    setLoadingBusinessProviderToggles(true);
+    try {
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/integrations/providers`);
+      setBusinessProviderToggles(res.data || []);
+    } catch (error) {
+      console.error('Failed to fetch business provider toggles:', error);
+      addToast('Failed to load business provider toggles', 'error');
+    } finally {
+      setLoadingBusinessProviderToggles(false);
+    }
+  };
+
+  const handleTogglePlatformProvider = async (provider: string, enabled: boolean) => {
+    setTogglingPlatformProvider(provider);
+    try {
+      await apiClient.put(`/api/v1/admin/integrations/providers/${provider}/enabled`, { enabled });
+      setPlatformProviderToggles((prev) => {
+        if (prev.some((item) => item.provider === provider)) {
+          return prev.map((item) => (item.provider === provider ? { ...item, enabled } : item));
+        }
+        return [...prev, { provider, enabled, is_preview: getProviderDefaults(provider).is_preview }];
+      });
+      addToast(
+        `Platform provider ${formatProviderLabel(provider)} ${enabled ? 'enabled' : 'disabled'}`,
+        'success'
+      );
+      if (selectedBusiness) {
+        await fetchBusinessProviderToggles(selectedBusiness.id);
+      }
+      await fetchIntegrationData();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update platform provider toggle', 'error');
+    } finally {
+      setTogglingPlatformProvider(null);
+    }
+  };
+
+  const handleTogglePlatformProviderPreview = async (provider: string, isPreview: boolean) => {
+    setTogglingPlatformProviderPreview(provider);
+    try {
+      await apiClient.put(`/api/v1/admin/integrations/providers/${provider}/preview`, { is_preview: isPreview });
+      setPlatformProviderToggles((prev) => {
+        if (prev.some((item) => item.provider === provider)) {
+          return prev.map((item) => (item.provider === provider ? { ...item, is_preview: isPreview } : item));
+        }
+        return [...prev, { provider, enabled: getProviderDefaults(provider).enabled, is_preview: isPreview }];
+      });
+      addToast(
+        `${formatProviderLabel(provider)} preview ${isPreview ? 'enabled' : 'disabled'}`,
+        'success'
+      );
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update provider preview state', 'error');
+    } finally {
+      setTogglingPlatformProviderPreview(null);
+    }
+  };
+
+  const handleToggleBusinessIntegrationsEnabled = async (businessId: string, enabled: boolean) => {
+    setTogglingBusinessId(businessId);
+    try {
+      await apiClient.put(`/api/v1/admin/businesses/${businessId}/integrations-enabled`, { enabled });
+      setBusinesses((prev) =>
+        prev.map((biz) => (biz.id === businessId ? { ...biz, integrations_enabled: enabled } : biz))
+      );
+      if (selectedBusiness?.id === businessId) {
+        setSelectedBusiness({ ...selectedBusiness, integrations_enabled: enabled });
+      }
+      addToast(`Business integrations ${enabled ? 'enabled' : 'disabled'}`, 'success');
+      if (selectedBusiness?.id === businessId) {
+        await fetchBusinessProviderToggles(businessId);
+      }
+      await fetchIntegrationData();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update business integration state', 'error');
+    } finally {
+      setTogglingBusinessId(null);
+    }
+  };
+
+  const handleToggleBusinessProvider = async (businessId: string, provider: string, enabled: boolean) => {
+    setTogglingBusinessProvider(provider);
+    try {
+      await apiClient.put(`/api/v1/admin/businesses/${businessId}/integrations/providers/${provider}/enabled`, { enabled });
+      setBusinessProviderToggles((prev) => {
+        if (prev.some((item) => item.provider === provider)) {
+          return prev.map((item) => (
+            item.provider === provider
+              ? { ...item, business_enabled: enabled, effective_enabled: enabled && item.platform_enabled }
+              : item
+          ));
+        }
+        const platformEnabled =
+          platformProviderToggleMap.get(provider)?.enabled ?? getProviderDefaults(provider).enabled;
+        return [
+          ...prev,
+          {
+            provider,
+            business_enabled: enabled,
+            platform_enabled: platformEnabled,
+            effective_enabled: enabled && platformEnabled,
+          },
+        ];
+      });
+      addToast(
+        `${formatProviderLabel(provider)} ${enabled ? 'enabled' : 'disabled'} for business`,
+        'success'
+      );
+      await fetchIntegrationData();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update business provider toggle', 'error');
+    } finally {
+      setTogglingBusinessProvider(null);
     }
   };
 
@@ -842,6 +1068,7 @@ export function AdminDashboard() {
   useEffect(() => {
     if (selectedBusiness) {
       fetchTaskStats(selectedBusiness.id);
+      fetchBusinessProviderToggles(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
       setTaskStatusFilter('');
@@ -851,8 +1078,17 @@ export function AdminDashboard() {
       setShowTasksList(false);
       setTasksList([]);
       setSelectedTaskIds(new Set());
+      setBusinessProviderToggles([]);
     }
   }, [selectedBusiness?.id]);
+
+  useEffect(() => {
+    if (!selectedBusiness) return;
+    const updatedBusiness = businesses.find((biz) => biz.id === selectedBusiness.id);
+    if (updatedBusiness) {
+      setSelectedBusiness(updatedBusiness);
+    }
+  }, [businesses, selectedBusiness]);
 
   // Close growth dropdown when clicking outside or switching tabs
   useEffect(() => {
@@ -924,6 +1160,67 @@ export function AdminDashboard() {
     b.owner_email?.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
+  const displayedPlatformProviderToggles = useMemo<PlatformProviderToggle[]>(() => {
+    const byProvider = new Map(platformProviderToggles.map((item) => [item.provider, item]));
+    const providers = [
+      ...new Set([
+        ...PROVIDER_ORDER,
+        ...integrationConnections.map((connection) => connection.provider),
+        ...platformProviderToggles.map((toggle) => toggle.provider),
+      ]),
+    ];
+
+    return providers.map((provider) => byProvider.get(provider) || { provider, ...getProviderDefaults(provider) });
+  }, [platformProviderToggles, integrationConnections]);
+
+  const platformProviderToggleMap = useMemo(
+    () => new Map(displayedPlatformProviderToggles.map((item) => [item.provider, item])),
+    [displayedPlatformProviderToggles]
+  );
+
+  const displayedBusinessProviderToggles = useMemo<BusinessProviderToggle[]>(() => {
+    const byProvider = new Map(businessProviderToggles.map((item) => [item.provider, item]));
+    const providers = [
+      ...new Set([
+        ...PROVIDER_ORDER,
+        ...businessProviderToggles.map((toggle) => toggle.provider),
+        ...(selectedBusiness?.integration?.provider ? [selectedBusiness.integration.provider] : []),
+      ]),
+    ];
+
+    return providers.map((provider) => {
+      const existing = byProvider.get(provider);
+      if (existing) return existing;
+      const defaults = getProviderDefaults(provider);
+      const platformEnabled =
+        platformProviderToggleMap.get(provider)?.enabled ?? defaults.enabled;
+      return {
+        provider,
+        business_enabled: defaults.enabled,
+        platform_enabled: platformEnabled,
+        effective_enabled: defaults.enabled && platformEnabled,
+      };
+    });
+  }, [
+    businessProviderToggles,
+    platformProviderToggleMap,
+    selectedBusiness?.integration?.provider,
+  ]);
+
+  const selectedBusinessProviderGate = useMemo<BusinessProviderToggle | null>(() => {
+    const provider = selectedBusiness?.integration?.provider;
+    if (!provider) return null;
+    return (
+      displayedBusinessProviderToggles.find((item) => item.provider === provider) || null
+    );
+  }, [displayedBusinessProviderToggles, selectedBusiness?.integration?.provider]);
+
+  const selectedBusinessIntegrationEnabled =
+    !!selectedBusiness?.integration &&
+    selectedBusiness.integrations_enabled &&
+    selectedBusiness.integration.enabled &&
+    (selectedBusinessProviderGate?.effective_enabled ?? true);
+
   // Show loading state ONLY on first ever visit (no cached verification)
   // If we have cached superadmin status OR stats, skip the loading screen entirely
   const isSuperadmin = user ? (user as any).is_superadmin : undefined;
@@ -994,19 +1291,6 @@ export function AdminDashboard() {
 
             <div className="flex items-center gap-4">
               <Link
-                to="/admin/signup-requests"
-                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
-              >
-                Signup Requests
-              </Link>
-              <Link
-                to="/admin/console-users"
-                className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
-              >
-                Console Users
-              </Link>
-              <div className="h-8 w-px bg-border" />
-              <Link
                 to="/"
                 className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
               >
@@ -1028,6 +1312,18 @@ export function AdminDashboard() {
             >
               <Building2 className="w-4 h-4 inline-block mr-2" />
               Businesses
+            </button>
+            <button
+              onClick={() => navigate('/admin/users')}
+              className={cn(
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
+                activeTab === 'users'
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
+              )}
+            >
+              <Users className="w-4 h-4 inline-block mr-2" />
+              Users
             </button>
             <button
               onClick={() => navigate('/admin/integrations')}
@@ -1091,6 +1387,13 @@ export function AdminDashboard() {
         activeTab === 'growth' ? "max-w-[92rem]" : "max-w-7xl",
         activeTab === 'growth' && growthView === 'chat' ? "pb-4" : "pb-20"
       )}>
+        {activeTab === 'users' && (
+          <div className="space-y-8">
+            <SignupRequests embedded />
+            <ConsoleUsers embedded />
+          </div>
+        )}
+
         {activeTab === 'businesses' && (
           <>
             {/* Stats Grid */}
@@ -1257,7 +1560,7 @@ export function AdminDashboard() {
             ) : (
               <>
                 {/* Integration Health Stats */}
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-4 mb-8">
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
@@ -1300,6 +1603,16 @@ export function AdminDashboard() {
 
                   <div className="bg-card border border-border p-5 rounded-2xl">
                     <div className="flex items-center gap-3 mb-3">
+                      <div className="p-2 bg-amber-100 dark:bg-amber-900/30 rounded-lg">
+                        <Pause className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+                      </div>
+                      <span className="text-sm font-medium text-muted-foreground">Disabled</span>
+                    </div>
+                    <p className="text-3xl font-bold text-amber-600">{integrationHealth?.by_status?.disabled || 0}</p>
+                  </div>
+
+                  <div className="bg-card border border-border p-5 rounded-2xl">
+                    <div className="flex items-center gap-3 mb-3">
                       <div className="p-2 bg-purple-100 dark:bg-purple-900/30 rounded-lg">
                         <Activity className="w-5 h-5 text-purple-600 dark:text-purple-400" />
                       </div>
@@ -1320,11 +1633,10 @@ export function AdminDashboard() {
                         ...PROVIDER_ORDER.map((provider) => [provider, integrationHealth?.by_provider?.[provider] ?? 0] as const),
                         ...Object.entries(integrationHealth?.by_provider || {}).filter(
                           ([provider]) =>
-                            provider !== 'sage' &&
                             !PROVIDER_ORDER.includes(provider as (typeof PROVIDER_ORDER)[number])
                         ),
                       ].map(([provider, count]) => {
-                        const isPreviewProvider = PREVIEW_PROVIDER_SET.has(provider);
+                        const isPreviewProvider = platformProviderToggleMap.get(provider)?.is_preview ?? false;
                         return (
                         <div key={provider} className="flex items-center justify-between">
                           <div className="flex items-center gap-3">
@@ -1422,6 +1734,66 @@ export function AdminDashboard() {
                   </div>
                 </div>
 
+                {/* Platform Provider Toggles */}
+                <div className="mb-8 bg-card border border-border rounded-2xl overflow-hidden">
+                  <div className="px-6 py-4 border-b border-border">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider">
+                      Platform Provider Toggles
+                    </h3>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 p-4">
+                    {displayedPlatformProviderToggles.map((providerToggle) => (
+                      <div
+                        key={providerToggle.provider}
+                        className="rounded-xl border border-border bg-secondary/20 px-3 py-3"
+                      >
+                        <div className="mb-2 flex items-center gap-2">
+                          {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
+                            <McpProviderLogo provider={providerToggle.provider} />
+                          ) : PROVIDER_ICONS[providerToggle.provider] ? (
+                            <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5" />
+                          ) : (
+                            <Link2 className="h-4 w-4 text-muted-foreground" />
+                          )}
+                          <span className="text-sm font-semibold">{formatProviderLabel(providerToggle.provider)}</span>
+                          {providerToggle.is_preview ? (
+                            <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Preview
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center justify-between mb-2">
+                          <span
+                            className={cn(
+                              "text-[10px] font-semibold uppercase tracking-wide",
+                              providerToggle.enabled ? "text-green-700" : "text-red-700"
+                            )}
+                          >
+                            {providerToggle.enabled ? 'Enabled' : 'Disabled'}
+                          </span>
+                          <ToggleSwitch
+                            checked={providerToggle.enabled}
+                            disabled={togglingPlatformProvider === providerToggle.provider}
+                            onChange={(checked) => handleTogglePlatformProvider(providerToggle.provider, checked)}
+                            ariaLabel={`Toggle ${formatProviderLabel(providerToggle.provider)} at platform level`}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            Preview Label
+                          </span>
+                          <ToggleSwitch
+                            checked={providerToggle.is_preview}
+                            disabled={togglingPlatformProviderPreview === providerToggle.provider}
+                            onChange={(checked) => handleTogglePlatformProviderPreview(providerToggle.provider, checked)}
+                            ariaLabel={`Toggle preview label for ${formatProviderLabel(providerToggle.provider)}`}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Recent Sync Failures */}
                 <div className="bg-card border border-border rounded-2xl overflow-hidden">
                   <div className="px-6 py-4 border-b border-border">
@@ -1459,6 +1831,115 @@ export function AdminDashboard() {
                       </div>
                     )}
                   </div>
+                </div>
+
+                {/* Integration Connections */}
+                <div className="mt-8 bg-card border border-border rounded-2xl overflow-hidden">
+                  <div className="px-6 py-4 border-b border-border flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider">
+                      Integration Connections
+                    </h3>
+                    <span className="text-xs text-muted-foreground">
+                      {integrationConnections.length} total
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="bg-secondary/30 text-left text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                          <th className="px-6 py-3">Business</th>
+                          <th className="px-6 py-3">Provider</th>
+                          <th className="px-6 py-3">Source</th>
+                          <th className="px-6 py-3">Status</th>
+                          <th className="px-6 py-3">Last Sync</th>
+                          <th className="px-6 py-3">Scope Gates</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {integrationConnections.map((connection) => {
+                          const effectiveDisabled = !connection.effective_enabled;
+                          return (
+                            <tr key={connection.id} className="hover:bg-secondary/10 transition-colors">
+                              <td className="px-6 py-3">
+                                <div className="font-medium">{connection.business_name || 'Unknown business'}</div>
+                                <div className="text-[10px] text-muted-foreground font-mono">
+                                  {connection.business_profile_id}
+                                </div>
+                              </td>
+                              <td className="px-6 py-3">
+                                <div className="flex items-center gap-2">
+                                  {connection.provider === 'github_mcp' || connection.provider === 'linear_mcp' || connection.provider === 'notion_mcp' ? (
+                                    <McpProviderLogo provider={connection.provider} />
+                                  ) : PROVIDER_ICONS[connection.provider] ? (
+                                    <img src={PROVIDER_ICONS[connection.provider]} alt={connection.provider} className="w-5 h-5" />
+                                  ) : (
+                                    <Link2 className="w-4 h-4 text-muted-foreground" />
+                                  )}
+                                  <span className="text-sm font-medium">
+                                    {connection.tenant_name || formatProviderLabel(connection.provider)}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="px-6 py-3 text-xs uppercase tracking-wide text-muted-foreground">
+                                {connection.source}
+                              </td>
+                              <td className="px-6 py-3">
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wide",
+                                    effectiveDisabled && "bg-amber-100 text-amber-700",
+                                    !effectiveDisabled && connection.status === 'active' && "bg-green-100 text-green-700",
+                                    !effectiveDisabled && connection.status === 'error' && "bg-red-100 text-red-700",
+                                    !effectiveDisabled && connection.status === 'expired' && "bg-yellow-100 text-yellow-700",
+                                    !effectiveDisabled && !['active', 'error', 'expired'].includes(connection.status) && "bg-secondary text-muted-foreground"
+                                  )}
+                                >
+                                  {effectiveDisabled ? 'disabled' : connection.status}
+                                </span>
+                              </td>
+                              <td className="px-6 py-3 text-xs text-muted-foreground">
+                                {connection.last_sync_at ? new Date(connection.last_sync_at).toLocaleString() : '—'}
+                              </td>
+                              <td className="px-6 py-3">
+                                <div className="flex flex-wrap gap-1">
+                                  <span className={cn(
+                                    "rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                                    connection.platform_provider_enabled ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
+                                  )}>
+                                    Platform {connection.platform_provider_enabled ? 'On' : 'Off'}
+                                  </span>
+                                  <span className={cn(
+                                    "rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                                    connection.business_integrations_enabled ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
+                                  )}>
+                                    Business {connection.business_integrations_enabled ? 'On' : 'Off'}
+                                  </span>
+                                  <span className={cn(
+                                    "rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                                    connection.business_provider_enabled ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
+                                  )}>
+                                    Provider {connection.business_provider_enabled ? 'On' : 'Off'}
+                                  </span>
+                                  <span className={cn(
+                                    "rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
+                                    connection.enabled ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"
+                                  )}>
+                                    Connection {connection.enabled ? 'On' : 'Off'}
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {integrationConnections.length === 0 && (
+                    <div className="py-10 text-center text-muted-foreground">
+                      <Link2Off className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                      <p className="text-sm">No integrations found.</p>
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -1963,23 +2444,23 @@ export function AdminDashboard() {
         )}
       </AnimatePresence>
 
-      {/* Business Detail Panel */}
+      {/* Business Settings Popover */}
       <AnimatePresence>
         {selectedBusiness && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm"
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center px-4"
             onClick={() => setSelectedBusiness(null)}
           >
             <motion.div
-              initial={{ x: '100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '100%' }}
-              transition={{ type: 'spring', damping: 30, stiffness: 300 }}
+              initial={{ y: 20, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 20, opacity: 0 }}
+              transition={{ type: 'spring', damping: 24, stiffness: 260 }}
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-0 h-full w-full max-w-md bg-card border-l border-border shadow-2xl overflow-y-auto"
+              className="w-full max-w-3xl bg-card border border-border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
             >
               {/* Panel Header */}
               <div className="sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10">
@@ -1995,7 +2476,7 @@ export function AdminDashboard() {
                 </button>
               </div>
 
-              <div className="p-6 space-y-6">
+              <div className="flex-1 overflow-y-auto p-6 space-y-6">
                 {/* Business Info */}
                 <div className="space-y-3">
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
@@ -2040,16 +2521,40 @@ export function AdminDashboard() {
                   </div>
                 </div>
 
-                {/* Integration Status */}
+                {/* Integration Controls */}
                 <div className="space-y-3">
                   <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
-                    Integration Status
+                    Integration Controls
                   </h3>
+                  <div className="flex items-center justify-between gap-3 p-3 bg-secondary/30 rounded-lg border border-border">
+                    <div>
+                      <p className="text-xs text-muted-foreground uppercase tracking-wide">Business Master Switch</p>
+                      <p className="text-sm font-medium">Gate all providers for this business</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={cn(
+                          "text-[10px] font-semibold uppercase tracking-wide",
+                          selectedBusiness.integrations_enabled ? "text-green-700" : "text-red-700"
+                        )}
+                      >
+                        {selectedBusiness.integrations_enabled ? 'On' : 'Off'}
+                      </span>
+                      <ToggleSwitch
+                        checked={selectedBusiness.integrations_enabled}
+                        disabled={togglingBusinessId === selectedBusiness.id}
+                        onChange={(checked) => handleToggleBusinessIntegrationsEnabled(selectedBusiness.id, checked)}
+                        ariaLabel={`Toggle integrations for ${selectedBusiness.name}`}
+                      />
+                    </div>
+                  </div>
 
                   {selectedBusiness.integration ? (
                     <div className={cn(
                       "p-4 rounded-xl border-2",
-                      selectedBusiness.integration.status === 'active'
+                      !selectedBusinessIntegrationEnabled
+                        ? "bg-amber-50 border-amber-200 dark:bg-amber-950/30 dark:border-amber-800"
+                        : selectedBusiness.integration.status === 'active'
                         ? "bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800"
                         : selectedBusiness.integration.status === 'expired'
                           ? "bg-yellow-50 border-yellow-200 dark:bg-yellow-950/30 dark:border-yellow-800"
@@ -2073,14 +2578,22 @@ export function AdminDashboard() {
                           </p>
                           <p className={cn(
                             "text-sm flex items-center gap-1",
-                            selectedBusiness.integration.status === 'active' && "text-green-700",
-                            selectedBusiness.integration.status === 'expired' && "text-yellow-700",
-                            selectedBusiness.integration.status === 'error' && "text-red-700"
+                            !selectedBusinessIntegrationEnabled && "text-amber-700",
+                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'active' && "text-green-700",
+                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'expired' && "text-yellow-700",
+                            selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'error' && "text-red-700"
                           )}>
-                            {selectedBusiness.integration.status === 'active' && <CheckCircle2 className="w-4 h-4" />}
-                            {selectedBusiness.integration.status === 'expired' && <AlertCircle className="w-4 h-4" />}
-                            {selectedBusiness.integration.status === 'error' && <XCircle className="w-4 h-4" />}
-                            <span className="capitalize">{selectedBusiness.integration.status}</span>
+                            {!selectedBusinessIntegrationEnabled ? (
+                              <Pause className="w-4 h-4" />
+                            ) : null}
+                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'active' && <CheckCircle2 className="w-4 h-4" />}
+                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'expired' && <AlertCircle className="w-4 h-4" />}
+                            {selectedBusinessIntegrationEnabled && selectedBusiness.integration.status === 'error' && <XCircle className="w-4 h-4" />}
+                            <span className="capitalize">
+                              {!selectedBusinessIntegrationEnabled
+                                ? 'disabled'
+                                : selectedBusiness.integration.status}
+                            </span>
                           </p>
                         </div>
                       </div>
@@ -2096,7 +2609,11 @@ export function AdminDashboard() {
                       <div className="space-y-2">
                         <button
                           onClick={() => handleAdminResync(selectedBusiness)}
-                          disabled={syncing || selectedBusiness.integration.status !== 'active'}
+                          disabled={
+                            syncing ||
+                            selectedBusiness.integration.status !== 'active' ||
+                            !selectedBusinessIntegrationEnabled
+                          }
                           className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 disabled:opacity-50"
                         >
                           <RefreshCw className={cn("w-4 h-4", syncing && "animate-spin")} />
@@ -2117,6 +2634,64 @@ export function AdminDashboard() {
                       <p className="text-sm text-muted-foreground">No integration connected</p>
                     </div>
                   )}
+
+                  <div className="rounded-xl border border-border bg-secondary/10 p-3">
+                    <p className="mb-3 text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                      Per-Provider Toggles
+                    </p>
+                    {loadingBusinessProviderToggles ? (
+                      <div className="py-4 text-center">
+                        <RefreshCw className="mx-auto h-4 w-4 animate-spin text-muted-foreground" />
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {displayedBusinessProviderToggles.map((providerToggle) => (
+                          <div
+                            key={providerToggle.provider}
+                            className="flex items-center justify-between rounded-lg border border-border/60 bg-card/50 px-3 py-2"
+                          >
+                            <div className="flex items-center gap-2">
+                              {providerToggle.provider === 'github_mcp' || providerToggle.provider === 'linear_mcp' || providerToggle.provider === 'notion_mcp' ? (
+                                <McpProviderLogo provider={providerToggle.provider} />
+                              ) : PROVIDER_ICONS[providerToggle.provider] ? (
+                                <img src={PROVIDER_ICONS[providerToggle.provider]} alt={providerToggle.provider} className="h-5 w-5" />
+                              ) : (
+                                <Link2 className="h-4 w-4 text-muted-foreground" />
+                              )}
+                              <div>
+                                <p className="text-sm font-medium flex items-center gap-2">
+                                  <span>{formatProviderLabel(providerToggle.provider)}</span>
+                                  {platformProviderToggleMap.get(providerToggle.provider)?.is_preview ? (
+                                    <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                      Preview
+                                    </span>
+                                  ) : null}
+                                </p>
+                                <p className={cn(
+                                  "text-[10px] uppercase tracking-wide",
+                                  providerToggle.effective_enabled ? "text-green-700" : "text-amber-700"
+                                )}>
+                                  {providerToggle.platform_enabled ? (providerToggle.business_enabled ? 'enabled' : 'disabled by business') : 'disabled by platform'}
+                                </p>
+                              </div>
+                            </div>
+                            <ToggleSwitch
+                              checked={providerToggle.effective_enabled}
+                              disabled={
+                                togglingBusinessProvider === providerToggle.provider ||
+                                !providerToggle.platform_enabled ||
+                                !selectedBusiness.integrations_enabled
+                              }
+                              onChange={(checked) =>
+                                handleToggleBusinessProvider(selectedBusiness.id, providerToggle.provider, checked)
+                              }
+                              ariaLabel={`Toggle ${formatProviderLabel(providerToggle.provider)} for ${selectedBusiness.name}`}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Task Management */}
@@ -2433,5 +3008,39 @@ function AdminStatCard({ label, value, icon, trend, trendUp }: {
       <div className="text-3xl font-bold mb-1">{value}</div>
       <p className="text-sm text-muted-foreground font-medium">{label}</p>
     </div>
+  );
+}
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  disabled = false,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  ariaLabel: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        "inline-flex h-5 w-9 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+        checked ? "border-primary bg-primary/80" : "border-border bg-muted"
+      )}
+    >
+      <span
+        className={cn(
+          "h-4 w-4 rounded-full bg-background shadow-sm transition-transform",
+          checked ? "translate-x-4" : "translate-x-0.5"
+        )}
+      />
+    </button>
   );
 }

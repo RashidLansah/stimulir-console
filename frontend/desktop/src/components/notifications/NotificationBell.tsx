@@ -1,12 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Bell, Check, X, MessageSquare, AlertCircle, CheckCircle, RefreshCw, Zap, Link2, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useBusiness } from '@/lib/business-context';
 import apiClient from '@/lib/api/client';
 import { AgentInputForm } from '../context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -93,6 +94,7 @@ interface NotificationBellProps {
 
 export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -102,6 +104,11 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const lastUnreadCountRef = useRef<number | null>(null);
   const lastNotifiedIdRef = useRef<string | null>(null);
   const { activeProfile } = useBusiness();
+  const continuityKey = useMemo(
+    () => `stimulir:popover:notification_bell:v1:${activeProfile?.id || 'none'}:${location.pathname}`,
+    [activeProfile?.id, location.pathname]
+  );
+  const hasRestoredContinuityRef = useRef(false);
 
   const isElectron = typeof window !== 'undefined' && Boolean((window as any).electron?.ipcRenderer?.send);
 
@@ -110,6 +117,21 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
   const [selectedContextRequest, setSelectedContextRequest] = useState<ContextRequest | null>(null);
   const [loadingContextRequest, setLoadingContextRequest] = useState(false);
   const { alert } = useAppDialog();
+
+  useEffect(() => {
+    const persisted = readOverlayState<{ is_open?: boolean }>(continuityKey);
+    if (persisted) {
+      setIsOpen(Boolean(persisted.is_open));
+    }
+    hasRestoredContinuityRef.current = true;
+  }, [continuityKey]);
+
+  useEffect(() => {
+    if (!hasRestoredContinuityRef.current) return;
+    writeOverlayState(continuityKey, {
+      is_open: isOpen,
+    });
+  }, [continuityKey, isOpen]);
 
   // Close on click outside
   useEffect(() => {

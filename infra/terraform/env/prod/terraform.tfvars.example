@@ -18,8 +18,6 @@ cloudfront_certificate_arn = ""
 image_tag = "latest"
 # Optional override for Choreo server image (full image URI)
 choreo_image = ""
-# Optional override for Agent-Ping daemon image (full image URI)
-agent_ping_image = ""
 # Optional overrides for tool-service images (full image URI)
 mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.3"
 accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.2"
@@ -30,21 +28,32 @@ doccli_worker_image         = "ghcr.io/tosi-n/doccli:v0.1.2-worker"
 # Optional explicit namespace (defaults to "<environment>.stimulir.internal")
 service_discovery_namespace = ""
 
+# Networking cost controls
+enable_nat_gateway     = true
+nat_gateway_mode       = "single" # set "per_az" for HA NAT at higher cost
+enable_vpc_endpoints   = true
+ecs_log_retention_days = 14
+
 # Service scale
-api_desired_count               = 2
+api_desired_count               = 1
 worker_research_desired_count   = 1
 worker_bookkeeper_desired_count = 1
 worker_growth_desired_count     = 1
 scheduler_desired_count         = 1
-sandbox_agent_desired_count     = 1
+sandbox_agent_desired_count     = 0
 choreo_desired_count            = 1
-agent_ping_desired_count        = 1
 agent_auth_desired_count        = 1
+execution_engine_desired_count  = 1
+execution_engine_enable_tool_sidecars = false
 growth_browser_service_desired_count     = 1
 agent_browser_service_desired_count      = 1
 bookkeeper_browser_service_desired_count = 1
 research_browser_service_desired_count   = 1
-mailcli_api_desired_count                = 2
+mailcli_api_desired_count                = 0
+accountingcli_api_desired_count          = 0
+accountingcli_worker_desired_count       = 0
+doccli_api_desired_count                 = 0
+doccli_worker_desired_count              = 0
 
 # Runtime toggles
 enable_choreo               = true

@@ -17,6 +17,39 @@ export interface MobileTaskFiltersState {
   confidenceRange: [number, number];
 }
 
+const DEFAULT_MOBILE_TASK_FILTERS = (): MobileTaskFiltersState => ({
+  status: [],
+  type: [],
+  confidenceRange: [0, 100],
+});
+
+function mobileTaskFiltersKey(opsDomain: OpsDomain, activeProfileId?: string): string {
+  return `stimulir:mobile_task_filters:v1:${opsDomain}:${activeProfileId || 'none'}`;
+}
+
+function sanitizeMobileTaskFilters(value: unknown): MobileTaskFiltersState {
+  const fallback = DEFAULT_MOBILE_TASK_FILTERS();
+  if (!value || typeof value !== 'object') return fallback;
+  const raw = value as Partial<MobileTaskFiltersState>;
+  const status = Array.isArray(raw.status)
+    ? raw.status.map((item) => String(item || '').trim()).filter(Boolean)
+    : fallback.status;
+  const type = Array.isArray(raw.type)
+    ? raw.type.map((item) => String(item || '').trim()).filter(Boolean)
+    : fallback.type;
+  const range = Array.isArray(raw.confidenceRange) ? raw.confidenceRange : fallback.confidenceRange;
+  const min = Number(range[0]);
+  const max = Number(range[1]);
+  return {
+    status,
+    type,
+    confidenceRange: [
+      Number.isFinite(min) ? Math.max(0, Math.min(100, min)) : fallback.confidenceRange[0],
+      Number.isFinite(max) ? Math.max(0, Math.min(100, max)) : fallback.confidenceRange[1],
+    ],
+  };
+}
+
 const FINANCE_DEFAULT_LIST_STATUSES = new Set(['pending', 'approved', 'rejected', 'needs_context']);
 
 function mapTask(raw: any): Task {
@@ -153,16 +186,37 @@ export function useMobileTasks({ opsDomain, viewMode }: { opsDomain: OpsDomain; 
   const { activeProfile } = useBusiness();
   const monthScope = useScopeStore((s) => s.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
+  const taskFiltersStorageKey = useMemo(
+    () => mobileTaskFiltersKey(opsDomain, activeProfile?.id),
+    [activeProfile?.id, opsDomain]
+  );
 
   const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [filters, setFilters] = useState<MobileTaskFiltersState>({
-    status: [],
-    type: [],
-    confidenceRange: [0, 100],
-  });
+  const [filters, setFilters] = useState<MobileTaskFiltersState>(DEFAULT_MOBILE_TASK_FILTERS);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(taskFiltersStorageKey);
+      if (!raw) {
+        setFilters(DEFAULT_MOBILE_TASK_FILTERS());
+        return;
+      }
+      setFilters(sanitizeMobileTaskFilters(JSON.parse(raw) as unknown));
+    } catch {
+      setFilters(DEFAULT_MOBILE_TASK_FILTERS());
+    }
+  }, [taskFiltersStorageKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(taskFiltersStorageKey, JSON.stringify(filters));
+    } catch {
+      // ignore
+    }
+  }, [filters, taskFiltersStorageKey]);
 
   const fetchTasks = useCallback(
     async (manual = false) => {

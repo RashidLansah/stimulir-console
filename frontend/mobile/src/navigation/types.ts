@@ -18,6 +18,7 @@ export type RootStackParamList = {
   SignIn: undefined;
   Main: NavigatorScreenParams<MainTabParamList> | undefined;
   TaskDetail: { taskId: string; opsDomain?: OpsDomain; focusAsk?: boolean };
+  ManagedAuth: { url: string; title?: string } | undefined;
   ContextStudio: { taskId: string; opsDomain?: OpsDomain };
   ChatThreadNew: {
     opsDomain: OpsDomain;

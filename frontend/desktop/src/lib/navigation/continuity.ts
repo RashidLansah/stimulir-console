@@ -1,0 +1,119 @@
+import type { Location } from 'react-router-dom';
+
+const LAST_ROUTE_KEY = 'stimulir:last_route:v1';
+const RETURN_TO_KEY = 'stimulir:return_to:v1';
+
+function hasBrowserStorage(): boolean {
+  return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+}
+
+function isAuthRoute(path: string): boolean {
+  return (
+    path === '/login' ||
+    path.startsWith('/auth/callback') ||
+    path.startsWith('/integrations/callback')
+  );
+}
+
+export function toPathWithSearchAndHash(input: {
+  pathname?: string;
+  search?: string;
+  hash?: string;
+}): string {
+  const pathname = String(input.pathname || '/');
+  const search = String(input.search || '');
+  const hash = String(input.hash || '');
+  return `${pathname}${search}${hash}`;
+}
+
+export function sanitizeInternalPath(path: unknown): string | null {
+  const value = String(path || '').trim();
+  if (!value.startsWith('/')) return null;
+  if (value.startsWith('//')) return null;
+  if (value.includes('://')) return null;
+  if (isAuthRoute(value)) return null;
+  return value;
+}
+
+export function storeLastRoute(path: string): void {
+  if (!hasBrowserStorage()) return;
+  const safe = sanitizeInternalPath(path);
+  if (!safe || safe === '/') return;
+  try {
+    localStorage.setItem(LAST_ROUTE_KEY, safe);
+  } catch {
+    // ignore
+  }
+}
+
+export function readLastRoute(): string | null {
+  if (!hasBrowserStorage()) return null;
+  try {
+    return sanitizeInternalPath(localStorage.getItem(LAST_ROUTE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function storeReturnTo(path: string): void {
+  if (!hasBrowserStorage()) return;
+  const safe = sanitizeInternalPath(path);
+  if (!safe) return;
+  try {
+    localStorage.setItem(RETURN_TO_KEY, safe);
+  } catch {
+    // ignore
+  }
+}
+
+export function storeReturnToLocation(location: Pick<Location, 'pathname' | 'search' | 'hash'>): void {
+  storeReturnTo(toPathWithSearchAndHash(location));
+}
+
+export function readReturnTo(): string | null {
+  if (!hasBrowserStorage()) return null;
+  try {
+    return sanitizeInternalPath(localStorage.getItem(RETURN_TO_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function clearReturnTo(): void {
+  if (!hasBrowserStorage()) return;
+  try {
+    localStorage.removeItem(RETURN_TO_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function resolvePathFromRouterState(state: unknown): string | null {
+  const from = (state as any)?.from;
+  if (!from || typeof from !== 'object') return null;
+  return sanitizeInternalPath(toPathWithSearchAndHash(from));
+}
+
+function resolveDomainFallbackPath(): string {
+  if (!hasBrowserStorage()) return '/ops/finance';
+  try {
+    const lastBase = String(localStorage.getItem('stimulir_last_ops_base') || '').trim();
+    if (lastBase.startsWith('/mobile/')) return lastBase;
+
+    const domain = String(localStorage.getItem('stimulir_last_ops_domain') || '').trim();
+    if (domain === 'engineering' || domain === 'growth') return `/ops/${domain}`;
+  } catch {
+    // ignore
+  }
+  return '/ops/finance';
+}
+
+export function resolveLaunchPath(): string {
+  return readLastRoute() || resolveDomainFallbackPath();
+}
+
+export function resolvePostAuthPath(state: unknown): string {
+  const fromState = resolvePathFromRouterState(state);
+  if (fromState) return fromState;
+  return readReturnTo() || readLastRoute() || resolveDomainFallbackPath();
+}

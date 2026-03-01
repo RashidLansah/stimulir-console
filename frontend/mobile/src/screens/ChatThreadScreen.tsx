@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   SafeAreaView,
@@ -11,6 +13,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
@@ -77,6 +80,7 @@ type TaskAttachment = {
 
 type ToolTag =
   | 'notion'
+  | 'xero'
   | 'github'
   | 'linear'
   | 'developer_worker'
@@ -160,6 +164,7 @@ function toolTagLabel(tag: ToolTag): string {
   if (tag === 'growth_apply_lead') return 'Apply Lead';
   if (tag === 'github') return 'GitHub';
   if (tag === 'linear') return 'Linear';
+  if (tag === 'xero') return 'Xero';
   return 'Notion';
 }
 
@@ -167,6 +172,7 @@ function parseMentionedTools(input: string): ToolTag[] {
   const text = String(input || '').toLowerCase();
   const tags = new Set<ToolTag>();
   if (/@notion\b/.test(text)) tags.add('notion');
+  if (/@xero\b/.test(text)) tags.add('xero');
   if (/@github\b/.test(text)) tags.add('github');
   if (/@linear\b/.test(text)) tags.add('linear');
   if (/@developer\b|@dev\b|@developer-worker\b|@dev-worker\b|@developer_worker\b/.test(text)) {
@@ -354,7 +360,7 @@ function isRenderableArtifact(
 function toolsIntendedForDomain(domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
   if (domain === 'engineering') return ['developer_worker', 'github', 'linear', 'notion'];
   if (domain === 'growth') return ['growth_radar', 'growth_experiment', 'growth_apply_lead', 'notion'];
-  return ['notion', 'developer_worker'];
+  return ['xero', 'notion', 'developer_worker'];
 }
 
 function toUi(messages: ChatMessage[]): UiMessage[] {
@@ -406,6 +412,7 @@ function streamActivityIcon(activity: string): IconName {
 export function ChatThreadScreen() {
   const navigation = useNavigation<Nav>();
   const route = useRoute<any>();
+  const { height: windowHeight } = useWindowDimensions();
   const scrollRef = useRef<ScrollView | null>(null);
   const sessionIdRef = useRef<string>('');
   const sendInFlightRef = useRef(false);
@@ -435,13 +442,17 @@ export function ChatThreadScreen() {
   const [input, setInput] = useState(initialPrompt);
   const [error, setError] = useState<string | null>(null);
   const [taskAttachments, setTaskAttachments] = useState<TaskAttachment[]>([]);
-  const [selectedTools, setSelectedTools] = useState<ToolTag[]>([]);
+  const [selectedTools, setSelectedTools] = useState<ToolTag[]>(() => parseMentionedTools(initialPrompt));
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolQuery, setToolQuery] = useState('');
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<ParsedArtifact | null>(null);
   const [streamNowMs, setStreamNowMs] = useState<number>(() => Date.now());
+  const artifactDrawerMinHeight = Math.round(windowHeight * 0.75);
+  const artifactDrawerMaxHeight = Math.round(windowHeight * 0.85);
+  const artifactDrawerHeight = useRef(new Animated.Value(artifactDrawerMinHeight)).current;
+  const artifactDrawerStartHeight = useRef(artifactDrawerMinHeight);
 
   const sessionTitle = useMemo(() => {
     const title = String(route.params?.title || '').trim();
@@ -875,6 +886,16 @@ export function ChatThreadScreen() {
         icon: 'link',
       },
     ];
+    if (routeDomain === 'finance') {
+      items.push({
+        id: 'xero',
+        name: 'Xero',
+        handle: '@xero',
+        tag: 'xero',
+        desc: 'Accounting and invoices',
+        icon: 'file-text',
+      });
+    }
     if (routeDomain === 'growth') {
       items.push(
         {
@@ -950,6 +971,65 @@ export function ChatThreadScreen() {
     return Array.from(rows.values());
   }, [messages]);
 
+  const clampArtifactDrawerHeight = useCallback(
+    (value: number) => Math.max(artifactDrawerMinHeight, Math.min(artifactDrawerMaxHeight, value)),
+    [artifactDrawerMaxHeight, artifactDrawerMinHeight]
+  );
+
+  const snapArtifactDrawer = useCallback(
+    (target: number) => {
+      Animated.spring(artifactDrawerHeight, {
+        toValue: clampArtifactDrawerHeight(target),
+        damping: 22,
+        stiffness: 240,
+        mass: 0.9,
+        useNativeDriver: false,
+      }).start();
+    },
+    [artifactDrawerHeight, clampArtifactDrawerHeight]
+  );
+
+  const artifactDrawerPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, gestureState) => Math.abs(gestureState.dy) > 2,
+        onPanResponderGrant: () => {
+          artifactDrawerHeight.stopAnimation((value) => {
+            artifactDrawerStartHeight.current = value;
+          });
+        },
+        onPanResponderMove: (_, gestureState) => {
+          const next = clampArtifactDrawerHeight(artifactDrawerStartHeight.current - gestureState.dy);
+          artifactDrawerHeight.setValue(next);
+        },
+        onPanResponderRelease: (_, gestureState) => {
+          const current = clampArtifactDrawerHeight(artifactDrawerStartHeight.current - gestureState.dy);
+          const midpoint = (artifactDrawerMinHeight + artifactDrawerMaxHeight) / 2;
+          snapArtifactDrawer(current >= midpoint ? artifactDrawerMaxHeight : artifactDrawerMinHeight);
+        },
+        onPanResponderTerminate: () => {
+          artifactDrawerHeight.stopAnimation((value) => {
+            const midpoint = (artifactDrawerMinHeight + artifactDrawerMaxHeight) / 2;
+            snapArtifactDrawer(value >= midpoint ? artifactDrawerMaxHeight : artifactDrawerMinHeight);
+          });
+        },
+      }),
+    [
+      artifactDrawerHeight,
+      artifactDrawerMaxHeight,
+      artifactDrawerMinHeight,
+      clampArtifactDrawerHeight,
+      snapArtifactDrawer,
+    ]
+  );
+
+  useEffect(() => {
+    if (!openArtifact) return;
+    artifactDrawerHeight.setValue(artifactDrawerMinHeight);
+    artifactDrawerStartHeight.current = artifactDrawerMinHeight;
+  }, [artifactDrawerHeight, artifactDrawerMinHeight, openArtifact]);
+
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -960,12 +1040,18 @@ export function ChatThreadScreen() {
           </TouchableOpacity>
 
           <View style={styles.headerCenter}>
-            <Text style={styles.headerTitle}>{sessionTitle}</Text>
-            <Text style={styles.headerSub}>{activeProfileName} · {monthKey}</Text>
+            <Text style={styles.headerTitle} numberOfLines={1} ellipsizeMode="tail">
+              {sessionTitle}
+            </Text>
+            <Text style={styles.headerSub} numberOfLines={1} ellipsizeMode="tail">
+              {activeProfileName} · {monthKey}
+            </Text>
           </View>
 
           <TouchableOpacity style={styles.headerArtifactsButton} onPress={() => setArtifactsOpen(true)}>
-            <Text style={styles.headerArtifactsText}>Artifacts ({allArtifacts.length})</Text>
+            <Text style={styles.headerArtifactsText} numberOfLines={1} ellipsizeMode="tail">
+              Artifacts ({allArtifacts.length})
+            </Text>
           </TouchableOpacity>
         </View>
 
@@ -1251,38 +1337,45 @@ export function ChatThreadScreen() {
           </Pressable>
         </Modal>
 
-        <Modal visible={Boolean(openArtifact)} animationType="slide" onRequestClose={() => setOpenArtifact(null)}>
-          <SafeAreaView style={styles.artifactModalSafe}>
-            <View style={styles.artifactModalHeader}>
-              <View style={styles.artifactModalHeaderText}>
-                <Text style={styles.artifactModalTitle} numberOfLines={1}>
-                  {openArtifact?.title || 'Artifact'}
-                </Text>
-                <Text style={styles.artifactModalMeta} numberOfLines={1}>
-                  {openArtifact?.type || ''}
-                </Text>
-              </View>
-              <TouchableOpacity style={styles.artifactModalClose} onPress={() => setOpenArtifact(null)}>
-                <Text style={styles.artifactModalCloseText}>Close</Text>
-              </TouchableOpacity>
-            </View>
+        <Modal visible={Boolean(openArtifact)} transparent animationType="slide" onRequestClose={() => setOpenArtifact(null)}>
+          <Pressable style={styles.artifactModalBackdrop} onPress={() => setOpenArtifact(null)}>
+            <Animated.View style={[styles.artifactModalSheet, { height: artifactDrawerHeight }]}>
+              <Pressable style={styles.artifactModalSheetInner} onPress={(event) => event.stopPropagation()}>
+                <View style={styles.artifactDrawerHandleWrap} {...artifactDrawerPanResponder.panHandlers}>
+                  <View style={styles.artifactDrawerHandle} />
+                </View>
+                <View style={styles.artifactModalHeader}>
+                  <View style={styles.artifactModalHeaderText}>
+                    <Text style={styles.artifactModalTitle} numberOfLines={1}>
+                      {openArtifact?.title || 'Artifact'}
+                    </Text>
+                    <Text style={styles.artifactModalMeta} numberOfLines={1}>
+                      {openArtifact?.type || ''}
+                    </Text>
+                  </View>
+                  <TouchableOpacity style={styles.artifactModalClose} onPress={() => setOpenArtifact(null)}>
+                    <Text style={styles.artifactModalCloseText}>Close</Text>
+                  </TouchableOpacity>
+                </View>
 
-            {openArtifact?.type === 'text/markdown' ? (
-              <ScrollView contentContainerStyle={styles.artifactModalBody}>
-                <Markdown style={artifactMarkdownStyles}>{openArtifact?.content || ''}</Markdown>
-              </ScrollView>
-            ) : openArtifact?.type === 'text/html' ? (
-              <WebView
-                style={styles.artifactModalWebView}
-                originWhitelist={['*']}
-                source={{ html: openArtifact?.content || '' }}
-              />
-            ) : (
-              <ScrollView contentContainerStyle={styles.artifactModalBody}>
-                <Text style={styles.artifactModalContent}>{openArtifact?.content || ''}</Text>
-              </ScrollView>
-            )}
-          </SafeAreaView>
+                {openArtifact?.type === 'text/markdown' ? (
+                  <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
+                    <Markdown style={artifactMarkdownStyles}>{openArtifact?.content || ''}</Markdown>
+                  </ScrollView>
+                ) : openArtifact?.type === 'text/html' ? (
+                  <WebView
+                    style={styles.artifactModalWebView}
+                    originWhitelist={['*']}
+                    source={{ html: openArtifact?.content || '' }}
+                  />
+                ) : (
+                  <ScrollView style={styles.artifactModalScroll} contentContainerStyle={styles.artifactModalBody}>
+                    <Text style={styles.artifactModalContent}>{openArtifact?.content || ''}</Text>
+                  </ScrollView>
+                )}
+              </Pressable>
+            </Animated.View>
+          </Pressable>
         </Modal>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -1323,9 +1416,9 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   backText: { ...typography.bodyStrong, color: colors.foreground },
-  headerCenter: { flex: 1, alignItems: 'center' },
-  headerTitle: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '700' },
-  headerSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1 },
+  headerCenter: { flex: 1, minWidth: 0, alignItems: 'center', paddingHorizontal: spacing.xs },
+  headerTitle: { ...typography.bodyStrong, color: colors.foreground, fontWeight: '700', maxWidth: '100%' },
+  headerSub: { ...typography.caption, color: colors.mutedForeground, marginTop: 1, maxWidth: '100%' },
   headerArtifactsButton: {
     minWidth: 118,
     height: 38,
@@ -1709,14 +1802,37 @@ const styles = StyleSheet.create({
     color: 'rgba(117,117,117,0.75)',
     marginTop: 2,
   },
-  artifactModalSafe: {
+  artifactModalBackdrop: {
     flex: 1,
-    backgroundColor: colors.background,
+    backgroundColor: colors.overlaySoft,
+    justifyContent: 'flex-end',
+  },
+  artifactModalSheet: {
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.borderSoft,
+    backgroundColor: colors.card,
+    overflow: 'hidden',
+  },
+  artifactModalSheetInner: {
+    flex: 1,
+  },
+  artifactDrawerHandleWrap: {
+    height: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  artifactDrawerHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 999,
+    backgroundColor: colors.border,
   },
   artifactModalHeader: {
     minHeight: 62,
     borderBottomWidth: 1,
-    borderBottomColor: colors.border,
+    borderBottomColor: colors.borderSoft,
     backgroundColor: colors.card,
     flexDirection: 'row',
     alignItems: 'center',
@@ -1732,15 +1848,19 @@ const styles = StyleSheet.create({
     height: 36,
     borderRadius: radii.sm,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: colors.borderSoft,
     backgroundColor: colors.card,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: spacing.sm,
   },
   artifactModalCloseText: { ...typography.caption, color: colors.foreground, fontWeight: '700' },
+  artifactModalScroll: {
+    flex: 1,
+  },
   artifactModalBody: {
     padding: spacing.md,
+    paddingBottom: spacing.xl,
   },
   artifactModalContent: { ...typography.body, color: colors.foreground, lineHeight: 22 },
   artifactModalWebView: {

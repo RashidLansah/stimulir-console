@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # Stimulir Console Startup Script
-# Orchestrates all services: backend, frontend, browser-service, growth-browser-service, etc.
+# Consolidated local topology:
+# core services + single execution engine endpoint (with embedded tool APIs) + isolated auth engine.
 
 set -e
 
@@ -14,9 +15,8 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Print colored output
 log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -28,20 +28,16 @@ FRONTEND_HOST="${STIMULIR_FRONTEND_HOST:-127.0.0.1}"
 FRONTEND_PORT="${STIMULIR_FRONTEND_PORT:-5174}"
 BACKEND_PORT="${STIMULIR_BACKEND_PORT:-8000}"
 
-# Browser service ports
-RESEARCH_BROWSER_SERVICE_PORT=8892
-BOOKKEEPER_BROWSER_SERVICE_PORT=8891
-AGENT_BROWSER_SERVICE_PORT=8890
-GROWTH_BROWSER_SERVICE_PORT=8889
-GROWTH_BROWSER_NOVNC_PORT=6081
-
-# Choreo orchestration
+# Service ports
+EXECUTION_ENGINE_PORT=8888
+MAILCLI_PORT=8001
+ACCOUNTINGCLI_PORT=8002
+DOCCLI_PORT=8003
+AGENT_PING_PORT=8091
 CHOREO_PORT=8080
 SANDBOX_AGENT_PORT=2468
-AGENT_BROWSER_NOVNC_PORT=6082
 HYBRIE_INFERENCE_PORT=8001
 
-# Utilities
 is_port_listening() {
     local port="$1"
     lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1
@@ -56,8 +52,6 @@ is_pid_running() {
 }
 
 is_true() {
-    # macOS ships Bash 3.2 at /bin/bash, which doesn't support `${var,,}`.
-    # Keep this script compatible by lowercasing via `tr`.
     local v
     v="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
     case "$v" in
@@ -66,18 +60,95 @@ is_true() {
     esac
 }
 
-# Resolve HybrIE server image tag for docker-compose.
-# Strategy:
-# - If HYBRIE_SERVER_IMAGE_TAG is set and not "auto", trust it.
-# - Else try GHCR via gh CLI (latest version tag).
-# - Else fall back to a pinned known-good tag.
+is_embedded_health_ok() {
+    local port="$1"
+    docker-compose exec -T execution-engine sh -lc "curl -fsS http://localhost:${port}/health >/dev/null" >/dev/null 2>&1
+}
+
+is_placeholder_value() {
+    local v
+    v="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$v" in
+        ""|replace_me|changeme|placeholder|todo) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_oauth_secret_coverage() {
+    if ! is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
+        return 0
+    fi
+
+    local raw_ids="${AWS_SECRETS_MANAGER_SECRET_IDS:-}"
+    if [ -z "$raw_ids" ]; then
+        log_warn "AWS secrets enabled but AWS_SECRETS_MANAGER_SECRET_IDS is empty"
+        return 0
+    fi
+
+    if ! printf '%s' "$raw_ids" | grep -Eq 'backend/accounting'; then
+        log_warn "AWS_SECRETS_MANAGER_SECRET_IDS does not include backend/accounting; accounting OAuth client IDs will not load"
+    fi
+    if ! printf '%s' "$raw_ids" | grep -Eq 'backend/mail'; then
+        log_warn "AWS_SECRETS_MANAGER_SECRET_IDS does not include backend/mail; mail OAuth client IDs will not load"
+    fi
+
+    if is_placeholder_value "${MICROSOFT_CLIENT_ID:-}"; then
+        log_warn "MICROSOFT_CLIENT_ID is placeholder/empty; Outlook OAuth will fail"
+    fi
+    if is_placeholder_value "${XERO_CLIENT_ID:-}"; then
+        log_warn "XERO_CLIENT_ID is placeholder/empty; Xero OAuth will fail"
+    fi
+    if is_placeholder_value "${QUICKBOOKS_CLIENT_ID:-}"; then
+        log_warn "QUICKBOOKS_CLIENT_ID is placeholder/empty; QuickBooks OAuth will fail"
+    fi
+    if is_placeholder_value "${FREE_AGENT_CLIENT_ID:-}"; then
+        log_warn "FREE_AGENT_CLIENT_ID is placeholder/empty; FreeAgent OAuth will fail"
+    fi
+}
+
+verify_internal_service_routing() {
+    case "${MAILCLI_URL:-}" in
+        http://mailcli:*|https://mailcli:*)
+            log_warn "MAILCLI_URL points to legacy sidecar host (${MAILCLI_URL}); use http://execution-engine:8001"
+            ;;
+    esac
+    case "${ACCOUNTINGCLI_URL:-}" in
+        http://accountingcli:*|https://accountingcli:*)
+            log_warn "ACCOUNTINGCLI_URL points to legacy sidecar host (${ACCOUNTINGCLI_URL}); use http://execution-engine:8002"
+            ;;
+    esac
+    case "${DOCCLI_URL:-}" in
+        http://doccli:*|https://doccli:*)
+            log_warn "DOCCLI_URL points to legacy sidecar host (${DOCCLI_URL}); use http://execution-engine:8003"
+            ;;
+    esac
+}
+
+maybe_start_default_sandbox() {
+    if is_true "${STIMULIR_START_SANDBOX:-true}"; then
+        start_sandbox_agent
+    else
+        log_info "Skipping sandbox-agent (set STIMULIR_START_SANDBOX=true to auto-start)"
+    fi
+}
+
+compose_down_all() {
+    # Tear down every optional profile to prevent leftover containers from past runs.
+    if ! docker-compose \
+        --profile tools \
+        --profile workers \
+        --profile sandbox \
+        --profile simulation \
+        down --remove-orphans; then
+        log_warn "Profile-aware compose down failed, retrying default down"
+        docker-compose down --remove-orphans || true
+    fi
+}
+
 resolve_hybrie_server_image_tag() {
     local tag=""
 
     if command -v gh > /dev/null 2>&1; then
-        # GHCR package tags (most recent versions first).
-        # NOTE: The GitHub Packages API requires `read:packages` scope. If the
-        # local `gh` auth token lacks it (common), this must safely fall back.
         tag="$(
             gh api -H "Accept: application/vnd.github+json" \
                 "users/tosi-n/packages/container/hybrie-server/versions?per_page=30" \
@@ -93,8 +164,6 @@ resolve_hybrie_server_image_tag() {
     printf '%s' "$tag"
 }
 
-# Hydrate runtime env from AWS Secrets Manager ARNs/IDs when enabled.
-# This lets local start.sh work even when backend/.env contains scrubbed secret values.
 hydrate_secrets_from_aws() {
     if ! is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
         return 0
@@ -176,8 +245,8 @@ PY
     fi
 
     if [ -s "$runtime_env_file" ]; then
-        # shellcheck disable=SC1090
         set -a
+        # shellcheck disable=SC1090
         source "$runtime_env_file"
         set +a
         log_success "Loaded runtime secrets from AWS Secrets Manager"
@@ -186,38 +255,32 @@ PY
     fi
 }
 
-# Check if Docker is running
 check_docker() {
     log_info "Checking Docker status..."
     if ! docker info > /dev/null 2>&1; then
-        log_error "Docker is not running!"
-        log_info "Please start Docker Desktop and try again."
+        log_error "Docker is not running"
+        log_info "Start Docker Desktop and retry"
         exit 1
     fi
     log_success "Docker is running"
 }
 
-# Load backend/.env (and optionally hydrate from AWS Secrets Manager).
-# This does NOT enforce backend-required secrets; use `require_backend_secrets`
-# for commands that actually start the backend/workers.
 load_env() {
     log_info "Checking environment configuration..."
     if [ ! -f "$PROJECT_ROOT/backend/.env" ]; then
-        log_error "backend/.env file not found!"
-        log_info "Please copy backend/.env.example to backend/.env and configure it."
+        log_error "backend/.env file not found"
+        log_info "Copy backend/.env.example to backend/.env and configure it"
         exit 1
     fi
 
-    # Load environment variables from .env file
     log_info "Loading environment variables from backend/.env..."
     set -a
+    # shellcheck disable=SC1090
     source "$PROJECT_ROOT/backend/.env"
     set +a
 
     hydrate_secrets_from_aws
 
-    # HybrIE server image tag for docker-compose.
-    # Allow users to keep backend/.env scrubbed and let start.sh resolve the tag.
     if [ -z "${HYBRIE_SERVER_IMAGE_TAG:-}" ] || [ "${HYBRIE_SERVER_IMAGE_TAG:-}" = "auto" ]; then
         local resolved_tag
         resolved_tag="$(resolve_hybrie_server_image_tag)"
@@ -230,46 +293,28 @@ load_env() {
         fi
     fi
 
-    # Non-secret: local OAuth callbacks should always point back to the local app.
-    # If the env is unset or left as a placeholder, default it here so providers
-    # don't redirect to "REPLACE_ME/...".
     if [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] || [ "${CONSOLE_PUBLIC_ORIGIN:-}" = "REPLACE_ME" ]; then
         export CONSOLE_PUBLIC_ORIGIN="http://${FRONTEND_HOST}:${FRONTEND_PORT}"
     fi
 
-    # Tool-service routing defaults (shared OAuth facade + internal executors).
-    export MAILCLI_URL="${MAILCLI_URL:-http://mailcli:8000}"
-    export ACCOUNTINGCLI_URL="${ACCOUNTINGCLI_URL:-http://accountingcli:8000}"
-    export DOCCLI_URL="${DOCCLI_URL:-http://doccli:8000}"
+    # Consolidated execution-engine routing defaults
+    export GROWTH_BROWSER_SERVICE_URL="${GROWTH_BROWSER_SERVICE_URL:-http://execution-engine:8888}"
+    export AGENT_BROWSER_SERVICE_URL="${AGENT_BROWSER_SERVICE_URL:-http://execution-engine:8888}"
+    export BOOKKEEPER_BROWSER_SERVICE_URL="${BOOKKEEPER_BROWSER_SERVICE_URL:-http://execution-engine:8888}"
+    export RESEARCH_BROWSER_SERVICE_URL="${RESEARCH_BROWSER_SERVICE_URL:-http://execution-engine:8888}"
+    export MAILCLI_URL="${MAILCLI_URL:-http://execution-engine:8001}"
+    export ACCOUNTINGCLI_URL="${ACCOUNTINGCLI_URL:-http://execution-engine:8002}"
+    export DOCCLI_URL="${DOCCLI_URL:-http://execution-engine:8003}"
+    export AGENT_PING_SERVER_URL="${AGENT_PING_SERVER_URL:-http://execution-engine:8091}"
+
     export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-nango}"
     export ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE="${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}"
     export ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE="${ACCOUNTING_PROVIDER_FREE_AGENT_SOURCE:-tool}"
     export ACCOUNTING_ENABLE_SAGE="${ACCOUNTING_ENABLE_SAGE:-false}"
-    export MAILCLI_USE_AWS_SECRETS_MANAGER="${MAILCLI_USE_AWS_SECRETS_MANAGER:-false}"
+
+    export MAILCLI_USE_AWS_SECRETS_MANAGER="${MAILCLI_USE_AWS_SECRETS_MANAGER:-${USE_AWS_SECRETS_MANAGER:-false}}"
     export MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS="${MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS:-}"
 
-    # Helpful warning: OAuth-based MCP integrations require these settings. If you
-    # store them in AWS Secrets Manager (recommended), make sure your integration
-    # secret id/name is included in AWS_SECRETS_MANAGER_SECRET_IDS.
-    if is_true "${ENGINEERING_OPS_ENABLED:-false}"; then
-        local missing_mcp_oauth=()
-        [ -z "${INTEGRATION_ENCRYPTION_KEY:-}" ] && missing_mcp_oauth+=("INTEGRATION_ENCRYPTION_KEY")
-        [ -z "${GITHUB_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_ID")
-        [ -z "${GITHUB_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("GITHUB_OAUTH_CLIENT_SECRET")
-        [ -z "${LINEAR_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_ID")
-        [ -z "${LINEAR_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("LINEAR_OAUTH_CLIENT_SECRET")
-        [ -z "${NOTION_OAUTH_CLIENT_ID:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_ID")
-        [ -z "${NOTION_OAUTH_CLIENT_SECRET:-}" ] && missing_mcp_oauth+=("NOTION_OAUTH_CLIENT_SECRET")
-        [ -z "${CONSOLE_PUBLIC_ORIGIN:-}" ] && missing_mcp_oauth+=("CONSOLE_PUBLIC_ORIGIN")
-
-        if [ "${#missing_mcp_oauth[@]}" -gt 0 ]; then
-            log_warn "MCP OAuth may not work (missing: ${missing_mcp_oauth[*]})."
-            log_warn "If these live in AWS Secrets, include your integration secret (e.g. stimulir-dev/backend/integration) in AWS_SECRETS_MANAGER_SECRET_IDS."
-        fi
-    fi
-
-    # Bridge backend secret values to Vite runtime env for local frontend dev.
-    # This avoids storing frontend secrets in frontend/.env after scrubbing.
     if [ -n "${SUPABASE_URL:-}" ] && [ -z "${VITE_SUPABASE_URL:-}" ]; then
         export VITE_SUPABASE_URL="$SUPABASE_URL"
     fi
@@ -283,39 +328,22 @@ load_env() {
         export VITE_WS_URL="ws://localhost:${BACKEND_PORT}/ws"
     fi
 
-    # Check for required env vars
-    if [ -z "$HYBRIE_API_KEY" ]; then
+    if [ -z "${HYBRIE_API_KEY:-}" ]; then
         log_warn "HYBRIE_API_KEY is not set in backend/.env"
     fi
 
-    if [ -z "$GROWTH_BROWSER_SERVICE_URL" ]; then
-        log_warn "GROWTH_BROWSER_SERVICE_URL is not set - Growth Engine radar won't work"
-    fi
-
-    if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
-        log_info "Choreo orchestration enabled (CHOREO_ENABLED=true)"
-    fi
-
     if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
-        log_warn "SANDBOX_AGENT_BASE_URL not set in backend/.env (compose default will be used)"
+        export SANDBOX_AGENT_BASE_URL="http://localhost:${SANDBOX_AGENT_PORT}"
+        log_info "Defaulting SANDBOX_AGENT_BASE_URL=${SANDBOX_AGENT_BASE_URL}"
     fi
 
-    if [ "${ENGINEERING_OPS_ENABLED:-true}" = "true" ]; then
-        if [ -z "${SANDBOX_AGENT_API_KEY:-}" ]; then
-            log_warn "ENGINEERING_OPS_ENABLED=true but SANDBOX_AGENT_API_KEY is empty; using compose default token"
-        fi
-        if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then
-            export SANDBOX_AGENT_BASE_URL="http://localhost:${SANDBOX_AGENT_PORT}"
-            log_info "ENGINEERING_OPS_ENABLED=true and SANDBOX_AGENT_BASE_URL is empty; defaulting to ${SANDBOX_AGENT_BASE_URL} for local startup"
-        fi
-    fi
+    verify_oauth_secret_coverage
+    verify_internal_service_routing
 
     log_success "Environment file loaded"
 }
 
 require_backend_secrets() {
-    # Fail fast if required backend secrets are still missing after sourcing/hydration.
-    # This prevents "no-op" UIs where takeover clicks do nothing because the backend never booted.
     local missing=()
     [ -z "${DATABASE_URL:-}" ] && missing+=("DATABASE_URL")
     [ -z "${SUPABASE_URL:-}" ] && missing+=("SUPABASE_URL")
@@ -324,9 +352,9 @@ require_backend_secrets() {
     [ -z "${SECRET_KEY:-}" ] && missing+=("SECRET_KEY")
     if [ "${#missing[@]}" -gt 0 ]; then
         log_error "Missing required secrets: ${missing[*]}"
-        log_info "Set them in backend/.env, or enable AWS materialization:"
-        log_info "  USE_AWS_SECRETS_MANAGER=true"
-        log_info "  AWS_SECRETS_MANAGER_SECRET_IDS=comma,separated,secret,ids"
+        log_info "Set them in backend/.env, or enable AWS materialization"
+        log_info "USE_AWS_SECRETS_MANAGER=true"
+        log_info "AWS_SECRETS_MANAGER_SECRET_IDS=comma,separated,secret,ids"
         exit 1
     fi
 }
@@ -358,7 +386,6 @@ start_hybrie() {
     return 1
 }
 
-# Start Choreo orchestration server
 start_choreo() {
     log_section "Choreo Orchestration Server"
     log_info "Starting Choreo server..."
@@ -366,7 +393,6 @@ start_choreo() {
 
     export DATABASE_URL
 
-    # Check if Choreo is enabled
     if [ "${CHOREO_ENABLED:-false}" != "true" ]; then
         log_info "Choreo is disabled (CHOREO_ENABLED != true). Skipping."
         return 0
@@ -378,8 +404,8 @@ start_choreo() {
     local max_attempts=30
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$CHOREO_PORT/health > /dev/null 2>&1; then
-            log_success "Choreo is ready (API: http://localhost:$CHOREO_PORT)"
+        if curl -fsS "http://localhost:${CHOREO_PORT}/health" > /dev/null 2>&1; then
+            log_success "Choreo is ready (API: http://localhost:${CHOREO_PORT})"
             return 0
         fi
         attempt=$((attempt + 1))
@@ -391,46 +417,122 @@ start_choreo() {
     return 1
 }
 
-# Start MailCLI service (internal mail OAuth + mailbox ingestion tool-service)
-start_mailcli() {
-    log_section "MailCLI Service"
-    log_info "Starting mailcli service..."
+start_execution_engine() {
+    log_section "Execution Engine"
+    log_info "Starting execution-engine core services..."
     cd "$PROJECT_ROOT"
 
-    export MAILCLI_URL MAILCLI_INTERNAL_API_KEY MAILCLI_TOKEN_ENCRYPTION_KEY BACKEND_PUBLIC_ORIGIN
-    export MAILCLI_USE_AWS_SECRETS_MANAGER MAILCLI_AWS_SECRETS_MANAGER_SECRET_IDS AWS_SECRETS_MANAGER_SECRET_IDS AWS_REGION
-    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
-    export GMAIL_CLIENT_ID GMAIL_CLIENT_SECRET GMAIL_SCOPE GMAIL_AUTHORIZATION_URL GMAIL_TOKEN_URL GMAIL_BASE_URL GMAIL_SUBSCRIPTION_TOPIC
-    export MICROSOFT_CLIENT_ID MICROSOFT_CLIENT_SECRET MICROSOFT_SCOPE MICROSOFT_AUTHORIZATION_URL MICROSOFT_TOKEN_URL MICROSOFT_BASE_URL MICROSOFT_CLIENT_STATE
-    export AWS_SES_REGION AWS_SES_S3_BUCKET_NAME AWS_SES_ACCESS_KEY_ID AWS_SES_SECRET_ACCESS_KEY EMAIL_FORWARD_PREFIX EMAIL_FORWARD_DOMAIN
+    export HYBRIE_API_KEY AGENT_PING_TOKEN
 
-    if [ -z "${GMAIL_CLIENT_ID:-}" ]; then
-        log_warn "GMAIL_CLIENT_ID is empty. Gmail OAuth will fail until mail credentials are loaded from secrets or env."
-    fi
-    if [ -z "${GMAIL_CLIENT_SECRET:-}" ]; then
-        log_warn "GMAIL_CLIENT_SECRET is empty. Gmail OAuth token exchange will fail."
-    fi
+    docker-compose up -d \
+        execution-engine
 
-    docker-compose up -d mailcli
-
-    log_info "Waiting for mailcli to be ready..."
-    local max_attempts=30
+    log_info "Waiting for execution-engine browser endpoint to be ready..."
+    local max_attempts=45
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if docker-compose exec -T mailcli curl -fsS "http://127.0.0.1:8000/health" > /dev/null 2>&1; then
-            log_success "mailcli is ready (internal: http://mailcli:8000)"
-            return 0
+        if curl -fsS "http://127.0.0.1:${EXECUTION_ENGINE_PORT}/health" > /dev/null 2>&1; then
+            log_success "Execution engine is ready (API: http://localhost:${EXECUTION_ENGINE_PORT})"
+            break
         fi
         attempt=$((attempt + 1))
         sleep 2
     done
 
-    log_error "mailcli failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs mailcli"
-    return 1
+    if [ $attempt -ge $max_attempts ]; then
+        log_error "execution-engine failed to start within 90 seconds"
+        log_info "Check logs with: docker-compose logs execution-engine"
+        return 1
+    fi
+
+    if is_port_listening "${AGENT_PING_PORT}"; then
+        log_success "Agent-Ping (embedded) is listening on :${AGENT_PING_PORT}"
+    else
+        log_warn "Agent-Ping (embedded) is not listening on :${AGENT_PING_PORT}"
+    fi
 }
 
-# Start Sandbox Agent server for EngineeringOps developer worker
+start_execution_tools() {
+    log_section "Execution Engine Tools"
+    log_info "Enabling embedded tool APIs in execution-engine (mailcli/accountingcli/doccli)..."
+    cd "$PROJECT_ROOT"
+
+    export MAILCLI_INTERNAL_API_KEY MAILCLI_TOKEN_ENCRYPTION_KEY MAILCLI_DATABASE_URL
+    export ACCOUNTINGCLI_INTERNAL_API_KEY ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY ACCOUNTINGCLI_DATABASE_URL
+    export DOCCLI_DATABASE_URL DOCCLI_VISION_MODEL
+    export EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS=true
+    export EXECUTION_ENGINE_ENABLE_MAILCLI=true
+    export EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI=true
+    export EXECUTION_ENGINE_ENABLE_DOCCLI="${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}"
+
+    local missing_mail=()
+    local missing_accounting=()
+    local missing_doc=()
+
+    # Mail CLI authorize flows need at least one provider client id.
+    if [ -z "${GMAIL_CLIENT_ID:-}" ] && [ -z "${MICROSOFT_CLIENT_ID:-}" ]; then
+        missing_mail+=("GMAIL_CLIENT_ID or MICROSOFT_CLIENT_ID")
+    fi
+
+    # Accounting CLI authorize flows need at least one provider client id.
+    if [ -z "${XERO_CLIENT_ID:-}" ] && [ -z "${QUICKBOOKS_CLIENT_ID:-}" ] && [ -z "${FREE_AGENT_CLIENT_ID:-}" ] && [ -z "${SAGE_CLIENT_ID:-}" ]; then
+        missing_accounting+=("XERO_CLIENT_ID or QUICKBOOKS_CLIENT_ID or FREE_AGENT_CLIENT_ID or SAGE_CLIENT_ID")
+    fi
+
+    if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" = "true" ] && [ -z "${DOCCLI_INTERNAL_API_KEY:-}" ]; then
+        missing_doc+=("DOCCLI_INTERNAL_API_KEY")
+    fi
+
+    if [ "${#missing_mail[@]}" -gt 0 ]; then
+        log_warn "MailCLI OAuth is not fully configured: ${missing_mail[*]}"
+        log_warn "Authorize URL endpoints will return empty client_id until credentials are provided"
+    fi
+    if [ "${#missing_accounting[@]}" -gt 0 ]; then
+        log_warn "AccountingCLI OAuth is not fully configured: ${missing_accounting[*]}"
+        log_warn "Authorize URL endpoints will return empty client_id until credentials are provided"
+    fi
+    if [ "${#missing_doc[@]}" -gt 0 ]; then
+        log_warn "DocCLI auth key is missing: ${missing_doc[*]}"
+    fi
+
+    docker-compose up -d execution-engine
+
+    local max_attempts=30
+    local attempt=0
+    while [ $attempt -lt $max_attempts ]; do
+        if curl -fsS "http://127.0.0.1:${EXECUTION_ENGINE_PORT}/health" > /dev/null 2>&1; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+
+    if is_embedded_health_ok "${MAILCLI_PORT}"; then
+        log_success "MailCLI API is running (embedded at http://execution-engine:${MAILCLI_PORT})"
+    else
+        log_warn "MailCLI API is not reachable on :${MAILCLI_PORT}"
+    fi
+
+    if is_embedded_health_ok "${ACCOUNTINGCLI_PORT}"; then
+        log_success "AccountingCLI API is running (embedded at http://execution-engine:${ACCOUNTINGCLI_PORT})"
+    else
+        log_warn "AccountingCLI API is not reachable on :${ACCOUNTINGCLI_PORT}"
+    fi
+
+    if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" != "true" ]; then
+        log_info "DocCLI embedded API is disabled (set EXECUTION_ENGINE_ENABLE_DOCCLI=true to enable)"
+    elif is_embedded_health_ok "${DOCCLI_PORT}"; then
+        log_success "DocCLI API is running (embedded at http://execution-engine:${DOCCLI_PORT})"
+    else
+        log_warn "DocCLI API is not reachable on :${DOCCLI_PORT}"
+    fi
+}
+
+start_mailcli() {
+    log_warn "'mail' now maps to embedded execution-engine tool APIs"
+    start_execution_tools
+}
+
 start_sandbox_agent() {
     log_section "Sandbox Agent (EngineeringOps)"
     log_info "Starting sandbox-agent service..."
@@ -438,15 +540,15 @@ start_sandbox_agent() {
 
     export SANDBOX_AGENT_API_KEY HYBRIE_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY
 
-    docker-compose build sandbox-agent
-    docker-compose up -d sandbox-agent
+    docker-compose --profile sandbox build sandbox-agent
+    docker-compose --profile sandbox up -d sandbox-agent
 
     log_info "Waiting for sandbox-agent to be ready..."
     local max_attempts=30
     local attempt=0
     local token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
     while [ $attempt -lt $max_attempts ]; do
-        if curl -sf -H "Authorization: Bearer ${token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
+        if curl -fsS -H "Authorization: Bearer ${token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
             log_success "sandbox-agent is ready (API: http://localhost:${SANDBOX_AGENT_PORT})"
             return 0
         fi
@@ -455,68 +557,28 @@ start_sandbox_agent() {
     done
 
     log_error "sandbox-agent failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs sandbox-agent"
+    log_info "Check logs with: docker-compose --profile sandbox logs sandbox-agent"
     return 1
 }
 
-# Build and start growth-browser-service (for Growth Engine)
-start_growth_browser_service() {
-    log_section "Growth Browser Service (Demand Radar)"
-    log_info "Building growth-browser-service container..."
-    cd "$PROJECT_ROOT"
-
-    # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY SANDBOX_AGENT_API_KEY
-
-    # Build the growth-browser-service
-    docker-compose build growth-browser-service
-
-    log_info "Starting growth-browser-service container..."
-    docker-compose up -d growth-browser-service
-
-    # Wait for service to be ready
-    log_info "Waiting for growth-browser-service to be ready..."
-    local max_attempts=30
-    local attempt=0
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$GROWTH_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-            log_success "growth-browser-service is ready (API: http://localhost:$GROWTH_BROWSER_SERVICE_PORT)"
-            log_info "noVNC Live View: http://localhost:$GROWTH_BROWSER_NOVNC_PORT/vnc_lite.html?autoconnect=true"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "growth-browser-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs growth-browser-service"
-    return 1
-}
-
-# Build and start oasis-simulation-service
 start_oasis_simulation_service() {
     log_section "OASIS Simulation Service"
-    # OASIS isn't required for EngineeringOps OAuth/MCP testing, and it can be
-    # heavy/flaky in local dev. Make it opt-in.
     if ! is_true "${OASIS_ENABLED:-false}"; then
         log_info "OASIS is disabled (OASIS_ENABLED != true). Skipping."
         return 0
     fi
-    log_info "Building oasis-simulation-service container..."
-    cd "$PROJECT_ROOT"
-
-    export DATABASE_URL HYBRIE_API_KEY
-
-    docker-compose build oasis-simulation-service
 
     log_info "Starting oasis-simulation-service container..."
-    docker-compose up -d oasis-simulation-service
+    cd "$PROJECT_ROOT"
+    export DATABASE_URL HYBRIE_API_KEY
+
+    docker-compose --profile simulation up -d oasis-simulation-service
 
     log_info "Waiting for oasis-simulation-service to be ready..."
     local max_attempts=30
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:9010/health > /dev/null 2>&1; then
+        if curl -fsS "http://localhost:9010/health" > /dev/null 2>&1; then
             log_success "oasis-simulation-service is ready (API: http://localhost:9010)"
             return 0
         fi
@@ -525,139 +587,27 @@ start_oasis_simulation_service() {
     done
 
     log_error "oasis-simulation-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs oasis-simulation-service"
+    log_info "Check logs with: docker-compose --profile simulation logs oasis-simulation-service"
     return 1
 }
 
-# Build and start agent-browser-service (for Auto mode)
-start_agent_browser_service() {
-    log_section "Agent Browser Service (Auto Mode)"
-    log_info "Building agent-browser-service container..."
-    cd "$PROJECT_ROOT"
-
-    # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
-
-    # Build the agent-browser-service
-    docker-compose build agent-browser-service
-
-    log_info "Starting agent-browser-service container..."
-    docker-compose up -d agent-browser-service
-
-    # Wait for service to be ready
-    log_info "Waiting for agent-browser-service to be ready..."
-    local max_attempts=30
-    local attempt=0
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -s http://localhost:$AGENT_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-            log_success "agent-browser-service is ready (API: http://localhost:$AGENT_BROWSER_SERVICE_PORT)"
-            log_info "noVNC Live View: http://localhost:$AGENT_BROWSER_NOVNC_PORT/vnc_lite.html?autoconnect=true"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "agent-browser-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs agent-browser-service"
-    return 1
-}
-
-# Start Bookkeeper Browser Service (headless browser for bookkeeper worker)
-start_bookkeeper_browser_service() {
-    log_section "Bookkeeper Browser Service"
-    log_info "Starting bookkeeper-browser-service..."
-    cd "$PROJECT_ROOT"
-
-    # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
-
-    # Build and start the bookkeeper-browser-service
-    docker-compose build bookkeeper-browser-service
-    docker-compose up -d bookkeeper-browser-service
-
-    log_info "Waiting for bookkeeper-browser-service to be ready..."
-    local max_attempts=30
-    local attempt=0
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -sf http://localhost:8891/health > /dev/null 2>&1; then
-            log_success "bookkeeper-browser-service is ready (API: http://localhost:8891)"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "bookkeeper-browser-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs bookkeeper-browser-service"
-    return 1
-}
-
-# Start Research Browser Service (headless browser for bank transaction research)
-start_research_browser_service() {
-    log_section "Research Browser Service"
-    log_info "Starting research-browser-service..."
-    cd "$PROJECT_ROOT"
-
-    # Export env vars for docker-compose
-    export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
-
-    # Build and start the research-browser-service
-    docker-compose build research-browser-service
-    docker-compose up -d research-browser-service
-
-    log_info "Waiting for research-browser-service to be ready..."
-    local max_attempts=30
-    local attempt=0
-    while [ $attempt -lt $max_attempts ]; do
-        if curl -sf http://localhost:8892/health > /dev/null 2>&1; then
-            log_success "research-browser-service is ready (API: http://localhost:8892)"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 2
-    done
-
-    log_error "research-browser-service failed to start within 60 seconds"
-    log_info "Check logs with: docker-compose logs research-browser-service"
-    return 1
-}
-
-# Start all browser services (legacy browser-service removed)
-start_all_browser_services() {
-    start_growth_browser_service
-    start_agent_browser_service
-}
-
-# Start simulation services
-start_simulation_services() {
-    start_oasis_simulation_service
-}
-
-# Kill stale backend processes from previous runs
 kill_stale_processes() {
     log_info "Killing stale backend processes..."
-    pkill -f "uvicorn app.main:app.*--port $BACKEND_PORT" 2>/dev/null || true
+    pkill -f "uvicorn app.main:app.*--port ${BACKEND_PORT}" 2>/dev/null || true
     pkill -f "stimulir-console/backend/venv/bin/python3.*multiprocessing" 2>/dev/null || true
     rm -f /tmp/stimulir_backend.pid
     sleep 1
 }
 
-# Start backend server
 start_backend() {
     log_section "Backend API"
     log_info "Starting backend server..."
     cd "$PROJECT_ROOT"
 
-    # Aggressively kill stale local processes before starting container
     kill_stale_processes
 
-    # Export env vars for docker-compose
     export DATABASE_URL SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_KEY NANGO_SECRET_KEY HYBRIE_API_KEY
 
-    # Build the backend container (optional).
-    # In some local setups Docker credential helpers can fail to pull base images.
-    # Default to NOT building and let users opt-in when they need a rebuild.
     if is_true "${STIMULIR_BUILD_BACKEND:-false}"; then
         log_info "Building backend container (STIMULIR_BUILD_BACKEND=true)..."
         docker-compose build backend
@@ -665,13 +615,8 @@ start_backend() {
         log_info "Skipping backend build (set STIMULIR_BUILD_BACKEND=true to rebuild)"
     fi
 
-    # Start backend container
-    log_info "Starting backend container..."
     docker-compose up -d backend
 
-    # Wait for backend to be ready.
-    # Use 127.0.0.1 (not localhost) to avoid occasional IPv6 resolution quirks,
-    # and allow slow cold-starts (migrations/build) without a false-negative.
     log_info "Waiting for backend to be ready..."
     local backend_health_host="${STIMULIR_BACKEND_HEALTH_HOST:-127.0.0.1}"
     local backend_health_max_seconds="${BACKEND_HEALTH_MAX_SECONDS:-180}"
@@ -679,8 +624,8 @@ start_backend() {
     local attempt=0
     while [ $attempt -lt $max_attempts ]; do
         if curl -fsS --connect-timeout 1 --max-time 2 "http://${backend_health_host}:${BACKEND_PORT}/health" > /dev/null 2>&1; then
-            log_success "Backend is ready (API: http://localhost:$BACKEND_PORT)"
-            log_info "API Docs: http://localhost:$BACKEND_PORT/docs"
+            log_success "Backend is ready (API: http://localhost:${BACKEND_PORT})"
+            log_info "API Docs: http://localhost:${BACKEND_PORT}/docs"
             return 0
         fi
         attempt=$((attempt + 1))
@@ -692,19 +637,16 @@ start_backend() {
     return 1
 }
 
-# Start frontend dev server (Vite)
 start_frontend() {
     log_section "Frontend (Vite)"
     log_info "Starting frontend dev server..."
     cd "$PROJECT_ROOT/frontend/desktop"
 
-    # If frontend is already up, don't try to start a second server.
     if is_port_listening "$FRONTEND_PORT"; then
         log_success "Frontend already running on port ${FRONTEND_PORT}"
         return 0
     fi
 
-    # If we have a PID file from a previous run, try to reuse/clean it
     if [ -f /tmp/stimulir_frontend.pid ]; then
         local existing_pid
         existing_pid="$(cat /tmp/stimulir_frontend.pid 2>/dev/null || true)"
@@ -720,8 +662,6 @@ start_frontend() {
         return 1
     fi
 
-    # Ensure local dev dependencies exist (Vite is a local dev dependency).
-    # When node_modules is missing, `npm run dev` fails with "vite: command not found".
     if [ ! -x "$PROJECT_ROOT/frontend/desktop/node_modules/.bin/vite" ]; then
         log_info "Installing frontend dependencies (missing node_modules/.bin/vite)..."
         if [ -f "$PROJECT_ROOT/frontend/desktop/package-lock.json" ]; then
@@ -731,184 +671,146 @@ start_frontend() {
         fi
     fi
 
-    # Start Vite in background on a deterministic port/host
-    npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" > /tmp/stimulir_frontend.log 2>&1 &
+    nohup env CI=1 npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" < /dev/null > /tmp/stimulir_frontend.log 2>&1 &
     FRONTEND_PID=$!
-    echo $FRONTEND_PID > /tmp/stimulir_frontend.pid
-    log_success "Frontend started (PID: $FRONTEND_PID)"
-    log_info "URL: http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    echo "$FRONTEND_PID" > /tmp/stimulir_frontend.pid
+
+    local attempt=1
+    local max_attempts=20
+    while [ "$attempt" -le "$max_attempts" ]; do
+        if curl -fsS "http://${FRONTEND_HOST}:${FRONTEND_PORT}/" > /dev/null 2>&1; then
+            log_success "Frontend started (PID: $FRONTEND_PID)"
+            log_info "URL: http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+            return 0
+        fi
+
+        if ! is_pid_running "$FRONTEND_PID"; then
+            rm -f /tmp/stimulir_frontend.pid
+            log_error "Frontend process exited before becoming ready"
+            if [ -f /tmp/stimulir_frontend.log ]; then
+                log_info "Recent frontend log output:"
+                tail -n 30 /tmp/stimulir_frontend.log | sed 's/^/  /'
+            fi
+            return 1
+        fi
+
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+
+    log_error "Frontend process started but did not become reachable on http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    log_info "Check logs with: tail -f /tmp/stimulir_frontend.log"
+    return 1
 }
 
-# Show status of all services
 show_status() {
     echo ""
     echo "=========================================="
     echo -e "${GREEN}Stimulir Console Services Status${NC}"
     echo "=========================================="
 
-    # Load backend env for status checks when not already present
-    if [ -z "${NOVNC_URL:-}" ] && [ -f "$PROJECT_ROOT/backend/.env" ]; then
-        set -a
-        source "$PROJECT_ROOT/backend/.env"
-        set +a
-    fi
-
-    echo ""
-    echo -e "${CYAN}Growth Engine Services:${NC}"
-
-    # Growth browser service status (port 8889)
-    GROWTH_BROWSER_SERVICE_PORT=8889
-    GROWTH_BROWSER_NOVNC_PORT=6081
-    if curl -s http://localhost:$GROWTH_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-        echo -e "  growth-browser API:   ${GREEN}✓ Running${NC} (http://localhost:$GROWTH_BROWSER_SERVICE_PORT)"
-    else
-        echo -e "  growth-browser API:   ${RED}✗ Not running${NC} (start with: $0 growth)"
-    fi
-
-    # Growth noVNC status
-    if curl -s "http://localhost:$GROWTH_BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
-        echo -e "  growth noVNC View:    ${GREEN}✓ Running${NC} (http://localhost:$GROWTH_BROWSER_NOVNC_PORT)"
-    else
-        echo -e "  growth noVNC View:    ${YELLOW}○ Not available${NC}"
-    fi
-
-    echo ""
-    echo -e "${CYAN}Agent Services:${NC}"
-
-    # Agent browser service status
-    if curl -s http://localhost:$AGENT_BROWSER_SERVICE_PORT/health > /dev/null 2>&1; then
-        echo -e "  agent-browser API:    ${GREEN}✓ Running${NC} (http://localhost:$AGENT_BROWSER_SERVICE_PORT)"
-    else
-        echo -e "  agent-browser API:    ${RED}✗ Not running${NC}"
-    fi
-
-    # Agent noVNC status
-    if curl -s "http://localhost:$AGENT_BROWSER_NOVNC_PORT" > /dev/null 2>&1; then
-        echo -e "  agent noVNC View:     ${GREEN}✓ Running${NC} (http://localhost:$AGENT_BROWSER_NOVNC_PORT)"
-    else
-        echo -e "  agent noVNC View:     ${YELLOW}○ Not available${NC}"
-    fi
-
-    echo ""
-    echo -e "${CYAN}Simulation Services:${NC}"
-
-    if curl -s "http://localhost:9010/health" > /dev/null 2>&1; then
-        echo -e "  oasis API:            ${GREEN}✓ Running${NC} (http://localhost:9010)"
-    else
-        echo -e "  oasis API:            ${RED}✗ Not running${NC}"
-    fi
-
-    echo ""
-    echo -e "${CYAN}Orchestration Services:${NC}"
-
-    # Choreo status
-    if curl -s "http://localhost:$CHOREO_PORT/health" > /dev/null 2>&1; then
-        echo -e "  Choreo Server:        ${GREEN}✓ Running${NC} (http://localhost:$CHOREO_PORT)"
-    else
-        if [ "${CHOREO_ENABLED:-false}" = "true" ]; then
-            echo -e "  Choreo Server:        ${RED}✗ Not running${NC}"
-        else
-            echo -e "  Choreo Server:        ${YELLOW}○ Disabled${NC} (set CHOREO_ENABLED=true)"
-        fi
-    fi
-
-    # HybrIE status
-    if curl -s "http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health" > /dev/null 2>&1; then
-        echo -e "  HybrIE Inference:     ${GREEN}✓ Running${NC} (http://localhost:${HYBRIE_INFERENCE_PORT})"
-    else
-        echo -e "  HybrIE Inference:     ${RED}✗ Not running${NC}"
-    fi
-
-    local sandbox_token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
-    if curl -sf -H "Authorization: Bearer ${sandbox_token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
-        echo -e "  Sandbox Agent:        ${GREEN}✓ Running${NC} (http://localhost:${SANDBOX_AGENT_PORT})"
-    else
-        echo -e "  Sandbox Agent:        ${RED}✗ Not running${NC}"
-    fi
-
     echo ""
     echo -e "${CYAN}Core Services:${NC}"
 
-    # Backend status
-    if curl -s "http://localhost:${BACKEND_PORT}/health" > /dev/null 2>&1; then
-        echo -e "  Backend API:          ${GREEN}✓ Running${NC} (http://localhost:${BACKEND_PORT})"
+    if curl -fsS "http://localhost:${BACKEND_PORT}/health" > /dev/null 2>&1; then
+        echo -e "  Backend API:            ${GREEN}RUNNING${NC} (http://localhost:${BACKEND_PORT})"
     else
-        echo -e "  Backend API:          ${RED}✗ Not running${NC}"
+        echo -e "  Backend API:            ${RED}DOWN${NC}"
     fi
 
-    # MailCLI status (internal service; no host port publish)
-    if docker-compose ps --status running mailcli 2>/dev/null | grep -q "mailcli"; then
-        echo -e "  MailCLI Service:      ${GREEN}✓ Running${NC} (internal: http://mailcli:8000)"
+    if curl -fsS "http://127.0.0.1:${HYBRIE_INFERENCE_PORT}/v1/health" > /dev/null 2>&1; then
+        echo -e "  HybrIE Inference:       ${GREEN}RUNNING${NC} (http://localhost:${HYBRIE_INFERENCE_PORT})"
     else
-        echo -e "  MailCLI Service:      ${YELLOW}○ Not running${NC} (start with: $0 mail)"
+        echo -e "  HybrIE Inference:       ${RED}DOWN${NC}"
     fi
 
-    # Frontend status
-    if curl -s "http://${FRONTEND_HOST}:${FRONTEND_PORT}/" > /dev/null 2>&1; then
-        echo -e "  Frontend (Vite):      ${GREEN}✓ Running${NC} (http://${FRONTEND_HOST}:${FRONTEND_PORT})"
+    if curl -fsS "http://localhost:${CHOREO_PORT}/health" > /dev/null 2>&1; then
+        echo -e "  Choreo Server:          ${GREEN}RUNNING${NC} (http://localhost:${CHOREO_PORT})"
     else
-        echo -e "  Frontend (Vite):      ${YELLOW}○ Not running${NC}"
+        echo -e "  Choreo Server:          ${RED}DOWN${NC}"
     fi
 
-    echo ""
-    echo -e "${CYAN}Task Processing Services:${NC}"
-
-    # Bookkeeper browser service status
-    if curl -sf "http://localhost:8891/health" > /dev/null 2>&1; then
-        echo -e "  Bookkeeper Browser:   ${GREEN}✓ Running${NC} (http://localhost:8891)"
+    if curl -fsS "http://localhost:${EXECUTION_ENGINE_PORT}/health" > /dev/null 2>&1; then
+        echo -e "  Execution Engine:       ${GREEN}RUNNING${NC} (http://localhost:${EXECUTION_ENGINE_PORT})"
     else
-        echo -e "  Bookkeeper Browser:   ${RED}✗ Not running${NC}"
+        echo -e "  Execution Engine:       ${RED}DOWN${NC}"
     fi
 
-    # Research browser service status
-    if curl -sf "http://localhost:8892/health" > /dev/null 2>&1; then
-        echo -e "  Research Browser:     ${GREEN}✓ Running${NC} (http://localhost:8892)"
+    if is_embedded_health_ok "${MAILCLI_PORT}"; then
+        echo -e "  MailCLI (embedded):     ${GREEN}RUNNING${NC} (:${MAILCLI_PORT})"
     else
-        echo -e "  Research Browser:     ${RED}✗ Not running${NC}"
+        echo -e "  MailCLI (embedded):     ${YELLOW}NOT RUNNING${NC}"
     fi
 
-    echo ""
-    echo "=========================================="
+    if is_embedded_health_ok "${ACCOUNTINGCLI_PORT}"; then
+        echo -e "  AccountingCLI (embedded):${GREEN}RUNNING${NC} (:${ACCOUNTINGCLI_PORT})"
+    else
+        echo -e "  AccountingCLI (embedded):${YELLOW}NOT RUNNING${NC}"
+    fi
+
+    if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" != "true" ]; then
+        echo -e "  DocCLI (embedded):      ${YELLOW}DISABLED${NC}"
+    elif is_embedded_health_ok "${DOCCLI_PORT}"; then
+        echo -e "  DocCLI (embedded):      ${GREEN}RUNNING${NC} (:${DOCCLI_PORT})"
+    else
+        echo -e "  DocCLI (embedded):      ${YELLOW}NOT RUNNING${NC}"
+    fi
+
+    if is_port_listening "${AGENT_PING_PORT}"; then
+        echo -e "  Agent-Ping (embedded):  ${GREEN}RUNNING${NC} (:${AGENT_PING_PORT})"
+    else
+        echo -e "  Agent-Ping (embedded):  ${YELLOW}NOT RUNNING${NC}"
+    fi
+
+    local sandbox_token="${SANDBOX_AGENT_API_KEY:-sandbox-agent-dev-token}"
+    if curl -fsS -H "Authorization: Bearer ${sandbox_token}" "http://localhost:${SANDBOX_AGENT_PORT}/v1/agents" > /dev/null 2>&1; then
+        echo -e "  Sandbox Agent:          ${GREEN}RUNNING${NC} (http://localhost:${SANDBOX_AGENT_PORT})"
+    else
+        echo -e "  Sandbox Agent:          ${YELLOW}OPTIONAL/OFF${NC}"
+    fi
+
+    if curl -fsS "http://localhost:9010/health" > /dev/null 2>&1; then
+        echo -e "  OASIS Simulation:       ${GREEN}RUNNING${NC} (http://localhost:9010)"
+    else
+        echo -e "  OASIS Simulation:       ${YELLOW}OPTIONAL/OFF${NC}"
+    fi
+
+    if curl -fsS "http://${FRONTEND_HOST}:${FRONTEND_PORT}/" > /dev/null 2>&1; then
+        echo -e "  Frontend (Vite):        ${GREEN}RUNNING${NC} (http://${FRONTEND_HOST}:${FRONTEND_PORT})"
+    else
+        echo -e "  Frontend (Vite):        ${YELLOW}NOT RUNNING${NC}"
+    fi
+
     echo ""
     echo "Quick Links:"
-    echo "  - Frontend App:        http://${FRONTEND_HOST}:${FRONTEND_PORT}"
-    echo "  - Backend API Docs:    http://localhost:${BACKEND_PORT}/docs"
-    echo "  - Choreo Server:       http://localhost:${CHOREO_PORT}/health"
-    echo "  - Agent noVNC:         http://localhost:6082/vnc_lite.html?autoconnect=true (port 8890)"
-    echo "  - Growth noVNC:        http://localhost:6081/vnc_lite.html?autoconnect=true (port 8889)"
-    echo "  - OASIS API:           http://localhost:9010/health"
-    echo ""
-    echo "Growth Engine (Admin):"
-    echo "  - Demand Radar:        http://${FRONTEND_HOST}:${FRONTEND_PORT}/admin/growth?view=radar"
-    echo "  - Lead Discovery:      http://${FRONTEND_HOST}:${FRONTEND_PORT}/admin/growth?view=leads"
-    echo "  - Pipeline Kanban:     http://${FRONTEND_HOST}:${FRONTEND_PORT}/admin/growth?view=pipeline"
+    echo "  - Frontend App:         http://${FRONTEND_HOST}:${FRONTEND_PORT}"
+    echo "  - Backend API Docs:     http://localhost:${BACKEND_PORT}/docs"
+    echo "  - Choreo Health:        http://localhost:${CHOREO_PORT}/health"
+    echo "  - Execution Engine:     http://localhost:${EXECUTION_ENGINE_PORT}/health"
+    echo "  - Agent Auth Service:   http://localhost:8893"
     echo ""
 }
 
-# Stop all services
 stop_services() {
     log_info "Stopping all services..."
     cd "$PROJECT_ROOT"
 
-    # Stop docker-compose services (only if Docker is running)
     if docker info > /dev/null 2>&1; then
-        docker-compose down
+        compose_down_all
     else
         log_warn "Docker is not running - skipping container shutdown"
     fi
 
-    # Stop backend if running via uvicorn
     if [ -f /tmp/stimulir_backend.pid ]; then
-        kill $(cat /tmp/stimulir_backend.pid) 2>/dev/null || true
-        rm /tmp/stimulir_backend.pid
+        kill "$(cat /tmp/stimulir_backend.pid)" 2>/dev/null || true
+        rm -f /tmp/stimulir_backend.pid
     fi
 
-    # Stop frontend if running via Vite
     if [ -f /tmp/stimulir_frontend.pid ]; then
-        kill $(cat /tmp/stimulir_frontend.pid) 2>/dev/null || true
-        rm /tmp/stimulir_frontend.pid
+        kill "$(cat /tmp/stimulir_frontend.pid)" 2>/dev/null || true
+        rm -f /tmp/stimulir_frontend.pid
     fi
-    # Kill stale Vite process bound to configured frontend port, even without PID file.
+
     local stale_frontend_pids
     stale_frontend_pids="$(lsof -tiTCP:${FRONTEND_PORT} -sTCP:LISTEN 2>/dev/null || true)"
     if [ -n "$stale_frontend_pids" ]; then
@@ -918,13 +820,11 @@ stop_services() {
     log_success "All services stopped"
 }
 
-# Show logs
 show_logs() {
     cd "$PROJECT_ROOT"
     docker-compose logs -f "$@"
 }
 
-# Print usage
 usage() {
     echo ""
     echo -e "${CYAN}Stimulir Console Startup Script${NC}"
@@ -932,43 +832,33 @@ usage() {
     echo "Usage: $0 [command]"
     echo ""
     echo "Commands:"
-    echo "  start         Start all services (default)"
+    echo "  start         Start core services (default; includes sandbox unless STIMULIR_START_SANDBOX=false)"
     echo "  stop          Stop all services"
-    echo "  restart       Restart all services"
+    echo "  restart       Restart core services (includes sandbox unless STIMULIR_START_SANDBOX=false)"
     echo "  status        Show status of all services"
     echo "  logs          Show logs (add service name to filter)"
     echo ""
     echo "Individual Services:"
     echo "  hybrie        Start HybrIE inference server"
     echo "  choreo        Start Choreo orchestration server"
-    echo "  growth        Start only growth-browser-service (demand radar)"
-    echo "  browsers      Start all browser services"
-    echo "  sandbox       Start sandbox-agent service (EngineeringOps)"
-    echo "  agent         Start agent browser service (Auto mode)"
-    echo "  bookkeeper    Start bookkeeper browser service (reconciliation)"
-    echo "  research      Start research browser service (bank transaction research)"
-    echo "  oasis         Start oasis simulation service"
+    echo "  execution     Start execution-engine core (browser + agent-ping)"
+    echo "  tools         Enable embedded tool APIs (mail/accounting/doc)"
+    echo "  sandbox       Start sandbox-agent service (optional)"
+    echo "  oasis         Start oasis simulation service (optional)"
     echo "  backend       Start only backend API"
-    echo "  mail          Start only mailcli service"
     echo "  frontend      Start only frontend dev server"
     echo ""
-    echo "Examples:"
-    echo "  $0                              # Start all services"
-    echo "  $0 growth                       # Start growth browser service only"
-    echo "  $0 browsers                     # Start all browser services"
-    echo "  $0 agent                        # Start agent browser service only"
-    echo "  $0 oasis                        # Start oasis simulation service only"
-    echo "  $0 logs growth-browser-service  # Show growth browser logs"
-    echo "  $0 status                       # Check what's running"
-    echo ""
-    echo "Environment Variables:"
-    echo "  STIMULIR_FRONTEND_HOST    Frontend host (default: 127.0.0.1)"
-    echo "  STIMULIR_FRONTEND_PORT    Frontend port (default: 5174)"
-    echo "  STIMULIR_BACKEND_PORT     Backend port (default: 8000)"
+    echo "Compatibility aliases (map to execution-engine core):"
+    echo "  growth | browsers | agent | bookkeeper | research"
     echo ""
 }
 
-# Main
+start_compat_execution() {
+    local alias_name="$1"
+    log_warn "'${alias_name}' now maps to the consolidated execution-engine service"
+    start_execution_engine
+}
+
 main() {
     case "${1:-start}" in
         start)
@@ -977,12 +867,9 @@ main() {
             require_backend_secrets
             start_hybrie
             start_choreo
-            start_mailcli
-            start_sandbox_agent
-            start_bookkeeper_browser_service
-            start_research_browser_service
-            start_all_browser_services
-            start_simulation_services
+            start_execution_engine
+            maybe_start_default_sandbox
+            start_oasis_simulation_service
             start_backend
             start_frontend
             sleep 3
@@ -999,12 +886,9 @@ main() {
             require_backend_secrets
             start_hybrie
             start_choreo
-            start_mailcli
-            start_sandbox_agent
-            start_bookkeeper_browser_service
-            start_research_browser_service
-            start_all_browser_services
-            start_simulation_services
+            start_execution_engine
+            maybe_start_default_sandbox
+            start_oasis_simulation_service
             start_backend
             start_frontend
             sleep 3
@@ -1023,53 +907,30 @@ main() {
             start_hybrie
             show_status
             ;;
-        growth)
+        choreo)
             check_docker
             load_env
-            require_backend_secrets
-            start_growth_browser_service
+            CHOREO_ENABLED=true start_choreo
             show_status
             ;;
-        browsers)
+        execution)
             check_docker
             load_env
             require_backend_secrets
-            start_all_browser_services
+            start_execution_engine
+            show_status
+            ;;
+        tools)
+            check_docker
+            load_env
+            require_backend_secrets
+            start_execution_tools
             show_status
             ;;
         sandbox)
             check_docker
             load_env
             start_sandbox_agent
-            show_status
-            ;;
-        agent)
-            check_docker
-            load_env
-            require_backend_secrets
-            start_agent_browser_service
-            show_status
-            ;;
-        lightpanda)
-            log_warn "Lightpanda is deprecated. Use 'bookkeeper' instead."
-            check_docker
-            load_env
-            require_backend_secrets
-            start_bookkeeper_browser_service
-            show_status
-            ;;
-        bookkeeper)
-            check_docker
-            load_env
-            require_backend_secrets
-            start_bookkeeper_browser_service
-            show_status
-            ;;
-        research)
-            check_docker
-            load_env
-            require_backend_secrets
-            start_research_browser_service
             show_status
             ;;
         oasis)
@@ -1079,26 +940,29 @@ main() {
             start_oasis_simulation_service
             show_status
             ;;
-        choreo)
-            check_docker
-            load_env
-            CHOREO_ENABLED=true start_choreo
-            show_status
-            ;;
         backend)
+            check_docker
             load_env
             require_backend_secrets
             start_backend
             show_status
             ;;
+        frontend)
+            start_frontend
+            show_status
+            ;;
+        growth|browsers|agent|bookkeeper|research|lightpanda)
+            check_docker
+            load_env
+            require_backend_secrets
+            start_compat_execution "$1"
+            show_status
+            ;;
         mail)
             check_docker
             load_env
+            require_backend_secrets
             start_mailcli
-            show_status
-            ;;
-        frontend)
-            start_frontend
             show_status
             ;;
         -h|--help|help)

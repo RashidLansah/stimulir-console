@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import { BusinessProfile } from './BusinessProfileCard';
 import apiClient from '@/lib/api/client';
@@ -29,10 +29,16 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { PROVIDER_ICONS, Integration, Provider } from '@/lib/types/integration';
 import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } from '@/lib/context-studio/intended-tools';
+import {
+  OAUTH_EVENT_KEY,
+  isFreshOAuthEvent,
+  readOAuthEvent,
+  readLatestOAuthEvent,
+  type OAuthEventPayload,
+} from '@/lib/integrations/oauth-events';
 
 type McpProvider = 'github_mcp' | 'linear_mcp' | 'notion_mcp';
 type MailProvider = 'gmail' | 'outlook';
-type AccountingPreviewProvider = 'quickbooks' | 'free_agent';
 type AuditMode = 'timeline' | 'retro_video';
 
 interface AuditSettingsPayload {
@@ -56,19 +62,22 @@ interface McpConfig {
   updated_at?: string | null;
 }
 
+interface PlatformProviderToggleState {
+  provider: string;
+  enabled: boolean;
+  is_preview: boolean;
+}
+
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
   xero: { blurb: 'Bank feeds, bills and invoices' },
   quickbooks: { blurb: 'Banking, bills and invoices' },
   free_agent: { blurb: 'Transactions, bills and expenses' },
-  sage: { blurb: 'Accounts and ledger sync' },
 };
 
 const MAIL_PROVIDER_META: Record<MailProvider, { label: string; blurb: string; preview: boolean }> = {
   gmail: { label: 'Gmail', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: false },
   outlook: { label: 'Outlook', blurb: 'Mailbox sync, attachment capture and ingestion triggers', preview: true },
 };
-
-const ACCOUNTING_PREVIEW_PROVIDER_SET = new Set<AccountingPreviewProvider>(['quickbooks', 'free_agent']);
 
 function MailProviderLogo({ provider }: { provider: MailProvider }) {
   if (provider === 'outlook') {
@@ -94,6 +103,8 @@ interface BusinessProfileEditorProps {
   onSave: (profile: Partial<BusinessProfile>) => Promise<void>;
   onClose: () => void;
   isCreating?: boolean;
+  initialTab?: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
+  onTabChange?: (tab: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations') => void;
 }
 
 interface Member {
@@ -138,8 +149,15 @@ function McpProviderLogo({ provider }: { provider: McpProvider }) {
   );
 }
 
-export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: BusinessProfileEditorProps) {
-  const [activeTab, setActiveTab] = useState<'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations'>('general');
+export function BusinessProfileEditor({
+  profile,
+  onSave,
+  onClose,
+  isCreating,
+  initialTab,
+  onTabChange,
+}: BusinessProfileEditorProps) {
+  const [activeTab, setActiveTab] = useState<'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations'>(initialTab || 'general');
   const [saving, setSaving] = useState(false);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [members, setMembers] = useState<Member[]>([]);
@@ -155,6 +173,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
   const [providers, setProviders] = useState<Provider[]>([]);
   const [integration, setIntegration] = useState<Integration | null>(null);
   const [loadingIntegration, setLoadingIntegration] = useState(false);
+  const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [syncing, setSyncing] = useState(false);
   const [syncingLinear, setSyncingLinear] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -173,6 +192,44 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     growth_mode: 'timeline',
   });
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
+  const processedOauthEventIdsRef = useRef<Set<string>>(new Set());
+  const accountingFlowKey = profile?.id
+    ? `stimulir:profile_editor_accounting_oauth:v1:${profile.id}`
+    : null;
+
+  useEffect(() => {
+    if (!initialTab) return;
+    setActiveTab(initialTab);
+  }, [initialTab, profile?.id, isCreating]);
+
+  const handleTabSelect = useCallback(
+    (tab: 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations') => {
+      setActiveTab(tab);
+      onTabChange?.(tab);
+    },
+    [onTabChange]
+  );
+
+  useEffect(() => {
+    if (!accountingFlowKey) return;
+    try {
+      const raw = localStorage.getItem(accountingFlowKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { started_at?: string };
+      const ts = Date.parse(String(parsed.started_at || ''));
+      if (!Number.isFinite(ts) || Date.now() - ts > 15 * 60 * 1000) {
+        localStorage.removeItem(accountingFlowKey);
+        return;
+      }
+      setConnecting(true);
+      if (!isCreating) {
+        setActiveTab('integrations');
+        onTabChange?.('integrations');
+      }
+    } catch {
+      // ignore
+    }
+  }, [accountingFlowKey, isCreating, onTabChange]);
 
   const [formData, setFormData] = useState({
     name: profile?.name || '',
@@ -256,45 +313,6 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   }, [isCreating, profile?.id, user?.id]);
 
-  useEffect(() => {
-    if (activeTab === 'team' && profile && !isCreating) {
-      fetchMembers();
-    }
-    if (activeTab === 'integrations' && profile && !isCreating) {
-      fetchIntegrationData();
-      if (isOverlord) {
-        fetchMcpIntegrations();
-      }
-    }
-    if (activeTab === 'workflows' && profile && !isCreating) {
-      fetchAuditSettings();
-      fetchCurrentMemberRole();
-    }
-  }, [
-    activeTab,
-    profile,
-    isCreating,
-    isOverlord,
-    fetchAuditSettings,
-    fetchCurrentMemberRole,
-  ]);
-
-  useEffect(() => {
-    if (!isOverlord) return;
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      const data = event.data || {};
-      if (data.type === 'MCP_OAUTH_SUCCESS' || data.type === 'ENGINEERING_OAUTH_SUCCESS') {
-        void fetchMcpIntegrations();
-        addToast(`Connected ${String(data.provider || 'integration')}`, 'success');
-      } else if (data.type === 'MCP_OAUTH_ERROR' || data.type === 'ENGINEERING_OAUTH_ERROR') {
-        addToast(String(data.error || 'OAuth failed'), 'error');
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [addToast, fetchMcpIntegrations, isOverlord]);
-
   const setMcpEnabled = async (provider: McpProvider, enabled: boolean) => {
     if (!profile) return;
     try {
@@ -362,43 +380,40 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         return;
       }
 
-      // Listen for the postMessage sent by IntegrationsCallback when OAuth completes.
-      const handleMessage = (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
-        const { type, provider: msgProvider, error: msgError } = event.data || {};
-        if (msgProvider !== provider) return;
-        if (type === 'MCP_OAUTH_SUCCESS') {
-          addToast('Connected successfully', 'success');
-          fetchMcpIntegrations();
-        } else if (type === 'MCP_OAUTH_ERROR') {
-          addToast(msgError || 'Authorization failed', 'error');
-        }
-        window.removeEventListener('message', handleMessage);
-      };
-      window.addEventListener('message', handleMessage);
-
-      // Clean up listener if user closes popup without completing OAuth.
-      const pollClosed = setInterval(() => {
-        if (oauthWindow.closed) {
-          clearInterval(pollClosed);
-          window.removeEventListener('message', handleMessage);
-        }
-      }, 500);
+      addToast('Continue OAuth in the popup. We will refresh integration status automatically.', 'info');
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to start OAuth';
       addToast(String(detail), 'error');
     }
   };
 
-  const fetchIntegrationData = async () => {
+  const fetchIntegrationData = useCallback(async () => {
     if (!profile) return;
     setLoadingIntegration(true);
     try {
-      const [providersRes, integrationsRes] = await Promise.all([
+      const [providersRes, integrationsRes, platformProviderRes] = await Promise.all([
         apiClient.get('/api/v1/integrations/providers'),
-        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id } })
+        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id } }),
+        isOverlord
+          ? apiClient.get('/api/v1/admin/integrations/providers')
+          : Promise.resolve({ data: [] }),
       ]);
       setProviders(providersRes.data);
+      if (isOverlord) {
+        const next: Record<string, PlatformProviderToggleState> = {};
+        for (const row of platformProviderRes.data || []) {
+          const provider = String(row?.provider || '').trim();
+          if (!provider) continue;
+          next[provider] = {
+            provider,
+            enabled: Boolean(row?.enabled),
+            is_preview: Boolean(row?.is_preview),
+          };
+        }
+        setPlatformProviderToggles(next);
+      } else {
+        setPlatformProviderToggles({});
+      }
       // Get the active (non-disconnected) integration
       const activeIntegration = integrationsRes.data.find((i: Integration) => i.status !== 'disconnected');
       setIntegration(activeIntegration || null);
@@ -430,7 +445,32 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     } finally {
       setLoadingIntegration(false);
     }
-  };
+  }, [isOverlord, profile]);
+
+  useEffect(() => {
+    if (activeTab === 'team' && profile && !isCreating) {
+      fetchMembers();
+    }
+    if (activeTab === 'integrations' && profile && !isCreating) {
+      fetchIntegrationData();
+      if (isOverlord) {
+        fetchMcpIntegrations();
+      }
+    }
+    if (activeTab === 'workflows' && profile && !isCreating) {
+      fetchAuditSettings();
+      fetchCurrentMemberRole();
+    }
+  }, [
+    activeTab,
+    isCreating,
+    isOverlord,
+    fetchAuditSettings,
+    fetchCurrentMemberRole,
+    fetchIntegrationData,
+    fetchMcpIntegrations,
+    profile,
+  ]);
 
   const handleConnect = async (provider: Provider) => {
     if (!profile) return;
@@ -445,6 +485,32 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       if (pollInterval) clearInterval(pollInterval);
       if (windowCheck) clearInterval(windowCheck);
       if (timeoutId) clearTimeout(timeoutId);
+    };
+
+    const persistAccountingFlow = (connectionId: string) => {
+      if (!accountingFlowKey) return;
+      try {
+        localStorage.setItem(
+          accountingFlowKey,
+          JSON.stringify({
+            provider: provider.key,
+            business_profile_id: profile.id,
+            connection_id: connectionId,
+            started_at: new Date().toISOString(),
+          })
+        );
+      } catch {
+        // ignore
+      }
+    };
+
+    const clearAccountingFlow = () => {
+      if (!accountingFlowKey) return;
+      try {
+        localStorage.removeItem(accountingFlowKey);
+      } catch {
+        // ignore
+      }
     };
 
     const finalizeConnection = async (connectionId: string) => {
@@ -473,6 +539,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
         if (connected) {
           setIntegration(connected);
           addToast(`Connected to ${provider.display_name}!`, 'success');
+          clearAccountingFlow();
         } else {
           addToast(`Connected! Refresh to see integration.`, 'success');
         }
@@ -487,6 +554,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
           if (connected) {
             setIntegration(connected);
             addToast(`Connected to ${provider.display_name}!`, 'success');
+            clearAccountingFlow();
           } else {
             addToast(error.response?.data?.detail || 'Connection may have failed. Please try again.', 'error');
           }
@@ -498,7 +566,14 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     };
 
     try {
-      const redirectUri = `${window.location.origin}/integrations/callback`;
+      const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const callbackParams = new URLSearchParams({
+        source: 'business_profile_editor',
+        business_profile_id: profile.id,
+        provider: provider.key,
+        return_to: returnTo,
+      });
+      const redirectUri = `${window.location.origin}/integrations/callback?${callbackParams.toString()}`;
       const response = await apiClient.post('/api/v1/integrations/connect', {
         business_profile_id: profile.id,
         provider: provider.key,
@@ -506,6 +581,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       });
 
       const { auth_url, connection_id } = response.data;
+      persistAccountingFlow(connection_id);
 
       // Open OAuth window
       const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=700');
@@ -526,6 +602,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
             oauthWindow?.close();
             setIntegration(connected);
             addToast(`Connected to ${provider.display_name}!`, 'success');
+            clearAccountingFlow();
             setConnecting(false);
           }
         } catch (e) {
@@ -537,6 +614,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       timeoutId = setTimeout(() => {
         if (!hasCompleted) {
           cleanup();
+          clearAccountingFlow();
           setConnecting(false);
           addToast('Connection timeout. If you completed OAuth, please refresh.', 'warning');
         }
@@ -556,6 +634,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
 
     } catch (error: any) {
       cleanup();
+      clearAccountingFlow();
       addToast(error.response?.data?.detail || 'Failed to connect', 'error');
       setConnecting(false);
     }
@@ -696,6 +775,146 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
     }
   };
 
+  useEffect(() => {
+    if (!profile || isCreating) return;
+
+    const processOAuthEvent = async (payload: OAuthEventPayload | null) => {
+      if (!payload || !isFreshOAuthEvent(payload)) return;
+      if (processedOauthEventIdsRef.current.has(payload.event_id)) return;
+      processedOauthEventIdsRef.current.add(payload.event_id);
+
+      const source = String(payload.source || '').trim();
+      const profileId = String(payload.business_profile_id || '').trim();
+      if (profileId && profileId !== profile.id) return;
+
+      const parseAccountingFlow = () => {
+        if (!accountingFlowKey) return null;
+        try {
+          const raw = localStorage.getItem(accountingFlowKey);
+          if (!raw) return null;
+          return JSON.parse(raw) as {
+            provider?: string;
+            connection_id?: string;
+            business_profile_id?: string;
+          };
+        } catch {
+          return null;
+        }
+      };
+
+      const flow = parseAccountingFlow();
+      const providerKey = String(payload.provider || flow?.provider || '').trim();
+      const connId = String(payload.connection_id || flow?.connection_id || '').trim();
+
+      if (payload.type === 'OAUTH_SUCCESS') {
+        if (source && source !== 'business_profile_editor') return;
+        if (providerKey && connId) {
+          try {
+            await apiClient.post('/api/v1/integrations/callback', null, {
+              params: {
+                provider: providerKey,
+                connection_id: connId,
+                business_profile_id: profile.id,
+              },
+            });
+          } catch {
+            // verification can still complete asynchronously
+          }
+        }
+        await fetchIntegrationData();
+        setConnecting(false);
+        addToast('Integration connected. Status refreshed.', 'success');
+        if (accountingFlowKey) {
+          try {
+            localStorage.removeItem(accountingFlowKey);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      if (payload.type === 'OAUTH_ERROR') {
+        if (source && source !== 'business_profile_editor') return;
+        setConnecting(false);
+        addToast(String(payload.error || 'OAuth authorization failed.'), 'error');
+        return;
+      }
+
+      if (payload.type === 'MCP_OAUTH_SUCCESS') {
+        if (isOverlord) {
+          await fetchMcpIntegrations();
+        }
+        addToast(`Connected ${providerKey || 'integration'}`, 'success');
+        return;
+      }
+
+      if (payload.type === 'MCP_OAUTH_ERROR') {
+        addToast(String(payload.error || 'OAuth failed'), 'error');
+      }
+    };
+
+    void processOAuthEvent(readLatestOAuthEvent());
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== OAUTH_EVENT_KEY) return;
+      const payload = readOAuthEvent(event.newValue);
+      void processOAuthEvent(payload);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      const type = String(data.type || '').trim();
+      if (
+        type !== 'OAUTH_SUCCESS' &&
+        type !== 'OAUTH_ERROR' &&
+        type !== 'MCP_OAUTH_SUCCESS' &&
+        type !== 'MCP_OAUTH_ERROR' &&
+        type !== 'ENGINEERING_OAUTH_SUCCESS' &&
+        type !== 'ENGINEERING_OAUTH_ERROR'
+      ) {
+        return;
+      }
+
+      const normalizedType: OAuthEventPayload['type'] =
+        type === 'ENGINEERING_OAUTH_SUCCESS'
+          ? 'MCP_OAUTH_SUCCESS'
+          : type === 'ENGINEERING_OAUTH_ERROR'
+            ? 'MCP_OAUTH_ERROR'
+            : (type as OAuthEventPayload['type']);
+
+      const payload: OAuthEventPayload = {
+        type: normalizedType,
+        event_id: String(data.event_id || `msg-${Date.now()}-${Math.random()}`),
+        emitted_at: new Date().toISOString(),
+        source: data.source,
+        provider: data.provider,
+        connection_id: data.connectionId || data.connection_id,
+        business_profile_id: data.businessProfileId || data.business_profile_id,
+        return_to: data.returnTo || data.return_to,
+        pending_id: data.pendingId || data.pending_id,
+        error: data.error,
+      };
+      void processOAuthEvent(payload);
+    };
+
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('message', onMessage);
+    };
+  }, [
+    accountingFlowKey,
+    addToast,
+    fetchIntegrationData,
+    fetchMcpIntegrations,
+    isCreating,
+    isOverlord,
+    profile,
+  ]);
+
   const fetchMembers = async () => {
     if (!profile) return;
     setLoadingMembers(true);
@@ -802,10 +1021,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
       if (integration.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
       return { label: 'Connected', dot: 'bg-emerald-500' };
     }
-    if (ACCOUNTING_PREVIEW_PROVIDER_SET.has(provider.key as AccountingPreviewProvider)) {
-      return { label: 'Coming Soon', dot: 'bg-slate-400' };
-    }
-    if (!provider.available) return { label: 'Coming Soon', dot: 'bg-zinc-400' };
+    if (!provider.available) return { label: 'Disabled', dot: 'bg-zinc-400' };
     return { label: 'Not Connected', dot: 'bg-muted-foreground/50' };
   };
 
@@ -866,7 +1082,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                 return (
                   <button
                     key={tab.id}
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => handleTabSelect(tab.id)}
                     className={cn(
                       "shrink-0 whitespace-nowrap flex items-center gap-1 px-2 py-1 sm:px-4 sm:py-2 rounded-t-lg text-[11px] sm:text-sm font-medium transition-colors -mb-px",
                       activeTab === tab.id
@@ -1095,11 +1311,11 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     <div className="space-y-2">
                       {providers.map((provider) => {
                         const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
-                        const isPreview = ACCOUNTING_PREVIEW_PROVIDER_SET.has(provider.key as AccountingPreviewProvider);
+                        const isPreview = Boolean(provider.is_preview);
                         const status = getAccountingProviderStatus(provider);
                         const isNango = (provider.source ?? 'nango') === 'nango';
-                        const canConnect = Boolean(provider.available && !integration && !isPreview);
-                        const canSwitch = Boolean(provider.available && integration && !isCurrent && !isPreview);
+                        const canConnect = Boolean(provider.available && !integration);
+                        const canSwitch = Boolean(provider.available && integration && !isCurrent);
                         const canSync = Boolean(isCurrent && integration?.status === 'active');
                         const connectedAt = isCurrent ? integration?.connected_at : undefined;
                         const lastSyncAt = isCurrent ? integration?.last_sync_at : undefined;
@@ -1252,7 +1468,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                   disabled
                                   className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
                                 >
-                                  {isPreview ? 'Connect' : 'Coming Soon'}
+                                  {provider.available ? 'Connect' : 'Disabled'}
                                 </button>
                               )}
                             </div>
@@ -1272,7 +1488,7 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                     <div>
                       <h3 className="text-sm font-semibold text-foreground">Mail Integrations</h3>
                       <p className="text-xs text-muted-foreground">
-                        Gmail is enabled via `mailcli`. Outlook remains in preview.
+                        Provider availability and preview labels are inherited from Overlord platform toggles.
                       </p>
                     </div>
                   </div>
@@ -1280,9 +1496,11 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                   <div className="space-y-2">
                     {(['gmail', 'outlook'] as const).map((provider) => {
                       const meta = MAIL_PROVIDER_META[provider];
-                      const isPreview = meta.preview;
+                      const providerToggle = platformProviderToggles[provider];
+                      const isPreview = providerToggle?.is_preview ?? meta.preview;
+                      const providerEnabled = providerToggle?.enabled ?? (provider === 'gmail');
                       const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null };
-                      const isConnected = !isPreview && mailStatus.status === 'connected';
+                      const isConnected = providerEnabled && mailStatus.status === 'connected';
                       const isConnectingMail = connectingMailProvider === provider;
                       return (
                         <div
@@ -1328,11 +1546,11 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                                 </span>
                                 {isPreview ? (
                                   <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    Coming soon
+                                    {!providerEnabled ? 'Disabled' : 'Not connected'}
                                   </span>
                                 ) : (
                                   <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    {isConnected ? 'Connected' : 'Not connected'}
+                                    {!providerEnabled ? 'Disabled' : isConnected ? 'Connected' : 'Not connected'}
                                   </span>
                                 )}
                                 {!isPreview && mailStatus.connected_email ? (
@@ -1346,13 +1564,13 @@ export function BusinessProfileEditor({ profile, onSave, onClose, isCreating }: 
                           </div>
 
                           <div className="mt-3 grid grid-cols-1 gap-2 sm:flex sm:justify-end">
-                            {isPreview ? (
+                            {!providerEnabled ? (
                               <button
                                 type="button"
                                 disabled
                                 className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
                               >
-                                Connect
+                                Disabled
                               </button>
                             ) : isConnected ? (
                               <button

@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import deps
 from datetime import datetime
 
 
@@ -16,6 +15,7 @@ if "supabase" not in sys.modules:
     supabase_stub.Client = object
     sys.modules["supabase"] = supabase_stub
 
+from app.api import deps
 from app.api.v1 import users
 
 

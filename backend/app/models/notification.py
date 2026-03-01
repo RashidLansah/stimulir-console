@@ -37,6 +37,8 @@ class NotificationType(str, enum.Enum):
 
     # Signup/onboarding notifications
     USER_SIGNUP_APPROVAL_REQUESTED = "user_signup_approval_requested"
+    ADMIN_SIGNUP_REVIEW_REMINDER = "admin_signup_review_reminder"
+    USER_SIGNUP_DETAILS_REMINDER = "user_signup_details_reminder"
     USER_SIGNUP_APPROVED = "user_signup_approved"
     USER_SIGNUP_REJECTED = "user_signup_rejected"
 

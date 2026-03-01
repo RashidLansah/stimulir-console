@@ -459,7 +459,7 @@ def _render_takeover_page(session_id: str) -> str:
 <html lang="en">
   <head>
     <meta charset="utf-8"/>
-    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
     <title>Stimulir Managed Auth</title>
     <style>
       :root {{
@@ -471,7 +471,7 @@ def _render_takeover_page(session_id: str) -> str:
         --st-bg: #ffffff;
         --st-soft: rgba(201, 160, 122, 0.10);
       }}
-      html, body {{ height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, \"Apple Color Emoji\", \"Segoe UI Emoji\"; }}
+      html, body {{ height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, \"Apple Color Emoji\", \"Segoe UI Emoji\"; -webkit-text-size-adjust: 100%; touch-action: manipulation; }}
       .wrap {{ height: 100%; display: flex; flex-direction: column; }}
       .top {{ display:flex; align-items:center; justify-content:space-between; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }}
       .brand {{ display:flex; gap: 10px; align-items:center; }}
@@ -798,7 +798,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
 <html lang="en">
   <head>
     <meta charset="utf-8"/>
-    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
     <title>Stimulir Managed Auth</title>
     <style>
       :root {
@@ -810,7 +810,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
         --st-bg: #ffffff;
         --st-soft: rgba(201, 160, 122, 0.10);
       }
-      html, body { height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+      html, body { height: 100%; background: radial-gradient(1200px 600px at 20% 0%, var(--st-soft), transparent 60%), var(--st-bg); color: var(--st-ink); margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; -webkit-text-size-adjust: 100%; touch-action: manipulation; }
       .wrap { height: 100%; display: flex; flex-direction: column; }
       .top { display:flex; align-items:center; justify-content:space-between; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--st-border); backdrop-filter: blur(8px); background: rgba(255,255,255,0.9); }
       .brand { display:flex; gap: 10px; align-items:center; }
@@ -972,6 +972,19 @@ def _render_takeover_page_v2(session_id: str) -> str:
       const mfaHint = document.getElementById('mfaHint');
       const loginForm = document.getElementById('loginForm');
       const successBox = document.getElementById('successBox');
+      let statusTimer = null;
+      let streamTimer = null;
+
+      function stopPolling() {
+        if (statusTimer) {
+          clearInterval(statusTimer);
+          statusTimer = null;
+        }
+        if (streamTimer) {
+          clearInterval(streamTimer);
+          streamTimer = null;
+        }
+      }
 
       function setAuthTags(authenticated, blockedReason) {
         if (tagAuthEl) {
@@ -1003,6 +1016,12 @@ def _render_takeover_page_v2(session_id: str) -> str:
         try {
           const resp = await fetch(`/sessions/${sessionId}/status`, { headers: { 'accept': 'application/json' } });
           if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 410) {
+              stopPolling();
+              setAuthTags(false, 'session_closed');
+              statusEl.textContent = 'Session ended. Close this view and start takeover again.';
+              return;
+            }
             statusEl.textContent = `Status: error (${resp.status})`;
             return;
           }
@@ -1068,6 +1087,11 @@ def _render_takeover_page_v2(session_id: str) -> str:
           });
           const data = await resp.json();
           if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 410) {
+              stopPolling();
+              statusEl.textContent = 'Session ended. Close this view and start takeover again.';
+              return;
+            }
             statusEl.textContent = `Sign-in failed: ${data?.detail || resp.status}`;
             return;
           }
@@ -1113,6 +1137,11 @@ def _render_takeover_page_v2(session_id: str) -> str:
           });
           const data = await resp.json();
           if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 410) {
+              stopPolling();
+              statusEl.textContent = 'Session ended. Close this view and start takeover again.';
+              return;
+            }
             statusEl.textContent = `MFA submit failed: ${data?.detail || resp.status}`;
             ensureRemoteOpen();
             return;
@@ -1158,6 +1187,16 @@ def _render_takeover_page_v2(session_id: str) -> str:
 	      }
 
 	      async function complete() {
+	        // Embedded mode: close immediately and let backend snapshot during "Resume Automation".
+	        // This avoids closing the managed-auth session too early.
+	        if (isEmbedded() && window.parent) {
+	          stopPolling();
+	          statusEl.textContent = 'Returning to task…';
+	          window.parent.postMessage({ type: 'stimulir_managed_auth', action: 'snapshot_complete', session_id: sessionId }, '*');
+	          return;
+	        }
+
+	        // Standalone mode fallback: keep explicit snapshot behavior.
 	        try {
 	          statusEl.textContent = 'Completing…';
 	          const resp = await fetch(`/sessions/${sessionId}/complete`, { method: 'POST' });
@@ -1169,9 +1208,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
           if (data.authenticated) {
             setAuthTags(true, null);
             statusEl.textContent = 'Saved session. Return to Stimulir and click “Resume Automation”.';
-            if (isEmbedded() && window.parent) {
-              window.parent.postMessage({ type: 'stimulir_managed_auth', action: 'snapshot_complete', session_id: sessionId }, '*');
-            }
+            stopPolling();
           } else {
             setAuthTags(false, data.blocked_reason || 'unknown');
             statusEl.textContent = 'Still unauthenticated. Use remote browser if needed.';
@@ -1191,8 +1228,8 @@ def _render_takeover_page_v2(session_id: str) -> str:
 
       refreshStatus();
       refreshStreamStatus();
-      setInterval(refreshStatus, 5000);
-      setInterval(refreshStreamStatus, 5000);
+      statusTimer = setInterval(refreshStatus, 5000);
+      streamTimer = setInterval(refreshStreamStatus, 5000);
     </script>
   </body>
 </html>"""
@@ -1209,10 +1246,10 @@ def _render_takeover_page_google(session_id: str) -> str:
 <html lang="en">
   <head>
     <meta charset="utf-8"/>
-    <meta name="viewport" content="width=device-width,initial-scale=1"/>
+    <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
     <title>Stimulir Managed Auth</title>
     <style>
-      html, body { height: 100%; margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background: #fff; color: #0b1220; }
+      html, body { height: 100%; margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background: #fff; color: #0b1220; -webkit-text-size-adjust: 100%; touch-action: manipulation; }
       .wrap { display: flex; flex-direction: column; height: 100%; }
       .top { display:flex; align-items:center; justify-content:space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid rgba(15,23,42,0.12); background: rgba(255,255,255,0.95); }
       .title { font-weight: 700; }
@@ -1267,6 +1304,14 @@ def _render_takeover_page_google(session_id: str) -> str:
       const statusEl = document.getElementById('status');
       const vnc = document.getElementById('vncFrame');
       const baseHost = window.location.hostname;
+      let statusTimer = null;
+
+      function stopPolling() {
+        if (statusTimer) {
+          clearInterval(statusTimer);
+          statusTimer = null;
+        }
+      }
 
       function ensureRemoteOpen() {
         if (vnc.src) return;
@@ -1278,6 +1323,11 @@ def _render_takeover_page_google(session_id: str) -> str:
         try {
           const resp = await fetch(`/sessions/${sessionId}/status`, { headers: { 'accept': 'application/json' } });
           if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 410) {
+              stopPolling();
+              statusEl.textContent = 'Status: session ended. Close this view and start takeover again.';
+              return;
+            }
             statusEl.textContent = `Status: error (${resp.status})`;
             return;
           }
@@ -1295,16 +1345,33 @@ def _render_takeover_page_google(session_id: str) -> str:
       }
 
       async function complete() {
+        // Embedded mode: close immediately and let backend snapshot during "Resume Automation".
+        try {
+          if (new URLSearchParams(window.location.search).get('embed') === '1' && window.parent) {
+            stopPolling();
+            statusEl.textContent = 'Returning to task…';
+            window.parent.postMessage({ type: 'stimulir_managed_auth', action: 'snapshot_complete', session_id: sessionId }, '*');
+            return;
+          }
+        } catch (_e) {}
+
+        // Standalone mode fallback.
         try {
           statusEl.textContent = 'Completing…';
           const resp = await fetch(`/sessions/${sessionId}/complete`, { method: 'POST' });
           const data = await resp.json();
           if (!resp.ok) {
+            if (resp.status === 404 || resp.status === 410) {
+              stopPolling();
+              statusEl.textContent = 'Session ended. Close this view and start takeover again.';
+              return;
+            }
             statusEl.textContent = `Complete failed: ${data?.detail || resp.status}`;
             return;
           }
           if (data.authenticated) {
             statusEl.textContent = 'Completed: authenticated. Return to Stimulir and click Resume Automation.';
+            stopPolling();
           } else {
             statusEl.textContent = `Completed: still unauthenticated (${data.blocked_reason || 'unknown'}).`;
           }
@@ -1317,7 +1384,7 @@ def _render_takeover_page_google(session_id: str) -> str:
       document.getElementById('btnDone').addEventListener('click', complete);
       ensureRemoteOpen();
       refreshStatus();
-      setInterval(refreshStatus, 5000);
+      statusTimer = setInterval(refreshStatus, 5000);
     </script>
   </body>
 </html>"""
@@ -1516,7 +1583,7 @@ async def keyboard_test(session_id: str) -> dict:
 <html>
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
     <title>Keyboard Test</title>
     <style>
       body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; padding: 24px; }

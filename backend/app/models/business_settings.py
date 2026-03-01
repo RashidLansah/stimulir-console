@@ -114,6 +114,8 @@ class BusinessSettings(Base):
     # WORKER QUEUE SETTINGS
     # ============================================
     worker_queue_paused = Column(Boolean, default=False)
+    integrations_enabled = Column(Boolean, default=True, nullable=False)
+    integration_provider_overrides = Column(JSON, default={}, nullable=False)
 
     # ============================================
     # METADATA
@@ -192,5 +194,7 @@ def get_default_settings() -> dict:
         "require_human_review": True,
         "audit_mode_finance": "timeline",
         "audit_mode_growth": "timeline",
-        "worker_queue_paused": False
+        "worker_queue_paused": False,
+        "integrations_enabled": True,
+        "integration_provider_overrides": {},
     }

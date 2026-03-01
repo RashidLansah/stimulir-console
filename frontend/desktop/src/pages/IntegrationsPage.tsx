@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Plus, 
-  RefreshCw, 
-  Trash2, 
-  Clock, 
-  CheckCircle2, 
+import {
+  Plus,
+  RefreshCw,
+  Trash2,
+  Clock,
+  CheckCircle2,
   AlertTriangle,
   XCircle,
   ExternalLink,
@@ -23,10 +23,10 @@ import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { cn } from '@/lib/utils';
-import { 
-  Provider, 
-  Integration, 
-  SyncTelemetry, 
+import {
+  Provider,
+  Integration,
+  SyncTelemetry,
   IntegrationAlert,
   PROVIDER_ICONS,
   STATUS_COLORS,
@@ -44,16 +44,21 @@ export function IntegrationsPage() {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState<string | null>(null);
   const [showConnectModal, setShowConnectModal] = useState(false);
-  
+  const [restoredSelectionId, setRestoredSelectionId] = useState<string | null>(null);
+
   const { user } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
+  const uiStateKey = useMemo(
+    () => `stimulir:integrations_page_ui:v1:${activeProfile?.id || 'none'}`,
+    [activeProfile?.id]
+  );
 
   // Fetch providers and integrations
   const fetchData = useCallback(async () => {
     if (!activeProfile) return;
-    
+
     setLoading(true);
     try {
       const [providersRes, integrationsRes] = await Promise.all([
@@ -62,7 +67,7 @@ export function IntegrationsPage() {
           params: { business_profile_id: activeProfile.id }
         })
       ]);
-      
+
       setProviders(providersRes.data);
       setIntegrations(integrationsRes.data);
     } catch (error) {
@@ -77,24 +82,64 @@ export function IntegrationsPage() {
     fetchData();
   }, [fetchData]);
 
+  useEffect(() => {
+    if (!activeProfile?.id) return;
+    try {
+      const raw = localStorage.getItem(uiStateKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        connect_modal_open?: boolean;
+        selected_integration_id?: string | null;
+      };
+      setShowConnectModal(Boolean(parsed.connect_modal_open));
+      setRestoredSelectionId(parsed.selected_integration_id || null);
+    } catch {
+      // ignore
+    }
+  }, [activeProfile?.id, uiStateKey]);
+
+  useEffect(() => {
+    if (!restoredSelectionId) return;
+    const match = integrations.find((item) => item.id === restoredSelectionId);
+    if (match) {
+      setSelectedIntegration(match);
+    }
+  }, [integrations, restoredSelectionId]);
+
+  useEffect(() => {
+    if (!activeProfile?.id) return;
+    try {
+      localStorage.setItem(
+        uiStateKey,
+        JSON.stringify({
+          connect_modal_open: showConnectModal,
+          selected_integration_id: selectedIntegration?.id || null,
+          updated_at: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [activeProfile?.id, selectedIntegration?.id, showConnectModal, uiStateKey]);
+
   // Fetch details for selected integration
   useEffect(() => {
     if (!selectedIntegration) return;
-    
+
     const fetchDetails = async () => {
       try {
         const [syncsRes, alertsRes] = await Promise.all([
           apiClient.get(`/api/v1/integrations/${selectedIntegration.id}/syncs`),
           apiClient.get(`/api/v1/integrations/${selectedIntegration.id}/alerts`)
         ]);
-        
+
         setSyncHistory(syncsRes.data);
         setAlerts(alertsRes.data);
       } catch (error) {
         console.error('Failed to fetch integration details:', error);
       }
     };
-    
+
     fetchDetails();
   }, [selectedIntegration]);
 
@@ -104,10 +149,10 @@ export function IntegrationsPage() {
     try {
       await apiClient.post(`/api/v1/integrations/${integration.id}/resync`, {});
       addToast('Sync triggered successfully', 'success');
-      
+
       // Refresh data
       await fetchData();
-      
+
       // Refresh sync history if viewing this integration
       if (selectedIntegration?.id === integration.id) {
         const syncsRes = await apiClient.get(`/api/v1/integrations/${integration.id}/syncs`);
@@ -132,11 +177,11 @@ export function IntegrationsPage() {
     if (!shouldDisconnect) {
       return;
     }
-    
+
     try {
       await apiClient.delete(`/api/v1/integrations/${integration.id}`);
       addToast('Integration disconnected', 'success');
-      
+
       setSelectedIntegration(null);
       await fetchData();
     } catch (error) {
@@ -175,7 +220,7 @@ export function IntegrationsPage() {
     const diffMins = Math.floor(diffMs / 60000);
     const diffHours = Math.floor(diffMins / 60);
     const diffDays = Math.floor(diffHours / 24);
-    
+
     if (diffMins < 1) return 'Just now';
     if (diffMins < 60) return `${diffMins}m ago`;
     if (diffHours < 24) return `${diffHours}h ago`;
@@ -218,7 +263,7 @@ export function IntegrationsPage() {
                 </p>
               </div>
             </div>
-            
+
             <button
               onClick={() => setShowConnectModal(true)}
               disabled={hasActiveIntegration}
@@ -249,7 +294,7 @@ export function IntegrationsPage() {
               <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
                 Connected Accounts
               </h2>
-              
+
               {integrations.length === 0 ? (
                 <motion.div
                   initial={{ opacity: 0, y: 20 }}
@@ -293,7 +338,7 @@ export function IntegrationsPage() {
                           alt={integration.provider}
                           className="w-12 h-12 rounded-lg"
                         />
-                        
+
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2">
                             <h3 className="font-semibold text-slate-900 dark:text-white capitalize">
@@ -306,13 +351,13 @@ export function IntegrationsPage() {
                               {STATUS_LABELS[integration.status]}
                             </span>
                           </div>
-                          
+
                           {integration.tenant_name && (
                             <p className="text-sm text-slate-600 dark:text-slate-400 truncate">
                               {integration.tenant_name}
                             </p>
                           )}
-                          
+
                           <div className="flex items-center gap-4 mt-1 text-xs text-slate-500">
                             <span className="flex items-center gap-1">
                               <Clock className="w-3 h-3" />
@@ -320,7 +365,7 @@ export function IntegrationsPage() {
                             </span>
                           </div>
                         </div>
-                        
+
                         <div className="flex items-center gap-2">
                           <button
                             onClick={(e) => {
@@ -336,7 +381,7 @@ export function IntegrationsPage() {
                               syncing === integration.id && "animate-spin"
                             )} />
                           </button>
-                          
+
                           <ChevronRight className="w-5 h-5 text-slate-400" />
                         </div>
                       </div>
@@ -344,7 +389,7 @@ export function IntegrationsPage() {
                   ))}
                 </div>
               )}
-              
+
               {/* Available Providers */}
               <div className="mt-8">
                 <div className="flex items-center justify-between mb-4">
@@ -357,14 +402,14 @@ export function IntegrationsPage() {
                     </span>
                   )}
                 </div>
-                
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   {providers.map((provider) => {
                     const isConnected = integrations.some(
                       i => i.provider === provider.key && i.status !== 'disconnected'
                     );
                     const isBlocked = hasActiveIntegration && !isConnected;
-                    
+
                     return (
                       <div
                         key={provider.key}
@@ -384,17 +429,17 @@ export function IntegrationsPage() {
                               {provider.display_name}
                             </h3>
                             <p className="text-xs text-slate-500">
-                              {!provider.available 
-                                ? 'Coming Soon' 
-                                : isConnected 
-                                  ? 'Connected' 
-                                  : isBlocked 
-                                    ? 'Unavailable' 
+                              {!provider.available
+                                ? 'Coming Soon'
+                                : isConnected
+                                  ? 'Connected'
+                                  : isBlocked
+                                    ? 'Unavailable'
                                     : 'Available'}
                             </p>
                           </div>
                         </div>
-                        
+
                         {provider.available && !isConnected && !isBlocked && (
                           <button
                             onClick={() => setShowConnectModal(true)}
@@ -403,7 +448,7 @@ export function IntegrationsPage() {
                             Connect
                           </button>
                         )}
-                        
+
                         {isConnected && (
                           <div className="flex items-center gap-2 text-sm text-green-600">
                             <CheckCircle2 className="w-4 h-4" />
@@ -416,7 +461,7 @@ export function IntegrationsPage() {
                 </div>
               </div>
             </div>
-            
+
             {/* Detail Panel */}
             <div className="lg:col-span-1">
               <AnimatePresence mode="wait">
@@ -446,7 +491,7 @@ export function IntegrationsPage() {
                         </div>
                       </div>
                     </div>
-                    
+
                     {/* Status */}
                     <div className="p-4 border-b border-slate-200 dark:border-slate-700">
                       <div className="flex items-center justify-between mb-3">
@@ -459,14 +504,14 @@ export function IntegrationsPage() {
                           <span className="ml-1">{STATUS_LABELS[selectedIntegration.status]}</span>
                         </span>
                       </div>
-                      
+
                       <div className="flex items-center justify-between mb-3">
                         <span className="text-sm text-slate-500">Last Sync</span>
                         <span className="text-sm text-slate-900 dark:text-white">
                           {formatRelativeTime(selectedIntegration.last_sync_at)}
                         </span>
                       </div>
-                      
+
                       <div className="flex items-center justify-between">
                         <span className="text-sm text-slate-500">Sync Frequency</span>
                         <span className="text-sm text-slate-900 dark:text-white capitalize">
@@ -474,7 +519,7 @@ export function IntegrationsPage() {
                         </span>
                       </div>
                     </div>
-                    
+
                     {/* Alerts */}
                     {alerts.filter(a => a.status === 'active').length > 0 && (
                       <div className="p-4 border-b border-slate-200 dark:border-slate-700">
@@ -484,7 +529,7 @@ export function IntegrationsPage() {
                             Active Alerts
                           </span>
                         </div>
-                        
+
                         <div className="space-y-2">
                           {alerts.filter(a => a.status === 'active').slice(0, 3).map((alert) => (
                             <div
@@ -501,7 +546,7 @@ export function IntegrationsPage() {
                         </div>
                       </div>
                     )}
-                    
+
                     {/* Recent Syncs */}
                     <div className="p-4 border-b border-slate-200 dark:border-slate-700">
                       <div className="flex items-center gap-2 mb-3">
@@ -510,7 +555,7 @@ export function IntegrationsPage() {
                           Recent Syncs
                         </span>
                       </div>
-                      
+
                       {syncHistory.length === 0 ? (
                         <p className="text-xs text-slate-500">No sync history yet</p>
                       ) : (
@@ -537,7 +582,7 @@ export function IntegrationsPage() {
                         </div>
                       )}
                     </div>
-                    
+
                     {/* Actions */}
                     <div className="p-4 space-y-2">
                       <button
@@ -551,7 +596,7 @@ export function IntegrationsPage() {
                         )} />
                         Sync Now
                       </button>
-                      
+
                       <button
                         onClick={() => handleDisconnect(selectedIntegration)}
                         className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 rounded-lg font-medium hover:bg-red-200 dark:hover:bg-red-900/50 transition-colors"

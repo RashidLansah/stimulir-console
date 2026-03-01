@@ -1,13 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import func, desc, and_, or_
+from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime, timedelta
 
 from app.core.database import get_db
 from app.models.user import User, ProfileMember, UserRole, SignupStatus
+from app.models.signup_action_token import SignupActionType
 from app.models.task import BusinessProfile, Task, TaskStatus, TaskType, SourceStatus
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.business_settings import BusinessSettings, get_default_settings
@@ -17,6 +20,7 @@ from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
 import httpx
 from app.models.integration import (
     NangoConnection,
+    PlatformIntegrationSetting,
     SyncTelemetry,
     IntegrationAuditLog,
     IntegrationAlert,
@@ -34,6 +38,11 @@ from app.models.agent_trace import AgentChat
 from app.models.durable_session import DurableSessionFork, DurableSessionEvent
 from app.services.supabase_storage import supabase_storage_service
 from app.api.v1.notifications import create_notification
+from app.services.signup_onboarding import (
+    consume_signup_action_token,
+    has_required_signup_details,
+    signup_action_error_message,
+)
 from pydantic import BaseModel, Field
 import logging
 
@@ -44,7 +53,34 @@ router = APIRouter()
 ACCOUNTING_PROVIDER_KEYS = ("xero", "quickbooks", "free_agent")
 MAIL_PROVIDER_KEYS = ("gmail", "outlook")
 MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
-ALL_PROVIDER_KEYS = ACCOUNTING_PROVIDER_KEYS + MAIL_PROVIDER_KEYS + MCP_PROVIDER_KEYS
+DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
+PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
+    "xero": {"enabled": True, "is_preview": False},
+    "quickbooks": {"enabled": True, "is_preview": True},
+    "free_agent": {"enabled": True, "is_preview": True},
+    "gmail": {"enabled": True, "is_preview": False},
+    "outlook": {"enabled": False, "is_preview": True},
+    "github_mcp": {"enabled": True, "is_preview": False},
+    "linear_mcp": {"enabled": True, "is_preview": False},
+    "notion_mcp": {"enabled": True, "is_preview": False},
+}
+ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
+
+
+def _is_deprecated_provider(provider: Optional[str]) -> bool:
+    return bool(provider) and str(provider).strip().lower() in DEPRECATED_PROVIDER_KEYS
+
+
+def _default_platform_provider_enabled(provider: str) -> bool:
+    return bool(PLATFORM_PROVIDER_DEFAULTS.get(provider, {}).get("enabled", False))
+
+
+def _default_platform_provider_preview(provider: str) -> bool:
+    return bool(PLATFORM_PROVIDER_DEFAULTS.get(provider, {}).get("is_preview", False))
+
+
+def _default_business_provider_enabled(provider: str) -> bool:
+    return _default_platform_provider_enabled(provider)
 
 
 def _empty_provider_counts() -> Dict[str, int]:
@@ -54,6 +90,168 @@ def _empty_provider_counts() -> Dict[str, int]:
 def _mcp_has_credentials(token_encrypted: Optional[str], config: Any) -> bool:
     has_installation = isinstance(config, dict) and bool(config.get("installation_id"))
     return bool(token_encrypted or has_installation)
+
+
+def _normalize_provider_overrides(raw_value: Any) -> Dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    cleaned: Dict[str, bool] = {}
+    for key, value in raw_value.items():
+        provider = str(key).strip()
+        if not provider or _is_deprecated_provider(provider):
+            continue
+        cleaned[provider] = bool(value)
+    return cleaned
+
+
+async def _providers_with_explicit_platform_enable_audit(
+    db: AsyncSession,
+    providers: List[str],
+) -> set[str]:
+    if not providers:
+        return set()
+    rows = (
+        await db.execute(
+            select(IntegrationAuditLog.provider, IntegrationAuditLog.details).where(
+                IntegrationAuditLog.action == "admin_platform_provider_toggled",
+                IntegrationAuditLog.provider.in_(providers),
+            )
+        )
+    ).all()
+    explicit_enabled: set[str] = set()
+    for provider, details in rows:
+        if not provider:
+            continue
+        # Prefer explicit enabled=true actions; if payload is malformed, still treat as explicit.
+        if isinstance(details, dict):
+            enabled_value = details.get("enabled")
+            if enabled_value is True:
+                explicit_enabled.add(provider)
+            continue
+        explicit_enabled.add(provider)
+    return explicit_enabled
+
+
+async def _providers_with_explicit_business_enable_audit(
+    db: AsyncSession,
+    business_id: uuid.UUID,
+    providers: List[str],
+) -> set[str]:
+    if not providers:
+        return set()
+    rows = (
+        await db.execute(
+            select(IntegrationAuditLog.provider, IntegrationAuditLog.details).where(
+                IntegrationAuditLog.business_profile_id == business_id,
+                IntegrationAuditLog.action == "admin_business_provider_toggled",
+                IntegrationAuditLog.provider.in_(providers),
+            )
+        )
+    ).all()
+    explicit_enabled: set[str] = set()
+    for provider, details in rows:
+        if not provider:
+            continue
+        if isinstance(details, dict):
+            enabled_value = details.get("enabled")
+            if enabled_value is True:
+                explicit_enabled.add(provider)
+            continue
+        explicit_enabled.add(provider)
+    return explicit_enabled
+
+
+async def _sanitize_legacy_business_provider_overrides(
+    db: AsyncSession,
+    business_id: uuid.UUID,
+    overrides: Dict[str, bool],
+) -> Dict[str, bool]:
+    cleaned = dict(overrides)
+    legacy_enabled_candidates = [
+        provider
+        for provider, enabled in cleaned.items()
+        if enabled
+        and provider in PLATFORM_PROVIDER_DEFAULTS
+        and not _default_business_provider_enabled(provider)
+    ]
+    if not legacy_enabled_candidates:
+        return cleaned
+
+    explicit_enabled = await _providers_with_explicit_business_enable_audit(
+        db, business_id, legacy_enabled_candidates
+    )
+    for provider in legacy_enabled_candidates:
+        if provider not in explicit_enabled:
+            cleaned[provider] = _default_business_provider_enabled(provider)
+    return cleaned
+
+
+async def _get_platform_provider_settings_map(db: AsyncSession) -> Dict[str, Dict[str, bool]]:
+    rows = (
+        await db.execute(
+            select(
+                PlatformIntegrationSetting.provider,
+                PlatformIntegrationSetting.enabled,
+                PlatformIntegrationSetting.is_preview,
+            )
+        )
+    ).all()
+    settings_map: Dict[str, Dict[str, bool]] = {
+        provider: {
+            "enabled": bool(config["enabled"]),
+            "is_preview": bool(config["is_preview"]),
+        }
+        for provider, config in PLATFORM_PROVIDER_DEFAULTS.items()
+    }
+    for provider, enabled, is_preview in rows:
+        if not provider or _is_deprecated_provider(provider):
+            continue
+        settings_map[provider] = {"enabled": bool(enabled), "is_preview": bool(is_preview)}
+
+    # Legacy correction: rows created by old preview-toggle behavior could inherit enabled=true
+    # for providers that should default to disabled (e.g. outlook) without an explicit enable action.
+    legacy_enabled_candidates = [
+        provider
+        for provider, values in settings_map.items()
+        if provider in PLATFORM_PROVIDER_DEFAULTS
+        and values.get("enabled") is True
+        and not _default_platform_provider_enabled(provider)
+    ]
+    if legacy_enabled_candidates:
+        explicitly_enabled = await _providers_with_explicit_platform_enable_audit(
+            db, legacy_enabled_candidates
+        )
+        for provider in legacy_enabled_candidates:
+            if provider not in explicitly_enabled:
+                settings_map[provider]["enabled"] = _default_platform_provider_enabled(provider)
+    return settings_map
+
+
+async def _get_platform_provider_enabled_map(db: AsyncSession) -> Dict[str, bool]:
+    settings_map = await _get_platform_provider_settings_map(db)
+    return {provider: settings["enabled"] for provider, settings in settings_map.items()}
+
+
+async def _collect_provider_keys(db: AsyncSession) -> List[str]:
+    ordered: List[str] = list(ALL_PROVIDER_KEYS)
+    seen = set(ordered)
+
+    for provider in (await db.execute(select(PlatformIntegrationSetting.provider))).scalars().all():
+        if provider and not _is_deprecated_provider(provider) and provider not in seen:
+            ordered.append(provider)
+            seen.add(provider)
+
+    for provider in (await db.execute(select(NangoConnection.provider).distinct())).scalars().all():
+        if provider and not _is_deprecated_provider(provider) and provider not in seen:
+            ordered.append(provider)
+            seen.add(provider)
+
+    for provider in (await db.execute(select(EngineeringIntegrationConfig.provider).distinct())).scalars().all():
+        if provider and not _is_deprecated_provider(provider) and provider not in seen:
+            ordered.append(provider)
+            seen.add(provider)
+
+    return ordered
 
 # Pydantic models for admin
 class AdminStats(BaseModel):
@@ -66,6 +264,7 @@ class AdminStats(BaseModel):
 class BusinessIntegrationSummary(BaseModel):
     provider: str
     status: str
+    enabled: bool = True
     tenant_name: Optional[str]
     last_sync_at: Optional[datetime]
 
@@ -76,6 +275,7 @@ class BusinessSummary(BaseModel):
     member_count: int
     task_count: int
     created_at: datetime
+    integrations_enabled: bool = True
     integration: Optional[BusinessIntegrationSummary] = None
 
 
@@ -121,6 +321,48 @@ class WorkerQueuePauseResponse(BaseModel):
     business_id: uuid.UUID
     queue_paused: bool
 
+
+async def _get_or_create_business_settings(
+    db: AsyncSession,
+    business_id: uuid.UUID,
+) -> BusinessSettings:
+    settings_result = await db.execute(
+        select(BusinessSettings).where(BusinessSettings.business_profile_id == business_id)
+    )
+    business_settings = settings_result.scalar_one_or_none()
+
+    if business_settings:
+        return business_settings
+
+    defaults = get_default_settings()
+    business_settings = BusinessSettings(
+        business_profile_id=business_id,
+        firewall_enabled=defaults["firewall_enabled"],
+        firewall_allow_list=defaults["firewall_allow_list"],
+        firewall_deny_list=defaults["firewall_deny_list"],
+        agent_max_steps=defaults["agent_max_steps"],
+        agent_max_actions_per_step=defaults["agent_max_actions_per_step"],
+        agent_max_failures=defaults["agent_max_failures"],
+        agent_use_vision=defaults["agent_use_vision"],
+        agent_use_vision_for_planner=defaults["agent_use_vision_for_planner"],
+        agent_planning_interval=defaults["agent_planning_interval"],
+        agent_display_highlights=defaults["agent_display_highlights"],
+        agent_min_wait_page_load=defaults["agent_min_wait_page_load"],
+        agent_replay_historical_tasks=defaults["agent_replay_historical_tasks"],
+        llm_providers=defaults["llm_providers"],
+        agent_models=defaults["agent_models"],
+        auto_approve_threshold=defaults["auto_approve_threshold"],
+        auto_reject_threshold=defaults["auto_reject_threshold"],
+        require_human_review=defaults["require_human_review"],
+        audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
+        audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
+        worker_queue_paused=defaults["worker_queue_paused"],
+        integrations_enabled=defaults.get("integrations_enabled", True),
+        integration_provider_overrides=defaults.get("integration_provider_overrides", {}),
+    )
+    db.add(business_settings)
+    return business_settings
+
 # Dependency to check if user is superadmin
 async def superadmin_only(
     current_user: dict = Depends(deps.get_current_user),
@@ -149,6 +391,10 @@ class SignupRequestOut(BaseModel):
     signup_job_role: str | None
     signup_requested_at: datetime | None
     approval_requested_at: datetime | None
+    details_reminder_count: int
+    details_last_reminder_at: datetime | None
+    admin_nudge_count: int
+    admin_last_nudged_at: datetime | None
     approved_by: uuid.UUID | None
     approved_at: datetime | None
     approval_notes: str | None
@@ -177,6 +423,11 @@ class ConsoleUserOut(BaseModel):
     signup_industry: str | None
     signup_job_role: str | None
     signup_requested_at: datetime | None
+    approval_requested_at: datetime | None
+    details_reminder_count: int
+    details_last_reminder_at: datetime | None
+    admin_nudge_count: int
+    admin_last_nudged_at: datetime | None
     approved_by: uuid.UUID | None
     approved_by_email: str | None
     approved_at: datetime | None
@@ -241,6 +492,11 @@ async def list_console_users(
             "signup_industry": user.signup_industry,
             "signup_job_role": user.signup_job_role,
             "signup_requested_at": user.signup_requested_at,
+            "approval_requested_at": user.approval_requested_at,
+            "details_reminder_count": int(user.details_reminder_count or 0),
+            "details_last_reminder_at": user.details_last_reminder_at,
+            "admin_nudge_count": int(user.admin_nudge_count or 0),
+            "admin_last_nudged_at": user.admin_last_nudged_at,
             "approved_by": user.approved_by,
             "approved_by_email": approver_emails.get(user.approved_by) if user.approved_by else None,
             "approved_at": user.approved_at,
@@ -292,6 +548,10 @@ async def list_signup_requests(
             signup_job_role=user.signup_job_role,
             signup_requested_at=user.signup_requested_at,
             approval_requested_at=user.approval_requested_at,
+            details_reminder_count=int(user.details_reminder_count or 0),
+            details_last_reminder_at=user.details_last_reminder_at,
+            admin_nudge_count=int(user.admin_nudge_count or 0),
+            admin_last_nudged_at=user.admin_last_nudged_at,
             approved_by=user.approved_by,
             approved_at=user.approved_at,
             approval_notes=user.approval_notes,
@@ -302,19 +562,47 @@ async def list_signup_requests(
     ]
 
 
-@router.post("/signup-requests/{user_id}/approve")
-async def approve_signup_request(
-    user_id: uuid.UUID,
-    request: SignupRequestReviewRequest,
-    db: AsyncSession = Depends(get_db),
-    admin: User = Depends(superadmin_only),
-):
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+def _signup_action_html(title: str, message: str, cta_label: str = "Open Stimulir", cta_url: str | None = None) -> str:
+    safe_url = (cta_url or str(settings.APP_BASE_URL).rstrip("/") or "/").replace('"', "&quot;")
+    return f"""
+    <!doctype html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{title}</title>
+      </head>
+      <body style="margin:0;background:#0f172a;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
+        <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;">
+          <div style="max-width:560px;width:100%;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 18px 44px rgba(0,0,0,0.2);">
+            <div style="height:8px;background:linear-gradient(90deg,#c9a07a 0%,#FFC800 50%,#f97316 100%);"></div>
+            <div style="padding:26px 24px 20px;">
+              <p style="margin:0 0 8px;font-size:12px;color:#64748b;">Stimulir Console</p>
+              <h1 style="margin:0 0 10px;font-size:24px;color:#111827;">{title}</h1>
+              <p style="margin:0;color:#334155;font-size:14px;line-height:1.6;">{message}</p>
+            </div>
+            <div style="padding:0 24px 24px;">
+              <a href="{safe_url}" style="display:inline-block;padding:12px 18px;border-radius:10px;background:linear-gradient(135deg,#c9a07a 0%,#FFC800 45%,#f97316 100%);color:#1d1d1d;font-weight:700;text-decoration:none;">
+                {cta_label}
+              </a>
+            </div>
+          </div>
+        </div>
+      </body>
+    </html>
+    """
 
+
+async def _apply_signup_approval(
+    db: AsyncSession,
+    *,
+    user: User,
+    actor: User | None,
+    approval_notes: str | None,
+    source: str,
+) -> dict[str, str]:
     if user.signup_status == SignupStatus.APPROVED.value:
+        await db.commit()
         return {
             "status": "already_approved",
             "user_id": str(user.id),
@@ -324,25 +612,29 @@ async def approve_signup_request(
     if user.signup_status == SignupStatus.REJECTED.value:
         raise HTTPException(status_code=400, detail="Cannot approve a rejected signup request")
 
-    profile_name = (user.signup_business_name or user.full_name or "New Business").strip()
-    if not profile_name:
-        profile_name = "New Business"
+    if not has_required_signup_details(user):
+        raise HTTPException(
+            status_code=400,
+            detail="User must complete business name, industry, and role before approval",
+        )
 
+    profile_name = (user.signup_business_name or user.full_name or "New Business").strip() or "New Business"
     profile = BusinessProfile(name=profile_name, industry=user.signup_industry, metadata_={})
     db.add(profile)
     await db.flush()
 
-    member = ProfileMember(
-        profile_id=profile.id,
-        user_id=user.id,
-        role=UserRole.OWNER.value,
+    db.add(
+        ProfileMember(
+            profile_id=profile.id,
+            user_id=user.id,
+            role=UserRole.OWNER.value,
+        )
     )
-    db.add(member)
 
     user.signup_status = SignupStatus.APPROVED.value
-    user.approved_by = admin.id
+    user.approved_by = actor.id if actor else None
     user.approved_at = datetime.utcnow()
-    user.approval_notes = request.approval_notes
+    user.approval_notes = approval_notes
     if user.signup_requested_at is None:
         user.signup_requested_at = datetime.utcnow()
 
@@ -357,6 +649,7 @@ async def approve_signup_request(
                 "signup_status": SignupStatus.APPROVED.value,
                 "business_profile_id": str(profile.id),
                 "app_url": str(settings.APP_BASE_URL).rstrip("/"),
+                "approval_source": source,
             },
         )
     except Exception as exc:
@@ -368,6 +661,75 @@ async def approve_signup_request(
         "user_id": str(user.id),
         "business_profile_id": str(profile.id),
     }
+
+
+async def _apply_signup_rejection(
+    db: AsyncSession,
+    *,
+    user: User,
+    actor: User | None,
+    approval_notes: str | None,
+    source: str,
+) -> dict[str, str]:
+    if user.signup_status == SignupStatus.REJECTED.value:
+        await db.commit()
+        return {
+            "status": "already_rejected",
+            "user_id": str(user.id),
+            "signup_status": user.signup_status,
+        }
+
+    if user.signup_status == SignupStatus.APPROVED.value:
+        raise HTTPException(status_code=400, detail="Cannot reject an approved signup request")
+
+    user.signup_status = SignupStatus.REJECTED.value
+    user.approved_by = actor.id if actor else None
+    user.approved_at = datetime.utcnow()
+    user.approval_notes = approval_notes
+
+    try:
+        await create_notification(
+            db=db,
+            user_id=user.id,
+            notification_type=NotificationType.USER_SIGNUP_REJECTED.value,
+            title="Your Stimulir signup request was rejected",
+            message="Your signup request has been reviewed and rejected.",
+            data={
+                "signup_status": SignupStatus.REJECTED.value,
+                "app_url": str(settings.APP_BASE_URL).rstrip("/"),
+                "approval_notes": approval_notes,
+                "approval_source": source,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to queue signup rejected notification for user=%s: %s", user.id, exc)
+
+    await db.commit()
+    return {
+        "status": "rejected",
+        "user_id": str(user.id),
+    }
+
+
+@router.post("/signup-requests/{user_id}/approve")
+async def approve_signup_request(
+    user_id: uuid.UUID,
+    request: SignupRequestReviewRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    return await _apply_signup_approval(
+        db,
+        user=user,
+        actor=admin,
+        approval_notes=request.approval_notes,
+        source="admin_console",
+    )
 
 
 @router.post("/signup-requests/{user_id}/reject")
@@ -382,40 +744,244 @@ async def reject_signup_request(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if user.signup_status == SignupStatus.REJECTED.value:
-        return {
-            "status": "already_rejected",
-            "user_id": str(user.id),
-            "signup_status": user.signup_status,
-        }
+    return await _apply_signup_rejection(
+        db,
+        user=user,
+        actor=admin,
+        approval_notes=request.approval_notes,
+        source="admin_console",
+    )
 
-    if user.signup_status == SignupStatus.APPROVED.value:
-        raise HTTPException(status_code=400, detail="Cannot reject an approved signup request")
 
-    user.signup_status = SignupStatus.REJECTED.value
-    user.approved_by = admin.id
-    user.approved_at = datetime.utcnow()
-    user.approval_notes = request.approval_notes
+@router.get("/signup-actions/{token}/{action}", response_class=HTMLResponse)
+async def perform_signup_action_link(
+    token: str,
+    action: str,
+    db: AsyncSession = Depends(get_db),
+):
+    if action not in {SignupActionType.APPROVE.value, SignupActionType.REJECT.value}:
+        return HTMLResponse(
+            _signup_action_html(
+                "Invalid action",
+                "The requested signup action is not supported.",
+                cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+            ),
+            status_code=400,
+        )
+
+    action_enum = SignupActionType(action)
+    token_record, token_error = await consume_signup_action_token(
+        db,
+        raw_token=token,
+        action=action_enum,
+        actor_user_id=None,
+    )
+    if token_error or token_record is None:
+        return HTMLResponse(
+            _signup_action_html(
+                "Link unavailable",
+                signup_action_error_message(token_error),
+                cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+            ),
+            status_code=400,
+        )
+
+    user_result = await db.execute(select(User).where(User.id == token_record.signup_user_id))
+    user = user_result.scalar_one_or_none()
+    if not user:
+        return HTMLResponse(
+            _signup_action_html(
+                "User not found",
+                "The signup request for this link no longer exists.",
+                cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+            ),
+            status_code=404,
+        )
+
+    actor = None
+    if token_record.admin_user_id:
+        actor_result = await db.execute(select(User).where(User.id == token_record.admin_user_id))
+        candidate = actor_result.scalar_one_or_none()
+        if candidate and candidate.is_superadmin:
+            actor = candidate
 
     try:
-        await create_notification(
-            db=db,
-            user_id=user.id,
-            notification_type=NotificationType.USER_SIGNUP_REJECTED.value,
-            title="Your Stimulir signup request was rejected",
-            message="Your signup request has been reviewed and rejected.",
-            data={
-                "signup_status": SignupStatus.REJECTED.value,
-                "app_url": str(settings.APP_BASE_URL).rstrip("/"),
-                "approval_notes": request.approval_notes,
-            },
+        if action_enum == SignupActionType.APPROVE:
+            result = await _apply_signup_approval(
+                db,
+                user=user,
+                actor=actor,
+                approval_notes="Approved via email action link.",
+                source="email_link",
+            )
+            if result.get("status") in {"approved", "already_approved"}:
+                return HTMLResponse(
+                    _signup_action_html(
+                        "Signup approved",
+                        f"{user.email} is now approved.",
+                        cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+                    )
+                )
+        else:
+            result = await _apply_signup_rejection(
+                db,
+                user=user,
+                actor=actor,
+                approval_notes="Rejected via email action link.",
+                source="email_link",
+            )
+            if result.get("status") in {"rejected", "already_rejected"}:
+                return HTMLResponse(
+                    _signup_action_html(
+                        "Signup rejected",
+                        f"{user.email} was rejected.",
+                        cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+                    )
+                )
+    except HTTPException as exc:
+        await db.rollback()
+        return HTMLResponse(
+            _signup_action_html(
+                "Action failed",
+                str(exc.detail),
+                cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+            ),
+            status_code=exc.status_code,
         )
-    except Exception as exc:
-        logger.warning("Failed to queue signup rejected notification for user=%s: %s", user.id, exc)
 
-    await db.commit()
+    return HTMLResponse(
+        _signup_action_html(
+            "Action completed",
+            "The signup action has been processed.",
+            cta_url=f"{str(settings.APP_BASE_URL).rstrip('/')}/admin/users",
+        )
+    )
+
+
+@router.delete("/console-users/{user_id}")
+async def delete_console_user(
+    user_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """
+    Delete a console user request record.
+
+    This is intentionally scoped to non-approved users only (pending/rejected),
+    so approved business owners continue to be managed via business membership flows.
+    """
+    if user_id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot delete your own user account")
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.signup_status == SignupStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=400,
+            detail="Approved users must be managed via business profile membership flows",
+        )
+
+    membership_count = (
+        await db.execute(
+            select(func.count(ProfileMember.id)).where(ProfileMember.user_id == user.id)
+        )
+    ).scalar() or 0
+    if membership_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="User still has business memberships. Remove memberships before deleting user.",
+        )
+
+    integration_ref_count = (
+        await db.execute(
+            select(func.count(NangoConnection.id)).where(
+                or_(
+                    NangoConnection.connected_by == user.id,
+                    NangoConnection.disconnected_by == user.id,
+                )
+            )
+        )
+    ).scalar() or 0
+    if integration_ref_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="User has integration history and cannot be deleted safely",
+        )
+
+    # Local imports keep this endpoint decoupled from notification modules when unused.
+    from app.models.notification import Notification
+    from app.models.notification_delivery import (
+        NotificationDeliveryAttempt,
+        NotificationEndpoint,
+        NotificationOutbox,
+        NotificationPreference,
+    )
+
+    # Remove references where this user is recorded as approver.
+    await db.execute(
+        User.__table__.update()
+        .where(User.approved_by == user.id)
+        .values(approved_by=None)
+    )
+
+    # Remove delivery endpoints/preferences first (they directly reference users.id).
+    await db.execute(
+        NotificationPreference.__table__.delete()
+        .where(NotificationPreference.user_id == user.id)
+    )
+    await db.execute(
+        NotificationEndpoint.__table__.delete()
+        .where(NotificationEndpoint.user_id == user.id)
+    )
+
+    notification_ids_result = await db.execute(
+        select(Notification.id).where(Notification.user_id == user.id)
+    )
+    notification_ids = [row[0] for row in notification_ids_result.all()]
+    if notification_ids:
+        await db.execute(
+            NotificationDeliveryAttempt.__table__.delete()
+            .where(NotificationDeliveryAttempt.notification_id.in_(notification_ids))
+        )
+        await db.execute(
+            NotificationOutbox.__table__.delete()
+            .where(NotificationOutbox.notification_id.in_(notification_ids))
+        )
+
+    user_outbox_ids_result = await db.execute(
+        select(NotificationOutbox.id).where(NotificationOutbox.user_id == user.id)
+    )
+    user_outbox_ids = [row[0] for row in user_outbox_ids_result.all()]
+    if user_outbox_ids:
+        await db.execute(
+            NotificationDeliveryAttempt.__table__.delete()
+            .where(NotificationDeliveryAttempt.outbox_id.in_(user_outbox_ids))
+        )
+
+    await db.execute(
+        NotificationOutbox.__table__.delete()
+        .where(NotificationOutbox.user_id == user.id)
+    )
+    await db.execute(
+        Notification.__table__.delete().where(Notification.user_id == user.id)
+    )
+
+    await db.execute(User.__table__.delete().where(User.id == user.id))
+
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="User could not be deleted due to related records",
+        )
+
     return {
-        "status": "rejected",
+        "status": "deleted",
         "user_id": str(user.id),
     }
 
@@ -493,6 +1059,13 @@ async def list_all_businesses(
     )
     task_counts = {row[0]: row[1] for row in task_counts_result.all()}
 
+    settings_result = await db.execute(
+        select(BusinessSettings.business_profile_id, BusinessSettings.integrations_enabled).where(
+            BusinessSettings.business_profile_id.in_(profile_ids)
+        )
+    )
+    integrations_enabled_by_profile = {row[0]: bool(row[1]) for row in settings_result.all()}
+
     owners_result = await db.execute(
         select(ProfileMember.profile_id, User.email)
         .join(User, ProfileMember.user_id == User.id)
@@ -526,6 +1099,7 @@ async def list_all_businesses(
             integration_data = {
                 "provider": active_integration.provider,
                 "status": active_integration.status,
+                "enabled": bool(getattr(active_integration, "enabled", True)),
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
             }
@@ -537,6 +1111,7 @@ async def list_all_businesses(
             "member_count": member_counts.get(p.id, 0),
             "task_count": task_counts.get(p.id, 0),
             "created_at": p.created_at,
+            "integrations_enabled": integrations_enabled_by_profile.get(p.id, True),
             "integration": integration_data
         })
 
@@ -589,6 +1164,11 @@ class AdminConnectionOut(BaseModel):
     connection_id: str
     tenant_name: Optional[str]
     status: str
+    enabled: bool = True
+    business_integrations_enabled: bool = True
+    business_provider_enabled: bool = True
+    platform_provider_enabled: bool = True
+    effective_enabled: bool = True
     error_message: Optional[str]
     connected_at: Optional[datetime]
     last_sync_at: Optional[datetime]
@@ -640,6 +1220,167 @@ class AdminResyncRequest(BaseModel):
     reason: Optional[str] = Field(None, description="Reason for admin-triggered resync")
 
 
+class AdminIntegrationEnabledRequest(BaseModel):
+    enabled: bool
+
+
+class AdminIntegrationEnabledResponse(BaseModel):
+    id: uuid.UUID
+    source: str
+    enabled: bool
+    business_profile_id: uuid.UUID
+
+
+class AdminBusinessIntegrationsEnabledResponse(BaseModel):
+    business_id: uuid.UUID
+    integrations_enabled: bool
+
+
+class PlatformProviderToggleOut(BaseModel):
+    provider: str
+    enabled: bool
+    is_preview: bool = False
+
+
+class BusinessProviderToggleOut(BaseModel):
+    provider: str
+    business_enabled: bool
+    platform_enabled: bool
+    effective_enabled: bool
+
+
+class AdminPlatformProviderPreviewRequest(BaseModel):
+    is_preview: bool
+
+
+@router.get("/integrations/providers", response_model=List[PlatformProviderToggleOut])
+async def admin_list_platform_provider_toggles(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """List platform-level provider toggles."""
+    provider_keys = await _collect_provider_keys(db)
+    settings_map = await _get_platform_provider_settings_map(db)
+    return [
+        PlatformProviderToggleOut(
+            provider=provider,
+            enabled=settings_map.get(provider, {}).get(
+                "enabled",
+                _default_platform_provider_enabled(provider),
+            ),
+            is_preview=settings_map.get(provider, {}).get(
+                "is_preview",
+                _default_platform_provider_preview(provider),
+            ),
+        )
+        for provider in provider_keys
+    ]
+
+
+@router.put("/integrations/providers/{provider}/enabled", response_model=PlatformProviderToggleOut)
+async def admin_set_platform_provider_enabled(
+    provider: str,
+    request: AdminIntegrationEnabledRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Enable/disable a provider globally across all businesses."""
+    provider_keys = await _collect_provider_keys(db)
+    if provider not in provider_keys:
+        raise HTTPException(status_code=404, detail="Unknown integration provider")
+
+    result = await db.execute(select(PlatformIntegrationSetting).where(PlatformIntegrationSetting.provider == provider))
+    setting = result.scalar_one_or_none()
+    if not setting:
+        setting = PlatformIntegrationSetting(
+            provider=provider,
+            enabled=bool(request.enabled),
+            is_preview=_default_platform_provider_preview(provider),
+        )
+        db.add(setting)
+    else:
+        setting.enabled = bool(request.enabled)
+        setting.updated_at = datetime.utcnow()
+
+    await db.flush()
+
+    profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    for business_id in profile_ids:
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=business_id,
+                user_id=admin.id,
+                action="admin_platform_provider_toggled",
+                provider=provider,
+                connection_id=None,
+                details={"enabled": bool(request.enabled), "scope": "platform"},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+
+    await db.commit()
+    return PlatformProviderToggleOut(
+        provider=provider,
+        enabled=bool(setting.enabled),
+        is_preview=bool(getattr(setting, "is_preview", False)),
+    )
+
+
+@router.put("/integrations/providers/{provider}/preview", response_model=PlatformProviderToggleOut)
+async def admin_set_platform_provider_preview(
+    provider: str,
+    request: AdminPlatformProviderPreviewRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Set preview label state for a provider globally."""
+    provider_keys = await _collect_provider_keys(db)
+    if provider not in provider_keys:
+        raise HTTPException(status_code=404, detail="Unknown integration provider")
+
+    result = await db.execute(
+        select(PlatformIntegrationSetting).where(PlatformIntegrationSetting.provider == provider)
+    )
+    setting = result.scalar_one_or_none()
+    if not setting:
+        setting = PlatformIntegrationSetting(
+            provider=provider,
+            enabled=_default_platform_provider_enabled(provider),
+            is_preview=bool(request.is_preview),
+        )
+        db.add(setting)
+    else:
+        setting.is_preview = bool(request.is_preview)
+        setting.updated_at = datetime.utcnow()
+
+    await db.flush()
+
+    profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    for business_id in profile_ids:
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=business_id,
+                user_id=admin.id,
+                action="admin_platform_provider_preview_toggled",
+                provider=provider,
+                connection_id=None,
+                details={"is_preview": bool(request.is_preview), "scope": "platform"},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+
+    await db.commit()
+    return PlatformProviderToggleOut(
+        provider=provider,
+        enabled=bool(setting.enabled),
+        is_preview=bool(setting.is_preview),
+    )
+
+
 @router.get("/integrations", response_model=List[AdminConnectionOut])
 async def admin_list_integrations(
     status_filter: Optional[str] = Query(None, alias="status"),
@@ -649,11 +1390,33 @@ async def admin_list_integrations(
     admin: User = Depends(superadmin_only)
 ):
     """List all integrations across all businesses"""
+    if provider and _is_deprecated_provider(provider):
+        return []
+
+    platform_provider_enabled = await _get_platform_provider_enabled_map(db)
+
+    settings_rows = (
+        await db.execute(
+            select(
+                BusinessSettings.business_profile_id,
+                BusinessSettings.integrations_enabled,
+                BusinessSettings.integration_provider_overrides,
+            )
+        )
+    ).all()
+    business_integrations_enabled = {row[0]: bool(row[1]) for row in settings_rows}
+    business_provider_overrides: Dict[uuid.UUID, Dict[str, bool]] = {}
+    for row in settings_rows:
+        normalized = _normalize_provider_overrides(row[2])
+        business_provider_overrides[row[0]] = await _sanitize_legacy_business_provider_overrides(
+            db,
+            row[0],
+            normalized,
+        )
+
     query = select(NangoConnection, BusinessProfile.name.label("business_name"), User.email.label("connected_by_email"))\
         .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)\
         .outerjoin(User, NangoConnection.connected_by == User.id)
-
-    query = query.where(NangoConnection.provider != "sage")
 
     if status_filter:
         query = query.where(NangoConnection.status == status_filter)
@@ -677,12 +1440,39 @@ async def admin_list_integrations(
             connection_id=row.NangoConnection.connection_id,
             tenant_name=row.NangoConnection.tenant_name,
             status=row.NangoConnection.status,
+            enabled=bool(getattr(row.NangoConnection, "enabled", True)),
+            business_integrations_enabled=business_integrations_enabled.get(
+                row.NangoConnection.business_profile_id, True
+            ),
+            business_provider_enabled=business_provider_overrides.get(
+                row.NangoConnection.business_profile_id, {}
+            ).get(
+                row.NangoConnection.provider,
+                _default_business_provider_enabled(row.NangoConnection.provider),
+            ),
+            platform_provider_enabled=platform_provider_enabled.get(
+                row.NangoConnection.provider,
+                _default_platform_provider_enabled(row.NangoConnection.provider),
+            ),
+            effective_enabled=(
+                bool(getattr(row.NangoConnection, "enabled", True))
+                and business_integrations_enabled.get(row.NangoConnection.business_profile_id, True)
+                and business_provider_overrides.get(row.NangoConnection.business_profile_id, {}).get(
+                    row.NangoConnection.provider,
+                    _default_business_provider_enabled(row.NangoConnection.provider),
+                )
+                and platform_provider_enabled.get(
+                    row.NangoConnection.provider,
+                    _default_platform_provider_enabled(row.NangoConnection.provider),
+                )
+            ),
             error_message=row.NangoConnection.error_message,
             connected_at=row.NangoConnection.connected_at,
             last_sync_at=row.NangoConnection.last_sync_at,
             connected_by_email=row.connected_by_email
         )
         for row in rows
+        if not _is_deprecated_provider(row.NangoConnection.provider)
     ]
 
     mcp_query = (
@@ -737,6 +1527,26 @@ async def admin_list_integrations(
                 connection_id=f"mcp:{cfg.provider}:{cfg.business_profile_id}",
                 tenant_name=tenant_name,
                 status=status_value,
+                enabled=bool(cfg.enabled),
+                business_integrations_enabled=business_integrations_enabled.get(cfg.business_profile_id, True),
+                business_provider_enabled=business_provider_overrides.get(cfg.business_profile_id, {}).get(
+                    cfg.provider, _default_business_provider_enabled(cfg.provider)
+                ),
+                platform_provider_enabled=platform_provider_enabled.get(
+                    cfg.provider,
+                    _default_platform_provider_enabled(cfg.provider),
+                ),
+                effective_enabled=(
+                    bool(cfg.enabled)
+                    and business_integrations_enabled.get(cfg.business_profile_id, True)
+                    and business_provider_overrides.get(
+                        cfg.business_profile_id, {}
+                    ).get(cfg.provider, _default_business_provider_enabled(cfg.provider))
+                    and platform_provider_enabled.get(
+                        cfg.provider,
+                        _default_platform_provider_enabled(cfg.provider),
+                    )
+                ),
                 error_message=cfg.last_error,
                 connected_at=cfg.created_at,
                 last_sync_at=None,
@@ -755,33 +1565,61 @@ async def admin_integration_health(
     admin: User = Depends(superadmin_only)
 ):
     """Get health summary of all integrations"""
-
-    # Total integrations
-    total = (
-        await db.execute(
-            select(func.count(NangoConnection.id)).where(NangoConnection.provider != "sage")
-        )
-    ).scalar() or 0
-
-    # By status
-    status_result = await db.execute(
-        select(NangoConnection.status, func.count(NangoConnection.id))
-        .where(NangoConnection.provider != "sage")
-        .group_by(NangoConnection.status)
-    )
-    by_status = {row[0]: row[1] for row in status_result.all()}
-
-    # By provider
-    provider_result = await db.execute(
-        select(NangoConnection.provider, func.count(NangoConnection.id))
-        .where(NangoConnection.provider != "sage")
-        .group_by(NangoConnection.provider)
-    )
+    by_status: Dict[str, int] = {}
     by_provider = _empty_provider_counts()
-    for provider, count in provider_result.all():
-        by_provider[provider] = count
+    total = 0
 
     yesterday = datetime.utcnow() - timedelta(days=1)
+    stale_connections = 0
+
+    platform_provider_enabled = await _get_platform_provider_enabled_map(db)
+
+    settings_rows = (
+        await db.execute(
+            select(
+                BusinessSettings.business_profile_id,
+                BusinessSettings.integrations_enabled,
+                BusinessSettings.integration_provider_overrides,
+            )
+        )
+    ).all()
+    business_integrations_enabled = {row[0]: bool(row[1]) for row in settings_rows}
+    business_provider_overrides: Dict[uuid.UUID, Dict[str, bool]] = {}
+    for row in settings_rows:
+        normalized = _normalize_provider_overrides(row[2])
+        business_provider_overrides[row[0]] = await _sanitize_legacy_business_provider_overrides(
+            db,
+            row[0],
+            normalized,
+        )
+
+    nango_rows = (
+        await db.execute(
+            select(
+                NangoConnection.provider,
+                NangoConnection.status,
+                NangoConnection.enabled,
+                NangoConnection.business_profile_id,
+                NangoConnection.last_sync_at,
+            )
+        )
+    ).all()
+
+    for provider, status_value, enabled, business_profile_id, last_sync_at in nango_rows:
+        if _is_deprecated_provider(provider):
+            continue
+        total += 1
+        by_provider[provider] = by_provider.get(provider, 0) + 1
+        business_enabled = business_integrations_enabled.get(business_profile_id, True)
+        provider_enabled_for_business = business_provider_overrides.get(business_profile_id, {}).get(
+            provider,
+            _default_business_provider_enabled(provider),
+        )
+        platform_enabled = platform_provider_enabled.get(provider, _default_platform_provider_enabled(provider))
+        effective_status = "disabled" if (not enabled or not business_enabled or not provider_enabled_for_business or not platform_enabled) else status_value
+        by_status[effective_status] = by_status.get(effective_status, 0) + 1
+        if effective_status == ConnectionStatus.ACTIVE.value and last_sync_at and last_sync_at < yesterday:
+            stale_connections += 1
 
     # Include MCP integration providers in overall integration health.
     mcp_rows = (
@@ -793,11 +1631,14 @@ async def admin_integration_health(
                 EngineeringIntegrationConfig.last_error,
                 EngineeringIntegrationConfig.config,
                 EngineeringIntegrationConfig.updated_at,
+                EngineeringIntegrationConfig.business_profile_id,
             )
         )
     ).all()
     mcp_recent_failures = 0
-    for provider, enabled, token_encrypted, last_error, config, updated_at in mcp_rows:
+    for provider, enabled, token_encrypted, last_error, config, updated_at, business_profile_id in mcp_rows:
+        if _is_deprecated_provider(provider):
+            continue
         has_credentials = _mcp_has_credentials(token_encrypted, config)
         is_configured = bool(enabled or has_credentials or last_error)
         if not is_configured:
@@ -805,7 +1646,21 @@ async def admin_integration_health(
 
         by_provider[provider] = by_provider.get(provider, 0) + 1
         total += 1
-        if last_error:
+        business_enabled = business_integrations_enabled.get(business_profile_id, True)
+        provider_enabled_for_business = business_provider_overrides.get(business_profile_id, {}).get(
+            provider,
+            _default_business_provider_enabled(provider),
+        )
+        platform_enabled = platform_provider_enabled.get(provider, _default_platform_provider_enabled(provider))
+        if not business_enabled:
+            by_status["disabled"] = by_status.get("disabled", 0) + 1
+        elif not provider_enabled_for_business:
+            by_status["disabled"] = by_status.get("disabled", 0) + 1
+        elif not platform_enabled:
+            by_status["disabled"] = by_status.get("disabled", 0) + 1
+        elif not enabled:
+            by_status["disabled"] = by_status.get("disabled", 0) + 1
+        elif last_error:
             by_status[ConnectionStatus.ERROR.value] = by_status.get(ConnectionStatus.ERROR.value, 0) + 1
             if updated_at and updated_at >= yesterday:
                 mcp_recent_failures += 1
@@ -821,22 +1676,11 @@ async def admin_integration_health(
         select(func.count(SyncTelemetry.id))
         .join(NangoConnection, SyncTelemetry.connection_id == NangoConnection.id)
         .where(
-            NangoConnection.provider != "sage",
             SyncTelemetry.status == SyncStatus.FAILED.value,
             SyncTelemetry.created_at >= yesterday
         )
     )).scalar() or 0
     recent_failures += mcp_recent_failures
-
-    # Stale connections (no sync in 24h)
-    stale_connections = (await db.execute(
-        select(func.count(NangoConnection.id))
-        .where(
-            NangoConnection.provider != "sage",
-            NangoConnection.status == ConnectionStatus.ACTIVE.value,
-            NangoConnection.last_sync_at < yesterday
-        )
-    )).scalar() or 0
 
     return IntegrationHealthSummary(
         total=total,
@@ -869,7 +1713,6 @@ async def admin_telemetry_dashboard(
     ).where(
         SyncTelemetry.created_at >= from_date,
         SyncTelemetry.created_at <= to_date,
-        NangoConnection.provider != "sage",
     )
 
     if provider:
@@ -899,7 +1742,6 @@ async def admin_telemetry_dashboard(
         conn_result = await db.execute(
             select(NangoConnection.provider).where(
                 NangoConnection.id == s.connection_id,
-                NangoConnection.provider != "sage",
             )
         )
         prov = conn_result.scalar_one_or_none()
@@ -930,7 +1772,6 @@ async def admin_recent_failures(
         .join(BusinessProfile, NangoConnection.business_profile_id == BusinessProfile.id)
         .where(
             SyncTelemetry.status == SyncStatus.FAILED.value,
-            NangoConnection.provider != "sage",
         )
         .order_by(desc(SyncTelemetry.created_at))
         .limit(limit)
@@ -1030,7 +1871,6 @@ async def admin_list_alerts(
             created_at=row.IntegrationAlert.created_at
         )
         for row in rows
-        if row.provider != "sage"
     ]
 
     include_mcp_alerts = status_filter in (None, "", AlertStatus.ACTIVE.value)
@@ -1167,6 +2007,198 @@ async def admin_audit_logs(
     ]
 
 
+@router.put("/integrations/{connection_id}/enabled", response_model=AdminIntegrationEnabledResponse)
+async def admin_set_integration_enabled(
+    connection_id: uuid.UUID,
+    request: AdminIntegrationEnabledRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Enable/disable a specific integration connection (Nango or MCP)."""
+    nango_result = await db.execute(select(NangoConnection).where(NangoConnection.id == connection_id))
+    nango_connection = nango_result.scalar_one_or_none()
+    if nango_connection:
+        nango_connection.enabled = bool(request.enabled)
+        nango_connection.updated_at = datetime.utcnow()
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=nango_connection.business_profile_id,
+                user_id=admin.id,
+                action="admin_integration_enabled_toggled",
+                provider=nango_connection.provider,
+                connection_id=nango_connection.id,
+                details={"enabled": bool(request.enabled), "source": "nango"},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+        await db.commit()
+        return AdminIntegrationEnabledResponse(
+            id=nango_connection.id,
+            source="nango",
+            enabled=bool(nango_connection.enabled),
+            business_profile_id=nango_connection.business_profile_id,
+        )
+
+    mcp_result = await db.execute(
+        select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.id == connection_id)
+    )
+    mcp_connection = mcp_result.scalar_one_or_none()
+    if mcp_connection:
+        mcp_connection.enabled = bool(request.enabled)
+        mcp_connection.updated_at = datetime.utcnow()
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=mcp_connection.business_profile_id,
+                user_id=admin.id,
+                action="admin_integration_enabled_toggled",
+                provider=mcp_connection.provider,
+                connection_id=None,
+                details={"enabled": bool(request.enabled), "source": "mcp", "config_id": str(mcp_connection.id)},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+        await db.commit()
+        return AdminIntegrationEnabledResponse(
+            id=mcp_connection.id,
+            source="mcp",
+            enabled=bool(mcp_connection.enabled),
+            business_profile_id=mcp_connection.business_profile_id,
+        )
+
+    raise HTTPException(status_code=404, detail="Integration connection not found")
+
+
+@router.put(
+    "/businesses/{business_id}/integrations-enabled",
+    response_model=AdminBusinessIntegrationsEnabledResponse,
+)
+async def admin_set_business_integrations_enabled(
+    business_id: uuid.UUID,
+    request: AdminIntegrationEnabledRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Enable/disable all integrations for a business profile."""
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    business_settings = await _get_or_create_business_settings(db, business_id)
+    business_settings.integrations_enabled = bool(request.enabled)
+    business_settings.updated_at = datetime.utcnow()
+    db.add(
+        IntegrationAuditLog(
+            business_profile_id=business_id,
+            user_id=admin.id,
+            action="admin_business_integrations_toggled",
+            provider=None,
+            connection_id=None,
+            details={"integrations_enabled": bool(request.enabled)},
+            ip_address=req.client.host if req.client else None,
+            is_admin_action=True,
+        )
+    )
+    await db.commit()
+    return AdminBusinessIntegrationsEnabledResponse(
+        business_id=business_id,
+        integrations_enabled=bool(business_settings.integrations_enabled),
+    )
+
+
+@router.get(
+    "/businesses/{business_id}/integrations/providers",
+    response_model=List[BusinessProviderToggleOut],
+)
+async def admin_list_business_provider_toggles(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """List per-provider business toggles combined with platform state."""
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    business_settings = await _get_or_create_business_settings(db, business_id)
+    overrides = _normalize_provider_overrides(getattr(business_settings, "integration_provider_overrides", {}))
+    overrides = await _sanitize_legacy_business_provider_overrides(db, business_id, overrides)
+    platform_enabled = await _get_platform_provider_enabled_map(db)
+    provider_keys = await _collect_provider_keys(db)
+
+    rows: List[BusinessProviderToggleOut] = []
+    for provider in provider_keys:
+        business_enabled = overrides.get(provider, _default_business_provider_enabled(provider))
+        platform_flag = platform_enabled.get(provider, _default_platform_provider_enabled(provider))
+        rows.append(
+            BusinessProviderToggleOut(
+                provider=provider,
+                business_enabled=business_enabled,
+                platform_enabled=platform_flag,
+                effective_enabled=business_enabled and platform_flag,
+            )
+        )
+    return rows
+
+
+@router.put(
+    "/businesses/{business_id}/integrations/providers/{provider}/enabled",
+    response_model=BusinessProviderToggleOut,
+)
+async def admin_set_business_provider_enabled(
+    business_id: uuid.UUID,
+    provider: str,
+    request: AdminIntegrationEnabledRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Enable/disable one provider for a specific business."""
+    provider_keys = await _collect_provider_keys(db)
+    if provider not in provider_keys:
+        raise HTTPException(status_code=404, detail="Unknown integration provider")
+
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    business_settings = await _get_or_create_business_settings(db, business_id)
+    overrides = _normalize_provider_overrides(getattr(business_settings, "integration_provider_overrides", {}))
+    overrides = await _sanitize_legacy_business_provider_overrides(db, business_id, overrides)
+    overrides[provider] = bool(request.enabled)
+    business_settings.integration_provider_overrides = overrides
+    business_settings.updated_at = datetime.utcnow()
+
+    db.add(
+        IntegrationAuditLog(
+            business_profile_id=business_id,
+            user_id=admin.id,
+            action="admin_business_provider_toggled",
+            provider=provider,
+            connection_id=None,
+            details={"enabled": bool(request.enabled), "scope": "business_provider"},
+            ip_address=req.client.host if req.client else None,
+            is_admin_action=True,
+        )
+    )
+    await db.commit()
+
+    platform_enabled = await _get_platform_provider_enabled_map(db)
+    platform_flag = platform_enabled.get(provider, _default_platform_provider_enabled(provider))
+    return BusinessProviderToggleOut(
+        provider=provider,
+        business_enabled=overrides.get(provider, _default_business_provider_enabled(provider)),
+        platform_enabled=platform_flag,
+        effective_enabled=overrides.get(provider, _default_business_provider_enabled(provider)) and platform_flag,
+    )
+
+
 @router.post("/integrations/{connection_id}/resync")
 async def admin_force_resync(
     connection_id: uuid.UUID,
@@ -1191,6 +2223,40 @@ async def admin_force_resync(
             status_code=400,
             detail=f"Cannot sync - connection status is {connection.status}"
         )
+    if not bool(getattr(connection, "enabled", True)):
+        raise HTTPException(status_code=400, detail="Integration is disabled")
+
+    settings_result = await db.execute(
+        select(
+            BusinessSettings.integrations_enabled,
+            BusinessSettings.integration_provider_overrides,
+        ).where(
+            BusinessSettings.business_profile_id == connection.business_profile_id
+        )
+    )
+    settings_row = settings_result.first()
+    business_integrations_enabled = True if settings_row is None else bool(settings_row[0])
+    business_provider_overrides = {} if settings_row is None else _normalize_provider_overrides(settings_row[1])
+    if settings_row is not None:
+        business_provider_overrides = await _sanitize_legacy_business_provider_overrides(
+            db,
+            connection.business_profile_id,
+            business_provider_overrides,
+        )
+    platform_provider_enabled = await _get_platform_provider_enabled_map(db)
+
+    if not business_integrations_enabled:
+        raise HTTPException(status_code=400, detail="Integrations are disabled for this business")
+    if not business_provider_overrides.get(
+        connection.provider,
+        _default_business_provider_enabled(connection.provider),
+    ):
+        raise HTTPException(status_code=400, detail=f"Provider {connection.provider} is disabled for this business")
+    if not platform_provider_enabled.get(
+        connection.provider,
+        _default_platform_provider_enabled(connection.provider),
+    ):
+        raise HTTPException(status_code=400, detail=f"Provider {connection.provider} is disabled at platform level")
 
     # Create telemetry record
     telemetry = SyncTelemetry(
@@ -2239,37 +3305,7 @@ async def set_worker_queue_pause(
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business profile not found")
 
-    settings_result = await db.execute(
-        select(BusinessSettings).where(BusinessSettings.business_profile_id == business_id)
-    )
-    settings = settings_result.scalar_one_or_none()
-
-    if not settings:
-        defaults = get_default_settings()
-        settings = BusinessSettings(
-            business_profile_id=business_id,
-            firewall_enabled=defaults["firewall_enabled"],
-            firewall_allow_list=defaults["firewall_allow_list"],
-            firewall_deny_list=defaults["firewall_deny_list"],
-            agent_max_steps=defaults["agent_max_steps"],
-            agent_max_actions_per_step=defaults["agent_max_actions_per_step"],
-            agent_max_failures=defaults["agent_max_failures"],
-            agent_use_vision=defaults["agent_use_vision"],
-            agent_use_vision_for_planner=defaults["agent_use_vision_for_planner"],
-            agent_planning_interval=defaults["agent_planning_interval"],
-            agent_display_highlights=defaults["agent_display_highlights"],
-            agent_min_wait_page_load=defaults["agent_min_wait_page_load"],
-            agent_replay_historical_tasks=defaults["agent_replay_historical_tasks"],
-            llm_providers=defaults["llm_providers"],
-            agent_models=defaults["agent_models"],
-            auto_approve_threshold=defaults["auto_approve_threshold"],
-            auto_reject_threshold=defaults["auto_reject_threshold"],
-            require_human_review=defaults["require_human_review"],
-            audit_mode_finance=defaults.get("audit_mode_finance", "timeline"),
-            audit_mode_growth=defaults.get("audit_mode_growth", "timeline"),
-            worker_queue_paused=defaults["worker_queue_paused"],
-        )
-        db.add(settings)
+    settings = await _get_or_create_business_settings(db, business_id)
 
     settings.worker_queue_paused = request.paused
     settings.updated_at = datetime.utcnow()

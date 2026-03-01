@@ -456,13 +456,22 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
         }
       );
     } else if (opsDomain === 'finance') {
-      items.push({
-        key: 'notion',
-        label: 'Notion',
-        command: '@notion',
-        description: 'Docs and databases',
-        icon: <Link2 className="h-4 w-4" />,
-      });
+      items.push(
+        {
+          key: 'xero',
+          label: 'Xero',
+          command: '@xero',
+          description: 'Accounting and invoices',
+          icon: <FileText className="h-4 w-4" />,
+        },
+        {
+          key: 'notion',
+          label: 'Notion',
+          command: '@notion',
+          description: 'Docs and databases',
+          icon: <Link2 className="h-4 w-4" />,
+        }
+      );
     } else if (opsDomain === 'growth') {
       items.push({
         key: 'notion',

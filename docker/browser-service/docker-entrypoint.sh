@@ -3,10 +3,18 @@ set -e
 
 XVFB_PID=""
 WEBSOCKIFY_PID=""
+AGENT_PING_PID=""
+MAILCLI_PID=""
+ACCOUNTINGCLI_PID=""
+DOCCLI_PID=""
 
 cleanup() {
     kill "$XVFB_PID" 2>/dev/null || true
     kill "$WEBSOCKIFY_PID" 2>/dev/null || true
+    kill "$AGENT_PING_PID" 2>/dev/null || true
+    kill "$MAILCLI_PID" 2>/dev/null || true
+    kill "$ACCOUNTINGCLI_PID" 2>/dev/null || true
+    kill "$DOCCLI_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -34,6 +42,49 @@ if [ "${VNC_ENABLED:-true}" = "true" ]; then
         WEBSOCKIFY_PID=$!
     else
         echo "WARN: websockify is unavailable, skipping noVNC startup"
+    fi
+fi
+
+# Start embedded agent-ping when requested.
+if [ "${AGENT_PING_ENABLED:-false}" = "true" ]; then
+    if command -v agent-ping >/dev/null 2>&1; then
+        if [ -n "${AGENT_PING_SQLITE_PATH:-}" ]; then
+            mkdir -p "$(dirname "${AGENT_PING_SQLITE_PATH}")"
+            touch "${AGENT_PING_SQLITE_PATH}"
+        fi
+        agent-ping &
+        AGENT_PING_PID=$!
+    else
+        echo "WARN: AGENT_PING_ENABLED=true but agent-ping binary is unavailable"
+    fi
+fi
+
+# Optionally host tool APIs inside execution-engine to avoid extra sidecar containers.
+if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
+    mkdir -p /tmp/embedded-tools
+    export MAILCLI_DATABASE_URL="${MAILCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}"
+    export ACCOUNTINGCLI_DATABASE_URL="${ACCOUNTINGCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}"
+    export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}"
+
+    if [ "${EXECUTION_ENGINE_ENABLE_MAILCLI:-true}" = "true" ]; then
+        python3 -m uvicorn app.main:app --app-dir /opt/tools/mailcli --host 0.0.0.0 --port "${MAILCLI_PORT:-8001}" >/tmp/mailcli.log 2>&1 &
+        MAILCLI_PID=$!
+    fi
+
+    if [ "${EXECUTION_ENGINE_ENABLE_ACCOUNTINGCLI:-true}" = "true" ]; then
+        PYTHONPATH="/opt/tools/accountingcli/vendor:${PYTHONPATH:-}" \
+            python3 -m uvicorn app.main:app --app-dir /opt/tools/accountingcli --host 0.0.0.0 --port "${ACCOUNTINGCLI_PORT:-8002}" >/tmp/accountingcli.log 2>&1 &
+        ACCOUNTINGCLI_PID=$!
+    fi
+
+    if [ "${EXECUTION_ENGINE_ENABLE_DOCCLI:-false}" = "true" ]; then
+        if [ -d /opt/tools/doccli ]; then
+            PYTHONPATH="/opt/tools/doccli/vendor:${PYTHONPATH:-}" \
+                python3 -m uvicorn app.main:app --app-dir /opt/tools/doccli --host 0.0.0.0 --port "${DOCCLI_PORT:-8003}" >/tmp/doccli.log 2>&1 &
+            DOCCLI_PID=$!
+        else
+            echo "WARN: EXECUTION_ENGINE_ENABLE_DOCCLI=true but /opt/tools/doccli is unavailable"
+        fi
     fi
 fi
 

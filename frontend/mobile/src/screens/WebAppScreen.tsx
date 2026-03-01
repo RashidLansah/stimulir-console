@@ -12,11 +12,14 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useRoute } from '@react-navigation/native';
+import type { RouteProp } from '@react-navigation/native';
 import Constants from 'expo-constants';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { useAuth } from '../state/auth';
+import type { RootStackParamList } from '../navigation/types';
 import { colors, radii } from '../lib/theme';
 
 type WebInboundMessage =
@@ -149,13 +152,20 @@ function resolveInAppNavigationUrl(url: string, baseUrl: string): string | null 
   return null;
 }
 
+type WebAppRoute = RouteProp<RootStackParamList, 'WebApp'>;
+
 export function WebAppScreen() {
+  const route = useRoute<WebAppRoute>();
   const { session, signOut } = useAuth();
   const webRef = useRef<WebView>(null);
   const baseUrl = useMemo(() => getConsoleUrl(), []);
+  const requestedUrl = String(route.params?.url || '').trim();
   const [ready, setReady] = useState(false);
 
-  const [currentUrl, setCurrentUrl] = useState<string>(() => safeJoinUrl(baseUrl, 'mobile/finance'));
+  const [currentUrl, setCurrentUrl] = useState<string>(() => {
+    const inApp = resolveInAppNavigationUrl(requestedUrl, baseUrl);
+    return inApp || safeJoinUrl(baseUrl, 'mobile/finance');
+  });
 
   const pendingMessagesRef = useRef<string[]>([]);
 
@@ -240,6 +250,12 @@ export function WebAppScreen() {
     const sub = Linking.addEventListener('url', ({ url }) => apply(url));
     return () => sub.remove();
   }, [baseUrl]);
+
+  useEffect(() => {
+    if (!requestedUrl) return;
+    const inApp = resolveInAppNavigationUrl(requestedUrl, baseUrl);
+    if (inApp) setCurrentUrl(inApp);
+  }, [requestedUrl, baseUrl]);
 
   const injectedJavaScriptBeforeContentLoaded = useMemo(() => {
     // Keep this tiny: just a flag the web app can use to adjust behavior.

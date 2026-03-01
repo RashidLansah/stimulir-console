@@ -11,6 +11,10 @@
 # - noVNC for live viewing (agent mode)
 # - Multi-model support via HybrIE AI Studio
 
+FROM ghcr.io/tosi-n/agent-ping:0.1.0 AS agent_ping_runtime
+FROM ghcr.io/tosi-n/mailcli:v0.1.3 AS mailcli_runtime
+FROM ghcr.io/tosi-n/accountingcli:v0.1.2 AS accountingcli_runtime
+
 FROM python:3.11-slim
 
 # Install system dependencies for Playwright, VNC, and Terminal
@@ -66,6 +70,24 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Embed agent-ping so execution-engine can host browser + ping in one container.
+COPY --from=agent_ping_runtime /usr/local/bin/agent-ping /usr/local/bin/agent-ping
+
+# Embed tool API code so execution-engine can expose mail/accounting endpoints
+# without requiring extra containers.
+COPY --from=mailcli_runtime /app /opt/tools/mailcli
+COPY --from=accountingcli_runtime /app /opt/tools/accountingcli
+
+# Install dependencies used by embedded tool APIs.
+RUN pip install --no-cache-dir \
+    "sqlalchemy[asyncio]>=2.0.25" \
+    "pydantic-settings>=2.2.1" \
+    "python-multipart>=0.0.9" \
+    "aiosqlite>=0.20.0" \
+    "cryptography>=42.0.0" \
+    "boto3>=1.34.0" \
+    "asyncpg>=0.29.0"
+
 # Create directories for temporary files and playwright browsers
 RUN mkdir -p /tmp/browser-sessions /opt/playwright-browsers
 
@@ -90,10 +112,14 @@ ENV NOVNC_PORT=6080
 ENV BROWSER_SERVICE_PORT=8888
 ENV NO_COLOR=1
 
-# Expose VNC ports
+# Expose service ports
 # 5900: VNC server
 # 6080: noVNC web client
-EXPOSE 5900 6080 8888
+# 8888: browser execution API
+# 8001: embedded mailcli API
+# 8002: embedded accountingcli API
+# 8003: optional doccli API (disabled by default)
+EXPOSE 5900 6080 8888 8001 8002 8003
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \

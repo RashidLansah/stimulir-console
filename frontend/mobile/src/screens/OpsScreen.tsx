@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
+  type GestureResponderEvent,
   Modal,
   PanResponder,
   Pressable,
@@ -1146,10 +1147,17 @@ function BusinessSheet({
   onSelectDomain: (domain: OpsDomainValue) => void;
   onClose: () => void;
 }) {
+  const stopSheetDismiss = (event: GestureResponderEvent) => {
+    event.stopPropagation();
+  };
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" presentationStyle="overFullScreen" onRequestClose={onClose}>
       <Pressable style={styles.sheetBackdrop} onPress={onClose}>
-        <Pressable style={[styles.sheet, compact && styles.sheetCompact, short && styles.sheetShort]} onPress={() => undefined}>
+        <Pressable
+          style={[styles.sheet, compact && styles.sheetCompact, short && styles.sheetShort]}
+          onPress={stopSheetDismiss}
+        >
           <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
             <View style={styles.sheetHeadingWrap}>
               <View style={styles.sheetTitleRow}>
@@ -1228,10 +1236,17 @@ function MonthSheet({
   onSelectMonth: (month: number) => void;
   onClose: () => void;
 }) {
+  const stopSheetDismiss = (event: GestureResponderEvent) => {
+    event.stopPropagation();
+  };
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" presentationStyle="overFullScreen" onRequestClose={onClose}>
       <Pressable style={styles.sheetBackdrop} onPress={onClose}>
-        <Pressable style={[styles.sheetSmall, compact && styles.sheetSmallCompact, short && styles.sheetSmallShort]} onPress={() => undefined}>
+        <Pressable
+          style={[styles.sheetSmall, compact && styles.sheetSmallCompact, short && styles.sheetSmallShort]}
+          onPress={stopSheetDismiss}
+        >
           <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
             <View>
               <Text style={styles.sheetTitle}>Month</Text>
@@ -1290,10 +1305,17 @@ function FilterSheet({
   onReset: () => void;
   onClose: () => void;
 }) {
+  const stopSheetDismiss = (event: GestureResponderEvent) => {
+    event.stopPropagation();
+  };
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" presentationStyle="overFullScreen" onRequestClose={onClose}>
       <Pressable style={styles.sheetBackdrop} onPress={onClose}>
-        <Pressable style={[styles.sheetLarge, compact && styles.sheetLargeCompact, short && styles.sheetLargeShort]} onPress={() => undefined}>
+        <Pressable
+          style={[styles.sheetLarge, compact && styles.sheetLargeCompact, short && styles.sheetLargeShort]}
+          onPress={stopSheetDismiss}
+        >
           <View style={[styles.sheetHeader, compact && styles.sheetHeaderCompact]}>
             <View>
               <Text style={styles.sheetTitle}>Filter Tasks</Text>

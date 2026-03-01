@@ -63,11 +63,6 @@ variable "choreo_image" {
   default = ""
 }
 
-variable "agent_ping_image" {
-  type    = string
-  default = ""
-}
-
 variable "hybrie_image" {
   type    = string
   default = ""
@@ -158,11 +153,6 @@ variable "choreo_desired_count" {
   default = 1
 }
 
-variable "agent_ping_desired_count" {
-  type    = number
-  default = 1
-}
-
 variable "hybrie_desired_count" {
   type    = number
   default = 1
@@ -189,6 +179,11 @@ variable "bookkeeper_browser_service_desired_count" {
 }
 
 variable "research_browser_service_desired_count" {
+  type    = number
+  default = 1
+}
+
+variable "execution_engine_desired_count" {
   type    = number
   default = 1
 }

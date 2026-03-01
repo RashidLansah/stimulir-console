@@ -1517,6 +1517,7 @@ async def get_execution_detail(
         if providers_meta:
             mail_matches = 0
             mail_attachments = 0
+            mail_fx_instances = 0
             for provider_payload in providers_meta.values():
                 if not isinstance(provider_payload, dict):
                     continue
@@ -1528,10 +1529,16 @@ async def get_execution_detail(
                     mail_attachments += int(provider_payload.get("attachments") or 0)
                 except (TypeError, ValueError):
                     pass
+                fx_instances = provider_payload.get("fx_instances")
+                if isinstance(fx_instances, list):
+                    mail_fx_instances += len(fx_instances)
+            mail_label = f"Mail search completed ({mail_matches} matches, {mail_attachments} attachments)"
+            if mail_fx_instances > 0:
+                mail_label = f"{mail_label}, {mail_fx_instances} FX candidates"
             _push(
-                f"Mail search completed ({mail_matches} matches, {mail_attachments} attachments)",
+                mail_label,
                 outcome="success" if (mail_matches > 0 or mail_attachments > 0) else "start",
-                details={"providers": providers_meta, "query": mail_meta.get("query")},
+                details={"providers": providers_meta, "query": mail_meta.get("query"), "fx_instances": mail_fx_instances},
             )
 
         decision_meta = ingestion_meta.get("decision") if isinstance(ingestion_meta.get("decision"), dict) else {}

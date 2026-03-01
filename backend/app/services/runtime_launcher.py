@@ -62,6 +62,7 @@ class RuntimeTasks:
     bookkeeper_worker_task: Optional[asyncio.Task] = None
     bookkeeper_watchdog_task: Optional[asyncio.Task] = None
     notification_dispatcher_task: Optional[asyncio.Task] = None
+    signup_onboarding_task: Optional[asyncio.Task] = None
     linear_ingestion_task: Optional[asyncio.Task] = None
     ops_outbox_task: Optional[asyncio.Task] = None
 
@@ -75,6 +76,7 @@ class RuntimeTasks:
             self.bookkeeper_worker_task,
             self.bookkeeper_watchdog_task,
             self.notification_dispatcher_task,
+            self.signup_onboarding_task,
             self.linear_ingestion_task,
             self.ops_outbox_task,
         ):
@@ -210,6 +212,12 @@ async def start_runtime_tasks(app_role: str) -> RuntimeTasks:
 
         tasks.notification_dispatcher_task = asyncio.create_task(start_notification_dispatcher())
         logger.info("Started notification dispatcher")
+
+    if run_scheduler and getattr(settings, "SIGNUP_ONBOARDING_SCHEDULER_ENABLED", False):
+        from app.services.signup_onboarding_scheduler import start_signup_onboarding_scheduler
+
+        tasks.signup_onboarding_task = asyncio.create_task(start_signup_onboarding_scheduler())
+        logger.info("Started signup onboarding scheduler")
 
     if run_scheduler and getattr(settings, "LINEAR_INGESTION_ENABLED", False):
         from app.services.linear_ingestion_worker import run_loop as run_linear_ingestion_loop

@@ -1,6 +1,7 @@
 import { type ReactNode } from 'react';
 import { useAuth } from '@/lib/auth/auth-context';
 import { Navigate, useLocation } from 'react-router-dom';
+import { storeReturnToLocation } from '@/lib/navigation/continuity';
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, loading, isSynced } = useAuth();
@@ -15,6 +16,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
   }
 
   if (!user) {
+    storeReturnToLocation(location);
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 

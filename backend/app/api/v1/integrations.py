@@ -1,7 +1,7 @@
 """
 Integrations API Endpoints
 
-Handles connection management for accounting integrations (Xero, QuickBooks, Sage).
+Handles connection management for accounting integrations (Xero, QuickBooks, FreeAgent).
 Uses Nango as unified API layer.
 
 Endpoints:
@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.api import deps
 from app.models.integration import (
     NangoConnection,
+    PlatformIntegrationSetting,
     SyncTelemetry,
     IntegrationAuditLog,
     IntegrationAlert,
@@ -42,6 +43,7 @@ from app.models.integration import (
     AlertStatus
 )
 from app.models.task import BusinessProfile, Task, SourceStatus, TaskStatus, TaskType
+from app.models.business_settings import BusinessSettings
 from app.models.user import ProfileMember
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.nango import nango_service, NangoError
@@ -52,36 +54,34 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
+
 PROVIDER_DEFS: dict[str, dict[str, Any]] = {
     "xero": {
         "display_name": "Xero",
         "logo": "/assets/integrations/xero.svg",
         "scopes": ["offline_access", "openid", "accounting.transactions.read"],
+        "is_preview": False,
     },
     "quickbooks": {
         "display_name": "QuickBooks",
         "logo": "/assets/integrations/quickbooks.svg",
         "scopes": ["com.intuit.quickbooks.accounting"],
+        "is_preview": True,
     },
     "free_agent": {
         "display_name": "FreeAgent",
         "logo": "/assets/integrations/free-agent.svg",
         "scopes": [],
-    },
-    "sage": {
-        "display_name": "Sage",
-        "logo": "/assets/integrations/sage.svg",
-        "scopes": [],
-    },
-    "meta": {
-        "display_name": "Meta Ads",
-        "logo": "/assets/integrations/meta.svg",
-        "scopes": ["ads_read", "ads_management", "business_management"],
+        "is_preview": True,
     },
 }
 
-PREVIEW_PROVIDER_KEYS = {"quickbooks", "free_agent"}
-
+PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
+    "xero": {"enabled": True, "is_preview": False},
+    "quickbooks": {"enabled": True, "is_preview": True},
+    "free_agent": {"enabled": True, "is_preview": True},
+}
 
 def _normalize_source(raw: str) -> str:
     value = (raw or "").strip().lower()
@@ -101,14 +101,7 @@ def _provider_source(provider: str) -> str:
 
 
 def _provider_enabled(provider: str) -> bool:
-    if provider == "sage":
-        return bool(settings.ACCOUNTING_ENABLE_SAGE)
     return provider in PROVIDER_DEFS
-
-
-def _provider_is_preview(provider: str) -> bool:
-    return provider in PREVIEW_PROVIDER_KEYS
-
 
 def _tool_accounting_available() -> bool:
     return bool(settings.ACCOUNTINGCLI_URL and settings.ACCOUNTINGCLI_INTERNAL_API_KEY)
@@ -152,6 +145,7 @@ def _as_connection_out(connection: NangoConnection) -> ConnectionOut:
             "tenant_id": connection.tenant_id,
             "tenant_name": connection.tenant_name,
             "status": connection.status,
+            "enabled": bool(getattr(connection, "enabled", True)),
             "error_message": connection.error_message,
             "connected_at": connection.connected_at,
             "last_sync_at": connection.last_sync_at,
@@ -247,11 +241,13 @@ class ProviderInfo(BaseModel):
     display_name: str
     logo: str
     available: bool
+    platform_enabled: bool
+    is_preview: bool = False
     scopes: List[str]
     source: str
 
 class ConnectRequest(BaseModel):
-    provider: str = Field(..., description="Provider key (xero, quickbooks, free_agent, sage)")
+    provider: str = Field(..., description="Provider key (xero, quickbooks, free_agent)")
     business_profile_id: UUID = Field(..., description="Business profile to connect")
     redirect_uri: Optional[str] = Field(None, description="Custom redirect URI after OAuth")
 
@@ -267,6 +263,7 @@ class ConnectionOut(BaseModel):
     tenant_id: Optional[str]
     tenant_name: Optional[str]
     status: str
+    enabled: bool = True
     error_message: Optional[str]
     connected_at: Optional[datetime]
     last_sync_at: Optional[datetime]
@@ -411,33 +408,118 @@ async def log_audit(
     # Don't commit here - let caller handle transaction
 
 
+def _normalize_provider_overrides(raw_value: Any) -> dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    cleaned: dict[str, bool] = {}
+    for key, value in raw_value.items():
+        provider = str(key).strip()
+        if not provider or provider in DEPRECATED_PROVIDER_KEYS:
+            continue
+        cleaned[provider] = bool(value)
+    return cleaned
+
+
+def _default_platform_enabled(provider: str) -> bool:
+    return bool(PROVIDER_DEFAULTS.get(provider, {}).get("enabled", False))
+
+
+def _default_platform_preview(provider: str) -> bool:
+    return bool(PROVIDER_DEFAULTS.get(provider, {}).get("is_preview", False))
+
+
+async def _is_platform_provider_enabled(db: AsyncSession, provider: str) -> bool:
+    if provider not in PROVIDER_DEFS:
+        return False
+    if not _provider_enabled(provider):
+        return False
+    result = await db.execute(
+        select(PlatformIntegrationSetting.enabled).where(PlatformIntegrationSetting.provider == provider)
+    )
+    enabled_value = result.scalar_one_or_none()
+    return _default_platform_enabled(provider) if enabled_value is None else bool(enabled_value)
+
+
+async def _is_platform_provider_preview(db: AsyncSession, provider: str) -> bool:
+    if provider not in PROVIDER_DEFS:
+        return False
+    result = await db.execute(
+        select(PlatformIntegrationSetting.is_preview).where(PlatformIntegrationSetting.provider == provider)
+    )
+    preview_value = result.scalar_one_or_none()
+    return _default_platform_preview(provider) if preview_value is None else bool(preview_value)
+
+
+async def _business_integration_state(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    provider: str,
+) -> tuple[bool, bool]:
+    result = await db.execute(
+        select(
+            BusinessSettings.integrations_enabled,
+            BusinessSettings.integration_provider_overrides,
+        ).where(
+            BusinessSettings.business_profile_id == business_profile_id
+        )
+    )
+    row = result.first()
+    if row is None:
+        return True, _default_platform_enabled(provider)
+    provider_overrides = _normalize_provider_overrides(row[1])
+    return bool(row[0]), provider_overrides.get(provider, _default_platform_enabled(provider))
+
+
+async def _assert_integration_enabled(db: AsyncSession, connection: NangoConnection) -> None:
+    if not bool(getattr(connection, "enabled", True)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Integration is disabled by admin",
+        )
+    business_enabled, provider_enabled_for_business = await _business_integration_state(
+        db, connection.business_profile_id, connection.provider
+    )
+    if not business_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Integrations are disabled for this business",
+        )
+    if not provider_enabled_for_business:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provider {connection.provider} is disabled for this business",
+        )
+    if not await _is_platform_provider_enabled(db, connection.provider):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provider {connection.provider} is disabled at platform level",
+        )
+
+
 # =============================================================================
 # ENDPOINTS
 # =============================================================================
 
 @router.get("/providers", response_model=List[ProviderInfo])
-async def list_providers():
+async def list_providers(
+    db: AsyncSession = Depends(get_db),
+):
     """
     List all available integration providers.
 
     Returns provider info including availability status and required scopes.
     """
     rows: list[ProviderInfo] = []
-    for key in ["xero", "quickbooks", "free_agent", "sage"]:
-        if key not in PROVIDER_DEFS:
-            continue
-        if key == "sage" and not _provider_enabled("sage"):
-            continue
-
+    for key, base in PROVIDER_DEFS.items():
         source = _provider_source(key)
-        base = PROVIDER_DEFS[key]
-        if _provider_is_preview(key):
-            available = False
-        elif source == "tool_accounting":
+        platform_enabled = await _is_platform_provider_enabled(db, key)
+        is_preview = await _is_platform_provider_preview(db, key)
+        if source == "tool_accounting":
             available = _tool_accounting_available() and _provider_enabled(key)
         else:
             nango_cfg = nango_service.SUPPORTED_PROVIDERS.get(key) or {}
             available = bool(nango_cfg.get("available")) and _provider_enabled(key)
+        available = available and platform_enabled
 
         rows.append(
             ProviderInfo(
@@ -445,6 +527,8 @@ async def list_providers():
                 display_name=base["display_name"],
                 logo=base["logo"],
                 available=available,
+                platform_enabled=platform_enabled,
+                is_preview=is_preview,
                 scopes=list(base.get("scopes") or []),
                 source=source,
             )
@@ -500,8 +584,8 @@ async def initiate_connection(
     """
     if not _provider_enabled(request.provider):
         raise HTTPException(status_code=400, detail=f"Provider {request.provider} is disabled")
-    if _provider_is_preview(request.provider):
-        raise HTTPException(status_code=400, detail=f"Provider {request.provider} is in preview")
+    if not await _is_platform_provider_enabled(db, request.provider):
+        raise HTTPException(status_code=400, detail=f"Provider {request.provider} is disabled at platform level")
 
     source = _provider_source(request.provider)
 
@@ -614,8 +698,8 @@ async def handle_oauth_callback(
 
     if not _provider_enabled(provider):
         raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled")
-    if _provider_is_preview(provider):
-        raise HTTPException(status_code=400, detail=f"Provider {provider} is in preview")
+    if not await _is_platform_provider_enabled(db, provider):
+        raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled at platform level")
 
     source = _provider_source(provider)
     if source == "tool_accounting":
@@ -643,6 +727,7 @@ async def handle_oauth_callback(
             tenant_id=oauth_status.get("tenant_id"),
             tenant_name=oauth_status.get("tenant_name"),
             status=ConnectionStatus.ACTIVE.value,
+            enabled=True,
             connected_by=UUID(current_user["id"]),
             connected_at=datetime.utcnow(),
             sync_frequency="manual",
@@ -734,6 +819,7 @@ async def handle_oauth_callback(
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
+            enabled=True,
             connected_by=UUID(current_user["id"]),
             connected_at=datetime.utcnow(),
             sync_frequency="realtime",
@@ -779,7 +865,7 @@ async def handle_oauth_callback(
 
 @router.get("/nango-connections", status_code=status.HTTP_200_OK)
 async def list_nango_connections(
-    provider: str = Query(None, description="Filter by provider (xero, quickbooks, free_agent, sage)"),
+    provider: str = Query(None, description="Filter by provider (xero, quickbooks, free_agent)"),
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
@@ -817,7 +903,7 @@ async def list_nango_connections(
 
 @router.post("/verify-nango", status_code=status.HTTP_200_OK)
 async def verify_nango_connection(
-    provider: str = Query(..., description="Provider key (xero, quickbooks, free_agent, sage)"),
+    provider: str = Query(..., description="Provider key (xero, quickbooks, free_agent)"),
     business_profile_id: UUID = Query(..., description="Business profile ID"),
     nango_connection_id: Optional[str] = Query(None, description="Specific Nango connection ID to link (if known)"),
     req: Request = None,
@@ -919,6 +1005,7 @@ async def verify_nango_connection(
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
+            enabled=True,
             connected_by=UUID(current_user["id"]),
             connected_at=datetime.utcnow(),
             sync_frequency="realtime",
@@ -1067,6 +1154,7 @@ async def trigger_resync(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Cannot sync - connection status is {connection.status}"
         )
+    await _assert_integration_enabled(db, connection)
 
     # Create telemetry record
     telemetry = SyncTelemetry(
@@ -1260,6 +1348,7 @@ async def get_bank_transactions(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
+    await _assert_integration_enabled(db, connection)
 
     try:
         source = _connection_source(connection)
@@ -1323,6 +1412,7 @@ async def get_invoices(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
+    await _assert_integration_enabled(db, connection)
 
     try:
         source = _connection_source(connection)
@@ -1374,6 +1464,7 @@ async def get_contacts(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
+    await _assert_integration_enabled(db, connection)
 
     try:
         source = _connection_source(connection)
@@ -1421,6 +1512,7 @@ async def get_organisation(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
+    await _assert_integration_enabled(db, connection)
 
     try:
         source = _connection_source(connection)

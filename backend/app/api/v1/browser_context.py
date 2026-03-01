@@ -213,6 +213,19 @@ def _cookie_host(cookie: dict) -> str:
             return ""
     return ""
 
+def _extract_agent_auth_session_id(viewer_url: str) -> str:
+    raw = str(viewer_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        parts = [part for part in str(parsed.path or "").split("/") if part]
+        if len(parts) >= 2 and parts[0] == "sessions":
+            return str(parts[1]).strip()
+    except Exception:
+        return ""
+    return ""
+
 
 def _is_provider_cookie(cookie: dict, provider: str) -> bool:
     host = _cookie_host(cookie)
@@ -726,6 +739,10 @@ async def start_takeover(
     metadata = dict(context_request.context_metadata or {})
     existing_takeover_session = str(metadata.get("takeover_session_id") or "").strip()
     takeover_completed_at = metadata.get("takeover_completed_at")
+    existing_viewer_url = str(metadata.get("agent_auth_viewer_url") or "").strip()
+    existing_agent_auth_session_id = str(metadata.get("agent_auth_session_id") or "").strip()
+    if not existing_agent_auth_session_id and existing_viewer_url:
+        existing_agent_auth_session_id = _extract_agent_auth_session_id(existing_viewer_url)
 
     task = await db.get(Task, context_request.task_id)
     provider = _infer_managed_auth_provider(
@@ -735,22 +752,48 @@ async def start_takeover(
     )
     metadata["managed_auth_provider"] = provider
 
-    # Idempotent start: if takeover already in progress and not completed/expired, return existing session.
-    if (
+    idempotent_takeover = (
         context_request.status == BrowserContextRequestStatus.NEEDS_REAUTH.value
         and existing_takeover_session
         and not takeover_completed_at
         and context_request.expires_at
         and context_request.expires_at >= now
-    ):
-        return TakeoverStartResponse(
-            request_id=request_id,
-            takeover_session_id=existing_takeover_session,
-            status=context_request.status,
-            expires_at=context_request.expires_at,
-            viewer_url=str(metadata.get("agent_auth_viewer_url") or "").strip() or None,
-            agent_auth_session_id=str(metadata.get("agent_auth_session_id") or "").strip() or None,
+    )
+
+    # Idempotent start: reuse an in-flight session only if the managed-auth session
+    # still exists. This avoids returning stale viewer_url/session IDs after service restarts.
+    if idempotent_takeover:
+        can_reuse_existing = True
+        service_url = (settings.AGENT_AUTH_SERVICE_URL or "").strip()
+        if service_url:
+            if existing_agent_auth_session_id:
+                try:
+                    async with httpx.AsyncClient(timeout=6.0) as client:
+                        probe = await client.get(
+                            f"{service_url.rstrip('/')}/sessions/{existing_agent_auth_session_id}/status"
+                        )
+                        can_reuse_existing = probe.status_code == 200
+                except Exception:
+                    can_reuse_existing = False
+            else:
+                can_reuse_existing = False
+
+        if can_reuse_existing:
+            return TakeoverStartResponse(
+                request_id=request_id,
+                takeover_session_id=existing_takeover_session,
+                status=context_request.status,
+                expires_at=context_request.expires_at,
+                viewer_url=existing_viewer_url or None,
+                agent_auth_session_id=existing_agent_auth_session_id or None,
+            )
+
+        logger.info(
+            "takeover/start request_id=%s stale managed-auth session detected; creating a fresh session",
+            request_id,
         )
+        metadata.pop("agent_auth_session_id", None)
+        metadata.pop("agent_auth_viewer_url", None)
 
     # If the request expired, re-activate it instead of hard-failing.
     # This keeps the flow robust when the UI user returns after the TTL.

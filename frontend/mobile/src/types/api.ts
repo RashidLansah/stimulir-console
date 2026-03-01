@@ -137,6 +137,8 @@ export interface IntegrationProvider {
   display_name: string;
   logo: string;
   available: boolean;
+  platform_enabled?: boolean;
+  is_preview?: boolean;
   scopes: string[];
   source?: 'nango' | 'tool_accounting' | string;
 }
@@ -284,10 +286,20 @@ export interface TaskExecutionDetail {
   flow_steps?: TaskExecutionFlowStep[];
   customer_flow_steps?: TaskExecutionFlowStep[];
   execution_timeline?: TaskExecutionTimelineStep[] | null;
+  graduation_confidence?: number | null;
+  graduation_threshold?: number | null;
+  graduation_reason?: string | null;
   auth_state?: 'authenticated' | 'unauthenticated' | 'unknown' | string;
   reauth_handoff_required?: boolean;
+  blocked_reason?: string | null;
+  context_freshness_seconds?: number | null;
+  context_quality_score?: number | null;
   auth_policy?: string;
+  auth_probe_final_url?: string | null;
+  auth_probe_at?: string | null;
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
+  reauth_requested_at?: string | null;
+  browser_context_request_id?: string | null;
   fork_created_by?: string | null;
   audit_mode_preference?: AuditMode;
   audit_mode_effective?: AuditMode;

@@ -132,7 +132,7 @@ export interface ContextStudioPinnedItem {
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 
-type SoftToolTag = 'github' | 'linear' | 'notion' | 'radar' | 'leads' | 'experiment_lab';
+type SoftToolTag = 'github' | 'linear' | 'notion' | 'xero' | 'radar' | 'leads' | 'experiment_lab';
 
 type DevWorkerPinnedPayload = {
   tool: 'developer_worker';
@@ -183,6 +183,7 @@ const SOFT_TOOL_COMMANDS: Array<{ tag: SoftToolTag; command: string }> = [
   { tag: 'github', command: '@github' },
   { tag: 'linear', command: '@linear' },
   { tag: 'notion', command: '@notion' },
+  { tag: 'xero', command: '@xero' },
 ];
 
 const SOFT_TOOL_DESCRIPTORS: Array<{
@@ -194,6 +195,7 @@ const SOFT_TOOL_DESCRIPTORS: Array<{
   { tag: 'github', command: '@github', label: 'GitHub', description: 'Repos and pull requests' },
   { tag: 'linear', command: '@linear', label: 'Linear', description: 'Issues and workflow' },
   { tag: 'notion', command: '@notion', label: 'Notion', description: 'Docs and databases' },
+  { tag: 'xero', command: '@xero', label: 'Xero', description: 'Accounting and invoices' },
 ];
 
 function PinnedItemMini({
@@ -275,7 +277,7 @@ function ChatInputArea({
   developerWorkerEnabled?: boolean;
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
-  onEnsureTool?: (tool: 'notion' | 'github' | 'linear') => void;
+  onEnsureTool?: (tool: 'notion' | 'github' | 'linear' | 'xero') => void;
   availableTools?: ContextStudioTool[];
   toolTags?: string[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
@@ -446,6 +448,9 @@ function ChatInputArea({
               if (soft.tag === 'linear') {
                 onEnsureTool?.('linear');
               }
+              if (soft.tag === 'xero') {
+                onEnsureTool?.('xero');
+              }
               setMentionDismissed(false);
               insertSuggestion(soft.command);
             },
@@ -460,6 +465,7 @@ function ChatInputArea({
     developerWorkerAttached,
     developerWorkerEnabled,
     onEnsureDeveloperWorker,
+    onEnsureTool,
     setInput,
     insertSuggestion,
     toolTags,
@@ -554,6 +560,10 @@ function ChatInputArea({
             </span>
           ),
           onSelect: () => {
+            if (soft.tag === 'notion') onEnsureTool?.('notion');
+            if (soft.tag === 'github') onEnsureTool?.('github');
+            if (soft.tag === 'linear') onEnsureTool?.('linear');
+            if (soft.tag === 'xero') onEnsureTool?.('xero');
             setMentionDismissed(false);
             appendCommand(soft.command);
           },
@@ -568,6 +578,7 @@ function ChatInputArea({
     developerWorkerAttached,
     developerWorkerEnabled,
     onEnsureDeveloperWorker,
+    onEnsureTool,
     toolsDrawerQuery,
     toolTags,
   ]);
@@ -1327,8 +1338,8 @@ export function ContextStudio({
   }, [clientPlatform, localModeAllowed]);
 
   const buildToolPin = useCallback(
-    (tool: 'notion' | 'github' | 'linear'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
-      const label = tool === 'notion' ? 'Notion' : tool === 'github' ? 'GitHub' : 'Linear';
+    (tool: 'notion' | 'github' | 'linear' | 'xero'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
+      const label = tool === 'notion' ? 'Notion' : tool === 'github' ? 'GitHub' : tool === 'linear' ? 'Linear' : 'Xero';
       const pinId = `${TOOL_PIN_PREFIX}${tool}`;
       const payload = {
         tool,
@@ -1356,7 +1367,7 @@ export function ContextStudio({
   );
 
   const ensureToolPinned = useCallback(
-    (tool: 'notion' | 'github' | 'linear') => {
+    (tool: 'notion' | 'github' | 'linear' | 'xero') => {
       const pin = buildToolPin(tool);
       setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
       setRuntimePinnedAttachments((prev) => [
@@ -1381,14 +1392,25 @@ export function ContextStudio({
 
     const tokens = input.match(/@\S+/g) || [];
     const normalized = tokens.map((t) => t.toLowerCase());
+    if (allowed.has('developer_worker')) {
+      if (normalized.some((token) => DEV_WORKER_MENTION_ALIASES.includes(token))) {
+        const pin = buildDeveloperWorkerPin();
+        setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
+        setRuntimePinnedAttachments((prev) => [
+          pin.attachment,
+          ...prev.filter((att) => `${att.type}:${att.id}` !== `${pin.attachment.type}:${pin.attachment.id}`),
+        ]);
+      }
+    }
     for (const soft of SOFT_TOOL_COMMANDS) {
       if (!allowed.has(soft.tag)) continue;
       if (!normalized.includes(soft.command)) continue;
       if (soft.tag === 'notion') ensureToolPinned('notion');
       if (soft.tag === 'github') ensureToolPinned('github');
       if (soft.tag === 'linear') ensureToolPinned('linear');
+      if (soft.tag === 'xero') ensureToolPinned('xero');
     }
-  }, [chat.sessionMetadata, ensureToolPinned, input]);
+  }, [buildDeveloperWorkerPin, chat.sessionMetadata, ensureToolPinned, input]);
 
   const ensureDeveloperWorkerPinned = useCallback(() => {
     const pin = buildDeveloperWorkerPin();
@@ -1852,6 +1874,9 @@ export function ContextStudio({
       if (normalized.includes('@linear')) {
         extraPinnedAttachments.push(ensureToolPinned('linear').attachment);
       }
+      if (normalized.includes('@xero')) {
+        extraPinnedAttachments.push(ensureToolPinned('xero').attachment);
+      }
 
       const allowed = new Set(chat.availableTools || []);
       if (allowed.size > 0) {
@@ -1881,7 +1906,7 @@ export function ContextStudio({
         .replace(
           // Note: do NOT strip @notion here. The shared chat hook intercepts it
           // to run the Notion propose/confirm/execute workflow.
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@xero|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
