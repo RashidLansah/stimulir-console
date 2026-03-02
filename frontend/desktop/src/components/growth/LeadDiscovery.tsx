@@ -389,7 +389,7 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
               )}
             >
               <Sparkles className="w-4 h-4" />
-              Generate with AI
+              Generate
             </button>
             <button
               onClick={() => setShowICPForm(!showICPForm)}
@@ -779,12 +779,12 @@ export function LeadDiscovery({ onSelectLead, compact = false }: LeadDiscoveryPr
                 {generatingICP ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    Generating ICP...
+                    Generating...
                   </>
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4" />
-                    Generate ICP
+                    Generate
                   </>
                 )}
               </button>

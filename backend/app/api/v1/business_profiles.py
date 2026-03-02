@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from typing import List, Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
@@ -10,11 +10,35 @@ import uuid
 
 from app.core.database import get_db
 from app.models.task import BusinessProfile, Task, TaskStatus
-from app.models.user import User, ProfileMember, UserRole
+from app.models.user import SignupStatus, User, ProfileMember, UserRole
+from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.integration import NangoConnection, ConnectionStatus
 from app.api import deps, rbac
+from app.services.profile_invites import normalize_invite_email, send_profile_invite_email
 
 router = APIRouter()
+
+
+async def _resolve_current_user_id(current_user: dict, db: AsyncSession) -> uuid.UUID:
+    """
+    Resolve the local DB user id for the authenticated user.
+    Falls back to email when auth UUID differs across environments.
+    """
+    token_user_id = uuid.UUID(current_user["id"])
+
+    by_id = await db.execute(select(User.id).where(User.id == token_user_id))
+    direct_id = by_id.scalar_one_or_none()
+    if direct_id:
+        return direct_id
+
+    email = str(current_user.get("email") or "").strip().lower()
+    if email:
+        by_email = await db.execute(select(User.id).where(func.lower(User.email) == email))
+        email_id = by_email.scalar_one_or_none()
+        if email_id:
+            return email_id
+
+    return token_user_id
 
 
 async def _get_member_role_or_403(
@@ -102,7 +126,7 @@ class BusinessProfileCreate(BaseModel):
     metadata_: Optional[dict] = Field(default={}, alias="metadata")
     vendor_patterns: Optional[dict] = {}
     approval_workflows: Optional[dict] = {}
-    
+
     class Config:
         populate_by_name = True
 
@@ -114,7 +138,7 @@ class BusinessProfileUpdate(BaseModel):
     approval_workflows: Optional[dict] = None
     entity_mappings: Optional[dict] = None
     context_patterns: Optional[dict] = None
-    
+
     class Config:
         populate_by_name = True
 
@@ -124,7 +148,7 @@ class ProfileIntegrationOut(BaseModel):
     status: str
     tenant_name: Optional[str] = None
     last_sync_at: Optional[datetime] = None
-    
+
     class Config:
         from_attributes = True
 
@@ -140,12 +164,12 @@ class BusinessProfileOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     version: float
-    
+
     # Computed stats
     task_count: Optional[int] = None
     approved_count: Optional[int] = None
     rejected_count: Optional[int] = None
-    
+
     # Integration info
     integration: Optional[ProfileIntegrationOut] = None
 
@@ -180,8 +204,8 @@ async def create_business_profile(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """Create a new business profile and set creator as OWNER"""
-    user_id = uuid.UUID(current_user["id"])
-    
+    user_id = await _resolve_current_user_id(current_user, db)
+
     db_profile = BusinessProfile(
         id=uuid.uuid4(),
         name=profile.name,
@@ -193,7 +217,7 @@ async def create_business_profile(
         context_patterns={},
     )
     db.add(db_profile)
-    
+
     # Auto-add creator as OWNER
     membership = ProfileMember(
         profile_id=db_profile.id,
@@ -201,7 +225,7 @@ async def create_business_profile(
         role=UserRole.OWNER.value
     )
     db.add(membership)
-    
+
     await db.commit()
     await db.refresh(db_profile)
     return db_profile
@@ -214,7 +238,7 @@ async def list_business_profiles(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """List all business profiles the user belongs to"""
-    user_id = uuid.UUID(current_user["id"])
+    user_id = await _resolve_current_user_id(current_user, db)
     result = await db.execute(
         select(BusinessProfile)
         .join(ProfileMember)
@@ -305,15 +329,15 @@ async def update_business_profile(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
-    
+
     update_data = profile_update.model_dump(exclude_unset=True, by_alias=False)
     for key, value in update_data.items():
         if value is not None:
             setattr(db_profile, key, value)
-    
+
     # Increment version on update
     db_profile.version += 0.1
-    
+
     await db.commit()
     await db.refresh(db_profile)
     return db_profile
@@ -328,7 +352,7 @@ async def delete_business_profile(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value])
-    
+
     await db.delete(db_profile)
     await db.commit()
     return {"message": "Business profile deleted"}
@@ -349,23 +373,23 @@ async def get_profile_stats(
     )
     if not profile_result.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Business profile not found")
-    
+
     # Get task counts by status
     tasks_result = await db.execute(
         select(Task).where(Task.business_profile_id == profile_uuid)
     )
     tasks = tasks_result.scalars().all()
-    
+
     total = len(tasks)
     pending = sum(1 for t in tasks if t.status == TaskStatus.PENDING.value)
     approved = sum(1 for t in tasks if t.status == TaskStatus.APPROVED.value)
     rejected = sum(1 for t in tasks if t.status == TaskStatus.REJECTED.value)
     needs_context = sum(1 for t in tasks if t.status == TaskStatus.NEEDS_CONTEXT.value)
-    
+
     # Calculate average confidence
     confidence_scores = [t.confidence_score for t in tasks if t.confidence_score]
     avg_confidence = sum(confidence_scores) / len(confidence_scores) if confidence_scores else 0.0
-    
+
     # Extract top vendors from extracted_data
     vendor_counts = {}
     category_counts = {}
@@ -377,21 +401,21 @@ async def get_profile_stats(
                 vendor_counts[vendor] = vendor_counts.get(vendor, 0) + 1
             if category:
                 category_counts[category] = category_counts.get(category, 0) + 1
-    
+
     top_vendors = sorted(
         [{"name": k, "count": v} for k, v in vendor_counts.items()],
         key=lambda x: x["count"],
         reverse=True
     )[:5]
-    
+
     top_categories = sorted(
         [{"name": k, "count": v} for k, v in category_counts.items()],
         key=lambda x: x["count"],
         reverse=True
     )[:5]
-    
+
     verification_rate = approved / (approved + rejected) if (approved + rejected) > 0 else 0.0
-    
+
     return {
         "total_tasks": total,
         "pending_tasks": pending,
@@ -419,7 +443,7 @@ async def learn_from_verification(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value, UserRole.STAFF.value])
-    
+
     # Get the task
     task_result = await db.execute(
         select(Task).where(Task.id == uuid.UUID(request.task_id))
@@ -427,22 +451,22 @@ async def learn_from_verification(
     task = task_result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    
+
     # Update vendor patterns if corrections were provided
     if request.corrections:
         vendor_patterns = dict(db_profile.vendor_patterns) if db_profile.vendor_patterns else {}
-        
+
         # Learn from vendor correction
         if "vendor" in request.corrections:
             vendor_name = request.corrections["vendor"]
             category = request.corrections.get("category", task.extracted_data.get("category", "Unknown"))
             vendor_patterns[vendor_name] = category
-        
+
         db_profile.vendor_patterns = vendor_patterns
-    
+
     # Update context patterns based on the decision
     context_patterns = dict(db_profile.context_patterns) if db_profile.context_patterns else {}
-    
+
     if task.extracted_data:
         # Track category patterns
         category = task.extracted_data.get("category")
@@ -451,7 +475,7 @@ async def learn_from_verification(
             if cat_key not in context_patterns:
                 context_patterns[cat_key] = {"approved": 0, "rejected": 0}
             context_patterns[cat_key][request.decision] = context_patterns[cat_key].get(request.decision, 0) + 1
-        
+
         # Track vendor patterns
         vendor = task.extracted_data.get("vendor")
         if vendor:
@@ -459,7 +483,7 @@ async def learn_from_verification(
             if vendor_key not in context_patterns:
                 context_patterns[vendor_key] = {"approved": 0, "rejected": 0}
             context_patterns[vendor_key][request.decision] = context_patterns[vendor_key].get(request.decision, 0) + 1
-    
+
     # Store any additional context provided
     if request.context_provided:
         context_key = f"context_{datetime.utcnow().isoformat()}"
@@ -468,15 +492,15 @@ async def learn_from_verification(
             "context": request.context_provided,
             "decision": request.decision,
         }
-    
+
     db_profile.context_patterns = context_patterns
-    
+
     # Increment version to track evolution
     db_profile.version += 0.01
-    
+
     await db.commit()
     await db.refresh(db_profile)
-    
+
     return {
         "message": "Profile updated successfully",
         "new_version": db_profile.version,
@@ -494,7 +518,7 @@ async def add_vendor_pattern(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
-    
+
     vendor_patterns = dict(db_profile.vendor_patterns) if db_profile.vendor_patterns else {}
     vendor_patterns[pattern.vendor_name] = {
         "category": pattern.category,
@@ -502,7 +526,7 @@ async def add_vendor_pattern(
         "notes": pattern.notes,
     }
     db_profile.vendor_patterns = vendor_patterns
-    
+
     await db.commit()
     return {"message": f"Vendor pattern for '{pattern.vendor_name}' added"}
 
@@ -517,7 +541,7 @@ async def add_entity_mapping(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
-    
+
     entity_mappings = dict(db_profile.entity_mappings) if db_profile.entity_mappings else {}
     mapping_key = f"{mapping.entity_type}_{mapping.external_name}"
     entity_mappings[mapping_key] = {
@@ -526,7 +550,7 @@ async def add_entity_mapping(
         "confidence": mapping.confidence,
     }
     db_profile.entity_mappings = entity_mappings
-    
+
     await db.commit()
     return {"message": f"Entity mapping for '{mapping.external_name}' added"}
 
@@ -541,14 +565,14 @@ async def update_approval_workflow(
     profile_uuid = uuid.UUID(profile_id)
     db_profile, role = await _get_member_profile_or_403(profile_uuid, current_user, db)
     _require_role(role, [UserRole.OWNER.value, UserRole.ACCOUNTANT.value])
-    
+
     db_profile.approval_workflows = {
         "threshold": workflow.threshold,
         "requires_approval": workflow.requires_approval,
         "approvers": workflow.approvers,
         "auto_approve_categories": workflow.auto_approve_categories,
     }
-    
+
     await db.commit()
     return {"message": "Approval workflow updated"}
 
@@ -570,7 +594,7 @@ async def list_profile_members(
         .options(selectinload(ProfileMember.user))
     )
     memberships = result.scalars().all()
-    
+
     return [
         {
             "id": m.user.id,
@@ -595,31 +619,123 @@ async def add_profile_member(
     if role not in [UserRole.OWNER.value, UserRole.ACCOUNTANT.value]:
         raise HTTPException(status_code=403, detail="Only owners and accountants can add members")
 
-    # Find user by email
-    result = await db.execute(select(User).where(User.email == request.email))
-    target_user = result.scalar_one_or_none()
-    
-    if not target_user:
-        raise HTTPException(status_code=404, detail="User not found. They must sign in to Stimulir once first.")
+    requested_role = str(request.role or UserRole.STAFF.value).strip().lower()
+    if requested_role not in {r.value for r in UserRole}:
+        raise HTTPException(status_code=400, detail="Invalid role")
 
-    # Check if already a member
-    result = await db.execute(
-        select(ProfileMember).where(
-            ProfileMember.profile_id == profile_id,
-            ProfileMember.user_id == target_user.id
+    normalized_email = normalize_invite_email(request.email)
+    if not normalized_email:
+        raise HTTPException(status_code=400, detail="Email is required")
+
+    inviter_id = await _resolve_current_user_id(current_user, db)
+    inviter_result = await db.execute(select(User).where(User.id == inviter_id))
+    inviter_user = inviter_result.scalar_one_or_none()
+    inviter_label = (
+        inviter_user.full_name
+        if inviter_user and inviter_user.full_name
+        else (inviter_user.email if inviter_user else str(current_user.get("email") or "Stimulir Team"))
+    )
+
+    # Find user by email
+    result = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+    target_user = result.scalar_one_or_none()
+
+    if target_user:
+        # Check if already a member
+        result = await db.execute(
+            select(ProfileMember).where(
+                ProfileMember.profile_id == profile_id,
+                ProfileMember.user_id == target_user.id
+            )
+        )
+        if result.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail="User is already a member")
+
+        membership = ProfileMember(
+            profile_id=profile_id,
+            user_id=target_user.id,
+            role=requested_role,
+        )
+        db.add(membership)
+
+        pending_invite_result = await db.execute(
+            select(ProfileInvite)
+            .where(
+                and_(
+                    ProfileInvite.profile_id == profile_id,
+                    func.lower(ProfileInvite.email) == normalized_email,
+                    ProfileInvite.status == ProfileInviteStatus.PENDING.value,
+                )
+            )
+            .order_by(ProfileInvite.invited_at.desc())
+        )
+        pending_invite = pending_invite_result.scalars().first()
+        if pending_invite:
+            pending_invite.status = ProfileInviteStatus.ACCEPTED.value
+            pending_invite.accepted_at = datetime.utcnow()
+
+        if (
+            target_user.signup_status != SignupStatus.APPROVED.value
+            and not target_user.is_superadmin
+        ):
+            target_user.signup_status = SignupStatus.APPROVED.value
+            target_user.approved_by = inviter_id
+            target_user.approved_at = datetime.utcnow()
+            profile_label = (await db.execute(select(BusinessProfile.name).where(BusinessProfile.id == profile_id))).scalar_one_or_none() or "business profile"
+            target_user.approval_notes = f"Approved via business invite to {profile_label}"
+
+        await db.commit()
+        return {"message": f"User {normalized_email} added as {requested_role}", "email_sent": False}
+
+    # User doesn't exist yet: create/update pending invite and let them sign up first.
+    existing_invite_result = await db.execute(
+        select(ProfileInvite).where(
+            and_(
+                ProfileInvite.profile_id == profile_id,
+                func.lower(ProfileInvite.email) == normalized_email,
+                ProfileInvite.status == ProfileInviteStatus.PENDING.value,
+            )
         )
     )
-    if result.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="User is already a member")
+    existing_invite = existing_invite_result.scalar_one_or_none()
+    if existing_invite:
+        existing_invite.role = requested_role
+        existing_invite.invited_by = inviter_id
+        existing_invite.invited_at = datetime.utcnow()
+        pending_invite = existing_invite
+    else:
+        pending_invite = ProfileInvite(
+            profile_id=profile_id,
+            email=normalized_email,
+            role=requested_role,
+            status=ProfileInviteStatus.PENDING.value,
+            invited_by=inviter_id,
+            invited_at=datetime.utcnow(),
+        )
+        db.add(pending_invite)
 
-    membership = ProfileMember(
-        profile_id=profile_id,
-        user_id=target_user.id,
-        role=request.role
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == profile_id))
+    profile = profile_result.scalar_one_or_none()
+    profile_name = profile.name if profile else "your business"
+
+    email_sent = await send_profile_invite_email(
+        invitee_email=normalized_email,
+        profile_name=profile_name,
+        role=requested_role,
+        inviter_label=inviter_label,
     )
-    db.add(membership)
+
     await db.commit()
-    return {"message": f"User {request.email} added as {request.role}"}
+    await db.refresh(pending_invite)
+    return {
+        "message": (
+            f"Invitation sent to {normalized_email}"
+            if email_sent
+            else f"Invite saved for {normalized_email}. They will be auto-added after they sign up."
+        ),
+        "invite_id": str(pending_invite.id),
+        "email_sent": email_sent,
+    }
 
 @router.delete("/{profile_id}/members/{user_id}")
 async def remove_profile_member(
@@ -631,8 +747,8 @@ async def remove_profile_member(
     """Remove a member from a business profile"""
     # Only Owners can remove members (or themselves)
     role = await rbac.get_user_role_in_profile(profile_id, current_user, db)
-    current_user_id = uuid.UUID(current_user["id"])
-    
+    current_user_id = await _resolve_current_user_id(current_user, db)
+
     if role != UserRole.OWNER.value and current_user_id != user_id:
         raise HTTPException(status_code=403, detail="Only owners can remove members")
 
@@ -649,4 +765,3 @@ async def remove_profile_member(
     await db.delete(membership)
     await db.commit()
     return {"message": "Member removed"}
-

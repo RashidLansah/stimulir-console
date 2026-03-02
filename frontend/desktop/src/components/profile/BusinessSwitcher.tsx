@@ -12,9 +12,9 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { useAuth } from '@/lib/auth/auth-context';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { type OpsWorkspace, useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 type BusinessSwitcherVariant = 'default' | 'header';
 
@@ -28,7 +28,6 @@ export function BusinessSwitcher({
   mobileMode?: 'dropdown' | 'navigate';
 }) {
   const { activeProfile, profiles, setActiveProfile, loading } = useBusiness();
-  const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const hasRestoredContinuityRef = useRef(false);
@@ -77,51 +76,69 @@ export function BusinessSwitcher({
   }
 
   const isHeader = variant === 'header';
-   const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
-  const isOverlord = Boolean((user as any)?.is_superadmin);
-  const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
+  const resolvedSubtitle = subtitle ?? activeProfile?.industry ?? 'Accounting';
+  const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
+
+  const operationOptions = useMemo(() => {
+    const ordered: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
+    const allowed = new Set(availableWorkspaceDomains);
+    return ordered
+      .filter((key) => allowed.has(key))
+      .map((key) => {
+        if (key === 'engineering') {
+          return {
+            key,
+            label: 'Engineering',
+            icon: Wrench,
+          };
+        }
+        if (key === 'growth') {
+          return {
+            key,
+            label: 'Growth',
+            icon: LayoutDashboard,
+          };
+        }
+        return {
+          key,
+          label: 'Finance',
+          icon: BriefcaseBusiness,
+        };
+      });
+  }, [availableWorkspaceDomains]);
+
   const activeOp = (() => {
-    if (location.pathname.startsWith('/ops/growth')) return 'growth';
-    if (location.pathname.startsWith('/ops/engineering')) return 'engineering';
-    if (location.pathname.startsWith('/ops/finance')) return 'finance';
+    const fromPath = location.pathname.match(/^\/(?:ops|mobile)\/(finance|engineering|growth)(?:\/|$)/)?.[1];
+    if (fromPath === 'finance' || fromPath === 'engineering' || fromPath === 'growth') {
+      if (operationOptions.some((entry) => entry.key === fromPath)) {
+        return fromPath;
+      }
+    }
     try {
       const last = localStorage.getItem('stimulir_last_ops_domain');
-      if (last === 'finance') return 'finance';
-      if (!isOverlord) return 'finance';
-      if (last === 'engineering') return 'engineering';
-      if (last === 'growth') return growthEnabled ? 'growth' : 'finance';
+      if (
+        (last === 'finance' || last === 'engineering' || last === 'growth') &&
+        operationOptions.some((entry) => entry.key === last)
+      ) {
+        return last;
+      }
     } catch {
       // ignore
     }
-    return 'finance';
+    return defaultWorkspace;
   })();
 
   const openMobileBusinessSettings = () => {
-    const base = `/ops/${activeOp}`;
+    const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
+    const base = `${rootPrefix}/${activeOp}`;
     setIsOpen(false);
     navigate(`${base}/more?section=business`);
   };
 
-  const openFinanceOps = () => {
+  const openOps = (domain: OpsWorkspace) => {
+    const rootPrefix = location.pathname.startsWith('/mobile/') ? '/mobile' : '/ops';
     const month = new URLSearchParams(location.search).get('month');
-    const target = month ? `/ops/finance?month=${month}` : '/ops/finance';
-    setIsOpen(false);
-    navigate(target);
-  };
-
-  const openEngineeringOps = () => {
-    const month = new URLSearchParams(location.search).get('month');
-    const target = month ? `/ops/engineering?month=${month}` : '/ops/engineering';
-    setIsOpen(false);
-    navigate(target);
-  };
-
-  const openGrowthOps = () => {
-    const enabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-    const month = new URLSearchParams(location.search).get('month');
-    const target = enabled
-      ? (month ? `/ops/growth?month=${month}` : '/ops/growth')
-      : '/admin/growth';
+    const target = month ? `${rootPrefix}/${domain}?month=${month}` : `${rootPrefix}/${domain}`;
     setIsOpen(false);
     navigate(target);
   };
@@ -232,49 +249,25 @@ export function BusinessSwitcher({
                 Operations
               </p>
               <div className="space-y-1">
-                <button
-                  onClick={openFinanceOps}
-                  className={cn(
-                    'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
-                    activeOp === 'finance'
-                      ? 'bg-primary/10 text-foreground'
-                      : 'text-foreground hover:bg-secondary'
-                  )}
-                >
-                  <BriefcaseBusiness className="h-4 w-4 text-primary" />
-                  <span className="flex-1 text-left">Finance</span>
-                  {activeOp === 'finance' ? <Check className="h-4 w-4" /> : null}
-                </button>
-                {isOverlord ? (
-                  <button
-                    onClick={openEngineeringOps}
-                    className={cn(
-                      'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
-                      activeOp === 'engineering'
-                        ? 'bg-primary/10 text-foreground'
-                        : 'text-foreground hover:bg-secondary'
-                    )}
-                  >
-                    <Wrench className="h-4 w-4 text-primary" />
-                    <span className="flex-1 text-left">Engineering</span>
-                    {activeOp === 'engineering' ? <Check className="h-4 w-4" /> : null}
-                  </button>
-                ) : null}
-                {isOverlord ? (
-                  <button
-                    onClick={openGrowthOps}
-                    className={cn(
-                      'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
-                      activeOp === 'growth'
-                        ? 'bg-primary/10 text-foreground'
-                        : 'text-foreground hover:bg-secondary'
-                    )}
-                  >
-                    <LayoutDashboard className="h-4 w-4 text-primary" />
-                    <span className="flex-1 text-left">Growth</span>
-                    {activeOp === 'growth' ? <Check className="h-4 w-4" /> : null}
-                  </button>
-                ) : null}
+                {operationOptions.map((option) => {
+                  const Icon = option.icon;
+                  return (
+                    <button
+                      key={option.key}
+                      onClick={() => openOps(option.key)}
+                      className={cn(
+                        'flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors',
+                        activeOp === option.key
+                          ? 'bg-primary/10 text-foreground'
+                          : 'text-foreground hover:bg-secondary'
+                      )}
+                    >
+                      <Icon className="h-4 w-4 text-primary" />
+                      <span className="flex-1 text-left">{option.label}</span>
+                      {activeOp === option.key ? <Check className="h-4 w-4" /> : null}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

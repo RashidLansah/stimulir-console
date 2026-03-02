@@ -7,6 +7,7 @@ export interface Provider {
   available: boolean;
   platform_enabled?: boolean;
   is_preview?: boolean;
+  superadmin_only?: boolean;
   scopes: string[];
   source?: 'nango' | 'tool_accounting';
 }

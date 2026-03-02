@@ -2,9 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, desc, and_, or_
+from sqlalchemy import func, desc, and_, or_, delete
 from sqlalchemy.exc import IntegrityError
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 import uuid
 from datetime import datetime, timedelta
 
@@ -15,6 +15,11 @@ from app.models.task import BusinessProfile, Task, TaskStatus, TaskType, SourceS
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.models.business_settings import BusinessSettings, get_default_settings
 from app.models.notification import NotificationType
+from app.models.notification_delivery import (
+    NotificationChannel,
+    NotificationOutbox,
+    NotificationOutboxStatus,
+)
 from app.core.config import settings
 from app.api.v1.worker import LOW_CONFIDENCE_THRESHOLD
 import httpx
@@ -29,6 +34,7 @@ from app.models.integration import (
     AlertStatus,
     AlertSeverity
 )
+from app.models.platform_access import PlatformAIAccessSetting
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.api import deps
 from app.services.nango import nango_service, NangoError
@@ -45,6 +51,7 @@ from app.services.signup_onboarding import (
     queue_signup_details_reminder,
     signup_action_error_message,
 )
+from app.services.notification_dispatcher import process_outbox_item
 from pydantic import BaseModel, Field
 import logging
 
@@ -57,16 +64,43 @@ MAIL_PROVIDER_KEYS = ("gmail", "outlook")
 MCP_PROVIDER_KEYS = ("github_mcp", "linear_mcp", "notion_mcp")
 DEPRECATED_PROVIDER_KEYS = {"sage", "meta"}
 PLATFORM_PROVIDER_DEFAULTS: Dict[str, Dict[str, bool]] = {
-    "xero": {"enabled": True, "is_preview": False},
-    "quickbooks": {"enabled": True, "is_preview": True},
-    "free_agent": {"enabled": True, "is_preview": True},
-    "gmail": {"enabled": True, "is_preview": False},
-    "outlook": {"enabled": False, "is_preview": True},
-    "github_mcp": {"enabled": True, "is_preview": False},
-    "linear_mcp": {"enabled": True, "is_preview": False},
-    "notion_mcp": {"enabled": True, "is_preview": False},
+    "xero": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "gmail": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "outlook": {"enabled": False, "is_preview": True, "superadmin_only": False},
+    "github_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
+    "linear_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
+    "notion_mcp": {"enabled": True, "is_preview": False, "superadmin_only": True},
 }
 ALL_PROVIDER_KEYS = tuple(PLATFORM_PROVIDER_DEFAULTS.keys())
+
+AI_TOGGLE_SCOPE = Literal["workspace", "worker", "feature"]
+
+AI_WORKSPACE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "finance": {"label": "Finance Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "engineering": {"label": "Engineering Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "growth": {"label": "Growth Ops", "enabled": True, "is_preview": False, "superadmin_only": False},
+}
+
+AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "research_worker": {"label": "Research Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "bookkeeper_worker": {"label": "Bookkeeper Worker", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "developer_worker": {"label": "Developer Worker", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "growth_worker": {"label": "Growth Worker", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "growth_radar": {"label": "Growth Radar", "workspace": "growth", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "market_simulation": {"label": "Market Simulation", "workspace": "growth", "enabled": False, "is_preview": True, "superadmin_only": False},
+}
+
+AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
+}
+
+# Legacy: growth_radar and market_simulation were initially shipped as feature-scope toggles.
+# They are worker-scope controls now, so we merge old persisted values at read-time.
+LEGACY_GROWTH_WORKER_FEATURE_KEYS = ("growth_radar", "market_simulation")
 
 
 def _is_deprecated_provider(provider: Optional[str]) -> bool:
@@ -81,12 +115,92 @@ def _default_platform_provider_preview(provider: str) -> bool:
     return bool(PLATFORM_PROVIDER_DEFAULTS.get(provider, {}).get("is_preview", False))
 
 
+def _default_platform_provider_superadmin_only(provider: str) -> bool:
+    return bool(PLATFORM_PROVIDER_DEFAULTS.get(provider, {}).get("superadmin_only", False))
+
+
 def _default_business_provider_enabled(provider: str) -> bool:
     return _default_platform_provider_enabled(provider)
 
 
 def _empty_provider_counts() -> Dict[str, int]:
     return {provider: 0 for provider in ALL_PROVIDER_KEYS}
+
+
+def _ai_scope_defaults(scope: AI_TOGGLE_SCOPE) -> Dict[str, Dict[str, Any]]:
+    if scope == "workspace":
+        return AI_WORKSPACE_DEFAULTS
+    if scope == "worker":
+        return AI_WORKER_DEFAULTS
+    return AI_FEATURE_DEFAULTS
+
+
+def _ai_scope_business_attr(scope: AI_TOGGLE_SCOPE) -> str:
+    if scope == "workspace":
+        return "ai_workspace_overrides"
+    if scope == "worker":
+        return "ai_worker_overrides"
+    return "ai_feature_overrides"
+
+
+def _normalize_ai_overrides(raw_value: Any, scope: AI_TOGGLE_SCOPE) -> Dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    allowed_keys = set(_ai_scope_defaults(scope).keys())
+    cleaned: Dict[str, bool] = {}
+    for key, value in raw_value.items():
+        toggle_key = str(key).strip()
+        if not toggle_key or toggle_key not in allowed_keys:
+            continue
+        cleaned[toggle_key] = bool(value)
+    return cleaned
+
+
+def _extract_legacy_growth_worker_feature_overrides(raw_value: Any) -> Dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    cleaned: Dict[str, bool] = {}
+    for key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
+        if key in raw_value:
+            cleaned[key] = bool(raw_value.get(key))
+    return cleaned
+
+
+def _resolve_business_ai_overrides_from_raw(
+    scope: AI_TOGGLE_SCOPE,
+    raw_scope_overrides: Any,
+    raw_feature_overrides: Any = None,
+) -> Dict[str, bool]:
+    overrides = _normalize_ai_overrides(raw_scope_overrides, scope)
+    if scope != "worker":
+        return overrides
+    legacy_feature_overrides = _extract_legacy_growth_worker_feature_overrides(raw_feature_overrides)
+    for key, value in legacy_feature_overrides.items():
+        overrides.setdefault(key, value)
+    return overrides
+
+
+def _resolve_business_ai_overrides(
+    settings: Optional[BusinessSettings],
+    scope: AI_TOGGLE_SCOPE,
+) -> Dict[str, bool]:
+    if not settings:
+        return {}
+    raw_scope_overrides = getattr(settings, _ai_scope_business_attr(scope), {})
+    raw_feature_overrides = getattr(settings, "ai_feature_overrides", {})
+    return _resolve_business_ai_overrides_from_raw(scope, raw_scope_overrides, raw_feature_overrides)
+
+
+def _default_ai_enabled(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
+    return bool(_ai_scope_defaults(scope).get(key, {}).get("enabled", False))
+
+
+def _default_ai_preview(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
+    return bool(_ai_scope_defaults(scope).get(key, {}).get("is_preview", False))
+
+
+def _default_ai_superadmin_only(scope: AI_TOGGLE_SCOPE, key: str) -> bool:
+    return bool(_ai_scope_defaults(scope).get(key, {}).get("superadmin_only", False))
 
 
 def _mcp_has_credentials(token_encrypted: Optional[str], config: Any) -> bool:
@@ -195,6 +309,7 @@ async def _get_platform_provider_settings_map(db: AsyncSession) -> Dict[str, Dic
                 PlatformIntegrationSetting.provider,
                 PlatformIntegrationSetting.enabled,
                 PlatformIntegrationSetting.is_preview,
+                PlatformIntegrationSetting.superadmin_only,
             )
         )
     ).all()
@@ -202,13 +317,18 @@ async def _get_platform_provider_settings_map(db: AsyncSession) -> Dict[str, Dic
         provider: {
             "enabled": bool(config["enabled"]),
             "is_preview": bool(config["is_preview"]),
+            "superadmin_only": bool(config.get("superadmin_only", False)),
         }
         for provider, config in PLATFORM_PROVIDER_DEFAULTS.items()
     }
-    for provider, enabled, is_preview in rows:
+    for provider, enabled, is_preview, superadmin_only in rows:
         if not provider or _is_deprecated_provider(provider):
             continue
-        settings_map[provider] = {"enabled": bool(enabled), "is_preview": bool(is_preview)}
+        settings_map[provider] = {
+            "enabled": bool(enabled),
+            "is_preview": bool(is_preview),
+            "superadmin_only": bool(superadmin_only),
+        }
 
     # Legacy correction: rows created by old preview-toggle behavior could inherit enabled=true
     # for providers that should default to disabled (e.g. outlook) without an explicit enable action.
@@ -232,6 +352,99 @@ async def _get_platform_provider_settings_map(db: AsyncSession) -> Dict[str, Dic
 async def _get_platform_provider_enabled_map(db: AsyncSession) -> Dict[str, bool]:
     settings_map = await _get_platform_provider_settings_map(db)
     return {provider: settings["enabled"] for provider, settings in settings_map.items()}
+
+
+async def _get_platform_ai_settings_map(
+    db: AsyncSession,
+    scope: AI_TOGGLE_SCOPE,
+) -> Dict[str, Dict[str, bool]]:
+    defaults = _ai_scope_defaults(scope)
+    settings_map: Dict[str, Dict[str, bool]] = {
+        key: {
+            "enabled": bool(cfg.get("enabled", False)),
+            "is_preview": bool(cfg.get("is_preview", False)),
+            "superadmin_only": bool(cfg.get("superadmin_only", False)),
+        }
+        for key, cfg in defaults.items()
+    }
+    rows = (
+        await db.execute(
+            select(
+                PlatformAIAccessSetting.key,
+                PlatformAIAccessSetting.enabled,
+                PlatformAIAccessSetting.is_preview,
+                PlatformAIAccessSetting.superadmin_only,
+            ).where(PlatformAIAccessSetting.scope == scope)
+        )
+    ).all()
+    scope_keys_with_explicit_row: set[str] = set()
+    for key, enabled, is_preview, superadmin_only in rows:
+        if not key or key not in defaults:
+            continue
+        scope_keys_with_explicit_row.add(str(key))
+        settings_map[key] = {
+            "enabled": bool(enabled),
+            "is_preview": bool(is_preview),
+            "superadmin_only": bool(superadmin_only),
+        }
+
+    # Backward compatibility: these keys were previously persisted under feature scope.
+    if scope == "worker":
+        legacy_rows = (
+            await db.execute(
+                select(
+                    PlatformAIAccessSetting.key,
+                    PlatformAIAccessSetting.enabled,
+                    PlatformAIAccessSetting.is_preview,
+                    PlatformAIAccessSetting.superadmin_only,
+                ).where(
+                    PlatformAIAccessSetting.scope == "feature",
+                    PlatformAIAccessSetting.key.in_(list(LEGACY_GROWTH_WORKER_FEATURE_KEYS)),
+                )
+            )
+        ).all()
+        for key, enabled, is_preview, superadmin_only in legacy_rows:
+            if not key or key not in defaults:
+                continue
+            if key in scope_keys_with_explicit_row:
+                continue
+            settings_map[key] = {
+                "enabled": bool(enabled),
+                "is_preview": bool(is_preview),
+                "superadmin_only": bool(superadmin_only),
+            }
+    return settings_map
+
+
+def _compute_business_ai_scope_rows(
+    scope: AI_TOGGLE_SCOPE,
+    overrides: Dict[str, bool],
+    platform_settings: Dict[str, Dict[str, bool]],
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for key, cfg in _ai_scope_defaults(scope).items():
+        business_enabled = bool(overrides.get(key, _default_ai_enabled(scope, key)))
+        platform_enabled = bool(platform_settings.get(key, {}).get("enabled", _default_ai_enabled(scope, key)))
+        superadmin_only = bool(
+            platform_settings.get(key, {}).get(
+                "superadmin_only",
+                _default_ai_superadmin_only(scope, key),
+            )
+        )
+        is_preview = bool(platform_settings.get(key, {}).get("is_preview", _default_ai_preview(scope, key)))
+        rows.append(
+            {
+                "key": key,
+                "label": str(cfg.get("label") or key.replace("_", " ").title()),
+                "workspace": cfg.get("workspace"),
+                "business_enabled": business_enabled,
+                "platform_enabled": platform_enabled,
+                "effective_enabled": business_enabled and platform_enabled,
+                "is_preview": is_preview,
+                "superadmin_only": superadmin_only,
+            }
+        )
+    return rows
 
 
 async def _collect_provider_keys(db: AsyncSession) -> List[str]:
@@ -279,6 +492,9 @@ class BusinessSummary(BaseModel):
     created_at: datetime
     integrations_enabled: bool = True
     integration: Optional[BusinessIntegrationSummary] = None
+    active_workspace_count: int = 0
+    active_worker_count: int = 0
+    active_feature_count: int = 0
 
 
 class WorkerBusinessStatus(BaseModel):
@@ -361,6 +577,9 @@ async def _get_or_create_business_settings(
         worker_queue_paused=defaults["worker_queue_paused"],
         integrations_enabled=defaults.get("integrations_enabled", True),
         integration_provider_overrides=defaults.get("integration_provider_overrides", {}),
+        ai_workspace_overrides=defaults.get("ai_workspace_overrides", {}),
+        ai_worker_overrides=defaults.get("ai_worker_overrides", {}),
+        ai_feature_overrides=defaults.get("ai_feature_overrides", {}),
     )
     db.add(business_settings)
     return business_settings
@@ -373,6 +592,11 @@ async def superadmin_only(
     user_id = uuid.UUID(current_user["id"])
     result = await db.execute(select(User).where(User.id == user_id))
     db_user = result.scalar_one_or_none()
+    if not db_user:
+        email = str(current_user.get("email") or "").strip().lower()
+        if email:
+            by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+            db_user = by_email.scalar_one_or_none()
 
     if not db_user or not db_user.is_superadmin:
         raise HTTPException(
@@ -450,6 +674,17 @@ class ConsoleUserOut(BaseModel):
     memberships: list[ConsoleUserMembership]
 
 
+class ConsoleUserSuperadminUpdateRequest(BaseModel):
+    is_superadmin: bool
+
+
+class ConsoleUserSuperadminUpdateResponse(BaseModel):
+    status: str
+    user_id: uuid.UUID
+    is_superadmin: bool
+    signup_status: str
+
+
 @router.get("/console-users", response_model=List[ConsoleUserOut])
 async def list_console_users(
     db: AsyncSession = Depends(get_db),
@@ -520,6 +755,63 @@ async def list_console_users(
         }
         for user in users
     ]
+
+
+@router.patch("/console-users/{user_id}/superadmin", response_model=ConsoleUserSuperadminUpdateResponse)
+async def update_console_user_superadmin(
+    user_id: uuid.UUID,
+    request: ConsoleUserSuperadminUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    if user_id == admin.id and not request.is_superadmin:
+        raise HTTPException(status_code=400, detail="You cannot remove your own superadmin access")
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.is_superadmin == request.is_superadmin:
+        return ConsoleUserSuperadminUpdateResponse(
+            status="unchanged",
+            user_id=user.id,
+            is_superadmin=bool(user.is_superadmin),
+            signup_status=str(user.signup_status or SignupStatus.PENDING_APPROVAL.value),
+        )
+
+    if not request.is_superadmin:
+        remaining_superadmins = (
+            await db.execute(
+                select(func.count(User.id)).where(
+                    User.is_superadmin.is_(True),
+                    User.id != user.id,
+                )
+            )
+        ).scalar() or 0
+        if remaining_superadmins <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one superadmin must remain",
+            )
+
+    user.is_superadmin = bool(request.is_superadmin)
+
+    if user.is_superadmin and user.signup_status != SignupStatus.APPROVED.value:
+        user.signup_status = SignupStatus.APPROVED.value
+        user.approved_by = admin.id
+        user.approved_at = user.approved_at or datetime.utcnow()
+        if not user.approval_notes:
+            user.approval_notes = "Promoted to superadmin from Console Users."
+
+    await db.commit()
+
+    return ConsoleUserSuperadminUpdateResponse(
+        status="updated",
+        user_id=user.id,
+        is_superadmin=bool(user.is_superadmin),
+        signup_status=str(user.signup_status or SignupStatus.PENDING_APPROVAL.value),
+    )
 
 
 @router.get("/signup-requests", response_model=List[SignupRequestOut])
@@ -606,6 +898,39 @@ def _signup_action_html(title: str, message: str, cta_label: str = "Open Stimuli
     """
 
 
+async def _dispatch_signup_email_outbox_now(
+    db: AsyncSession,
+    *,
+    notification_id: uuid.UUID | None,
+) -> None:
+    if not notification_id:
+        return
+
+    outbox_result = await db.execute(
+        select(NotificationOutbox.id).where(
+            NotificationOutbox.notification_id == notification_id,
+            NotificationOutbox.channel == NotificationChannel.EMAIL.value,
+            NotificationOutbox.status.in_(
+                [
+                    NotificationOutboxStatus.PENDING.value,
+                    NotificationOutboxStatus.FAILED.value,
+                ]
+            ),
+        )
+    )
+    outbox_ids = list(outbox_result.scalars().all())
+    for outbox_id in outbox_ids:
+        try:
+            await process_outbox_item(outbox_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to process signup email outbox id=%s notification_id=%s error=%s",
+                outbox_id,
+                notification_id,
+                exc,
+            )
+
+
 async def _apply_signup_approval(
     db: AsyncSession,
     *,
@@ -652,7 +977,7 @@ async def _apply_signup_approval(
         user.signup_requested_at = datetime.utcnow()
 
     try:
-        await create_notification(
+        approval_notification = await create_notification(
             db=db,
             user_id=user.id,
             notification_type=NotificationType.USER_SIGNUP_APPROVED.value,
@@ -664,6 +989,10 @@ async def _apply_signup_approval(
                 "app_url": str(settings.APP_BASE_URL).rstrip("/"),
                 "approval_source": source,
             },
+        )
+        await _dispatch_signup_email_outbox_now(
+            db,
+            notification_id=getattr(approval_notification, "id", None),
         )
     except Exception as exc:
         logger.warning("Failed to queue signup approved notification for user=%s: %s", user.id, exc)
@@ -701,7 +1030,7 @@ async def _apply_signup_rejection(
     user.approval_notes = approval_notes
 
     try:
-        await create_notification(
+        rejection_notification = await create_notification(
             db=db,
             user_id=user.id,
             notification_type=NotificationType.USER_SIGNUP_REJECTED.value,
@@ -713,6 +1042,10 @@ async def _apply_signup_rejection(
                 "approval_notes": approval_notes,
                 "approval_source": source,
             },
+        )
+        await _dispatch_signup_email_outbox_now(
+            db,
+            notification_id=getattr(rejection_notification, "id", None),
         )
     except Exception as exc:
         logger.warning("Failed to queue signup rejected notification for user=%s: %s", user.id, exc)
@@ -1128,11 +1461,31 @@ async def list_all_businesses(
     task_counts = {row[0]: row[1] for row in task_counts_result.all()}
 
     settings_result = await db.execute(
-        select(BusinessSettings.business_profile_id, BusinessSettings.integrations_enabled).where(
+        select(
+            BusinessSettings.business_profile_id,
+            BusinessSettings.integrations_enabled,
+            BusinessSettings.ai_workspace_overrides,
+            BusinessSettings.ai_worker_overrides,
+            BusinessSettings.ai_feature_overrides,
+        ).where(
             BusinessSettings.business_profile_id.in_(profile_ids)
         )
     )
-    integrations_enabled_by_profile = {row[0]: bool(row[1]) for row in settings_result.all()}
+    settings_rows = settings_result.all()
+    integrations_enabled_by_profile = {row[0]: bool(row[1]) for row in settings_rows}
+    ai_workspace_overrides_by_profile = {
+        row[0]: _resolve_business_ai_overrides_from_raw("workspace", row[2], row[4]) for row in settings_rows
+    }
+    ai_worker_overrides_by_profile = {
+        row[0]: _resolve_business_ai_overrides_from_raw("worker", row[3], row[4]) for row in settings_rows
+    }
+    ai_feature_overrides_by_profile = {
+        row[0]: _resolve_business_ai_overrides_from_raw("feature", row[4], row[4]) for row in settings_rows
+    }
+
+    workspace_platform = await _get_platform_ai_settings_map(db, "workspace")
+    worker_platform = await _get_platform_ai_settings_map(db, "worker")
+    feature_platform = await _get_platform_ai_settings_map(db, "feature")
 
     owners_result = await db.execute(
         select(ProfileMember.profile_id, User.email)
@@ -1180,7 +1533,34 @@ async def list_all_businesses(
             "task_count": task_counts.get(p.id, 0),
             "created_at": p.created_at,
             "integrations_enabled": integrations_enabled_by_profile.get(p.id, True),
-            "integration": integration_data
+            "integration": integration_data,
+            "active_workspace_count": sum(
+                1
+                for key in AI_WORKSPACE_DEFAULTS.keys()
+                if ai_workspace_overrides_by_profile.get(p.id, {}).get(
+                    key,
+                    _default_ai_enabled("workspace", key),
+                )
+                and workspace_platform.get(key, {}).get("enabled", _default_ai_enabled("workspace", key))
+            ),
+            "active_worker_count": sum(
+                1
+                for key in AI_WORKER_DEFAULTS.keys()
+                if ai_worker_overrides_by_profile.get(p.id, {}).get(
+                    key,
+                    _default_ai_enabled("worker", key),
+                )
+                and worker_platform.get(key, {}).get("enabled", _default_ai_enabled("worker", key))
+            ),
+            "active_feature_count": sum(
+                1
+                for key in AI_FEATURE_DEFAULTS.keys()
+                if ai_feature_overrides_by_profile.get(p.id, {}).get(
+                    key,
+                    _default_ai_enabled("feature", key),
+                )
+                and feature_platform.get(key, {}).get("enabled", _default_ai_enabled("feature", key))
+            ),
         })
 
     return summaries
@@ -1236,6 +1616,7 @@ class AdminConnectionOut(BaseModel):
     business_integrations_enabled: bool = True
     business_provider_enabled: bool = True
     platform_provider_enabled: bool = True
+    platform_provider_superadmin_only: bool = False
     effective_enabled: bool = True
     error_message: Optional[str]
     connected_at: Optional[datetime]
@@ -1308,6 +1689,7 @@ class PlatformProviderToggleOut(BaseModel):
     provider: str
     enabled: bool
     is_preview: bool = False
+    superadmin_only: bool = False
 
 
 class BusinessProviderToggleOut(BaseModel):
@@ -1315,11 +1697,165 @@ class BusinessProviderToggleOut(BaseModel):
     business_enabled: bool
     platform_enabled: bool
     effective_enabled: bool
+    is_preview: bool = False
+    superadmin_only: bool = False
 
 
 class AdminPlatformProviderPreviewRequest(BaseModel):
     is_preview: bool
 
+
+class AdminPlatformProviderSuperadminRequest(BaseModel):
+    superadmin_only: bool
+
+
+class PlatformAIToggleOut(BaseModel):
+    scope: AI_TOGGLE_SCOPE
+    key: str
+    label: str
+    workspace: Optional[str] = None
+    enabled: bool
+    is_preview: bool = False
+    superadmin_only: bool = False
+    enabled_business_count: int = 0
+    total_business_count: int = 0
+
+
+class BusinessAIToggleOut(BaseModel):
+    scope: AI_TOGGLE_SCOPE
+    key: str
+    label: str
+    workspace: Optional[str] = None
+    business_enabled: bool
+    platform_enabled: bool
+    effective_enabled: bool
+    is_preview: bool = False
+    superadmin_only: bool = False
+
+
+class AdminAiToggleEnabledRequest(BaseModel):
+    enabled: bool
+
+
+class AdminAiTogglePreviewRequest(BaseModel):
+    is_preview: bool
+
+
+class AdminAiToggleSuperadminRequest(BaseModel):
+    superadmin_only: bool
+
+
+class BusinessAiControlsSummary(BaseModel):
+    business_id: uuid.UUID
+    workspaces: List[BusinessAIToggleOut]
+    workers: List[BusinessAIToggleOut]
+    features: List[BusinessAIToggleOut]
+    active_workspace_count: int
+    active_worker_count: int
+    active_feature_count: int
+
+
+class AiWorkspaceOverviewResponse(BaseModel):
+    workspaces: List[PlatformAIToggleOut]
+    workers: List[PlatformAIToggleOut]
+    features: List[PlatformAIToggleOut]
+    business_count: int
+    platform_enabled_workspaces: int
+    platform_enabled_workers: int
+    platform_enabled_features: int
+
+
+async def _load_business_settings_by_id(
+    db: AsyncSession,
+    profile_ids: List[uuid.UUID],
+) -> Dict[uuid.UUID, BusinessSettings]:
+    if not profile_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(BusinessSettings).where(BusinessSettings.business_profile_id.in_(profile_ids))
+        )
+    ).scalars().all()
+    return {row.business_profile_id: row for row in rows}
+
+
+def _scope_rows_to_business_toggle_out(
+    scope: AI_TOGGLE_SCOPE,
+    rows: List[Dict[str, Any]],
+) -> List[BusinessAIToggleOut]:
+    return [
+        BusinessAIToggleOut(
+            scope=scope,
+            key=str(row["key"]),
+            label=str(row["label"]),
+            workspace=row.get("workspace"),
+            business_enabled=bool(row["business_enabled"]),
+            platform_enabled=bool(row["platform_enabled"]),
+            effective_enabled=bool(row["effective_enabled"]),
+            is_preview=bool(row.get("is_preview", False)),
+            superadmin_only=bool(row.get("superadmin_only", False)),
+        )
+        for row in rows
+    ]
+
+
+def _scope_rows_to_platform_toggle_out(
+    scope: AI_TOGGLE_SCOPE,
+    rows: List[Dict[str, Any]],
+    business_count: int,
+) -> List[PlatformAIToggleOut]:
+    output: List[PlatformAIToggleOut] = []
+    for row in rows:
+        output.append(
+            PlatformAIToggleOut(
+                scope=scope,
+                key=str(row["key"]),
+                label=str(row["label"]),
+                workspace=row.get("workspace"),
+                enabled=bool(row["enabled"]),
+                is_preview=bool(row["is_preview"]),
+                superadmin_only=bool(row["superadmin_only"]),
+                enabled_business_count=int(row.get("enabled_business_count", 0)),
+                total_business_count=business_count,
+            )
+        )
+    return output
+
+
+async def _build_business_ai_summary(
+    db: AsyncSession,
+    business_id: uuid.UUID,
+) -> BusinessAiControlsSummary:
+    settings = await _get_or_create_business_settings(db, business_id)
+    workspace_platform = await _get_platform_ai_settings_map(db, "workspace")
+    worker_platform = await _get_platform_ai_settings_map(db, "worker")
+    feature_platform = await _get_platform_ai_settings_map(db, "feature")
+
+    workspace_rows = _compute_business_ai_scope_rows(
+        "workspace",
+        _resolve_business_ai_overrides(settings, "workspace"),
+        workspace_platform,
+    )
+    worker_rows = _compute_business_ai_scope_rows(
+        "worker",
+        _resolve_business_ai_overrides(settings, "worker"),
+        worker_platform,
+    )
+    feature_rows = _compute_business_ai_scope_rows(
+        "feature",
+        _resolve_business_ai_overrides(settings, "feature"),
+        feature_platform,
+    )
+
+    return BusinessAiControlsSummary(
+        business_id=business_id,
+        workspaces=_scope_rows_to_business_toggle_out("workspace", workspace_rows),
+        workers=_scope_rows_to_business_toggle_out("worker", worker_rows),
+        features=_scope_rows_to_business_toggle_out("feature", feature_rows),
+        active_workspace_count=sum(1 for row in workspace_rows if row["effective_enabled"]),
+        active_worker_count=sum(1 for row in worker_rows if row["effective_enabled"]),
+        active_feature_count=sum(1 for row in feature_rows if row["effective_enabled"]),
+    )
 
 @router.get("/integrations/providers", response_model=List[PlatformProviderToggleOut])
 async def admin_list_platform_provider_toggles(
@@ -1339,6 +1875,10 @@ async def admin_list_platform_provider_toggles(
             is_preview=settings_map.get(provider, {}).get(
                 "is_preview",
                 _default_platform_provider_preview(provider),
+            ),
+            superadmin_only=settings_map.get(provider, {}).get(
+                "superadmin_only",
+                _default_platform_provider_superadmin_only(provider),
             ),
         )
         for provider in provider_keys
@@ -1365,6 +1905,7 @@ async def admin_set_platform_provider_enabled(
             provider=provider,
             enabled=bool(request.enabled),
             is_preview=_default_platform_provider_preview(provider),
+            superadmin_only=_default_platform_provider_superadmin_only(provider),
         )
         db.add(setting)
     else:
@@ -1393,6 +1934,7 @@ async def admin_set_platform_provider_enabled(
         provider=provider,
         enabled=bool(setting.enabled),
         is_preview=bool(getattr(setting, "is_preview", False)),
+        superadmin_only=bool(getattr(setting, "superadmin_only", False)),
     )
 
 
@@ -1418,6 +1960,7 @@ async def admin_set_platform_provider_preview(
             provider=provider,
             enabled=_default_platform_provider_enabled(provider),
             is_preview=bool(request.is_preview),
+            superadmin_only=_default_platform_provider_superadmin_only(provider),
         )
         db.add(setting)
     else:
@@ -1446,6 +1989,406 @@ async def admin_set_platform_provider_preview(
         provider=provider,
         enabled=bool(setting.enabled),
         is_preview=bool(setting.is_preview),
+        superadmin_only=bool(getattr(setting, "superadmin_only", False)),
+    )
+
+
+@router.put("/integrations/providers/{provider}/superadmin-only", response_model=PlatformProviderToggleOut)
+async def admin_set_platform_provider_superadmin_only(
+    provider: str,
+    request: AdminPlatformProviderSuperadminRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    """Restrict one provider to superadmin users only."""
+    provider_keys = await _collect_provider_keys(db)
+    if provider not in provider_keys:
+        raise HTTPException(status_code=404, detail="Unknown integration provider")
+
+    result = await db.execute(
+        select(PlatformIntegrationSetting).where(PlatformIntegrationSetting.provider == provider)
+    )
+    setting = result.scalar_one_or_none()
+    if not setting:
+        setting = PlatformIntegrationSetting(
+            provider=provider,
+            enabled=_default_platform_provider_enabled(provider),
+            is_preview=_default_platform_provider_preview(provider),
+            superadmin_only=bool(request.superadmin_only),
+        )
+        db.add(setting)
+    else:
+        setting.superadmin_only = bool(request.superadmin_only)
+        setting.updated_at = datetime.utcnow()
+
+    await db.flush()
+
+    profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    for business_id in profile_ids:
+        db.add(
+            IntegrationAuditLog(
+                business_profile_id=business_id,
+                user_id=admin.id,
+                action="admin_platform_provider_superadmin_toggled",
+                provider=provider,
+                connection_id=None,
+                details={"superadmin_only": bool(request.superadmin_only), "scope": "platform"},
+                ip_address=req.client.host if req.client else None,
+                is_admin_action=True,
+            )
+        )
+
+    await db.commit()
+    return PlatformProviderToggleOut(
+        provider=provider,
+        enabled=bool(setting.enabled),
+        is_preview=bool(setting.is_preview),
+        superadmin_only=bool(setting.superadmin_only),
+    )
+
+
+def _parse_ai_scope(scope: str) -> AI_TOGGLE_SCOPE:
+    normalized = str(scope or "").strip().lower()
+    if normalized not in {"workspace", "worker", "feature"}:
+        raise HTTPException(status_code=404, detail="Unknown AI toggle scope")
+    return normalized  # type: ignore[return-value]
+
+
+def _validate_ai_key(scope: AI_TOGGLE_SCOPE, key: str) -> str:
+    normalized = str(key or "").strip()
+    if not normalized or normalized not in _ai_scope_defaults(scope):
+        raise HTTPException(status_code=404, detail="Unknown AI toggle key")
+    return normalized
+
+
+async def _count_effective_enabled_businesses(
+    db: AsyncSession,
+    scope: AI_TOGGLE_SCOPE,
+    key: str,
+    platform_enabled: bool,
+) -> tuple[int, int]:
+    profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    if not profile_ids:
+        return (0, 0)
+    settings_by_profile = await _load_business_settings_by_id(db, profile_ids)
+    enabled_count = 0
+    for profile_id in profile_ids:
+        settings = settings_by_profile.get(profile_id)
+        overrides = _resolve_business_ai_overrides(settings, scope)
+        business_enabled = overrides.get(key, _default_ai_enabled(scope, key))
+        if platform_enabled and business_enabled:
+            enabled_count += 1
+    return (enabled_count, len(profile_ids))
+
+
+@router.get("/ai-workspaces/overview", response_model=AiWorkspaceOverviewResponse)
+async def admin_ai_workspaces_overview(
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    business_count = len(profile_ids)
+    settings_by_profile = await _load_business_settings_by_id(db, profile_ids)
+
+    workspace_platform = await _get_platform_ai_settings_map(db, "workspace")
+    worker_platform = await _get_platform_ai_settings_map(db, "worker")
+    feature_platform = await _get_platform_ai_settings_map(db, "feature")
+
+    def build_scope_rows(scope: AI_TOGGLE_SCOPE, platform_settings: Dict[str, Dict[str, bool]]) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for key, cfg in _ai_scope_defaults(scope).items():
+            platform_enabled = bool(platform_settings.get(key, {}).get("enabled", _default_ai_enabled(scope, key)))
+            enabled_business_count = 0
+            for profile_id in profile_ids:
+                settings = settings_by_profile.get(profile_id)
+                overrides = _resolve_business_ai_overrides(settings, scope)
+                business_enabled = overrides.get(key, _default_ai_enabled(scope, key))
+                if platform_enabled and business_enabled:
+                    enabled_business_count += 1
+
+            rows.append(
+                {
+                    "key": key,
+                    "label": str(cfg.get("label") or key.replace("_", " ").title()),
+                    "workspace": cfg.get("workspace"),
+                    "enabled": platform_enabled,
+                    "is_preview": bool(
+                        platform_settings.get(key, {}).get("is_preview", _default_ai_preview(scope, key))
+                    ),
+                    "superadmin_only": bool(
+                        platform_settings.get(key, {}).get(
+                            "superadmin_only",
+                            _default_ai_superadmin_only(scope, key),
+                        )
+                    ),
+                    "enabled_business_count": enabled_business_count,
+                }
+            )
+        return rows
+
+    workspace_rows = build_scope_rows("workspace", workspace_platform)
+    worker_rows = build_scope_rows("worker", worker_platform)
+    feature_rows = build_scope_rows("feature", feature_platform)
+
+    return AiWorkspaceOverviewResponse(
+        workspaces=_scope_rows_to_platform_toggle_out("workspace", workspace_rows, business_count),
+        workers=_scope_rows_to_platform_toggle_out("worker", worker_rows, business_count),
+        features=_scope_rows_to_platform_toggle_out("feature", feature_rows, business_count),
+        business_count=business_count,
+        platform_enabled_workspaces=sum(1 for row in workspace_rows if row["enabled"]),
+        platform_enabled_workers=sum(1 for row in worker_rows if row["enabled"]),
+        platform_enabled_features=sum(1 for row in feature_rows if row["enabled"]),
+    )
+
+
+@router.put(
+    "/ai-controls/platform/{scope}/{key}/enabled",
+    response_model=PlatformAIToggleOut,
+)
+async def admin_set_platform_ai_enabled(
+    scope: str,
+    key: str,
+    request: AdminAiToggleEnabledRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    parsed_scope = _parse_ai_scope(scope)
+    parsed_key = _validate_ai_key(parsed_scope, key)
+
+    row_result = await db.execute(
+        select(PlatformAIAccessSetting).where(
+            PlatformAIAccessSetting.scope == parsed_scope,
+            PlatformAIAccessSetting.key == parsed_key,
+        )
+    )
+    row = row_result.scalar_one_or_none()
+    if not row:
+        row = PlatformAIAccessSetting(
+            scope=parsed_scope,
+            key=parsed_key,
+            enabled=bool(request.enabled),
+            is_preview=_default_ai_preview(parsed_scope, parsed_key),
+            superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
+        )
+        db.add(row)
+    else:
+        row.enabled = bool(request.enabled)
+        row.updated_at = datetime.utcnow()
+    if parsed_scope == "worker" and parsed_key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
+        await db.execute(
+            delete(PlatformAIAccessSetting).where(
+                PlatformAIAccessSetting.scope == "feature",
+                PlatformAIAccessSetting.key == parsed_key,
+            )
+        )
+    await db.commit()
+
+    enabled_business_count, business_count = await _count_effective_enabled_businesses(
+        db, parsed_scope, parsed_key, bool(row.enabled)
+    )
+    cfg = _ai_scope_defaults(parsed_scope).get(parsed_key, {})
+    return PlatformAIToggleOut(
+        scope=parsed_scope,
+        key=parsed_key,
+        label=str(cfg.get("label") or parsed_key.replace("_", " ").title()),
+        workspace=cfg.get("workspace"),
+        enabled=bool(row.enabled),
+        is_preview=bool(row.is_preview),
+        superadmin_only=bool(row.superadmin_only),
+        enabled_business_count=enabled_business_count,
+        total_business_count=business_count,
+    )
+
+
+@router.put(
+    "/ai-controls/platform/{scope}/{key}/preview",
+    response_model=PlatformAIToggleOut,
+)
+async def admin_set_platform_ai_preview(
+    scope: str,
+    key: str,
+    request: AdminAiTogglePreviewRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    parsed_scope = _parse_ai_scope(scope)
+    parsed_key = _validate_ai_key(parsed_scope, key)
+    row_result = await db.execute(
+        select(PlatformAIAccessSetting).where(
+            PlatformAIAccessSetting.scope == parsed_scope,
+            PlatformAIAccessSetting.key == parsed_key,
+        )
+    )
+    row = row_result.scalar_one_or_none()
+    if not row:
+        row = PlatformAIAccessSetting(
+            scope=parsed_scope,
+            key=parsed_key,
+            enabled=_default_ai_enabled(parsed_scope, parsed_key),
+            is_preview=bool(request.is_preview),
+            superadmin_only=_default_ai_superadmin_only(parsed_scope, parsed_key),
+        )
+        db.add(row)
+    else:
+        row.is_preview = bool(request.is_preview)
+        row.updated_at = datetime.utcnow()
+    if parsed_scope == "worker" and parsed_key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
+        await db.execute(
+            delete(PlatformAIAccessSetting).where(
+                PlatformAIAccessSetting.scope == "feature",
+                PlatformAIAccessSetting.key == parsed_key,
+            )
+        )
+    await db.commit()
+
+    enabled_business_count, business_count = await _count_effective_enabled_businesses(
+        db, parsed_scope, parsed_key, bool(row.enabled)
+    )
+    cfg = _ai_scope_defaults(parsed_scope).get(parsed_key, {})
+    return PlatformAIToggleOut(
+        scope=parsed_scope,
+        key=parsed_key,
+        label=str(cfg.get("label") or parsed_key.replace("_", " ").title()),
+        workspace=cfg.get("workspace"),
+        enabled=bool(row.enabled),
+        is_preview=bool(row.is_preview),
+        superadmin_only=bool(row.superadmin_only),
+        enabled_business_count=enabled_business_count,
+        total_business_count=business_count,
+    )
+
+
+@router.put(
+    "/ai-controls/platform/{scope}/{key}/superadmin-only",
+    response_model=PlatformAIToggleOut,
+)
+async def admin_set_platform_ai_superadmin_only(
+    scope: str,
+    key: str,
+    request: AdminAiToggleSuperadminRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    parsed_scope = _parse_ai_scope(scope)
+    parsed_key = _validate_ai_key(parsed_scope, key)
+    row_result = await db.execute(
+        select(PlatformAIAccessSetting).where(
+            PlatformAIAccessSetting.scope == parsed_scope,
+            PlatformAIAccessSetting.key == parsed_key,
+        )
+    )
+    row = row_result.scalar_one_or_none()
+    if not row:
+        row = PlatformAIAccessSetting(
+            scope=parsed_scope,
+            key=parsed_key,
+            enabled=_default_ai_enabled(parsed_scope, parsed_key),
+            is_preview=_default_ai_preview(parsed_scope, parsed_key),
+            superadmin_only=bool(request.superadmin_only),
+        )
+        db.add(row)
+    else:
+        row.superadmin_only = bool(request.superadmin_only)
+        row.updated_at = datetime.utcnow()
+    if parsed_scope == "worker" and parsed_key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
+        await db.execute(
+            delete(PlatformAIAccessSetting).where(
+                PlatformAIAccessSetting.scope == "feature",
+                PlatformAIAccessSetting.key == parsed_key,
+            )
+        )
+    await db.commit()
+
+    enabled_business_count, business_count = await _count_effective_enabled_businesses(
+        db, parsed_scope, parsed_key, bool(row.enabled)
+    )
+    cfg = _ai_scope_defaults(parsed_scope).get(parsed_key, {})
+    return PlatformAIToggleOut(
+        scope=parsed_scope,
+        key=parsed_key,
+        label=str(cfg.get("label") or parsed_key.replace("_", " ").title()),
+        workspace=cfg.get("workspace"),
+        enabled=bool(row.enabled),
+        is_preview=bool(row.is_preview),
+        superadmin_only=bool(row.superadmin_only),
+        enabled_business_count=enabled_business_count,
+        total_business_count=business_count,
+    )
+
+
+@router.get(
+    "/businesses/{business_id}/ai-controls/summary",
+    response_model=BusinessAiControlsSummary,
+)
+async def admin_business_ai_controls_summary(
+    business_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+    return await _build_business_ai_summary(db, business_id)
+
+
+@router.put(
+    "/businesses/{business_id}/ai-controls/{scope}/{key}/enabled",
+    response_model=BusinessAIToggleOut,
+)
+async def admin_set_business_ai_toggle_enabled(
+    business_id: uuid.UUID,
+    scope: str,
+    key: str,
+    request: AdminAiToggleEnabledRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(superadmin_only),
+):
+    _ = admin
+    parsed_scope = _parse_ai_scope(scope)
+    parsed_key = _validate_ai_key(parsed_scope, key)
+
+    profile_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
+    profile = profile_result.scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Business profile not found")
+
+    settings = await _get_or_create_business_settings(db, business_id)
+    attr = _ai_scope_business_attr(parsed_scope)
+    overrides = _normalize_ai_overrides(getattr(settings, attr, {}), parsed_scope)
+    overrides[parsed_key] = bool(request.enabled)
+    setattr(settings, attr, overrides)
+    if parsed_scope == "worker" and parsed_key in LEGACY_GROWTH_WORKER_FEATURE_KEYS:
+        legacy_feature_overrides = getattr(settings, "ai_feature_overrides", {})
+        if isinstance(legacy_feature_overrides, dict) and parsed_key in legacy_feature_overrides:
+            cleaned_feature_overrides = dict(legacy_feature_overrides)
+            cleaned_feature_overrides.pop(parsed_key, None)
+            settings.ai_feature_overrides = cleaned_feature_overrides
+    settings.updated_at = datetime.utcnow()
+    await db.commit()
+
+    platform_settings = await _get_platform_ai_settings_map(db, parsed_scope)
+    scope_rows = _compute_business_ai_scope_rows(parsed_scope, overrides, platform_settings)
+    row = next((r for r in scope_rows if r["key"] == parsed_key), None)
+    if not row:
+        raise HTTPException(status_code=500, detail="Failed to resolve AI toggle state")
+
+    return BusinessAIToggleOut(
+        scope=parsed_scope,
+        key=parsed_key,
+        label=str(row["label"]),
+        workspace=row.get("workspace"),
+        business_enabled=bool(row["business_enabled"]),
+        platform_enabled=bool(row["platform_enabled"]),
+        effective_enabled=bool(row["effective_enabled"]),
+        is_preview=bool(row.get("is_preview", False)),
+        superadmin_only=bool(row.get("superadmin_only", False)),
     )
 
 
@@ -1462,6 +2405,7 @@ async def admin_list_integrations(
         return []
 
     platform_provider_enabled = await _get_platform_provider_enabled_map(db)
+    platform_provider_settings_map = await _get_platform_provider_settings_map(db)
 
     settings_rows = (
         await db.execute(
@@ -1521,6 +2465,15 @@ async def admin_list_integrations(
             platform_provider_enabled=platform_provider_enabled.get(
                 row.NangoConnection.provider,
                 _default_platform_provider_enabled(row.NangoConnection.provider),
+            ),
+            platform_provider_superadmin_only=bool(
+                platform_provider_settings_map.get(
+                    row.NangoConnection.provider,
+                    {},
+                ).get(
+                    "superadmin_only",
+                    _default_platform_provider_superadmin_only(row.NangoConnection.provider),
+                )
             ),
             effective_enabled=(
                 bool(getattr(row.NangoConnection, "enabled", True))
@@ -1603,6 +2556,15 @@ async def admin_list_integrations(
                 platform_provider_enabled=platform_provider_enabled.get(
                     cfg.provider,
                     _default_platform_provider_enabled(cfg.provider),
+                ),
+                platform_provider_superadmin_only=bool(
+                    platform_provider_settings_map.get(
+                        cfg.provider,
+                        {},
+                    ).get(
+                        "superadmin_only",
+                        _default_platform_provider_superadmin_only(cfg.provider),
+                    )
                 ),
                 effective_enabled=(
                     bool(cfg.enabled)
@@ -2197,18 +3159,32 @@ async def admin_list_business_provider_toggles(
     overrides = _normalize_provider_overrides(getattr(business_settings, "integration_provider_overrides", {}))
     overrides = await _sanitize_legacy_business_provider_overrides(db, business_id, overrides)
     platform_enabled = await _get_platform_provider_enabled_map(db)
+    platform_settings_map = await _get_platform_provider_settings_map(db)
     provider_keys = await _collect_provider_keys(db)
 
     rows: List[BusinessProviderToggleOut] = []
     for provider in provider_keys:
         business_enabled = overrides.get(provider, _default_business_provider_enabled(provider))
         platform_flag = platform_enabled.get(provider, _default_platform_provider_enabled(provider))
+        platform_settings = platform_settings_map.get(provider, {})
         rows.append(
             BusinessProviderToggleOut(
                 provider=provider,
                 business_enabled=business_enabled,
                 platform_enabled=platform_flag,
                 effective_enabled=business_enabled and platform_flag,
+                is_preview=bool(
+                    platform_settings.get(
+                        "is_preview",
+                        _default_platform_provider_preview(provider),
+                    )
+                ),
+                superadmin_only=bool(
+                    platform_settings.get(
+                        "superadmin_only",
+                        _default_platform_provider_superadmin_only(provider),
+                    )
+                ),
             )
         )
     return rows
@@ -2258,12 +3234,26 @@ async def admin_set_business_provider_enabled(
     await db.commit()
 
     platform_enabled = await _get_platform_provider_enabled_map(db)
+    platform_settings_map = await _get_platform_provider_settings_map(db)
     platform_flag = platform_enabled.get(provider, _default_platform_provider_enabled(provider))
+    platform_settings = platform_settings_map.get(provider, {})
     return BusinessProviderToggleOut(
         provider=provider,
         business_enabled=overrides.get(provider, _default_business_provider_enabled(provider)),
         platform_enabled=platform_flag,
         effective_enabled=overrides.get(provider, _default_business_provider_enabled(provider)) and platform_flag,
+        is_preview=bool(
+            platform_settings.get(
+                "is_preview",
+                _default_platform_provider_preview(provider),
+            )
+        ),
+        superadmin_only=bool(
+            platform_settings.get(
+                "superadmin_only",
+                _default_platform_provider_superadmin_only(provider),
+            )
+        ),
     )
 
 

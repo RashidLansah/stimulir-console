@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.notification import Notification
+from app.models.notification import NotificationType
 from app.models.notification_delivery import (
     NotificationChannel,
     NotificationEndpoint,
@@ -18,6 +19,11 @@ from app.models.notification_delivery import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MANDATORY_EMAIL_NOTIFICATION_TYPES = {
+    NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value,
+    NotificationType.ADMIN_SIGNUP_REVIEW_REMINDER.value,
+}
 
 
 async def get_or_create_notification_preference(
@@ -119,10 +125,14 @@ async def enqueue_notification_for_delivery(
             )
         )
 
+    should_force_email = notification.type in _MANDATORY_EMAIL_NOTIFICATION_TYPES
     if (
-        created == 0
-        and settings.NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK
-        and preference.email_fallback_enabled
+        should_force_email
+        or (
+            created == 0
+            and settings.NOTIFICATION_DISPATCHER_ENABLE_EMAIL_FALLBACK
+            and preference.email_fallback_enabled
+        )
     ):
         created += int(
             await _enqueue_outbox_item(

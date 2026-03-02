@@ -1220,6 +1220,7 @@ class ExecutionDetailResponse(BaseModel):
     auth_probe_at: Optional[str] = None
     auth_profile_state: Literal["healthy", "stale", "blocked", "unknown"] = "unknown"
     reauth_requested_at: Optional[str] = None
+    managed_auth_provider: Literal["xero", "google", "unknown"] = "unknown"
     browser_context_request_id: Optional[str] = None
     # Bookkeeper completion diagnostics (admin/debug surfaces)
     bookkeeper_evidence: Optional[dict] = None
@@ -2484,6 +2485,8 @@ async def get_execution_detail(
         blocked_reason = research_results_meta.get("blocked_reason")
     if not blocked_reason and isinstance(extracted_data, dict):
         blocked_reason = extracted_data.get("blocked_reason")
+    blocked_reason = str(blocked_reason or "").strip().lower() or None
+    AUTH_BLOCK_REASONS = {"waf_block", "policy_login_blocked", "login_wall"}
 
     auth_state_raw = extracted_data.get("auth_state", "unknown") if isinstance(extracted_data, dict) else "unknown"
     auth_state = str(auth_state_raw).lower()
@@ -2500,20 +2503,20 @@ async def get_execution_detail(
     reauth_requested_at = extracted_data.get("reauth_requested_at") if isinstance(extracted_data, dict) else None
     auth_profile_state_raw = extracted_data.get("auth_profile_state") if isinstance(extracted_data, dict) else None
     if not auth_profile_state_raw and isinstance(extracted_data, dict):
-        probe_meta = extracted_data.get("auth_state_probe")
-        if isinstance(probe_meta, dict):
-            auth_probe_final_url = auth_probe_final_url or probe_meta.get("final_url")
-            auth_probe_at = auth_probe_at or probe_meta.get("ts")
-            probe_blocked_reason = probe_meta.get("blocked_reason")
-            if auth_state == "authenticated":
-                auth_profile_state_raw = "healthy"
-            elif probe_blocked_reason in {"waf_block", "policy_login_blocked"}:
-                auth_profile_state_raw = "blocked"
-            elif auth_state == "unauthenticated":
-                auth_profile_state_raw = "stale"
+            probe_meta = extracted_data.get("auth_state_probe")
+            if isinstance(probe_meta, dict):
+                auth_probe_final_url = auth_probe_final_url or probe_meta.get("final_url")
+                auth_probe_at = auth_probe_at or probe_meta.get("ts")
+                probe_blocked_reason = probe_meta.get("blocked_reason")
+                if auth_state == "authenticated":
+                    auth_profile_state_raw = "healthy"
+                elif probe_blocked_reason in AUTH_BLOCK_REASONS:
+                    auth_profile_state_raw = "blocked"
+                elif auth_state == "unauthenticated":
+                    auth_profile_state_raw = "stale"
     auth_profile_state = str(auth_profile_state_raw or "").lower()
     if auth_profile_state not in {"healthy", "stale", "blocked", "unknown"}:
-        if blocked_reason in {"waf_block", "policy_login_blocked", "login_wall"}:
+        if blocked_reason in AUTH_BLOCK_REASONS:
             auth_profile_state = "blocked"
         elif auth_state == "authenticated":
             auth_profile_state = "healthy"
@@ -2521,6 +2524,48 @@ async def get_execution_detail(
             auth_profile_state = "stale"
         else:
             auth_profile_state = "unknown"
+
+    # Suppress stale auth-wall signals once a task is explicitly healthy/authenticated.
+    if (
+        blocked_reason in AUTH_BLOCK_REASONS
+        and auth_state == "authenticated"
+        and not reauth_handoff_required
+        and not reauth_requested_at
+    ):
+        blocked_reason = None
+        if auth_profile_state == "blocked":
+            auth_profile_state = "healthy"
+
+    auth_probe_meta = extracted_data.get("auth_state_probe") if isinstance(extracted_data, dict) else None
+    has_auth_probe_evidence = bool(auth_probe_final_url or auth_probe_at or isinstance(auth_probe_meta, dict))
+    has_auth_handoff_signal = bool(
+        reauth_handoff_required
+        or auth_state == "unauthenticated"
+        or auth_profile_state in {"blocked", "stale"}
+        or blocked_reason in AUTH_BLOCK_REASONS
+        or reauth_requested_at
+    )
+    # Avoid claiming authenticated unless this task actually carries auth-probe evidence.
+    if auth_state == "authenticated" and not has_auth_probe_evidence and not has_auth_handoff_signal:
+        auth_state = "unknown"
+        if auth_profile_state == "healthy":
+            auth_profile_state = "unknown"
+    managed_auth_provider_raw = extracted_data.get("managed_auth_provider") if isinstance(extracted_data, dict) else None
+    managed_auth_provider = str(managed_auth_provider_raw or "").strip().lower()
+    if managed_auth_provider not in {"xero", "google"}:
+        managed_auth_provider = "unknown"
+    if managed_auth_provider == "unknown":
+        probe_url = str(auth_probe_final_url or "").strip().lower()
+        if "accounts.google.com" in probe_url or "mail.google.com" in probe_url or "calendar.google.com" in probe_url:
+            managed_auth_provider = "google"
+        elif "xero.com" in probe_url:
+            managed_auth_provider = "xero"
+    if managed_auth_provider == "unknown":
+        reason_text = str(extracted_data.get("needs_context_reason") or "").strip().lower() if isinstance(extracted_data, dict) else ""
+        if any(token in reason_text for token in ("gmail", "calendar", "google")):
+            managed_auth_provider = "google"
+        elif "xero" in reason_text:
+            managed_auth_provider = "xero"
     browser_context_request_id = None
     if isinstance(extracted_data, dict):
         browser_context_request_id = (
@@ -2572,6 +2617,23 @@ async def get_execution_detail(
         )
         browser_context_request_id = req_result.scalar_one_or_none()
 
+    if managed_auth_provider == "unknown" and browser_context_request_id:
+        try:
+            req_uuid = UUID(str(browser_context_request_id))
+            req_obj = await db.get(BrowserContextRequest, req_uuid)
+            req_meta = dict(req_obj.context_metadata or {}) if req_obj and isinstance(req_obj.context_metadata, dict) else {}
+            req_provider = str(req_meta.get("managed_auth_provider") or "").strip().lower()
+            if req_provider in {"xero", "google"}:
+                managed_auth_provider = req_provider
+            elif req_obj:
+                req_domains = [str(domain or "").strip().lower() for domain in (req_obj.domains or [])]
+                if any("google.com" in domain or "gmail.com" in domain for domain in req_domains):
+                    managed_auth_provider = "google"
+                elif any("xero.com" in domain for domain in req_domains):
+                    managed_auth_provider = "xero"
+        except Exception:
+            logger.debug("execution_detail: failed to resolve managed auth provider from context request", exc_info=True)
+
     # Last resort: if we still don't have a request id but the task is auth-blocked, create one.
     # This avoids a UX dead-end where the UI cannot start takeover because no request row exists.
     if (
@@ -2591,6 +2653,14 @@ async def get_execution_detail(
             domains = get_required_domains(task) or [".google.com", "mail.google.com", "calendar.google.com"]
             storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
 
+            context_metadata = {
+                "blocked_reason": blocked_reason or "login_wall",
+                "reauth_requested_at": now.isoformat(),
+                "created_by": "execution_detail_fallback",
+            }
+            if managed_auth_provider in {"xero", "google"}:
+                context_metadata["managed_auth_provider"] = managed_auth_provider
+
             req = BrowserContextRequest(
                 task_id=task.id,
                 business_profile_id=task.business_profile_id,
@@ -2600,11 +2670,7 @@ async def get_execution_detail(
                 private_key_encrypted=crypto.encrypted_private_key,
                 status=BrowserContextRequestStatus.NEEDS_REAUTH.value,
                 expires_at=expires_at,
-                context_metadata={
-                    "blocked_reason": blocked_reason or "login_wall",
-                    "reauth_requested_at": now.isoformat(),
-                    "created_by": "execution_detail_fallback",
-                },
+                context_metadata=context_metadata,
             )
             db.add(req)
             await db.flush()
@@ -2614,10 +2680,27 @@ async def get_execution_detail(
             if isinstance(extracted_data, dict):
                 extracted_data = dict(extracted_data)
                 extracted_data["browser_context_request_id"] = str(browser_context_request_id)
+                if managed_auth_provider in {"xero", "google"}:
+                    extracted_data["managed_auth_provider"] = managed_auth_provider
                 task.extracted_data = extracted_data
                 await db.commit()
         except Exception:
             logger.exception("execution_detail: failed to create BrowserContextRequest fallback for task %s", task.id)
+
+    auth_context_active = bool(
+        reauth_handoff_required
+        or auth_state == "unauthenticated"
+        or auth_profile_state in {"blocked", "stale"}
+        or blocked_reason in AUTH_BLOCK_REASONS
+        or reauth_requested_at
+        or browser_context_request_id
+    )
+    if managed_auth_provider == "unknown" and auth_context_active:
+        task_type_value = str(task.task_type or "").strip().lower()
+        if task_type_value in {TaskType.BOOKKEEPING.value, TaskType.RECONCILIATION.value}:
+            managed_auth_provider = "xero"
+        elif task_type_value == TaskType.BANK_TRANSACTION.value:
+            managed_auth_provider = "google"
 
     # Determine VNC URL for live view
     # Timeline-first task types (research/bookkeeping) should not auto-route to VNC.
@@ -2759,6 +2842,7 @@ async def get_execution_detail(
         auth_probe_at=str(auth_probe_at) if auth_probe_at else None,
         auth_profile_state=auth_profile_state,  # type: ignore[arg-type]
         reauth_requested_at=str(reauth_requested_at) if reauth_requested_at else None,
+        managed_auth_provider=managed_auth_provider,  # type: ignore[arg-type]
         browser_context_request_id=str(browser_context_request_id) if browser_context_request_id else None,
         bookkeeper_evidence=bookkeeper_evidence,
         completion_gate=completion_gate,

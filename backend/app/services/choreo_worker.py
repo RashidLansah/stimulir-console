@@ -162,6 +162,64 @@ def _compute_auth_profile_state(
     return "stale"
 
 
+def _is_definitive_google_login_url(final_url: Optional[str]) -> bool:
+    final = str(final_url or "").strip().lower()
+    if not final:
+        return False
+    return (
+        "accounts.google.com" in final
+        or "mail.google.com/mail/u/" in final and "authuser" in final and "login" in final
+        or "/signin" in final
+        or "/servicelogin" in final
+    )
+
+
+def _classify_research_probe_result(
+    *,
+    probe_authenticated: bool,
+    probe_blocked_reason: Optional[str],
+    probe_final_url: Optional[str],
+    probe_message: Optional[str],
+) -> tuple[str, bool, Optional[str]]:
+    """
+    Classify research auth probe result.
+
+    Returns:
+      (auth_state, requires_handoff, classified_blocked_reason)
+    """
+    if probe_authenticated:
+        return "authenticated", False, None
+
+    blocked = str(probe_blocked_reason or "").strip().lower()
+    if blocked in AUTH_WALL_BLOCK_REASONS:
+        return "unauthenticated", True, blocked
+
+    if _is_definitive_google_login_url(probe_final_url):
+        return "unauthenticated", True, "login_wall"
+
+    msg = str(probe_message or "").strip().lower()
+    if msg:
+        if any(token in msg for token in ("captcha", "akamai", "waf", "challenge", "access denied")):
+            return "unauthenticated", True, "waf_block"
+        if any(token in msg for token in ("mfa", "2fa", "two-factor", "two factor")):
+            return "unauthenticated", True, "mfa_required"
+        if any(
+            token in msg
+            for token in (
+                "authentication required",
+                "not authenticated",
+                "unauthenticated",
+                "session expired",
+                "sign in",
+                "login required",
+            )
+        ):
+            return "unauthenticated", True, "login_wall"
+        return "unknown", False, None
+
+    return "unauthenticated", False, None
+
+
 def _resolve_reauth_requested_at(existing_data: Dict[str, Any]) -> str:
     cooldown_seconds = int(getattr(settings, "BOOKKEEPER_REAUTH_COOLDOWN_SECONDS", 600))
     existing_value = existing_data.get("reauth_requested_at")
@@ -1653,8 +1711,20 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
                 probe_error=auth_probe_message if not probe_authenticated else None,
             )
 
-            if probe_authenticated:
-                auth_state = "authenticated"
+            (
+                auth_state,
+                requires_handoff,
+                classified_blocked_reason,
+            ) = _classify_research_probe_result(
+                probe_authenticated=probe_authenticated,
+                probe_blocked_reason=auth_probe_blocked_reason,
+                probe_final_url=auth_probe_final_url,
+                probe_message=auth_probe_message,
+            )
+            if classified_blocked_reason:
+                auth_probe_blocked_reason = classified_blocked_reason
+
+            if auth_state == "authenticated":
                 await _emit_trace(
                     task_id,
                     ds.DurableSessionEventTypes.AUTH_PREFLIGHT_OK,
@@ -1665,9 +1735,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
                         "auth_profile_state": auth_profile_state,
                     },
                 )
-            elif auth_probe_blocked_reason in AUTH_WALL_BLOCK_REASONS:
-                auth_state = "unauthenticated"
-                requires_handoff = True
+            elif requires_handoff:
                 await _emit_trace(
                     task_id,
                     ds.DurableSessionEventTypes.AUTH_PROBE_UNAUTHENTICATED,
@@ -1680,7 +1748,6 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
                     },
                 )
             else:
-                auth_state = "unknown" if auth_probe_message else "unauthenticated"
                 await _emit_trace(
                     task_id,
                     ds.DurableSessionEventTypes.AUTH_PREFLIGHT_FAILED,
@@ -1698,6 +1765,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
         "auth_policy": auth_mode,
         "auth_profile_state": auth_profile_state,
         "research_auth_handoff_source": auth_handoff_source,
+        "managed_auth_provider": "google",
     }
     if isinstance(context_freshness_seconds, int):
         diagnostics["context_freshness_seconds"] = context_freshness_seconds
@@ -1749,6 +1817,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
             "auth_profile_state": auth_profile_state,
             "reauth_requested_at": reauth_requested_at,
             "research_auth_handoff_source": auth_handoff_source,
+            "managed_auth_provider": "google",
         }
 
     # Use pre-fetched prompts from _load_task (saves DB session)
@@ -1824,6 +1893,7 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             if isinstance(context_freshness_seconds, int):
                 result.setdefault("context_freshness_seconds", context_freshness_seconds)
             result.setdefault("research_auth_handoff_source", auth_handoff_source)
+            result.setdefault("managed_auth_provider", "google")
             if result.get("needs_reauth"):
                 result.setdefault("blocked_reason", auth_probe_blocked_reason or "login_wall")
                 result.setdefault("reauth_handoff_required", True)
@@ -2784,13 +2854,13 @@ async def _handle_auth_wall_retry_policy(
         existing_data["reauth_detected_at"] = now.isoformat()
         existing_data["last_reauth_attempt_count"] = attempt_count
 
-        retry_exhausted = retry_count >= 2
+        normalized_blocked_reason = str(blocked_reason or "").strip().lower()
+        definitive_auth_wall = normalized_blocked_reason in AUTH_WALL_BLOCK_REASONS
+        retry_exhausted = definitive_auth_wall or retry_count >= 2
         if retry_exhausted:
             classified_blocked_reason = "login_wall"
-            if isinstance(blocked_reason, str):
-                normalized = blocked_reason.strip().lower()
-                if normalized in AUTH_WALL_BLOCK_REASONS:
-                    classified_blocked_reason = normalized
+            if definitive_auth_wall:
+                classified_blocked_reason = normalized_blocked_reason
             reason_lower = str(reason or "").lower()
             if any(token in reason_lower for token in ("captcha", "akamai", "access denied", "waf", "challenge")):
                 classified_blocked_reason = "waf_block"
@@ -2801,10 +2871,11 @@ async def _handle_auth_wall_retry_policy(
             existing_data["auth_state"] = "unauthenticated"
             existing_data["auth_profile_state"] = "blocked"
             existing_data["blocked_reason"] = classified_blocked_reason
+            existing_data["managed_auth_provider"] = "google"
             existing_data["auth_policy"] = _get_auth_mode()
             existing_data["reauth_requested_at"] = _resolve_reauth_requested_at(existing_data)
             existing_data["needs_context_reason"] = (
-                "Session refresh required to access Gmail/Calendar context. "
+                "Session refresh required to access Google Gmail/Calendar context. "
                 "Start takeover to refresh your session."
             )
             task.status = TaskStatus.NEEDS_CONTEXT.value
@@ -2846,6 +2917,7 @@ async def _handle_auth_wall_retry_policy(
                     meta = dict(req.context_metadata or {})
                     meta["blocked_reason"] = classified_blocked_reason
                     meta["reauth_requested_at"] = now.isoformat()
+                    meta["managed_auth_provider"] = "google"
                     req.context_metadata = meta
                     browser_context_request_id = req.id
                 else:
@@ -2865,6 +2937,7 @@ async def _handle_auth_wall_retry_policy(
                             "blocked_reason": classified_blocked_reason,
                             "reauth_requested_at": now.isoformat(),
                             "created_by": CHOREO_WORKER_ID,
+                            "managed_auth_provider": "google",
                         },
                     )
                     db.add(req)

@@ -10,8 +10,10 @@ from sqlalchemy.future import select
 
 from app.api.deps import get_current_user
 from app.core.database import get_async_session, get_db
-from app.models.user import SignupStatus, User
+from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
+from app.models.user import ProfileMember, SignupStatus, User
 from app.services.avatar_sync import avatar_sync_service
+from app.services.profile_invites import normalize_invite_email
 from app.services.signup_onboarding import (
     has_required_signup_details,
     queue_admin_signup_review_notifications,
@@ -76,6 +78,57 @@ def _normalize_signup_field(value: str | None) -> str | None:
     return cleaned or None
 
 
+async def _claim_pending_profile_invites(db: AsyncSession, user: User) -> int:
+    normalized_email = normalize_invite_email(user.email)
+    if not normalized_email:
+        return 0
+
+    invite_result = await db.execute(
+        select(ProfileInvite).where(
+            func.lower(ProfileInvite.email) == normalized_email,
+            ProfileInvite.status == ProfileInviteStatus.PENDING.value,
+        )
+    )
+    pending_invites = invite_result.scalars().all()
+    if not pending_invites:
+        return 0
+
+    profile_ids = [invite.profile_id for invite in pending_invites]
+    memberships_result = await db.execute(
+        select(ProfileMember.profile_id).where(
+            ProfileMember.user_id == user.id,
+            ProfileMember.profile_id.in_(profile_ids),
+        )
+    )
+    existing_profile_ids = set(memberships_result.scalars().all())
+
+    accepted_count = 0
+    now = datetime.utcnow()
+    first_inviter_id = None
+    for invite in pending_invites:
+        first_inviter_id = first_inviter_id or invite.invited_by
+        if invite.profile_id not in existing_profile_ids:
+            db.add(
+                ProfileMember(
+                    profile_id=invite.profile_id,
+                    user_id=user.id,
+                    role=invite.role,
+                )
+            )
+            existing_profile_ids.add(invite.profile_id)
+        invite.status = ProfileInviteStatus.ACCEPTED.value
+        invite.accepted_at = now
+        accepted_count += 1
+
+    if accepted_count > 0 and not user.is_superadmin:
+        user.signup_status = SignupStatus.APPROVED.value
+        user.approved_by = first_inviter_id
+        user.approved_at = user.approved_at or now
+        user.approval_notes = user.approval_notes or "Approved via business profile invite"
+
+    return accepted_count
+
+
 async def _sync_avatar_background(user_id: uuid.UUID, original_url: str):
     """Background task to sync avatar to Supabase Storage."""
     try:
@@ -113,9 +166,15 @@ async def sync_user(
     original_avatar_url = metadata.get("avatar_url") or metadata.get("picture")
     signup_business_name, signup_industry, signup_job_role = _extract_signup_metadata(metadata)
 
-    # Check if user exists
+    # Check if user exists by auth UUID first.
     result = await db.execute(select(User).where(User.id == user_id))
     db_user = result.scalar_one_or_none()
+
+    # Environment-clone safety: if UUID differs but email already exists,
+    # update that user record instead of raising duplicate-email on insert.
+    if db_user is None:
+        by_email = await db.execute(select(User).where(func.lower(User.email) == email.lower()))
+        db_user = by_email.scalar_one_or_none()
 
     should_sync_avatar = False
 
@@ -181,12 +240,15 @@ async def sync_user(
         db.add(db_user)
         should_sync_avatar = bool(original_avatar_url)
 
+    accepted_invites = await _claim_pending_profile_invites(db, db_user)
+
     # Only notify superadmins once we have the minimum context needed to review.
     # This prevents OAuth users (Google) from triggering an incomplete approval request
     # before they fill in business details.
     should_notify_admin_review = has_required_signup_details(db_user)
     if (
         should_notify_admin_review
+        and accepted_invites <= 0
         and db_user.signup_status == SignupStatus.PENDING_APPROVAL.value
         and db_user.approval_requested_at is None
     ):
@@ -214,6 +276,12 @@ async def get_me(
     user_id = uuid.UUID(current_user["id"])
     result = await db.execute(select(User).where(User.id == user_id))
     db_user = result.scalar_one_or_none()
+
+    if db_user is None:
+        email = str(current_user.get("email") or "").strip().lower()
+        if email:
+            by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+            db_user = by_email.scalar_one_or_none()
 
     if not db_user:
         # If not found locally but authenticated, we should probably sync

@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, Request
+from sqlalchemy import func
 from sqlalchemy.future import select
 
 from app.core.auth import AuthService
@@ -15,6 +16,27 @@ _UNAPPROVED_ALLOWED_PATH_PREFIXES = (
     "/api/v1/notification-endpoints/",
     "/api/v1/notification-preferences/",
 )
+
+
+async def _resolve_local_user(user: dict) -> User | None:
+    raw_id = user.get("id")
+    email = str(user.get("email") or "").strip().lower()
+
+    async with get_async_session() as db:
+        local_user = None
+        if raw_id:
+            try:
+                user_id = UUID(str(raw_id))
+                result = await db.execute(select(User).where(User.id == user_id))
+                local_user = result.scalar_one_or_none()
+            except Exception:
+                local_user = None
+
+        if local_user is None and email:
+            by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+            local_user = by_email.scalar_one_or_none()
+
+        return local_user
 
 
 def _path_allows_unapproved(path: str) -> bool:
@@ -37,6 +59,14 @@ async def _enforce_signup_approval(path: str, user: dict) -> None:
     async with get_async_session() as db:
         result = await db.execute(select(User).where(User.id == user_id))
         local_user = result.scalar_one_or_none()
+
+        # When DB data is cloned across environments, the auth provider UUID may
+        # differ while email stays stable. Fall back to email to avoid false 403s.
+        if local_user is None:
+            email = str(user.get("email") or "").strip().lower()
+            if email:
+                by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+                local_user = by_email.scalar_one_or_none()
 
     if local_user is None:
         raise HTTPException(
@@ -68,6 +98,17 @@ async def get_current_user(
 
     if not user:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+    # Normalize token UUID to local DB UUID when environments were cloned and
+    # auth provider IDs diverged but email is stable.
+    local_user = await _resolve_local_user(user)
+    if local_user is not None:
+        normalized = dict(user)
+        normalized["id"] = str(local_user.id)
+        # Runtime access checks (workspace/worker/feature) read this flag from
+        # current_user. Source it from local DB to avoid stale/missing JWT claim data.
+        normalized["is_superadmin"] = bool(getattr(local_user, "is_superadmin", False))
+        user = normalized
 
     await _enforce_signup_approval(request.url.path, user)
     return user

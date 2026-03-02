@@ -116,6 +116,9 @@ class BusinessSettings(Base):
     worker_queue_paused = Column(Boolean, default=False)
     integrations_enabled = Column(Boolean, default=True, nullable=False)
     integration_provider_overrides = Column(JSON, default={}, nullable=False)
+    ai_workspace_overrides = Column(JSON, default={}, nullable=False)
+    ai_worker_overrides = Column(JSON, default={}, nullable=False)
+    ai_feature_overrides = Column(JSON, default={}, nullable=False)
 
     # ============================================
     # METADATA
@@ -197,4 +200,7 @@ def get_default_settings() -> dict:
         "worker_queue_paused": False,
         "integrations_enabled": True,
         "integration_provider_overrides": {},
+        "ai_workspace_overrides": {},
+        "ai_worker_overrides": {},
+        "ai_feature_overrides": {},
     }

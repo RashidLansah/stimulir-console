@@ -13,6 +13,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 
 export type OpsDomain = 'finance' | 'engineering' | 'growth';
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 
 export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; basePath?: string }) {
   const location = useLocation();
@@ -151,7 +152,7 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
-        if (now - lastVisibleCheckAtRef.current > 5000) {
+        if (now - lastVisibleCheckAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleCheckAtRef.current = now;
           refresh();
         }
@@ -161,6 +162,9 @@ export function MobileOpsShell({ opsDomain, basePath }: { opsDomain: OpsDomain; 
       }
     };
 
+    if (lastVisibleCheckAtRef.current === 0) {
+      lastVisibleCheckAtRef.current = Date.now();
+    }
     handleVisibility();
     document.addEventListener('visibilitychange', handleVisibility);
 

@@ -1,15 +1,21 @@
 from contextlib import asynccontextmanager
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, AsyncEngine
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker, declarative_base
 from sqlalchemy.pool import QueuePool
 from app.core.config import settings
-import asyncio
 import logging
 
 logger = logging.getLogger(__name__)
 
-database_url = settings.DATABASE_URL
-if database_url.startswith("postgresql://"):
+database_url = (settings.DATABASE_URL or "").strip()
+if (
+    (database_url.startswith('"') and database_url.endswith('"'))
+    or (database_url.startswith("'") and database_url.endswith("'"))
+):
+    database_url = database_url[1:-1]
+if database_url.startswith("postgres://"):
+    database_url = database_url.replace("postgres://", "postgresql+asyncpg://", 1)
+elif database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
 pool_size = settings.DB_POOL_SIZE

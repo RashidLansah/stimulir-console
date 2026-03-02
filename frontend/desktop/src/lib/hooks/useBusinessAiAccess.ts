@@ -1,0 +1,322 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import apiClient from '@/lib/api/client';
+import { useBusiness } from '@/lib/business-context';
+
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
+export type AiAccessScope = 'workspace' | 'worker' | 'feature';
+
+export interface AiAccessToggle {
+  scope: AiAccessScope;
+  key: string;
+  label: string;
+  workspace?: OpsWorkspace | null;
+  business_enabled: boolean;
+  platform_enabled: boolean;
+  effective_enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+  accessible: boolean;
+}
+
+export interface BusinessAiAccess {
+  business_profile_id: string;
+  is_superadmin: boolean;
+  default_workspace: OpsWorkspace | null;
+  available_workspaces: OpsWorkspace[];
+  workspaces: AiAccessToggle[];
+  workers: AiAccessToggle[];
+  features: AiAccessToggle[];
+}
+
+const WORKSPACE_ORDER: OpsWorkspace[] = ['finance', 'engineering', 'growth'];
+const AI_ACCESS_REQUEST_TIMEOUT_MS = 8_000;
+const FOCUS_REFRESH_MIN_INTERVAL_MS = 30_000;
+const AI_ACCESS_CACHE_TTL_MS = 10 * 60 * 1000;
+const AI_ACCESS_CACHE_PREFIX = 'stimulir_ai_access_cache_v1:';
+
+const getAiAccessCacheKey = (businessProfileId: string) =>
+  `${AI_ACCESS_CACHE_PREFIX}${businessProfileId}`;
+
+function readCachedAccess(businessProfileId: string): BusinessAiAccess | null {
+  try {
+    const raw = localStorage.getItem(getAiAccessCacheKey(businessProfileId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; data?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts > AI_ACCESS_CACHE_TTL_MS) {
+      localStorage.removeItem(getAiAccessCacheKey(businessProfileId));
+      return null;
+    }
+    return normalizePayload(parsed.data);
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedAccess(businessProfileId: string, data: BusinessAiAccess) {
+  try {
+    localStorage.setItem(
+      getAiAccessCacheKey(businessProfileId),
+      JSON.stringify({ ts: Date.now(), data })
+    );
+  } catch {
+    // Ignore storage failures (private mode/quota/etc).
+  }
+}
+
+function normalizeWorkspace(value: unknown): OpsWorkspace | null {
+  const key = String(value || '').trim().toLowerCase();
+  if (key === 'finance') return 'finance';
+  if (key === 'engineering') return 'engineering';
+  if (key === 'growth') return 'growth';
+  return null;
+}
+
+function normalizeToggle(raw: any): AiAccessToggle {
+  return {
+    scope: (raw?.scope === 'worker' || raw?.scope === 'feature' ? raw.scope : 'workspace') as AiAccessScope,
+    key: String(raw?.key || ''),
+    label: String(raw?.label || raw?.key || ''),
+    workspace: normalizeWorkspace(raw?.workspace),
+    business_enabled: Boolean(raw?.business_enabled),
+    platform_enabled: Boolean(raw?.platform_enabled),
+    effective_enabled: Boolean(raw?.effective_enabled),
+    is_preview: Boolean(raw?.is_preview),
+    superadmin_only: Boolean(raw?.superadmin_only),
+    accessible: Boolean(raw?.accessible),
+  };
+}
+
+function normalizePayload(raw: any): BusinessAiAccess {
+  const workspaces = Array.isArray(raw?.workspaces) ? raw.workspaces.map(normalizeToggle) : [];
+  const workers = Array.isArray(raw?.workers) ? raw.workers.map(normalizeToggle) : [];
+  const features = Array.isArray(raw?.features) ? raw.features.map(normalizeToggle) : [];
+
+  const availableWorkspaceSet = new Set<OpsWorkspace>();
+  for (const item of Array.isArray(raw?.available_workspaces) ? raw.available_workspaces : []) {
+    const key = normalizeWorkspace(item);
+    if (key) availableWorkspaceSet.add(key);
+  }
+
+  for (const row of workspaces) {
+    const key = normalizeWorkspace(row.key);
+    if (key && row.accessible) {
+      availableWorkspaceSet.add(key);
+    }
+  }
+
+  const available_workspaces = WORKSPACE_ORDER.filter((key) => availableWorkspaceSet.has(key));
+  const default_workspace = normalizeWorkspace(raw?.default_workspace) || available_workspaces[0] || null;
+
+  return {
+    business_profile_id: String(raw?.business_profile_id || ''),
+    is_superadmin: Boolean(raw?.is_superadmin),
+    default_workspace,
+    available_workspaces,
+    workspaces,
+    workers,
+    features,
+  };
+}
+
+export function useBusinessAiAccess(options?: { businessProfileId?: string | null; enabled?: boolean }) {
+  const { activeProfile } = useBusiness();
+  const businessProfileId = options?.businessProfileId ?? activeProfile?.id ?? null;
+  const enabled = options?.enabled ?? true;
+
+  const [data, setData] = useState<BusinessAiAccess | null>(null);
+  const [loading, setLoading] = useState<boolean>(Boolean(enabled && businessProfileId));
+  const [error, setError] = useState<string | null>(null);
+  const dataRef = useRef<BusinessAiAccess | null>(null);
+  const lastProfileIdRef = useRef<string | null>(businessProfileId);
+  const lastFetchAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+
+  useEffect(() => {
+    if (!enabled || !businessProfileId) {
+      return;
+    }
+    const cached = readCachedAccess(businessProfileId);
+    if (!cached) {
+      return;
+    }
+    dataRef.current = cached;
+    setData(cached);
+    setLoading(false);
+    setError(null);
+  }, [businessProfileId, enabled]);
+
+  const fetchAccess = useCallback(
+    async (opts?: { background?: boolean }) => {
+      if (!enabled || !businessProfileId) {
+        dataRef.current = null;
+        setData(null);
+        setLoading(false);
+        setError(null);
+        lastProfileIdRef.current = null;
+        return;
+      }
+
+      const profileChanged = lastProfileIdRef.current !== businessProfileId;
+      if (profileChanged) {
+        lastProfileIdRef.current = businessProfileId;
+        const cached = readCachedAccess(businessProfileId);
+        if (cached) {
+          dataRef.current = cached;
+          setData(cached);
+          setLoading(false);
+          setError(null);
+        } else {
+          dataRef.current = null;
+          setData(null);
+        }
+      }
+
+      const hasProfileData =
+        !profileChanged &&
+        dataRef.current?.business_profile_id === businessProfileId;
+      const runInBackground = Boolean(opts?.background && hasProfileData);
+      if (!runInBackground) {
+        setLoading(true);
+      }
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId = controller
+        ? window.setTimeout(() => controller.abort(), AI_ACCESS_REQUEST_TIMEOUT_MS)
+        : null;
+
+      try {
+        const response = await apiClient.get(
+          `/api/v1/business-settings/${businessProfileId}/ai-access`,
+          controller ? { signal: controller.signal } : undefined
+        );
+        const normalized = normalizePayload(response.data);
+        dataRef.current = normalized;
+        setData(normalized);
+        writeCachedAccess(businessProfileId, normalized);
+        setError(null);
+      } catch (err: any) {
+        if (err?.code === 'ERR_CANCELED') {
+          setError('Loading workspace settings timed out. Retrying in background.');
+        } else {
+          setError(String(err?.response?.data?.detail || err?.message || 'Failed to load AI access'));
+        }
+      } finally {
+        if (timeoutId) {
+          window.clearTimeout(timeoutId);
+        }
+        if (!runInBackground) {
+          setLoading(false);
+        }
+        lastFetchAtRef.current = Date.now();
+      }
+    },
+    [businessProfileId, enabled]
+  );
+
+  useEffect(() => {
+    void fetchAccess({ background: true });
+  }, [fetchAccess]);
+
+  useEffect(() => {
+    const handleFocus = () => {
+      if (Date.now() - lastFetchAtRef.current < FOCUS_REFRESH_MIN_INTERVAL_MS) {
+        return;
+      }
+      void fetchAccess({ background: true });
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [fetchAccess]);
+
+  const workspaceMap = useMemo(() => {
+    const map = new Map<OpsWorkspace, AiAccessToggle>();
+    for (const row of data?.workspaces || []) {
+      const key = normalizeWorkspace(row.key);
+      if (key) map.set(key, row);
+    }
+    return map;
+  }, [data?.workspaces]);
+
+  const workerMap = useMemo(() => {
+    const map = new Map<string, AiAccessToggle>();
+    for (const row of data?.workers || []) {
+      if (!row.key) continue;
+      map.set(row.key, row);
+    }
+    return map;
+  }, [data?.workers]);
+
+  const featureMap = useMemo(() => {
+    const map = new Map<string, AiAccessToggle>();
+    for (const row of data?.features || []) {
+      if (!row.key) continue;
+      map.set(row.key, row);
+    }
+    return map;
+  }, [data?.features]);
+
+  const availableWorkspaceDomains = useMemo<OpsWorkspace[]>(() => {
+    if (!data) return ['finance'];
+    if (data.available_workspaces.length > 0) return data.available_workspaces;
+    return [];
+  }, [data]);
+
+  const defaultWorkspace = useMemo<OpsWorkspace>(() => {
+    if (data?.default_workspace) return data.default_workspace;
+    if (availableWorkspaceDomains.length > 0) return availableWorkspaceDomains[0];
+    return 'finance';
+  }, [availableWorkspaceDomains, data?.default_workspace]);
+
+  const isWorkspaceAccessible = useCallback(
+    (workspace: OpsWorkspace) => {
+      if (!data) return workspace === 'finance';
+      const row = workspaceMap.get(workspace);
+      if (!row) return false;
+      return Boolean(row.accessible);
+    },
+    [data, workspaceMap]
+  );
+
+  const isWorkerAccessible = useCallback(
+    (workerKey: string) => {
+      if (!data) return false;
+      const row = workerMap.get(workerKey);
+      if (!row) return false;
+      return Boolean(row.accessible);
+    },
+    [data, workerMap]
+  );
+
+  const isFeatureAccessible = useCallback(
+    (featureKey: string) => {
+      if (!data) return false;
+      const row = featureMap.get(featureKey);
+      if (!row) return false;
+      return Boolean(row.accessible);
+    },
+    [data, featureMap]
+  );
+
+  const getFeature = useCallback((featureKey: string) => featureMap.get(featureKey) || null, [featureMap]);
+  const getWorker = useCallback((workerKey: string) => workerMap.get(workerKey) || null, [workerMap]);
+
+  return {
+    data,
+    loading,
+    error,
+    refresh: () => fetchAccess(),
+    availableWorkspaceDomains,
+    defaultWorkspace,
+    isWorkspaceAccessible,
+    isWorkerAccessible,
+    isFeatureAccessible,
+    getFeature,
+    getWorker,
+  };
+}

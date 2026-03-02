@@ -44,7 +44,7 @@ from app.models.integration import (
 )
 from app.models.task import BusinessProfile, Task, SourceStatus, TaskStatus, TaskType
 from app.models.business_settings import BusinessSettings
-from app.models.user import ProfileMember
+from app.models.user import ProfileMember, User
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
@@ -78,9 +78,9 @@ PROVIDER_DEFS: dict[str, dict[str, Any]] = {
 }
 
 PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
-    "xero": {"enabled": True, "is_preview": False},
-    "quickbooks": {"enabled": True, "is_preview": True},
-    "free_agent": {"enabled": True, "is_preview": True},
+    "xero": {"enabled": True, "is_preview": False, "superadmin_only": False},
+    "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
+    "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
 }
 
 def _normalize_source(raw: str) -> str:
@@ -243,6 +243,7 @@ class ProviderInfo(BaseModel):
     available: bool
     platform_enabled: bool
     is_preview: bool = False
+    superadmin_only: bool = False
     scopes: List[str]
     source: str
 
@@ -428,6 +429,10 @@ def _default_platform_preview(provider: str) -> bool:
     return bool(PROVIDER_DEFAULTS.get(provider, {}).get("is_preview", False))
 
 
+def _default_platform_superadmin_only(provider: str) -> bool:
+    return bool(PROVIDER_DEFAULTS.get(provider, {}).get("superadmin_only", False))
+
+
 async def _is_platform_provider_enabled(db: AsyncSession, provider: str) -> bool:
     if provider not in PROVIDER_DEFS:
         return False
@@ -450,6 +455,40 @@ async def _is_platform_provider_preview(db: AsyncSession, provider: str) -> bool
     return _default_platform_preview(provider) if preview_value is None else bool(preview_value)
 
 
+async def _is_platform_provider_superadmin_only(db: AsyncSession, provider: str) -> bool:
+    if provider not in PROVIDER_DEFS:
+        return False
+    result = await db.execute(
+        select(PlatformIntegrationSetting.superadmin_only).where(PlatformIntegrationSetting.provider == provider)
+    )
+    value = result.scalar_one_or_none()
+    return _default_platform_superadmin_only(provider) if value is None else bool(value)
+
+
+async def _is_user_superadmin(db: AsyncSession, user_id: str) -> bool:
+    try:
+        user_uuid = UUID(user_id)
+    except Exception:
+        return False
+    result = await db.execute(select(User.is_superadmin).where(User.id == user_uuid))
+    value = result.scalar_one_or_none()
+    return bool(value)
+
+
+async def _assert_provider_access(
+    db: AsyncSession,
+    provider: str,
+    current_user: dict,
+) -> None:
+    if not _provider_enabled(provider):
+        raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled")
+    if not await _is_platform_provider_enabled(db, provider):
+        raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled at platform level")
+    if await _is_platform_provider_superadmin_only(db, provider):
+        if not await _is_user_superadmin(db, str(current_user.get("id") or "")):
+            raise HTTPException(status_code=403, detail=f"Provider {provider} is restricted to superadmins")
+
+
 async def _business_integration_state(
     db: AsyncSession,
     business_profile_id: UUID,
@@ -470,7 +509,11 @@ async def _business_integration_state(
     return bool(row[0]), provider_overrides.get(provider, _default_platform_enabled(provider))
 
 
-async def _assert_integration_enabled(db: AsyncSession, connection: NangoConnection) -> None:
+async def _assert_integration_enabled(
+    db: AsyncSession,
+    connection: NangoConnection,
+    current_user: Optional[dict] = None,
+) -> None:
     if not bool(getattr(connection, "enabled", True)):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -494,6 +537,12 @@ async def _assert_integration_enabled(db: AsyncSession, connection: NangoConnect
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Provider {connection.provider} is disabled at platform level",
         )
+    if await _is_platform_provider_superadmin_only(db, connection.provider):
+        if not current_user or not await _is_user_superadmin(db, str(current_user.get("id") or "")):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Provider {connection.provider} is restricted to superadmins",
+            )
 
 
 # =============================================================================
@@ -503,23 +552,26 @@ async def _assert_integration_enabled(db: AsyncSession, connection: NangoConnect
 @router.get("/providers", response_model=List[ProviderInfo])
 async def list_providers(
     db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
 ):
     """
     List all available integration providers.
 
     Returns provider info including availability status and required scopes.
     """
+    is_superadmin = await _is_user_superadmin(db, str(current_user.get("id") or ""))
     rows: list[ProviderInfo] = []
     for key, base in PROVIDER_DEFS.items():
         source = _provider_source(key)
         platform_enabled = await _is_platform_provider_enabled(db, key)
         is_preview = await _is_platform_provider_preview(db, key)
+        superadmin_only = await _is_platform_provider_superadmin_only(db, key)
         if source == "tool_accounting":
             available = _tool_accounting_available() and _provider_enabled(key)
         else:
             nango_cfg = nango_service.SUPPORTED_PROVIDERS.get(key) or {}
             available = bool(nango_cfg.get("available")) and _provider_enabled(key)
-        available = available and platform_enabled
+        available = available and platform_enabled and (is_superadmin or not superadmin_only)
 
         rows.append(
             ProviderInfo(
@@ -529,6 +581,7 @@ async def list_providers(
                 available=available,
                 platform_enabled=platform_enabled,
                 is_preview=is_preview,
+                superadmin_only=superadmin_only,
                 scopes=list(base.get("scopes") or []),
                 source=source,
             )
@@ -582,10 +635,7 @@ async def initiate_connection(
     to complete the authorization. After completion, Nango will redirect
     back and the connection will be established.
     """
-    if not _provider_enabled(request.provider):
-        raise HTTPException(status_code=400, detail=f"Provider {request.provider} is disabled")
-    if not await _is_platform_provider_enabled(db, request.provider):
-        raise HTTPException(status_code=400, detail=f"Provider {request.provider} is disabled at platform level")
+    await _assert_provider_access(db, request.provider, current_user)
 
     source = _provider_source(request.provider)
 
@@ -696,10 +746,7 @@ async def handle_oauth_callback(
                    f"Only one accounting integration is allowed per business."
         )
 
-    if not _provider_enabled(provider):
-        raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled")
-    if not await _is_platform_provider_enabled(db, provider):
-        raise HTTPException(status_code=400, detail=f"Provider {provider} is disabled at platform level")
+    await _assert_provider_access(db, provider, current_user)
 
     source = _provider_source(provider)
     if source == "tool_accounting":
@@ -924,6 +971,7 @@ async def verify_nango_connection(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Provider {provider} is not routed through Nango",
         )
+    await _assert_provider_access(db, provider, current_user)
 
     # Verify user has access to business profile
     await get_user_business_profile(db, current_user["id"], business_profile_id)
@@ -1154,7 +1202,7 @@ async def trigger_resync(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Cannot sync - connection status is {connection.status}"
         )
-    await _assert_integration_enabled(db, connection)
+    await _assert_integration_enabled(db, connection, current_user)
 
     # Create telemetry record
     telemetry = SyncTelemetry(
@@ -1348,7 +1396,7 @@ async def get_bank_transactions(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
-    await _assert_integration_enabled(db, connection)
+    await _assert_integration_enabled(db, connection, current_user)
 
     try:
         source = _connection_source(connection)
@@ -1412,7 +1460,7 @@ async def get_invoices(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
-    await _assert_integration_enabled(db, connection)
+    await _assert_integration_enabled(db, connection, current_user)
 
     try:
         source = _connection_source(connection)
@@ -1464,7 +1512,7 @@ async def get_contacts(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
-    await _assert_integration_enabled(db, connection)
+    await _assert_integration_enabled(db, connection, current_user)
 
     try:
         source = _connection_source(connection)
@@ -1512,7 +1560,7 @@ async def get_organisation(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Connection is not active"
         )
-    await _assert_integration_enabled(db, connection)
+    await _assert_integration_enabled(db, connection, current_user)
 
     try:
         source = _connection_source(connection)

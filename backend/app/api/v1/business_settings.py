@@ -171,6 +171,33 @@ class ExtensionSettingsOut(BaseModel):
     audit: Dict[str, Any]
 
 
+AiAccessScope = Literal["workspace", "worker", "feature"]
+AiAccessWorkspaceKey = Literal["finance", "engineering", "growth"]
+
+
+class AiAccessToggleOut(BaseModel):
+    scope: AiAccessScope
+    key: str
+    label: str
+    workspace: Optional[str] = None
+    business_enabled: bool
+    platform_enabled: bool
+    effective_enabled: bool
+    is_preview: bool = False
+    superadmin_only: bool = False
+    accessible: bool
+
+
+class BusinessAiAccessOut(BaseModel):
+    business_profile_id: UUID
+    is_superadmin: bool
+    default_workspace: Optional[AiAccessWorkspaceKey] = None
+    available_workspaces: List[AiAccessWorkspaceKey]
+    workspaces: List[AiAccessToggleOut]
+    workers: List[AiAccessToggleOut]
+    features: List[AiAccessToggleOut]
+
+
 # ============================================
 # HELPER FUNCTIONS
 # ============================================
@@ -342,6 +369,30 @@ def serialize_business_settings(settings: BusinessSettings) -> BusinessSettingsO
     )
 
 
+def _is_superadmin_claim(current_user: Dict[str, Any]) -> bool:
+    raw = current_user.get("is_superadmin")
+    if raw is None:
+        metadata = current_user.get("metadata")
+        if isinstance(metadata, dict):
+            raw = metadata.get("is_superadmin")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(raw)
+
+
+def _coerce_workspace_key(value: Any) -> Optional[AiAccessWorkspaceKey]:
+    key = str(value or "").strip().lower()
+    if key == "finance":
+        return "finance"
+    if key == "engineering":
+        return "engineering"
+    if key == "growth":
+        return "growth"
+    return None
+
+
 # ============================================
 # API ENDPOINTS
 # ============================================
@@ -434,6 +485,111 @@ async def get_extension_settings(
             "financeMode": str(settings.audit_mode_finance or "timeline"),
             "growthMode": str(settings.audit_mode_growth or "timeline"),
         },
+    )
+
+
+@router.get("/{business_profile_id}/ai-access", response_model=BusinessAiAccessOut)
+async def get_business_ai_access(
+    business_profile_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """
+    Resolve effective AI workspace/worker/feature access for the current user.
+
+    This is the non-admin runtime source of truth used by desktop/mobile clients
+    to avoid hardcoded workspace/feature gating.
+    """
+    await check_business_access(db, business_profile_id, current_user["id"])
+    settings = await get_or_create_settings(db, business_profile_id)
+    is_superadmin = _is_superadmin_claim(current_user)
+
+    # Keep runtime computation aligned with Overlord admin controls.
+    # Imported lazily to avoid circular imports at module load time.
+    from app.api.v1 import admin as admin_api
+
+    workspace_platform = await admin_api._get_platform_ai_settings_map(db, "workspace")
+    worker_platform = await admin_api._get_platform_ai_settings_map(db, "worker")
+    feature_platform = await admin_api._get_platform_ai_settings_map(db, "feature")
+
+    workspace_rows = admin_api._compute_business_ai_scope_rows(
+        "workspace",
+        admin_api._resolve_business_ai_overrides(settings, "workspace"),
+        workspace_platform,
+    )
+    worker_rows = admin_api._compute_business_ai_scope_rows(
+        "worker",
+        admin_api._resolve_business_ai_overrides(settings, "worker"),
+        worker_platform,
+    )
+    feature_rows = admin_api._compute_business_ai_scope_rows(
+        "feature",
+        admin_api._resolve_business_ai_overrides(settings, "feature"),
+        feature_platform,
+    )
+
+    workspace_access_map: Dict[str, bool] = {}
+
+    def map_rows(scope: AiAccessScope, rows: List[Dict[str, Any]]) -> List[AiAccessToggleOut]:
+        output: List[AiAccessToggleOut] = []
+        for row in rows:
+            key = str(row.get("key") or "").strip()
+            superadmin_only = bool(row.get("superadmin_only", False))
+            role_access = (not superadmin_only) or is_superadmin
+            effective_enabled = bool(row.get("effective_enabled", False))
+
+            if scope == "workspace":
+                parent_workspace_access = True
+            else:
+                workspace_key = _coerce_workspace_key(row.get("workspace"))
+                parent_workspace_access = (
+                    workspace_access_map.get(workspace_key, False)
+                    if workspace_key is not None
+                    else True
+                )
+
+            accessible = effective_enabled and role_access and parent_workspace_access
+            if scope == "workspace":
+                workspace_access_map[key] = accessible
+
+            output.append(
+                AiAccessToggleOut(
+                    scope=scope,
+                    key=key,
+                    label=str(row.get("label") or key.replace("_", " ").title()),
+                    workspace=row.get("workspace"),
+                    business_enabled=bool(row.get("business_enabled", False)),
+                    platform_enabled=bool(row.get("platform_enabled", False)),
+                    effective_enabled=effective_enabled,
+                    is_preview=bool(row.get("is_preview", False)),
+                    superadmin_only=superadmin_only,
+                    accessible=accessible,
+                )
+            )
+        return output
+
+    workspace_out = map_rows("workspace", workspace_rows)
+    worker_out = map_rows("worker", worker_rows)
+    feature_out = map_rows("feature", feature_rows)
+
+    available_workspaces: List[AiAccessWorkspaceKey] = []
+    for row in workspace_out:
+        if not row.accessible:
+            continue
+        workspace_key = _coerce_workspace_key(row.key)
+        if workspace_key and workspace_key not in available_workspaces:
+            available_workspaces.append(workspace_key)
+
+    default_workspace = available_workspaces[0] if available_workspaces else None
+
+    return BusinessAiAccessOut(
+        business_profile_id=business_profile_id,
+        is_superadmin=is_superadmin,
+        default_workspace=default_workspace,
+        available_workspaces=available_workspaces,
+        workspaces=workspace_out,
+        workers=worker_out,
+        features=feature_out,
     )
 
 

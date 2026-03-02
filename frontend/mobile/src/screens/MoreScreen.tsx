@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -10,6 +10,7 @@ import { useMonthScope } from '../state/month-scope';
 import { colors, radii, spacing, typography } from '../lib/theme';
 import type { MoreStackParamList } from '../navigation/types';
 import { Icon } from '../components/mobile/Icon';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 
 type Nav = NativeStackNavigationProp<MoreStackParamList, 'MoreHome'>;
 
@@ -21,11 +22,25 @@ export function MoreScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
+  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible } = useBusinessAiAccess();
 
   const monthTitle = useMemo(
     () => new Date(monthScope.year, monthScope.month - 1, 1).toLocaleString(undefined, { month: 'long', year: 'numeric' }),
     [monthScope.month, monthScope.year]
   );
+  const workspaceOptions = useMemo(
+    () =>
+      availableWorkspaces.map((value) => ({
+        value,
+        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
+      })),
+    [availableWorkspaces]
+  );
+
+  useEffect(() => {
+    if (isWorkspaceAccessible(opsDomain)) return;
+    void setOpsDomain(defaultWorkspace);
+  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -75,11 +90,7 @@ export function MoreScreen() {
             <View style={styles.workspaceBlock}>
               <Text style={styles.opsLabel}>OPS WORKSPACE</Text>
               <View style={styles.domainRow}>
-                {([
-                  ['finance', 'Finance'],
-                  ['engineering', 'Engineering'],
-                  ['growth', 'Growth'],
-                ] as const).map(([value, label]) => {
+                {workspaceOptions.map(({ value, label }) => {
                   const active = value === opsDomain;
                   return (
                     <TouchableOpacity

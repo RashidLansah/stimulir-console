@@ -17,7 +17,8 @@ import {
   Monitor,
   Terminal,
   LayoutGrid,
-  SplitSquareHorizontal
+  SplitSquareHorizontal,
+  X
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Task } from './TaskCard';
@@ -28,6 +29,48 @@ import { ExecutionTimeline } from './ExecutionTimeline';
 import { ResearchTimeline } from './ResearchTimeline';
 import { ScreenshotViewer } from './ScreenshotViewer';
 import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
+
+type ManagedAuthProvider = 'xero' | 'google' | 'unknown';
+
+function normalizeManagedAuthProvider(value: unknown): ManagedAuthProvider {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'xero' || normalized === 'google') return normalized;
+  return 'unknown';
+}
+
+function inferManagedAuthProvider(params: {
+  explicitProvider?: unknown;
+  authProbeFinalUrl?: unknown;
+  blockedReason?: unknown;
+  taskType?: unknown;
+}): ManagedAuthProvider {
+  const explicit = normalizeManagedAuthProvider(params.explicitProvider);
+  if (explicit !== 'unknown') return explicit;
+
+  const probeUrl = String(params.authProbeFinalUrl || '').trim().toLowerCase();
+  if (probeUrl.includes('accounts.google.com') || probeUrl.includes('mail.google.com') || probeUrl.includes('calendar.google.com')) {
+    return 'google';
+  }
+  if (probeUrl.includes('xero.com')) {
+    return 'xero';
+  }
+
+  const blockedReason = String(params.blockedReason || '').trim().toLowerCase();
+  if (blockedReason.includes('gmail') || blockedReason.includes('google')) return 'google';
+  if (blockedReason.includes('xero')) return 'xero';
+
+  const taskType = String(params.taskType || '').trim().toLowerCase();
+  if (taskType === 'bank_transaction') return 'google';
+  if (taskType === 'bookkeeping' || taskType === 'reconciliation') return 'xero';
+
+  return 'unknown';
+}
+
+function providerDisplayName(provider: ManagedAuthProvider): string {
+  if (provider === 'google') return 'Google';
+  if (provider === 'xero') return 'Xero';
+  return 'Session';
+}
 
 interface ExecutionDetail {
   task_id: string;
@@ -102,6 +145,7 @@ interface ExecutionDetail {
   auth_probe_at?: string | null;
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
+  managed_auth_provider?: 'xero' | 'google' | 'unknown' | string;
   browser_context_request_id?: string | null;
   bookkeeper_evidence?: Record<string, unknown> | null;
   completion_gate?: 'browser_verification' | 'json' | 'evidence' | 'none';
@@ -133,6 +177,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const resolvedTaskType = executionDetail?.task_type || task.type;
   const isBookkeeperTask = resolvedTaskType === 'bookkeeping' || resolvedTaskType === 'reconciliation';
   const isTimelineTask = isBookkeeperTask || resolvedTaskType === 'bank_transaction';
+
+  const handleClose = () => {
+    setManagedAuthOpen(false);
+    onClose();
+  };
 
   // Fetch execution details
   const fetchExecutionDetail = async (): Promise<ExecutionDetail | null> => {
@@ -213,7 +262,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        handleClose();
       }
     };
 
@@ -274,6 +323,13 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
   const reauthRequired = !!executionDetail?.reauth_handoff_required;
   const authProfileState = executionDetail?.auth_profile_state || 'unknown';
   const authPolicy = executionDetail?.auth_policy || 'session_only';
+  const managedAuthProvider = inferManagedAuthProvider({
+    explicitProvider: executionDetail?.managed_auth_provider,
+    authProbeFinalUrl: executionDetail?.auth_probe_final_url,
+    blockedReason: executionDetail?.blocked_reason,
+    taskType: executionDetail?.task_type || task?.type,
+  });
+  const managedAuthProviderName = providerDisplayName(managedAuthProvider);
   // Even if the request id is temporarily missing, allow the CTA so we can refetch and resolve it.
   const canTakeover = reauthRequired || !!executionDetail?.browser_context_request_id;
 
@@ -336,7 +392,6 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
         <div
           className="fixed inset-0 z-[9999]"
           style={{ isolation: 'isolate' }}
-          onClick={onClose}
         >
           {/* Backdrop */}
           <motion.div
@@ -344,6 +399,10 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="absolute inset-0 bg-black/80 backdrop-blur-md"
+            onPointerDown={handleClose}
+            onClick={handleClose}
+            data-testid="live-session-backdrop"
+            aria-hidden="true"
           />
 
           {/* Modal */}
@@ -352,8 +411,11 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
             className="absolute inset-0 flex items-center justify-center p-4"
+            onPointerDown={handleClose}
+            onClick={handleClose}
           >
             <div
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
               className="bg-card rounded-2xl shadow-2xl border border-border overflow-hidden flex flex-col w-full max-w-4xl h-[80vh]"
             >
@@ -506,6 +568,22 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                   <div className="px-2 py-1 bg-secondary/50 rounded text-[10px] text-muted-foreground font-medium tracking-wide">
                     ESC to close
                   </div>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      handleClose();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleClose();
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:text-foreground hover:bg-secondary"
+                    aria-label="Close live session modal"
+                    title="Close"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               </div>
 
@@ -772,7 +850,7 @@ export function LiveSessionModal({ isOpen, onClose, task }: LiveSessionModalProp
                           Session refresh required ({executionDetail?.blocked_reason || 'auth challenge'}). Automation is paused.
                         </p>
                         <p className="text-[11px] text-amber-700 mt-0.5">
-                          Profile: {authProfileState} • Policy: {authPolicy}
+                          Profile: {authProfileState} • Policy: {authPolicy} • Provider: {managedAuthProviderName}
                         </p>
                         <div className="mt-2 flex flex-wrap items-center gap-2 min-w-0">
                           <button

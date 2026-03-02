@@ -66,6 +66,7 @@ interface PlatformProviderToggleState {
   provider: string;
   enabled: boolean;
   is_preview: boolean;
+  superadmin_only: boolean;
 }
 
 const ACCOUNTING_PROVIDER_META: Record<string, { blurb: string }> = {
@@ -408,6 +409,7 @@ export function BusinessProfileEditor({
             provider,
             enabled: Boolean(row?.enabled),
             is_preview: Boolean(row?.is_preview),
+            superadmin_only: Boolean(row?.superadmin_only),
           };
         }
         setPlatformProviderToggles(next);
@@ -935,11 +937,12 @@ export function BusinessProfileEditor({
   const handleInvite = async () => {
     if (!profile || !inviteEmail) return;
     try {
-      await apiClient.post(`/api/v1/business-profiles/${profile.id}/members`, {
+      const response = await apiClient.post(`/api/v1/business-profiles/${profile.id}/members`, {
         email: inviteEmail,
         role: inviteRole
       });
-      addToast(`Invitation sent to ${inviteEmail}`, 'success');
+      const message = response.data?.message || `Invitation sent to ${inviteEmail}`;
+      addToast(message, 'success');
       setInviteEmail('');
       fetchMembers();
     } catch (error: any) {
@@ -1229,7 +1232,7 @@ export function BusinessProfileEditor({
                     </button>
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-2">
-                    Note: Users must have signed into Stimulir at least once to be invited.
+                    If they have not signed up yet, we will email an invite and auto-add them to this team after signup.
                   </p>
                 </div>
 
@@ -1312,10 +1315,12 @@ export function BusinessProfileEditor({
                       {providers.map((provider) => {
                         const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
                         const isPreview = Boolean(provider.is_preview);
+                        const superadminOnly = Boolean(provider.superadmin_only);
                         const status = getAccountingProviderStatus(provider);
                         const isNango = (provider.source ?? 'nango') === 'nango';
-                        const canConnect = Boolean(provider.available && !integration);
-                        const canSwitch = Boolean(provider.available && integration && !isCurrent);
+                        const canUseProvider = !superadminOnly || isOverlord;
+                        const canConnect = Boolean(provider.available && canUseProvider && !integration);
+                        const canSwitch = Boolean(provider.available && canUseProvider && integration && !isCurrent);
                         const canSync = Boolean(isCurrent && integration?.status === 'active');
                         const connectedAt = isCurrent ? integration?.connected_at : undefined;
                         const lastSyncAt = isCurrent ? integration?.last_sync_at : undefined;
@@ -1362,6 +1367,11 @@ export function BusinessProfileEditor({
                                       {isPreview ? (
                                         <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
                                           Preview
+                                        </span>
+                                      ) : null}
+                                      {superadminOnly ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                          Superadmin only
                                         </span>
                                       ) : null}
                                     </div>
@@ -1468,7 +1478,11 @@ export function BusinessProfileEditor({
                                   disabled
                                   className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
                                 >
-                                  {provider.available ? 'Connect' : 'Disabled'}
+                                  {superadminOnly && !isOverlord
+                                    ? 'Superadmin only'
+                                    : provider.available
+                                      ? 'Connect'
+                                      : 'Disabled'}
                                 </button>
                               )}
                             </div>
@@ -1498,9 +1512,11 @@ export function BusinessProfileEditor({
                       const meta = MAIL_PROVIDER_META[provider];
                       const providerToggle = platformProviderToggles[provider];
                       const isPreview = providerToggle?.is_preview ?? meta.preview;
+                      const superadminOnly = providerToggle?.superadmin_only ?? false;
                       const providerEnabled = providerToggle?.enabled ?? (provider === 'gmail');
+                      const providerAccessible = providerEnabled && (!superadminOnly || isOverlord);
                       const mailStatus = mailStatuses[provider] || { status: 'not_connected', connected_email: null };
-                      const isConnected = providerEnabled && mailStatus.status === 'connected';
+                      const isConnected = providerAccessible && mailStatus.status === 'connected';
                       const isConnectingMail = connectingMailProvider === provider;
                       return (
                         <div
@@ -1532,6 +1548,11 @@ export function BusinessProfileEditor({
                                         Preview
                                       </span>
                                     ) : null}
+                                    {superadminOnly ? (
+                                      <span className="rounded-md border border-border bg-secondary/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                        Superadmin only
+                                      </span>
+                                    ) : null}
                                   </div>
                                   <p className="text-xs text-muted-foreground">{meta.blurb}</p>
                                 </div>
@@ -1550,7 +1571,13 @@ export function BusinessProfileEditor({
                                   </span>
                                 ) : (
                                   <span className="rounded-md border border-border bg-secondary/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                                    {!providerEnabled ? 'Disabled' : isConnected ? 'Connected' : 'Not connected'}
+                                    {!providerEnabled
+                                      ? 'Disabled'
+                                      : superadminOnly && !isOverlord
+                                        ? 'Superadmin only'
+                                        : isConnected
+                                          ? 'Connected'
+                                          : 'Not connected'}
                                   </span>
                                 )}
                                 {!isPreview && mailStatus.connected_email ? (
@@ -1571,6 +1598,14 @@ export function BusinessProfileEditor({
                                 className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
                               >
                                 Disabled
+                              </button>
+                            ) : superadminOnly && !isOverlord ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full sm:w-auto px-4 py-2 bg-secondary text-muted-foreground rounded-lg text-sm font-medium cursor-not-allowed"
+                              >
+                                Superadmin only
                               </button>
                             ) : isConnected ? (
                               <button

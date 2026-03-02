@@ -19,6 +19,10 @@ function isAdminRoute(path: string): boolean {
   return path === '/admin' || path.startsWith('/admin/');
 }
 
+function isOpsOrMobileRoute(path: string): boolean {
+  return path.startsWith('/ops/') || path.startsWith('/mobile/');
+}
+
 export function toPathWithSearchAndHash(input: {
   pathname?: string;
   search?: string;
@@ -125,4 +129,12 @@ export function resolvePostAuthPath(state: unknown): string {
   const fromState = resolvePathFromRouterState(state);
   if (fromState) return fromState;
   return readReturnTo() || readLastRoute() || resolveDomainFallbackPath();
+}
+
+export function resolveBackToAppPath(): string {
+  const lastRoute = readLastRoute();
+  if (lastRoute && isOpsOrMobileRoute(lastRoute)) {
+    return lastRoute;
+  }
+  return resolveDomainFallbackPath();
 }

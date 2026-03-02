@@ -11,17 +11,26 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
 from app.api.v1.business_settings import check_business_access
 from app.core.config import settings
 from app.core.database import get_db
+from app.models.business_settings import BusinessSettings
+from app.models.integration import PlatformIntegrationSetting
 from app.models.task import Task, TaskStatus, TaskType
+from app.models.user import User
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+MAIL_PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
+    "gmail": {"enabled": True, "superadmin_only": False},
+    "outlook": {"enabled": False, "superadmin_only": False},
+}
 
 
 class ArtifactEmailSendIn(BaseModel):
@@ -122,15 +131,82 @@ async def _mailcli_get(path: str, *, params: dict[str, Any] | None = None) -> di
         return resp.json()
 
 
+def _normalize_provider_overrides(raw_value: Any) -> dict[str, bool]:
+    if not isinstance(raw_value, dict):
+        return {}
+    cleaned: dict[str, bool] = {}
+    for key, value in raw_value.items():
+        provider = str(key).strip().lower()
+        if provider in {"gmail", "outlook"}:
+            cleaned[provider] = bool(value)
+    return cleaned
+
+
+async def _is_user_superadmin(db: AsyncSession, user_id: str) -> bool:
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception:
+        return False
+    result = await db.execute(select(User.is_superadmin).where(User.id == user_uuid))
+    return bool(result.scalar_one_or_none())
+
+
+async def _assert_mail_provider_access(
+    db: AsyncSession,
+    provider: str,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> None:
+    defaults = MAIL_PROVIDER_DEFAULTS.get(provider, {"enabled": False, "superadmin_only": False})
+    settings_row = (
+        await db.execute(
+            select(
+                PlatformIntegrationSetting.enabled,
+                PlatformIntegrationSetting.superadmin_only,
+            ).where(PlatformIntegrationSetting.provider == provider)
+        )
+    ).first()
+    platform_enabled = bool(defaults["enabled"]) if settings_row is None else bool(settings_row[0])
+    superadmin_only = bool(defaults["superadmin_only"]) if settings_row is None else bool(settings_row[1])
+    if not platform_enabled:
+        raise HTTPException(status_code=403, detail=f"{provider} is disabled at platform level")
+
+    business_row = (
+        await db.execute(
+            select(
+                BusinessSettings.integrations_enabled,
+                BusinessSettings.integration_provider_overrides,
+            ).where(BusinessSettings.business_profile_id == business_profile_id)
+        )
+    ).first()
+    business_enabled = True if business_row is None else bool(business_row[0])
+    provider_overrides = {} if business_row is None else _normalize_provider_overrides(business_row[1])
+    provider_enabled_for_business = provider_overrides.get(provider, bool(defaults["enabled"]))
+    if not business_enabled:
+        raise HTTPException(status_code=403, detail="Integrations are disabled for this business")
+    if not provider_enabled_for_business:
+        raise HTTPException(status_code=403, detail=f"{provider} is disabled for this business")
+
+    if superadmin_only and not await _is_user_superadmin(db, str(current_user.get("id") or "")):
+        raise HTTPException(status_code=403, detail=f"{provider} is restricted to superadmins")
+
+
 @router.post("/oauth/gmail/authorize-url")
 async def gmail_authorize_url(
     payload: dict[str, Any],
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     business_profile_id = payload.get("business_profile_id")
     referrer_url = payload.get("referrer_url")
     if not business_profile_id:
         raise HTTPException(status_code=400, detail="business_profile_id required")
+    try:
+        business_uuid = UUID(str(business_profile_id))
+    except Exception:
+        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
+    await check_business_access(db, business_uuid, current_user["id"])
+    await _assert_mail_provider_access(db, "gmail", business_uuid, current_user)
 
     out = await _mailcli_post(
         "/internal/oauth/gmail/authorize-url",
@@ -146,12 +222,19 @@ async def gmail_authorize_url(
 @router.post("/oauth/outlook/authorize-url")
 async def outlook_authorize_url(
     payload: dict[str, Any],
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     business_profile_id = payload.get("business_profile_id")
     referrer_url = payload.get("referrer_url")
     if not business_profile_id:
         raise HTTPException(status_code=400, detail="business_profile_id required")
+    try:
+        business_uuid = UUID(str(business_profile_id))
+    except Exception:
+        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
+    await check_business_access(db, business_uuid, current_user["id"])
+    await _assert_mail_provider_access(db, "outlook", business_uuid, current_user)
 
     out = await _mailcli_post(
         "/internal/oauth/outlook/authorize-url",
@@ -231,13 +314,19 @@ async def send_artifact_email(
 async def oauth_status(
     provider: str,
     business_profile_id: str,
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    _ = current_user
     if provider not in {"gmail", "outlook"}:
         raise HTTPException(status_code=400, detail="provider must be gmail|outlook")
     if not business_profile_id:
         raise HTTPException(status_code=400, detail="business_profile_id required")
+    try:
+        business_uuid = UUID(str(business_profile_id))
+    except Exception:
+        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
+    await check_business_access(db, business_uuid, current_user["id"])
+    await _assert_mail_provider_access(db, provider, business_uuid, current_user)
 
     out = await _mailcli_get(
         f"/internal/oauth/{provider}/status",
@@ -253,6 +342,7 @@ async def oauth_status(
 async def oauth_disconnect(
     provider: str,
     payload: dict[str, Any],
+    db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
     if provider not in {"gmail", "outlook"}:
@@ -260,6 +350,12 @@ async def oauth_disconnect(
     business_profile_id = payload.get("business_profile_id")
     if not business_profile_id:
         raise HTTPException(status_code=400, detail="business_profile_id required")
+    try:
+        business_uuid = UUID(str(business_profile_id))
+    except Exception:
+        raise HTTPException(status_code=400, detail="business_profile_id must be a valid UUID")
+    await check_business_access(db, business_uuid, current_user["id"])
+    await _assert_mail_provider_access(db, provider, business_uuid, current_user)
     out = await _mailcli_post(
         f"/internal/oauth/{provider}/disconnect",
         json_body={

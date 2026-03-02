@@ -9,6 +9,8 @@ import { AgentInputForm } from '../context/AgentInputForm';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
 
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
   const date = new Date(dateString);
@@ -149,12 +151,16 @@ export function NotificationBell({ onOpenTask }: NotificationBellProps) {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
-        if (now - lastVisibleFetchAtRef.current > 5000) {
+        if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleFetchAtRef.current = now;
           fetchUnreadCount();
         }
       }
     };
+
+    if (lastVisibleFetchAtRef.current === 0) {
+      lastVisibleFetchAtRef.current = Date.now();
+    }
 
     if (document.visibilityState === 'visible') {
       fetchUnreadCount();

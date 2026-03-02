@@ -16,6 +16,7 @@ import type { Task } from '@/components/tasks/TaskCard';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import type { PipelineStage } from '@/lib/types/growth';
+import { useBusinessAiAccess, type OpsWorkspace } from '@/lib/hooks/useBusinessAiAccess';
 
 function monthLabel(monthKey: string) {
   const [yy, mm] = monthKey.split('-').map((v) => Number(v));
@@ -41,6 +42,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { activeProfile, profiles, setActiveProfile } = useBusiness();
+  const { availableWorkspaceDomains } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
 
@@ -230,6 +232,14 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
   };
 
   const headerTitle = activeProfile?.name || 'Business';
+  const workspaceOptions = useMemo(
+    () =>
+      availableWorkspaceDomains.map((id) => ({
+        id,
+        label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
+      })),
+    [availableWorkspaceDomains]
+  );
 
   useEffect(() => {
     try {
@@ -696,12 +706,17 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                   <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
                     Ops workspace
                   </div>
-                  <div className="mt-2 grid grid-cols-3 gap-2">
-                    {([
-                      ['finance', 'Finance'],
-                      ['engineering', 'Engineering'],
-                      ['growth', 'Growth'],
-                    ] as Array<[OpsDomain, string]>).map(([id, label]) => {
+                  <div
+                    className={cn(
+                      'mt-2 grid gap-2',
+                      workspaceOptions.length <= 1
+                        ? 'grid-cols-1'
+                        : workspaceOptions.length === 2
+                          ? 'grid-cols-2'
+                          : 'grid-cols-3'
+                    )}
+                  >
+                    {workspaceOptions.map(({ id, label }) => {
                       const active = opsDomain === id;
                       const rootPrefix = basePath.startsWith('/mobile/') ? '/mobile' : '/ops';
                       return (
@@ -710,7 +725,7 @@ export function MobileHome({ opsDomain }: { opsDomain: OpsDomain }) {
                           type="button"
                           onClick={() => {
                             setBusinessOpen(false);
-                            navigate(`${rootPrefix}/${id}`);
+                            navigate(`${rootPrefix}/${id as OpsWorkspace}`);
                           }}
                           className={cn(
                             'rounded-xl border px-2 py-2 text-xs font-bold transition-colors',

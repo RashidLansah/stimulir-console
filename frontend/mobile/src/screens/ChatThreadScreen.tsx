@@ -41,6 +41,7 @@ import { useMonthScope, monthScopeKey } from '../state/month-scope';
 import { useProfiles } from '../state/profile';
 import type { Task } from '../types/api';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '../lib/growth-board-mapper';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -170,6 +171,22 @@ function toolTagLabel(tag: ToolTag): string {
 
 function canonicalizeToolTag(tag: ToolTag): ToolTag {
   return tag;
+}
+
+function appendStreamChunk(accumulated: string, incoming: string): string {
+  const next = String(incoming || '');
+  if (!next) return accumulated;
+  if (!accumulated) return next;
+  if (next.startsWith(accumulated)) return next;
+  if (accumulated.endsWith(next)) return accumulated;
+
+  const maxOverlap = Math.min(accumulated.length, next.length);
+  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+    if (accumulated.slice(-overlap) === next.slice(0, overlap)) {
+      return accumulated + next.slice(overlap);
+    }
+  }
+  return accumulated + next;
 }
 
 function parseMentionedTools(input: string, domain: 'finance' | 'engineering' | 'growth'): ToolTag[] {
@@ -422,6 +439,7 @@ export function ChatThreadScreen() {
   const sendInFlightRef = useRef(false);
   const { monthScope } = useMonthScope();
   const { profiles, selectedProfileId } = useProfiles();
+  const { isWorkerAccessible } = useBusinessAiAccess(selectedProfileId);
 
   const mode: 'new' | 'session' = route.name === 'ChatThreadSession' ? 'session' : 'new';
   const routeDomain = normalizeOpsDomain(route.params?.opsDomain || 'finance');
@@ -468,7 +486,15 @@ export function ChatThreadScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId)?.name || 'All businesses',
     [profiles, selectedProfileId]
   );
-  const toolsIntended = useMemo(() => toolsIntendedForDomain(routeDomain), [routeDomain]);
+  const toolsIntended = useMemo(() => {
+    if (routeDomain !== 'growth') return toolsIntendedForDomain(routeDomain);
+    const tools: ToolTag[] = ['notion'];
+    if (isWorkerAccessible('growth_radar')) tools.push('growth_radar');
+    if (isWorkerAccessible('market_simulation')) tools.push('growth_experiment');
+    if (isWorkerAccessible('growth_worker')) tools.push('growth_apply_lead');
+    return tools;
+  }, [isWorkerAccessible, routeDomain]);
+  const allowedToolSet = useMemo(() => new Set<ToolTag>(toolsIntended.map(canonicalizeToolTag)), [toolsIntended]);
 
   useEffect(() => {
     const allowed = new Set<ToolTag>(toolsIntended);
@@ -668,7 +694,9 @@ export function ChatThreadScreen() {
         return;
       }
 
-      const mentionedTools = parseMentionedTools(text, routeDomain);
+      const mentionedTools = parseMentionedTools(text, routeDomain).filter(
+        (tool) => allowedToolSet.has(canonicalizeToolTag(tool))
+      );
       const effectiveToolsIntended = Array.from(new Set<ToolTag>([
         ...toolsIntended.map(canonicalizeToolTag),
         ...selectedTools.map(canonicalizeToolTag),
@@ -757,8 +785,10 @@ export function ChatThreadScreen() {
         await simpleChatStream({
           request: requestPayload,
           onChunk: (chunk) => {
-            if (String(chunk || '').trim()) assistantHasSubstantiveOutput = true;
-            streamed += chunk;
+            const chunkText = String(chunk || '');
+            if (chunkText.trim()) assistantHasSubstantiveOutput = true;
+
+            streamed = appendStreamChunk(streamed, chunkText);
             syncAssistant();
           },
           onEvent: (event) => {
@@ -774,7 +804,7 @@ export function ChatThreadScreen() {
             if (type === 'reasoning_delta') {
               const delta = String(event?.reasoning || event?.data?.reasoning || '');
               if (delta) {
-                reasoning += delta;
+                reasoning = appendStreamChunk(reasoning, delta);
                 if (delta.trim()) assistantHasSubstantiveOutput = true;
               }
               if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
@@ -894,11 +924,12 @@ export function ChatThreadScreen() {
     sending,
     sessionId,
     taskAttachments,
+    allowedToolSet,
     toolsIntended,
   ]);
 
   const toolItems = useMemo(() => {
-    const items: ToolItem[] = [
+    let items: ToolItem[] = [
       {
         id: 'developer',
         name: 'Developer Worker',
@@ -974,10 +1005,11 @@ export function ChatThreadScreen() {
         }
       );
     }
+    items = items.filter((item) => allowedToolSet.has(canonicalizeToolTag(item.tag)));
     const query = toolQuery.trim().toLowerCase();
     if (!query) return items;
     return items.filter((item) => `${item.name} ${item.handle} ${item.desc}`.toLowerCase().includes(query));
-  }, [routeDomain, toolQuery]);
+  }, [allowedToolSet, routeDomain, toolQuery]);
 
   const navigateTab = useCallback(
     (tab: BottomTabKey) => {

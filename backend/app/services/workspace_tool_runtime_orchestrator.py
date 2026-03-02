@@ -393,6 +393,25 @@ class WorkspaceToolRuntimeOrchestrator:
             yield self._sse({"type": "done"})
             return
 
+        def _extract_text_from_item_payload(payload: Any) -> str:
+            if not isinstance(payload, dict):
+                return ""
+            content = payload.get("content")
+            if not isinstance(content, list):
+                return ""
+            parts: List[str] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if str(part.get("type") or "").strip().lower() == "text":
+                    text = part.get("text")
+                    if isinstance(text, str) and text:
+                        parts.append(text)
+            return "".join(parts)
+
+        def _contains_artifact_markup(text: str) -> bool:
+            return "<antartifact" in str(text or "").lower()
+
         try:
             sandbox_timeout_seconds = max(
                 15,
@@ -402,6 +421,9 @@ class WorkspaceToolRuntimeOrchestrator:
                 10,
                 int(getattr(settings, "SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS", 35) or 35),
             )
+            writing_phase_emitted = False
+            artifact_phase_emitted = False
+            content_emitted = False
             source = sandbox_agent_service.iter_prompt_events(
                 sandbox_session_id=sandbox_session_id,
                 prompt=prompt,
@@ -423,7 +445,47 @@ class WorkspaceToolRuntimeOrchestrator:
                 if event_type == "item.delta":
                     delta = str(data.get("delta") or event.get("delta") or "")
                     if delta:
+                        if _contains_artifact_markup(delta) and not artifact_phase_emitted:
+                            artifact_phase_emitted = True
+                            yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                        elif not writing_phase_emitted:
+                            writing_phase_emitted = True
+                            yield self._sse({"type": "phase", "phase": "writing"})
+                        content_emitted = True
                         yield self._sse({"type": "content", "content": delta})
+                    continue
+
+                if event_type == "item.completed":
+                    item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
+                    completed_text = _extract_text_from_item_payload(item)
+                    # sandbox_agent_service already streams incremental item.delta and then
+                    # emits a synthesized item.completed with concatenated full text.
+                    # Avoid duplicating output by only using item.completed when no deltas
+                    # were emitted for this turn.
+                    if completed_text and not content_emitted:
+                        if _contains_artifact_markup(completed_text) and not artifact_phase_emitted:
+                            artifact_phase_emitted = True
+                            yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                        elif not writing_phase_emitted:
+                            writing_phase_emitted = True
+                            yield self._sse({"type": "phase", "phase": "writing"})
+                        content_emitted = True
+                        yield self._sse({"type": "content", "content": completed_text})
+                    continue
+
+                if event_type in {"artifact_start", "artifact_delta", "artifact_complete", "artifact_error"}:
+                    if not artifact_phase_emitted:
+                        artifact_phase_emitted = True
+                        yield self._sse({"type": "phase", "phase": "validating_artifact"})
+                    payload = {"type": event_type}
+                    payload.update(data)
+                    yield self._sse(payload)
+                    continue
+
+                if event_type == "phase":
+                    phase_value = str(data.get("phase") or event.get("phase") or "").strip()
+                    if phase_value:
+                        yield self._sse({"type": "phase", "phase": phase_value})
                     continue
 
                 if event_type in {"reasoning_delta", "reasoning_start", "reasoning_done"}:

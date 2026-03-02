@@ -9,7 +9,7 @@ import apiClient from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
-import { useAuth } from '@/lib/auth/auth-context';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import {
   Plus,
   Building2,
@@ -65,20 +65,26 @@ export function BusinessProfiles() {
   const { addToast } = useToast();
   const isMobile = useIsMobile();
   const navigate = useNavigate();
-  const { user } = useAuth();
   const location = useLocation();
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
+  const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
 
   const resolveOpsDomain = (): 'finance' | 'engineering' | 'growth' => {
-    const isOverlord = Boolean((user as any)?.is_superadmin);
-    const growthEnabled = import.meta.env.VITE_ENABLE_GROWTH_OPS === 'true';
-    let ops: 'finance' | 'engineering' | 'growth' = 'finance';
+    const available: Array<'finance' | 'engineering' | 'growth'> =
+      availableWorkspaceDomains.length > 0 ? availableWorkspaceDomains : ['finance'];
+    let ops: 'finance' | 'engineering' | 'growth' = defaultWorkspace;
     try {
       const last = localStorage.getItem('stimulir_last_ops_domain');
-      if (last === 'finance') ops = 'finance';
-      else if (isOverlord && last === 'engineering') ops = 'engineering';
-      else if (isOverlord && last === 'growth' && growthEnabled) ops = 'growth';
+      const lastDomain =
+        last === 'finance' || last === 'engineering' || last === 'growth'
+          ? (last as 'finance' | 'engineering' | 'growth')
+          : null;
+      if (lastDomain && available.includes(lastDomain)) {
+        ops = lastDomain;
+      } else if (!available.includes(ops)) {
+        ops = available[0];
+      }
     } catch {
       // ignore
     }

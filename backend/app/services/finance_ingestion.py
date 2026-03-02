@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -14,6 +15,9 @@ from sqlalchemy.future import select
 from app.core.config import settings
 from app.models.finance_documents import IngestionRun
 from app.models.task import Task
+from app.services.growth_llm import get_growth_llm
+from app.services.prompt_assembly import assemble_prompt
+from app.services.prompt_manager import PromptManager
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +42,12 @@ _FX_RATIO_HINTS: dict[tuple[str, str], tuple[float, float]] = {
     ("EUR", "USD"): (1.00, 1.30),
     ("USD", "EUR"): (0.75, 1.00),
 }
-_PLANNER_VERSION = "ingestion-mail-planner-v1"
-_PLANNER_PERSONA = "forensic_invoice_retrieval"
+_PLANNER_VERSION = "ingestion-mail-planner-v2"
+_PLANNER_PERSONA = "forensic_invoice_retrieval_managed"
+_PLANNER_PROMPT_KEY = "finance_ingestion_mail_query_planner"
+_PLANNER_PROMPT_LABEL = "production"
 _MAX_PLANNED_QUERIES = 4
+_MAX_PLANNER_RETRY_ROUNDS = 3
 _ACCOUNTING_INVOICE_MATCH_THRESHOLD = 0.55
 
 
@@ -106,20 +113,6 @@ def _provider_for_accounting(extracted: dict[str, Any]) -> str | None:
     return None
 
 
-def _mail_query(extracted: dict[str, Any]) -> str:
-    tokens: list[str] = []
-    for key in ("description", "vendor", "vendor_name", "contact_name", "reference"):
-        val = _to_text(extracted.get(key))
-        if val:
-            tokens.append(val)
-    amount = _to_text(extracted.get("amount"))
-    if amount:
-        tokens.append(amount)
-    if not tokens:
-        return "invoice OR receipt OR statement"
-    return " OR ".join(tokens[:4])
-
-
 def _sanitize_query_token(value: Any, *, max_words: int = 8) -> str:
     text = _to_text(value)
     if not text:
@@ -134,17 +127,31 @@ def _sanitize_query_token(value: Any, *, max_words: int = 8) -> str:
 
 
 def _normalize_date_hint(value: Any) -> str | None:
+    parsed = _parse_date_like(value)
+    if not parsed:
+        return None
+    return parsed.date().isoformat()
+
+
+def _parse_date_like(value: Any) -> datetime | None:
     raw = _to_text(value)
     if not raw:
         return None
+
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return parsed.date().isoformat()
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
     except Exception:
         pass
+
     trimmed = raw[:10]
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", trimmed):
-        return trimmed
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(trimmed, fmt).replace(tzinfo=UTC)
+        except Exception:
+            continue
     return None
 
 
@@ -178,75 +185,195 @@ def _build_mail_planner_context(extracted: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_mail_planner_prompt(context: dict[str, Any]) -> str:
-    return (
-        "Role: Finance ingestion mail planner.\n"
-        "Personality: forensic, skeptical, evidence-first, low false-positive bias.\n"
-        "Goal: generate high-precision mail search queries for invoice or receipt retrieval.\n"
-        "Rules:\n"
-        "- prioritize vendor + amount + reference anchors.\n"
-        "- include invoice terms (invoice, receipt, credit note) in early queries.\n"
-        "- date range is passed separately as timestamps; do not rely on date text only.\n"
-        "- preserve currency signals and allow FX possibilities when currency differs.\n"
-        f"Context: {context}"
-    )
+def _planner_date_window(context: dict[str, Any]) -> tuple[str | None, str | None]:
+    base = _parse_date_like(context.get("date"))
+    if not base:
+        return None, None
+    start = (base - timedelta(days=3)).date().strftime("%Y/%m/%d")
+    end = (base + timedelta(days=3)).date().strftime("%Y/%m/%d")
+    return start, end
 
 
-def _build_mail_query_plan(extracted: dict[str, Any]) -> dict[str, Any]:
-    context = _build_mail_planner_context(extracted)
-    prompt = _build_mail_planner_prompt(context)
-    fallback_query = _mail_query(extracted)
+def _normalize_planner_queries(raw: Any) -> list[dict[str, str | None]]:
+    payload = raw
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return []
+    if not isinstance(payload, dict):
+        return []
 
-    vendor = context.get("vendor")
-    reference = context.get("reference")
-    description = context.get("description")
-    amount = context.get("amount")
-    currency = context.get("currency")
+    queries_raw = payload.get("queries")
+    if not isinstance(queries_raw, list):
+        return []
 
-    amount_token = None
-    if isinstance(amount, (int, float)):
-        amount_token = f"{float(amount):.2f}"
-    currency_amount_token = f"{currency} {amount_token}" if currency and amount_token else None
-
-    candidates: list[dict[str, str]] = []
-    if vendor and amount_token:
-        q = f"\"{vendor}\" invoice OR receipt \"{amount_token}\""
-        if reference:
-            q = f"{q} \"{reference}\""
-        candidates.append({"query": q, "reason": "vendor_amount_anchor"})
-    if vendor and currency_amount_token:
-        q = f"\"{vendor}\" invoice OR receipt \"{currency_amount_token}\""
-        candidates.append({"query": q, "reason": "vendor_currency_amount_anchor"})
-    if reference:
-        candidates.append({"query": f"\"{reference}\" invoice OR receipt", "reason": "reference_anchor"})
-    if vendor:
-        candidates.append({"query": f"\"{vendor}\" invoice OR receipt OR credit note", "reason": "vendor_anchor"})
-    if description:
-        candidates.append({"query": f"{description} invoice OR receipt", "reason": "description_anchor"})
-    candidates.append({"query": fallback_query, "reason": "fallback_rule_query"})
-
-    deduped: list[dict[str, str]] = []
-    seen_queries: set[str] = set()
-    for candidate in candidates:
-        query = _to_text(candidate.get("query"))
+    deduped: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for item in queries_raw:
+        query = ""
+        reason = ""
+        date_from: str | None = None
+        date_to: str | None = None
+        if isinstance(item, str):
+            query = item
+        elif isinstance(item, dict):
+            query = _to_text(
+                item.get("query")
+                or item.get("search_query")
+                or item.get("gmail_query")
+                or item.get("q")
+            )
+            reason = _to_text(item.get("reason"))
+            date_from = _to_text(item.get("date_from") or item.get("from_date") or item.get("after")) or None
+            date_to = _to_text(item.get("date_to") or item.get("to_date") or item.get("before")) or None
+        query = re.sub(r"\s+", " ", _to_text(query))
         if not query:
             continue
         key = query.lower()
-        if key in seen_queries:
+        if key in seen:
             continue
-        seen_queries.add(key)
-        deduped.append({"query": query, "reason": _to_text(candidate.get("reason")) or "planned"})
+        seen.add(key)
+        deduped.append(
+            {
+                "query": query,
+                "reason": reason or "llm_planned",
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+        )
         if len(deduped) >= _MAX_PLANNED_QUERIES:
             break
+    return deduped
+
+
+async def _build_mail_query_plan(
+    db: AsyncSession,
+    *,
+    extracted: dict[str, Any],
+    task_summary: str,
+    prior_attempts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    context = _build_mail_planner_context(extracted)
+    date_from, date_to = _planner_date_window(context)
+    planner_request = {
+        "task_summary": _to_text(task_summary),
+        "context": context,
+        "date_window": {"date_from": date_from, "date_to": date_to},
+        "prior_attempts": prior_attempts or [],
+        "max_queries": _MAX_PLANNED_QUERIES,
+    }
+
+    manager = PromptManager(db)
+    rendered_task_prompt = await manager.load_and_render(
+        _PLANNER_PROMPT_KEY,
+        {
+            "planner_request_json": json.dumps(planner_request, ensure_ascii=True, indent=2),
+            "max_queries": str(_MAX_PLANNED_QUERIES),
+        },
+        label=_PLANNER_PROMPT_LABEL,
+    )
+    if not rendered_task_prompt:
+        return {
+            "ok": False,
+            "error_code": "missing_prompt",
+            "error": f"Missing required prompt '{_PLANNER_PROMPT_KEY}' (label={_PLANNER_PROMPT_LABEL})",
+            "planner_context": context,
+        }
+
+    try:
+        system_prompt = await assemble_prompt(
+            db,
+            "finance_ops",
+            variables={
+                "workspace_domain": "finance_ops",
+                "persona_focus": "finance ingestion query planning",
+                "persona_goal": "find supplier invoice evidence with low false positives",
+                "persona_mode": "execution",
+                "persona_selection_reason": "finance ingestion planner",
+                "preferred_artifact_type": "none",
+                "require_artifact": "false",
+                "artifact_policy": "no_artifact_generation",
+                "tool_tags": "mailcli,finance_ingestion",
+                "quality_requirements": "return strict JSON query plan only",
+            },
+            runtime_context={
+                "operation_type": "finance_ingestion_mail_query_planner",
+                "response_format": "json_only",
+                "max_queries": _MAX_PLANNED_QUERIES,
+            },
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error_code": "prompt_assembly_failed",
+            "error": str(exc),
+            "planner_context": context,
+            "task_prompt": rendered_task_prompt,
+        }
+
+    llm = get_growth_llm()
+    if not llm.is_configured():
+        return {
+            "ok": False,
+            "error_code": "llm_not_configured",
+            "error": "LLM runtime not configured for ingestion query planner",
+            "planner_context": context,
+            "task_prompt": rendered_task_prompt,
+        }
+
+    llm_result = await llm.generate(
+        prompt=rendered_task_prompt,
+        system_prompt=system_prompt,
+        temperature=0.2,
+        max_tokens=1500,
+        response_format="json",
+    )
+    if not llm_result.get("success"):
+        return {
+            "ok": False,
+            "error_code": "llm_error",
+            "error": _to_text(llm_result.get("message") or llm_result.get("error")) or "planner LLM error",
+            "planner_context": context,
+            "task_prompt": rendered_task_prompt,
+            "llm_meta": {
+                "model": llm_result.get("model"),
+                "provider": llm_result.get("provider"),
+            },
+        }
+
+    planned_queries = _normalize_planner_queries(llm_result.get("content"))
+    if not planned_queries:
+        return {
+            "ok": False,
+            "error_code": "invalid_planner_output",
+            "error": "Planner returned no usable queries",
+            "planner_context": context,
+            "task_prompt": rendered_task_prompt,
+            "llm_meta": {
+                "model": llm_result.get("model"),
+                "provider": llm_result.get("provider"),
+            },
+            "raw_output": llm_result.get("content"),
+        }
 
     return {
-        "version": _PLANNER_VERSION,
-        "persona": _PLANNER_PERSONA,
-        "mode": "prompt_scaffold_deterministic",
-        "context": context,
-        "prompt": prompt,
-        "queries": deduped,
-        "primary_query": deduped[0]["query"] if deduped else fallback_query,
+        "ok": True,
+        "plan": {
+            "version": _PLANNER_VERSION,
+            "persona": _PLANNER_PERSONA,
+            "mode": "managed_prompt_llm",
+            "context": context,
+            "prompt": rendered_task_prompt,
+            "queries": planned_queries,
+            "primary_query": _to_text(planned_queries[0].get("query")),
+            "llm_meta": {
+                "model": llm_result.get("model"),
+                "provider": llm_result.get("provider"),
+                "usage": llm_result.get("usage"),
+                "latency_ms": llm_result.get("latency_ms"),
+            },
+        },
     }
 
 
@@ -924,24 +1051,13 @@ def _build_ingestion_decision(
 
 
 def _normalize_ts(date_value: Any, *, end_of_day: bool = False) -> int | None:
-    raw = _to_text(date_value)
-    if not raw:
-        return None
-    parsed: datetime | None = None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except Exception:
-        parsed = None
+    parsed = _parse_date_like(date_value)
     if parsed is None:
-        try:
-            parsed = datetime.strptime(raw[:10], "%Y-%m-%d").replace(tzinfo=UTC)
-            if end_of_day:
-                parsed = parsed.replace(hour=23, minute=59, second=59)
-        except Exception:
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return int(parsed.timestamp())
+        return None
+    normalized = datetime(parsed.year, parsed.month, parsed.day, tzinfo=UTC)
+    if end_of_day:
+        normalized = normalized.replace(hour=23, minute=59, second=59)
+    return int(normalized.timestamp())
 
 
 async def _doccli_job_metadata(job_id: str) -> dict[str, Any] | None:
@@ -1208,45 +1324,92 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 if isinstance(invoice_candidates, list) and invoice_candidates:
                     result_meta["accounting"]["invoice_candidates"] = invoice_candidates
 
-        planner = _build_mail_query_plan(extracted)
-        planner_queries = planner.get("queries") if isinstance(planner.get("queries"), list) else []
-        if not planner_queries:
-            fallback_query = _mail_query(extracted)
-            planner_queries = [{"query": fallback_query, "reason": "fallback_rule_query"}]
-            planner["primary_query"] = fallback_query
-            planner["queries"] = planner_queries
-        primary_query = _to_text(planner.get("primary_query")) or _to_text(planner_queries[0].get("query"))
-        result_meta["mail"]["query"] = primary_query
-        result_meta["mail"]["queries"] = [
-            {"query": _to_text(item.get("query")), "reason": _to_text(item.get("reason"))}
-            for item in planner_queries
-        ]
-        result_meta["mail"]["planner"] = {
-            "version": planner.get("version"),
-            "persona": planner.get("persona"),
-            "mode": planner.get("mode"),
-            "context": planner.get("context"),
-            "prompt": planner.get("prompt"),
-        }
         from_ts = _normalize_ts(extracted.get("date"))
         to_ts = _normalize_ts(extracted.get("date"), end_of_day=True)
         result_meta["mail"]["from_ts"] = from_ts
         result_meta["mail"]["to_ts"] = to_ts
-        for provider_name in ("gmail", "outlook"):
-            merged_matches: list[dict[str, Any]] = []
-            seen_match_keys: set[str] = set()
-            query_attempts: list[dict[str, Any]] = []
+        planner_feedback: list[dict[str, Any]] = []
+        planner_queries: list[dict[str, str | None]] = []
+        planner_meta: dict[str, Any] = {}
+        planner_error: dict[str, Any] | None = None
+        seen_planned_queries: set[str] = set()
+        provider_state: dict[str, dict[str, Any]] = {
+            provider_name: {
+                "merged_matches": [],
+                "seen_match_keys": set(),
+                "query_attempts": [],
+                "status": "idle",
+            }
+            for provider_name in ("gmail", "outlook")
+        }
 
-            for step in planner_queries:
-                planned_query = _to_text(step.get("query"))
+        for round_idx in range(_MAX_PLANNER_RETRY_ROUNDS):
+            planner_round = await _build_mail_query_plan(
+                db,
+                extracted=extracted,
+                task_summary=_to_text(task.summary),
+                prior_attempts=planner_feedback,
+            )
+            if not bool(planner_round.get("ok")):
+                planner_error = {
+                    "round": round_idx + 1,
+                    "error_code": _to_text(planner_round.get("error_code")) or "planner_failed",
+                    "error": _to_text(planner_round.get("error")) or "planner failed",
+                }
+                if planner_round.get("raw_output") is not None:
+                    planner_error["raw_output"] = planner_round.get("raw_output")
+                break
+
+            planner = planner_round.get("plan") if isinstance(planner_round.get("plan"), dict) else {}
+            planner_meta = planner
+            candidate_steps = planner.get("queries") if isinstance(planner.get("queries"), list) else []
+            next_step: dict[str, str | None] | None = None
+            for raw_step in candidate_steps:
+                if not isinstance(raw_step, dict):
+                    continue
+                planned_query = _to_text(raw_step.get("query"))
                 if not planned_query:
                     continue
+                query_key = planned_query.lower()
+                if query_key in seen_planned_queries:
+                    continue
+                seen_planned_queries.add(query_key)
+                next_step = {
+                    "query": planned_query,
+                    "reason": _to_text(raw_step.get("reason")) or "llm_planned",
+                    "date_from": _to_text(raw_step.get("date_from")) or None,
+                    "date_to": _to_text(raw_step.get("date_to")) or None,
+                }
+                break
+
+            if not next_step:
+                planner_error = {
+                    "round": round_idx + 1,
+                    "error_code": "no_new_queries",
+                    "error": "planner produced no new query candidates",
+                }
+                break
+
+            planner_queries.append(next_step)
+            round_matches = 0
+            round_new_matches = 0
+            for provider_name in ("gmail", "outlook"):
+                provider_slot = provider_state[provider_name]
+                step_from_ts = _normalize_ts(next_step.get("date_from")) if next_step.get("date_from") else from_ts
+                step_to_ts = (
+                    _normalize_ts(next_step.get("date_to"), end_of_day=True)
+                    if next_step.get("date_to")
+                    else to_ts
+                )
                 search_payload = await _mail_search(
                     business_profile_id=business_profile_id,
                     provider=provider_name,
-                    query=planned_query,
-                    from_ts=from_ts,
-                    to_ts=to_ts,
+                    query=_to_text(next_step.get("query")),
+                    from_ts=step_from_ts,
+                    to_ts=step_to_ts,
+                )
+                provider_slot["status"] = (
+                    search_payload.get("status") if isinstance(search_payload, dict) else "unknown"
                 )
                 step_matches = search_payload.get("matches") if isinstance(search_payload, dict) else []
                 if not isinstance(step_matches, list):
@@ -1264,21 +1427,62 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                     ).strip("|")
                     if not match_key:
                         match_key = str(hash(str(match)))
+                    seen_match_keys = provider_slot["seen_match_keys"]
                     if match_key in seen_match_keys:
                         continue
                     seen_match_keys.add(match_key)
-                    merged_matches.append(match)
+                    provider_slot["merged_matches"].append(match)
                     new_matches += 1
-                query_attempts.append(
+
+                round_matches += len(step_matches)
+                round_new_matches += new_matches
+                provider_slot["query_attempts"].append(
                     {
-                        "query": planned_query,
-                        "reason": _to_text(step.get("reason")) or "planned",
-                        "status": search_payload.get("status") if isinstance(search_payload, dict) else "unknown",
+                        "round": round_idx + 1,
+                        "query": _to_text(next_step.get("query")),
+                        "reason": _to_text(next_step.get("reason")) or "llm_planned",
+                        "date_from": next_step.get("date_from"),
+                        "date_to": next_step.get("date_to"),
+                        "from_ts": step_from_ts,
+                        "to_ts": step_to_ts,
+                        "status": provider_slot["status"],
                         "matches": len(step_matches),
                         "new_matches": new_matches,
                     }
                 )
 
+            planner_feedback.append(
+                {
+                    "round": round_idx + 1,
+                    "query": _to_text(next_step.get("query")),
+                    "matches": round_matches,
+                    "new_matches": round_new_matches,
+                }
+            )
+            if round_new_matches > 0:
+                break
+
+        result_meta["mail"]["query"] = (
+            _to_text(planner_queries[0].get("query")) if planner_queries else None
+        )
+        result_meta["mail"]["queries"] = planner_queries
+        result_meta["mail"]["planner"] = {
+            "version": planner_meta.get("version"),
+            "persona": planner_meta.get("persona"),
+            "mode": planner_meta.get("mode"),
+            "context": planner_meta.get("context"),
+            "prompt": planner_meta.get("prompt"),
+            "llm_meta": planner_meta.get("llm_meta"),
+            "attempt_rounds": len(planner_feedback),
+            "max_rounds": _MAX_PLANNER_RETRY_ROUNDS,
+        }
+        if planner_error:
+            result_meta["mail"]["planner_error"] = planner_error
+
+        for provider_name in ("gmail", "outlook"):
+            provider_slot = provider_state[provider_name]
+            merged_matches = provider_slot["merged_matches"]
+            query_attempts = provider_slot["query_attempts"]
             provider_summary = _summarize_mail_provider_matches(
                 extracted=extracted,
                 provider=provider_name,
@@ -1297,7 +1501,11 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                         doc_evidence_attachments += 1
 
             result_meta["mail"]["providers"][provider_name] = {
-                "status": search_payload.get("status") if isinstance(search_payload, dict) else "unknown",
+                "status": (
+                    provider_slot["status"]
+                    if query_attempts
+                    else ("planner_failed" if planner_error else "idle")
+                ),
                 "matches": provider_summary["matches"],
                 "attachments": provider_summary["attachments"],
                 "relevant_matches": provider_summary["relevant_matches"],

@@ -592,6 +592,8 @@ const DEFAULT_TASK_FILTERS = (): TaskFiltersState => ({
   confidenceRange: [0, 100],
 });
 
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+
 function defaultViewModeForDomain(opsDomain: OpsDomain): ViewMode {
   return opsDomain === 'engineering' || opsDomain === 'growth' ? 'kanban' : 'swipe';
 }
@@ -1289,7 +1291,7 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       if (document.visibilityState === 'visible') {
         // Avoid "reload" feeling when window focus toggles rapidly (Electron/browser).
         const now = Date.now();
-        if (now - lastVisibleFetchAtRef.current > 5000) {
+        if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleFetchAtRef.current = now;
           fetchTasks();
         }
@@ -1299,6 +1301,9 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
       }
     };
 
+    if (lastVisibleFetchAtRef.current === 0) {
+      lastVisibleFetchAtRef.current = Date.now();
+    }
     handleVisibility();
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
@@ -2380,7 +2385,12 @@ export function DesktopSplitView({ opsDomain = 'finance' }: DesktopSplitViewProp
                   </button>
                 </div>
               ) : (
-              <div className="mx-auto grid w-full max-w-[1400px] grid-cols-[repeat(auto-fit,minmax(320px,1fr))] gap-4">
+              <div
+                className={cn(
+                  "mx-auto grid w-full max-w-[1600px] gap-4 justify-start",
+                  "grid-cols-1 sm:grid-cols-[repeat(auto-fill,minmax(320px,360px))]"
+                )}
+              >
                 <AnimatePresence mode="popLayout">
                   {tasks.map((task, index) => (
                     <motion.div

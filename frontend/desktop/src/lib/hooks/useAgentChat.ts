@@ -140,6 +140,22 @@ function inferArtifactPreferences(
   };
 }
 
+function appendStreamChunk(accumulated: string, incoming: string): string {
+  const next = String(incoming || '');
+  if (!next) return accumulated;
+  if (!accumulated) return next;
+  if (next.startsWith(accumulated)) return next;
+  if (accumulated.endsWith(next)) return accumulated;
+
+  const maxOverlap = Math.min(accumulated.length, next.length);
+  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+    if (accumulated.slice(-overlap) === next.slice(0, overlap)) {
+      return accumulated + next.slice(overlap);
+    }
+  }
+  return accumulated + next;
+}
+
 function hashAttachments(attachments: ChatAttachment[]): string {
   return [...attachments]
     .map((a) => `${a.type}:${a.id}`)
@@ -1066,6 +1082,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         role: 'assistant',
         content: '',
         status: 'streaming',
+        thinkingStartedAt: new Date().toISOString(),
         activity: 'Starting',
         activityStartedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
@@ -1629,10 +1646,11 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             // onChunk - append content as it streams
             (chunk: string) => {
               markStreamActivity();
+              const chunkText = String(chunk || '');
               if (artifactStreamStarted) {
-                trailingContentAfterArtifact += chunk;
+                trailingContentAfterArtifact = appendStreamChunk(trailingContentAfterArtifact, chunkText);
               } else {
-                accumulatedContent += chunk;
+                accumulatedContent = appendStreamChunk(accumulatedContent, chunkText);
               }
               const nextContent = composeContentWithArtifact(
                 accumulatedContent,
@@ -1894,7 +1912,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 // does not collapse into unreadable text in the ThinkingBlock.
                 if (!accumulatedReasoning && !reasoningDelta.trim()) return;
                 const nowIso = new Date().toISOString();
-                accumulatedReasoning += reasoningDelta;
+                accumulatedReasoning = appendStreamChunk(accumulatedReasoning, reasoningDelta);
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {

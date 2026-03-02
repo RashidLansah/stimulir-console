@@ -534,3 +534,128 @@ def test_signup_action_link_approves_user_when_token_valid():
 
     assert response.status_code == 200
     assert "Signup approved" in response.text
+
+
+def test_update_console_user_superadmin_promotes_and_auto_approves_pending_user():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        is_superadmin=False,
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/api/v1/admin/console-users/{candidate_id}/superadmin",
+            json={"is_superadmin": True},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "updated"
+    assert payload["is_superadmin"] is True
+    assert payload["signup_status"] == SignupStatus.APPROVED.value
+    assert candidate.is_superadmin is True
+    assert candidate.signup_status == SignupStatus.APPROVED.value
+    assert candidate.approved_by == superadmin_id
+    assert candidate.approved_at is not None
+    fake_db.commit.assert_awaited_once()
+
+
+def test_update_console_user_superadmin_rejects_demoting_last_superadmin():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        is_superadmin=True,
+        signup_status=SignupStatus.APPROVED.value,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=candidate),  # user lookup
+            _QueryResult(scalar=0),  # remaining superadmins
+        ]
+    )
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/api/v1/admin/console-users/{candidate_id}/superadmin",
+            json={"is_superadmin": False},
+        )
+
+    assert response.status_code == 400
+    assert "At least one superadmin must remain" in response.json()["detail"]
+    fake_db.commit.assert_not_called()
+
+
+def test_update_console_user_superadmin_allows_demotion_when_another_superadmin_exists():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        is_superadmin=True,
+        signup_status=SignupStatus.APPROVED.value,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=candidate),  # user lookup
+            _QueryResult(scalar=1),  # remaining superadmins
+        ]
+    )
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/api/v1/admin/console-users/{candidate_id}/superadmin",
+            json={"is_superadmin": False},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "updated"
+    assert payload["is_superadmin"] is False
+    assert candidate.is_superadmin is False
+    fake_db.commit.assert_awaited_once()
+
+
+def test_update_console_user_superadmin_rejects_self_demotion():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock()
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/api/v1/admin/console-users/{superadmin_id}/superadmin",
+            json={"is_superadmin": False},
+        )
+
+    assert response.status_code == 400
+    assert "cannot remove your own superadmin access" in response.json()["detail"].lower()
+    fake_db.execute.assert_not_called()
+    fake_db.commit.assert_not_called()

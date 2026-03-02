@@ -2,6 +2,13 @@ import type { Task } from '@/components/tasks/TaskCard';
 import { deriveTaskPriority } from '@/components/tasks/task-card-utils';
 
 const CONTEXT_PACK_PREFIX = 'stimulir_context_pack_';
+const CONTEXT_PACK_FALLBACK_PREFIX = 'stimulir_context_pack_fallback_';
+const CONTEXT_PACK_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface ContextPackEnvelope {
+  created_at: string;
+  pack: ContextPack;
+}
 
 export type ThreadTypeTag = 'task_thread' | 'month_workspace';
 
@@ -105,15 +112,60 @@ export function buildContextPack(params: {
 
 export function saveContextPack(pack: ContextPack): string {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  sessionStorage.setItem(`${CONTEXT_PACK_PREFIX}${id}`, JSON.stringify(pack));
+  const payload = JSON.stringify(pack);
+  const envelope: ContextPackEnvelope = {
+    created_at: new Date().toISOString(),
+    pack,
+  };
+
+  try {
+    sessionStorage.setItem(`${CONTEXT_PACK_PREFIX}${id}`, payload);
+  } catch {
+    // ignore
+  }
+
+  try {
+    localStorage.setItem(`${CONTEXT_PACK_FALLBACK_PREFIX}${id}`, JSON.stringify(envelope));
+  } catch {
+    // ignore
+  }
+
   return id;
 }
 
 export function readContextPack(ref: string): ContextPack | null {
-  const raw = sessionStorage.getItem(`${CONTEXT_PACK_PREFIX}${ref}`);
-  if (!raw) return null;
+  const sessionKey = `${CONTEXT_PACK_PREFIX}${ref}`;
+  const fallbackKey = `${CONTEXT_PACK_FALLBACK_PREFIX}${ref}`;
+
+  const fromSession = (() => {
+    try {
+      const raw = sessionStorage.getItem(sessionKey);
+      if (!raw) return null;
+      return JSON.parse(raw) as ContextPack;
+    } catch {
+      return null;
+    }
+  })();
+  if (fromSession) return fromSession;
+
   try {
-    return JSON.parse(raw) as ContextPack;
+    const rawFallback = localStorage.getItem(fallbackKey);
+    if (!rawFallback) return null;
+    const parsed = JSON.parse(rawFallback) as ContextPackEnvelope | ContextPack;
+    const envelope = (parsed as ContextPackEnvelope).pack
+      ? (parsed as ContextPackEnvelope)
+      : null;
+
+    if (envelope) {
+      const ts = Date.parse(String(envelope.created_at || ''));
+      if (!Number.isFinite(ts) || Date.now() - ts > CONTEXT_PACK_TTL_MS) {
+        localStorage.removeItem(fallbackKey);
+        return null;
+      }
+      return envelope.pack;
+    }
+
+    return parsed as ContextPack;
   } catch {
     return null;
   }

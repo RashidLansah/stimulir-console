@@ -14,7 +14,7 @@ from app.core.config import settings
 
 # Import your models here
 from app.core.database import Base
-from app.models import *  # Import all models to register them
+import app.models  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -24,6 +24,16 @@ config = alembic_context.config
 # value in alembic.ini. This fixes migrations in ECS where secrets are injected at
 # runtime instead of being hardcoded in the config file.
 database_url = (getattr(settings, "DATABASE_URL", "") or "").strip() or (os.getenv("DATABASE_URL", "") or "").strip()
+if (
+    (database_url.startswith('"') and database_url.endswith('"'))
+    or (database_url.startswith("'") and database_url.endswith("'"))
+):
+    database_url = database_url[1:-1]
+
+if database_url.startswith("postgres://"):
+    database_url = database_url.replace("postgres://", "postgresql+asyncpg://", 1)
+elif database_url.startswith("postgresql://"):
+    database_url = database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 if database_url:
     # Alembic uses ConfigParser interpolation, so `%` must be escaped as `%%`.
     config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))

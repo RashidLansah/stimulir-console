@@ -348,6 +348,8 @@ export interface GrowthPlaybook {
   icp_id?: string;
   icp_name?: string;
   stages?: string[];
+  positioning_statement?: string;
+  tagline?: string;
   value_props?: any[];
   objection_handlers?: Record<string, string>;
   proof_points?: any[];
@@ -355,6 +357,8 @@ export interface GrowthPlaybook {
   status: 'draft' | 'active' | 'archived';
   conversion_rate?: number;
   artifacts_count?: number;
+  version?: number;
+  notion_page_id?: string;
   created_at: string;
   updated_at: string;
 }
@@ -364,9 +368,11 @@ export interface PlaybookCreate {
   description?: string;
   icp_id?: string;
   stages?: string[];
-  value_props?: string[];
+  positioning_statement?: string;
+  tagline?: string;
+  value_props?: any[];
   objection_handlers?: Record<string, string>;
-  proof_points?: string[];
+  proof_points?: any[];
   discovery_questions?: string[];
 }
 

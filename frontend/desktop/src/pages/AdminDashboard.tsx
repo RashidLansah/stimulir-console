@@ -47,6 +47,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
+import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { PromptsManager, TracesViewer } from '@/components/admin';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
@@ -87,6 +88,9 @@ interface BusinessSummary {
   created_at: string;
   integrations_enabled: boolean;
   integration: BusinessIntegration | null;
+  active_workspace_count: number;
+  active_worker_count: number;
+  active_feature_count: number;
 }
 
 interface AdminIntegrationConnection {
@@ -102,6 +106,7 @@ interface AdminIntegrationConnection {
   business_integrations_enabled: boolean;
   business_provider_enabled: boolean;
   platform_provider_enabled: boolean;
+  platform_provider_superadmin_only: boolean;
   effective_enabled: boolean;
   error_message: string | null;
   connected_at: string | null;
@@ -113,6 +118,7 @@ interface PlatformProviderToggle {
   provider: string;
   enabled: boolean;
   is_preview: boolean;
+  superadmin_only: boolean;
 }
 
 interface BusinessProviderToggle {
@@ -120,6 +126,52 @@ interface BusinessProviderToggle {
   business_enabled: boolean;
   platform_enabled: boolean;
   effective_enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+}
+
+interface PlatformAiToggle {
+  scope: 'workspace' | 'worker' | 'feature';
+  key: string;
+  label: string;
+  workspace?: string | null;
+  enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+  enabled_business_count: number;
+  total_business_count: number;
+}
+
+interface BusinessAiToggle {
+  scope: 'workspace' | 'worker' | 'feature';
+  key: string;
+  label: string;
+  workspace?: string | null;
+  business_enabled: boolean;
+  platform_enabled: boolean;
+  effective_enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+}
+
+interface BusinessAiSummary {
+  business_id: string;
+  workspaces: BusinessAiToggle[];
+  workers: BusinessAiToggle[];
+  features: BusinessAiToggle[];
+  active_workspace_count: number;
+  active_worker_count: number;
+  active_feature_count: number;
+}
+
+interface AiWorkspaceOverview {
+  workspaces: PlatformAiToggle[];
+  workers: PlatformAiToggle[];
+  features: PlatformAiToggle[];
+  business_count: number;
+  platform_enabled_workspaces: number;
+  platform_enabled_workers: number;
+  platform_enabled_features: number;
 }
 
 function normalizeBusinessSummary(raw: any): BusinessSummary {
@@ -133,6 +185,9 @@ function normalizeBusinessSummary(raw: any): BusinessSummary {
     ...raw,
     integrations_enabled: raw?.integrations_enabled !== false,
     integration,
+    active_workspace_count: Number(raw?.active_workspace_count || 0),
+    active_worker_count: Number(raw?.active_worker_count || 0),
+    active_feature_count: Number(raw?.active_feature_count || 0),
   };
 }
 
@@ -233,19 +288,19 @@ const PROVIDER_LABELS: Record<string, string> = {
   notion_mcp: 'Notion',
 };
 const PROVIDER_ORDER = ['xero', 'quickbooks', 'free_agent', 'gmail', 'outlook', 'github_mcp', 'linear_mcp', 'notion_mcp'] as const;
-const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview: boolean }> = {
-  xero: { enabled: true, is_preview: false },
-  quickbooks: { enabled: true, is_preview: true },
-  free_agent: { enabled: true, is_preview: true },
-  gmail: { enabled: true, is_preview: false },
-  outlook: { enabled: false, is_preview: true },
-  github_mcp: { enabled: true, is_preview: false },
-  linear_mcp: { enabled: true, is_preview: false },
-  notion_mcp: { enabled: true, is_preview: false },
+const PLATFORM_PROVIDER_DEFAULTS: Record<string, { enabled: boolean; is_preview: boolean; superadmin_only: boolean }> = {
+  xero: { enabled: true, is_preview: false, superadmin_only: false },
+  quickbooks: { enabled: true, is_preview: true, superadmin_only: false },
+  free_agent: { enabled: true, is_preview: true, superadmin_only: false },
+  gmail: { enabled: true, is_preview: false, superadmin_only: false },
+  outlook: { enabled: false, is_preview: true, superadmin_only: false },
+  github_mcp: { enabled: true, is_preview: false, superadmin_only: true },
+  linear_mcp: { enabled: true, is_preview: false, superadmin_only: true },
+  notion_mcp: { enabled: true, is_preview: false, superadmin_only: true },
 };
 
-function getProviderDefaults(provider: string): { enabled: boolean; is_preview: boolean } {
-  return PLATFORM_PROVIDER_DEFAULTS[provider] || { enabled: false, is_preview: false };
+function getProviderDefaults(provider: string): { enabled: boolean; is_preview: boolean; superadmin_only: boolean } {
+  return PLATFORM_PROVIDER_DEFAULTS[provider] || { enabled: false, is_preview: false, superadmin_only: false };
 }
 
 function formatProviderLabel(provider: string): string {
@@ -302,7 +357,7 @@ interface WorkerOverview {
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'users', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
+const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
@@ -341,6 +396,14 @@ export function AdminDashboard() {
   const [loadingBusinessProviderToggles, setLoadingBusinessProviderToggles] = useState(false);
   const [togglingBusinessProvider, setTogglingBusinessProvider] = useState<string | null>(null);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
+  const [aiWorkspaceOverview, setAiWorkspaceOverview] = useState<AiWorkspaceOverview | null>(null);
+  const [loadingAiWorkspaces, setLoadingAiWorkspaces] = useState(false);
+  const [togglingPlatformAi, setTogglingPlatformAi] = useState<string | null>(null);
+  const [togglingPlatformAiPreview, setTogglingPlatformAiPreview] = useState<string | null>(null);
+  const [togglingPlatformAiSuperadmin, setTogglingPlatformAiSuperadmin] = useState<string | null>(null);
+  const [businessAiSummary, setBusinessAiSummary] = useState<BusinessAiSummary | null>(null);
+  const [loadingBusinessAiSummary, setLoadingBusinessAiSummary] = useState(false);
+  const [togglingBusinessAi, setTogglingBusinessAi] = useState<string | null>(null);
 
   // Worker oversight state
   const [workerOverview, setWorkerOverview] = useState<WorkerOverview | null>(null);
@@ -552,6 +615,32 @@ export function AdminDashboard() {
     }
   };
 
+  const fetchAiWorkspaceData = async () => {
+    setLoadingAiWorkspaces(true);
+    try {
+      const res = await apiClient.get('/api/v1/admin/ai-workspaces/overview');
+      setAiWorkspaceOverview(res.data);
+    } catch (error) {
+      console.error('Failed to fetch AI workspace overview:', error);
+      addToast('Failed to load AI workspace controls', 'error');
+    } finally {
+      setLoadingAiWorkspaces(false);
+    }
+  };
+
+  const fetchBusinessAiSummary = async (businessId: string) => {
+    setLoadingBusinessAiSummary(true);
+    try {
+      const res = await apiClient.get(`/api/v1/admin/businesses/${businessId}/ai-controls/summary`);
+      setBusinessAiSummary(res.data);
+    } catch (error) {
+      console.error('Failed to fetch business AI controls:', error);
+      addToast('Failed to load business AI controls', 'error');
+    } finally {
+      setLoadingBusinessAiSummary(false);
+    }
+  };
+
   const fetchWorkerOverview = async () => {
     setLoadingWorkers(true);
     try {
@@ -572,6 +661,9 @@ export function AdminDashboard() {
   useEffect(() => {
     if (activeTab === 'integrations' && !integrationHealth) {
       fetchIntegrationData();
+    }
+    if (activeTab === 'ai-workspaces' && !aiWorkspaceOverview) {
+      fetchAiWorkspaceData();
     }
     if (activeTab === 'workers' && !workerOverview) {
       fetchWorkerOverview();
@@ -669,7 +761,15 @@ export function AdminDashboard() {
         if (prev.some((item) => item.provider === provider)) {
           return prev.map((item) => (item.provider === provider ? { ...item, enabled } : item));
         }
-        return [...prev, { provider, enabled, is_preview: getProviderDefaults(provider).is_preview }];
+        return [
+          ...prev,
+          {
+            provider,
+            enabled,
+            is_preview: getProviderDefaults(provider).is_preview,
+            superadmin_only: getProviderDefaults(provider).superadmin_only,
+          },
+        ];
       });
       addToast(
         `Platform provider ${formatProviderLabel(provider)} ${enabled ? 'enabled' : 'disabled'}`,
@@ -694,7 +794,15 @@ export function AdminDashboard() {
         if (prev.some((item) => item.provider === provider)) {
           return prev.map((item) => (item.provider === provider ? { ...item, is_preview: isPreview } : item));
         }
-        return [...prev, { provider, enabled: getProviderDefaults(provider).enabled, is_preview: isPreview }];
+        return [
+          ...prev,
+          {
+            provider,
+            enabled: getProviderDefaults(provider).enabled,
+            is_preview: isPreview,
+            superadmin_only: getProviderDefaults(provider).superadmin_only,
+          },
+        ];
       });
       addToast(
         `${formatProviderLabel(provider)} preview ${isPreview ? 'enabled' : 'disabled'}`,
@@ -704,6 +812,131 @@ export function AdminDashboard() {
       addToast(error.response?.data?.detail || 'Failed to update provider preview state', 'error');
     } finally {
       setTogglingPlatformProviderPreview(null);
+    }
+  };
+
+  const handleTogglePlatformProviderSuperadmin = async (provider: string, superadminOnly: boolean) => {
+    setTogglingPlatformProvider(provider);
+    try {
+      await apiClient.put(`/api/v1/admin/integrations/providers/${provider}/superadmin-only`, {
+        superadmin_only: superadminOnly,
+      });
+      setPlatformProviderToggles((prev) => {
+        if (prev.some((item) => item.provider === provider)) {
+          return prev.map((item) => (
+            item.provider === provider ? { ...item, superadmin_only: superadminOnly } : item
+          ));
+        }
+        return [
+          ...prev,
+          {
+            provider,
+            enabled: getProviderDefaults(provider).enabled,
+            is_preview: getProviderDefaults(provider).is_preview,
+            superadmin_only: superadminOnly,
+          },
+        ];
+      });
+      addToast(
+        `${formatProviderLabel(provider)} ${superadminOnly ? 'restricted to superadmin' : 'available to all roles'}`,
+        'success'
+      );
+      await fetchIntegrationData();
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update superadmin access', 'error');
+    } finally {
+      setTogglingPlatformProvider(null);
+    }
+  };
+
+  const handleTogglePlatformAiEnabled = async (
+    scope: 'workspace' | 'worker' | 'feature',
+    key: string,
+    enabled: boolean
+  ) => {
+    const toggleId = `${scope}:${key}`;
+    setTogglingPlatformAi(toggleId);
+    try {
+      await apiClient.put(`/api/v1/admin/ai-controls/platform/${scope}/${key}/enabled`, { enabled });
+      await fetchAiWorkspaceData();
+      if (selectedBusiness) {
+        await fetchBusinessAiSummary(selectedBusiness.id);
+      }
+      addToast(`${scope} ${enabled ? 'enabled' : 'disabled'}`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update platform AI toggle', 'error');
+    } finally {
+      setTogglingPlatformAi(null);
+    }
+  };
+
+  const handleTogglePlatformAiPreview = async (
+    scope: 'workspace' | 'worker' | 'feature',
+    key: string,
+    isPreview: boolean
+  ) => {
+    const toggleId = `${scope}:${key}`;
+    setTogglingPlatformAiPreview(toggleId);
+    try {
+      await apiClient.put(`/api/v1/admin/ai-controls/platform/${scope}/${key}/preview`, {
+        is_preview: isPreview,
+      });
+      await fetchAiWorkspaceData();
+      if (selectedBusiness) {
+        await fetchBusinessAiSummary(selectedBusiness.id);
+      }
+      addToast(`${scope} preview ${isPreview ? 'enabled' : 'disabled'}`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update preview flag', 'error');
+    } finally {
+      setTogglingPlatformAiPreview(null);
+    }
+  };
+
+  const handleTogglePlatformAiSuperadmin = async (
+    scope: 'workspace' | 'worker' | 'feature',
+    key: string,
+    superadminOnly: boolean
+  ) => {
+    const toggleId = `${scope}:${key}`;
+    setTogglingPlatformAiSuperadmin(toggleId);
+    try {
+      await apiClient.put(`/api/v1/admin/ai-controls/platform/${scope}/${key}/superadmin-only`, {
+        superadmin_only: superadminOnly,
+      });
+      await fetchAiWorkspaceData();
+      if (selectedBusiness) {
+        await fetchBusinessAiSummary(selectedBusiness.id);
+      }
+      addToast(
+        `${scope} ${superadminOnly ? 'restricted to superadmin' : 'available to all roles'}`,
+        'success'
+      );
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update superadmin restriction', 'error');
+    } finally {
+      setTogglingPlatformAiSuperadmin(null);
+    }
+  };
+
+  const handleToggleBusinessAi = async (
+    businessId: string,
+    scope: 'workspace' | 'worker' | 'feature',
+    key: string,
+    enabled: boolean
+  ) => {
+    const toggleId = `${scope}:${key}`;
+    setTogglingBusinessAi(toggleId);
+    try {
+      await apiClient.put(`/api/v1/admin/businesses/${businessId}/ai-controls/${scope}/${key}/enabled`, { enabled });
+      await fetchBusinessAiSummary(businessId);
+      await fetchAiWorkspaceData();
+      await fetchAdminData();
+      addToast(`${scope} updated for business`, 'success');
+    } catch (error: any) {
+      addToast(error.response?.data?.detail || 'Failed to update business AI access', 'error');
+    } finally {
+      setTogglingBusinessAi(null);
     }
   };
 
@@ -750,6 +983,10 @@ export function AdminDashboard() {
             business_enabled: enabled,
             platform_enabled: platformEnabled,
             effective_enabled: enabled && platformEnabled,
+            is_preview: platformProviderToggleMap.get(provider)?.is_preview ?? getProviderDefaults(provider).is_preview,
+            superadmin_only:
+              platformProviderToggleMap.get(provider)?.superadmin_only ??
+              getProviderDefaults(provider).superadmin_only,
           },
         ];
       });
@@ -1069,6 +1306,7 @@ export function AdminDashboard() {
     if (selectedBusiness) {
       fetchTaskStats(selectedBusiness.id);
       fetchBusinessProviderToggles(selectedBusiness.id);
+      fetchBusinessAiSummary(selectedBusiness.id);
       setShowTasksList(false);
       setTasksList([]);
       setTaskStatusFilter('');
@@ -1079,6 +1317,7 @@ export function AdminDashboard() {
       setTasksList([]);
       setSelectedTaskIds(new Set());
       setBusinessProviderToggles([]);
+      setBusinessAiSummary(null);
     }
   }, [selectedBusiness?.id]);
 
@@ -1194,11 +1433,17 @@ export function AdminDashboard() {
       const defaults = getProviderDefaults(provider);
       const platformEnabled =
         platformProviderToggleMap.get(provider)?.enabled ?? defaults.enabled;
+      const platformPreview =
+        platformProviderToggleMap.get(provider)?.is_preview ?? defaults.is_preview;
+      const platformSuperadminOnly =
+        platformProviderToggleMap.get(provider)?.superadmin_only ?? defaults.superadmin_only;
       return {
         provider,
         business_enabled: defaults.enabled,
         platform_enabled: platformEnabled,
         effective_enabled: defaults.enabled && platformEnabled,
+        is_preview: platformPreview,
+        superadmin_only: platformSuperadminOnly,
       };
     });
   }, [
@@ -1220,6 +1465,27 @@ export function AdminDashboard() {
     selectedBusiness.integrations_enabled &&
     selectedBusiness.integration.enabled &&
     (selectedBusinessProviderGate?.effective_enabled ?? true);
+
+  const aiScopeGroups = useMemo(
+    () => [
+      { scope: 'workspace' as const, title: 'Workspaces', rows: aiWorkspaceOverview?.workspaces || [] },
+      { scope: 'worker' as const, title: 'Workers', rows: aiWorkspaceOverview?.workers || [] },
+      { scope: 'feature' as const, title: 'Features', rows: aiWorkspaceOverview?.features || [] },
+    ],
+    [aiWorkspaceOverview]
+  );
+
+  const aiTelemetry = useMemo(() => {
+    const allRows = [
+      ...(aiWorkspaceOverview?.workspaces || []),
+      ...(aiWorkspaceOverview?.workers || []),
+      ...(aiWorkspaceOverview?.features || []),
+    ];
+    return {
+      previewControls: allRows.filter((row) => row.is_preview).length,
+      superadminControls: allRows.filter((row) => row.superadmin_only).length,
+    };
+  }, [aiWorkspaceOverview]);
 
   // Show loading state ONLY on first ever visit (no cached verification)
   // If we have cached superadmin status OR stats, skip the loading screen entirely
@@ -1291,7 +1557,7 @@ export function AdminDashboard() {
 
             <div className="flex items-center gap-4">
               <Link
-                to="/"
+                to={resolveBackToAppPath()}
                 className="rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
               >
                 Back to App
@@ -1324,6 +1590,18 @@ export function AdminDashboard() {
             >
               <Users className="w-4 h-4 inline-block mr-2" />
               Users
+            </button>
+            <button
+              onClick={() => navigate('/admin/ai-workspaces')}
+              className={cn(
+                "rounded-t-lg px-4 py-2 text-sm font-medium transition-colors",
+                activeTab === 'ai-workspaces'
+                  ? "bg-accent text-foreground ring-1 ring-primary/25"
+                  : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
+              )}
+            >
+              <Bot className="w-4 h-4 inline-block mr-2" />
+              AI Workspaces
             </button>
             <button
               onClick={() => navigate('/admin/integrations')}
@@ -1391,6 +1669,197 @@ export function AdminDashboard() {
           <div className="space-y-8">
             <SignupRequests embedded />
             <ConsoleUsers embedded />
+          </div>
+        )}
+
+        {activeTab === 'ai-workspaces' && (
+          <div className="space-y-8">
+            {loadingAiWorkspaces ? (
+              <div className="flex items-center justify-center rounded-2xl border border-border bg-card py-14">
+                <RefreshCw className="h-6 w-6 animate-spin text-muted-foreground" />
+              </div>
+            ) : aiWorkspaceOverview ? (
+              <>
+                <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-6">
+                  <AdminStatCard
+                    label="Businesses Anchored"
+                    value={aiWorkspaceOverview.business_count}
+                    icon={<Building2 className="w-5 h-5" />}
+                    trend={`${aiWorkspaceOverview.business_count}`}
+                    trendUp={true}
+                  />
+                  <AdminStatCard
+                    label="Platform Workspaces On"
+                    value={aiWorkspaceOverview.platform_enabled_workspaces}
+                    icon={<Bot className="w-5 h-5" />}
+                    trend={`${aiWorkspaceOverview.workspaces.length}`}
+                    trendUp={true}
+                  />
+                  <AdminStatCard
+                    label="Platform Workers On"
+                    value={aiWorkspaceOverview.platform_enabled_workers}
+                    icon={<Cpu className="w-5 h-5" />}
+                    trend={`${aiWorkspaceOverview.workers.length}`}
+                    trendUp={true}
+                  />
+                  <AdminStatCard
+                    label="Platform Features On"
+                    value={aiWorkspaceOverview.platform_enabled_features}
+                    icon={<FlaskConical className="w-5 h-5" />}
+                    trend={`${aiWorkspaceOverview.features.length}`}
+                    trendUp={true}
+                  />
+                  <AdminStatCard
+                    label="Preview Controls"
+                    value={aiTelemetry.previewControls}
+                    icon={<Eye className="w-5 h-5" />}
+                    trend={`${aiTelemetry.previewControls}`}
+                    trendUp={aiTelemetry.previewControls > 0}
+                  />
+                  <AdminStatCard
+                    label="Superadmin Restricted"
+                    value={aiTelemetry.superadminControls}
+                    icon={<ShieldAlert className="w-5 h-5" />}
+                    trend={`${aiTelemetry.superadminControls}`}
+                    trendUp={aiTelemetry.superadminControls > 0}
+                  />
+                </div>
+
+                {aiScopeGroups.map((group) => (
+                  <div key={group.scope} className="bg-card border border-border rounded-2xl overflow-hidden">
+                    <div className="px-6 py-4 border-b border-border">
+                      <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider">
+                        Platform {group.title} Toggles
+                      </h3>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+                      {group.rows.map((row) => {
+                        const toggleId = `${group.scope}:${row.key}`;
+                        return (
+                          <div key={row.key} className="rounded-xl border border-border bg-secondary/20 px-3 py-3">
+                            <div className="mb-2 flex items-center gap-2">
+                              <span className="text-sm font-semibold">{row.label}</span>
+                              {row.workspace ? (
+                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground uppercase">
+                                  {row.workspace}
+                                </span>
+                              ) : null}
+                              {row.is_preview ? (
+                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  Preview
+                                </span>
+                              ) : null}
+                              {row.superadmin_only ? (
+                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  Superadmin only
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mb-2 text-[11px] text-muted-foreground">
+                              {row.enabled_business_count}/{row.total_business_count} businesses enabled
+                            </p>
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                  Enabled
+                                </span>
+                                <ToggleSwitch
+                                  checked={row.enabled}
+                                  disabled={togglingPlatformAi === toggleId}
+                                  onChange={(checked) => handleTogglePlatformAiEnabled(group.scope, row.key, checked)}
+                                  ariaLabel={`Toggle ${row.label}`}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                  Preview
+                                </span>
+                                <ToggleSwitch
+                                  checked={row.is_preview}
+                                  disabled={togglingPlatformAiPreview === toggleId}
+                                  onChange={(checked) => handleTogglePlatformAiPreview(group.scope, row.key, checked)}
+                                  ariaLabel={`Toggle preview for ${row.label}`}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                  Superadmin Only
+                                </span>
+                                <ToggleSwitch
+                                  checked={row.superadmin_only}
+                                  disabled={togglingPlatformAiSuperadmin === toggleId}
+                                  onChange={(checked) => handleTogglePlatformAiSuperadmin(group.scope, row.key, checked)}
+                                  ariaLabel={`Toggle superadmin access for ${row.label}`}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+
+                <div className="bg-card border border-border rounded-2xl overflow-hidden">
+                  <div className="px-6 py-4 border-b border-border">
+                    <h3 className="text-sm font-bold text-muted-foreground uppercase tracking-wider">
+                      Per Business Access Snapshot
+                    </h3>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="bg-secondary/30 text-left text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                          <th className="px-6 py-3">Business</th>
+                          <th className="px-6 py-3">Workspaces</th>
+                          <th className="px-6 py-3">Workers</th>
+                          <th className="px-6 py-3">Features</th>
+                          <th className="px-6 py-3 text-right">Open</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {businesses.map((biz) => (
+                          <tr key={biz.id} className="hover:bg-secondary/10">
+                            <td className="px-6 py-3">
+                              <div className="font-medium">{biz.name}</div>
+                              <div className="text-[10px] text-muted-foreground font-mono">{biz.id}</div>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="rounded-full bg-secondary px-2 py-1 text-xs font-medium">
+                                {biz.active_workspace_count}
+                              </span>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="rounded-full bg-secondary px-2 py-1 text-xs font-medium">
+                                {biz.active_worker_count}
+                              </span>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="rounded-full bg-secondary px-2 py-1 text-xs font-medium">
+                                {biz.active_feature_count}
+                              </span>
+                            </td>
+                            <td className="px-6 py-3 text-right">
+                              <button
+                                onClick={() => setSelectedBusiness(biz)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/60 px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                              >
+                                <Settings className="h-3.5 w-3.5" />
+                                Settings
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="rounded-2xl border border-border bg-card p-10 text-center text-muted-foreground">
+                No AI workspace data available.
+              </div>
+            )}
           </div>
         )}
 
@@ -1637,6 +2106,7 @@ export function AdminDashboard() {
                         ),
                       ].map(([provider, count]) => {
                         const isPreviewProvider = platformProviderToggleMap.get(provider)?.is_preview ?? false;
+                        const isSuperadminOnly = platformProviderToggleMap.get(provider)?.superadmin_only ?? false;
                         return (
                         <div key={provider} className="flex items-center justify-between">
                           <div className="flex items-center gap-3">
@@ -1656,6 +2126,11 @@ export function AdminDashboard() {
                               {isPreviewProvider ? (
                                 <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                   Preview
+                                </span>
+                              ) : null}
+                              {isSuperadminOnly ? (
+                                <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                  Superadmin only
                                 </span>
                               ) : null}
                             </div>
@@ -1761,6 +2236,11 @@ export function AdminDashboard() {
                               Preview
                             </span>
                           ) : null}
+                          {providerToggle.superadmin_only ? (
+                            <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Superadmin only
+                            </span>
+                          ) : null}
                         </div>
                         <div className="flex items-center justify-between mb-2">
                           <span
@@ -1787,6 +2267,17 @@ export function AdminDashboard() {
                             disabled={togglingPlatformProviderPreview === providerToggle.provider}
                             onChange={(checked) => handleTogglePlatformProviderPreview(providerToggle.provider, checked)}
                             ariaLabel={`Toggle preview label for ${formatProviderLabel(providerToggle.provider)}`}
+                          />
+                        </div>
+                        <div className="mt-2 flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            Superadmin Only
+                          </span>
+                          <ToggleSwitch
+                            checked={providerToggle.superadmin_only}
+                            disabled={togglingPlatformProvider === providerToggle.provider}
+                            onChange={(checked) => handleTogglePlatformProviderSuperadmin(providerToggle.provider, checked)}
+                            ariaLabel={`Toggle superadmin-only access for ${formatProviderLabel(providerToggle.provider)}`}
                           />
                         </div>
                       </div>
@@ -1926,6 +2417,11 @@ export function AdminDashboard() {
                                   )}>
                                     Connection {connection.enabled ? 'On' : 'Off'}
                                   </span>
+                                  {connection.platform_provider_superadmin_only ? (
+                                    <span className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-secondary text-muted-foreground">
+                                      Superadmin only
+                                    </span>
+                                  ) : null}
                                 </div>
                               </td>
                             </tr>
@@ -2518,6 +3014,26 @@ export function AdminDashboard() {
                         <p className="text-sm font-medium">{new Date(selectedBusiness.created_at).toLocaleDateString()}</p>
                       </div>
                     </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded-lg border border-border bg-secondary/20 p-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Workspaces</p>
+                        <p className="text-sm font-semibold">
+                          {businessAiSummary?.active_workspace_count ?? selectedBusiness.active_workspace_count}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border bg-secondary/20 p-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Workers</p>
+                        <p className="text-sm font-semibold">
+                          {businessAiSummary?.active_worker_count ?? selectedBusiness.active_worker_count}
+                        </p>
+                      </div>
+                      <div className="rounded-lg border border-border bg-secondary/20 p-2 text-center">
+                        <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Features</p>
+                        <p className="text-sm font-semibold">
+                          {businessAiSummary?.active_feature_count ?? selectedBusiness.active_feature_count}
+                        </p>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -2661,9 +3177,14 @@ export function AdminDashboard() {
                               <div>
                                 <p className="text-sm font-medium flex items-center gap-2">
                                   <span>{formatProviderLabel(providerToggle.provider)}</span>
-                                  {platformProviderToggleMap.get(providerToggle.provider)?.is_preview ? (
+                                  {providerToggle.is_preview ? (
                                     <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                       Preview
+                                    </span>
+                                  ) : null}
+                                  {providerToggle.superadmin_only ? (
+                                    <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                      Superadmin only
                                     </span>
                                   ) : null}
                                 </p>
@@ -2671,7 +3192,11 @@ export function AdminDashboard() {
                                   "text-[10px] uppercase tracking-wide",
                                   providerToggle.effective_enabled ? "text-green-700" : "text-amber-700"
                                 )}>
-                                  {providerToggle.platform_enabled ? (providerToggle.business_enabled ? 'enabled' : 'disabled by business') : 'disabled by platform'}
+                                  {providerToggle.superadmin_only
+                                    ? 'superadmin only'
+                                    : providerToggle.platform_enabled
+                                      ? (providerToggle.business_enabled ? 'enabled' : 'disabled by business')
+                                      : 'disabled by platform'}
                                 </p>
                               </div>
                             </div>
@@ -2692,6 +3217,88 @@ export function AdminDashboard() {
                       </div>
                     )}
                   </div>
+                </div>
+
+                {/* AI Access Controls */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
+                    AI Access Controls
+                  </h3>
+                  {loadingBusinessAiSummary ? (
+                    <div className="py-6 text-center rounded-xl border border-border bg-secondary/10">
+                      <RefreshCw className="mx-auto h-4 w-4 animate-spin text-muted-foreground" />
+                    </div>
+                  ) : businessAiSummary ? (
+                    <div className="space-y-3">
+                      {[
+                        { scope: 'workspace' as const, title: 'Workspaces', rows: businessAiSummary.workspaces },
+                        { scope: 'worker' as const, title: 'Workers', rows: businessAiSummary.workers },
+                        { scope: 'feature' as const, title: 'Features', rows: businessAiSummary.features },
+                      ].map((group) => (
+                        <div key={group.scope} className="rounded-xl border border-border bg-secondary/10 p-3">
+                          <p className="mb-2 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                            {group.title}
+                          </p>
+                          <div className="space-y-2">
+                            {group.rows.map((row) => {
+                              const toggleId = `${group.scope}:${row.key}`;
+                              return (
+                                <div
+                                  key={row.key}
+                                  className="flex items-center justify-between rounded-lg border border-border/60 bg-card/50 px-3 py-2"
+                                >
+                                  <div>
+                                    <p className="text-sm font-medium flex items-center gap-2">
+                                      <span>{row.label}</span>
+                                      {row.workspace ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground uppercase">
+                                          {row.workspace}
+                                        </span>
+                                      ) : null}
+                                      {row.is_preview ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                          Preview
+                                        </span>
+                                      ) : null}
+                                      {row.superadmin_only ? (
+                                        <span className="rounded-md border border-border bg-secondary/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                          Superadmin only
+                                        </span>
+                                      ) : null}
+                                    </p>
+                                    <p
+                                      className={cn(
+                                        "text-[10px] uppercase tracking-wide",
+                                        row.effective_enabled ? "text-green-700" : "text-amber-700"
+                                      )}
+                                    >
+                                      {row.platform_enabled
+                                        ? row.business_enabled
+                                          ? 'enabled'
+                                          : 'disabled by business'
+                                        : 'disabled by platform'}
+                                    </p>
+                                  </div>
+                                  <ToggleSwitch
+                                    checked={row.effective_enabled}
+                                    disabled={togglingBusinessAi === toggleId || !row.platform_enabled}
+                                    onChange={(checked) =>
+                                      handleToggleBusinessAi(selectedBusiness.id, group.scope, row.key, checked)
+                                    }
+                                    ariaLabel={`Toggle ${row.label} for ${selectedBusiness.name}`}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-border p-3 text-xs text-muted-foreground">
+                      No AI control summary available
+                    </div>
+                  )}
                 </div>
 
                 {/* Task Management */}

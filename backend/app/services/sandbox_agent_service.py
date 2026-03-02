@@ -1340,6 +1340,9 @@ class SandboxAgentService:
 
         full_text_parts: List[str] = []
         reasoning_started = False
+        reasoning_norm_seen: set[str] = set()
+        text_stream_accumulated = ""
+        pending_precontent_buffer = ""
 
         async def _post_prompt() -> None:
             await self._acp_call(server_id, prompt_env)
@@ -1616,36 +1619,98 @@ class SandboxAgentService:
             return uniq
 
 
+        REASONING_NODE_TYPES = {
+            "reasoning",
+            "thinking",
+            "analysis",
+            "reasoning_content",
+            "thinking_content",
+            "analysis_content",
+        }
+        REASONING_TEXT_KEYS = {
+            "reasoning",
+            "thinking",
+            "reasoning_delta",
+            "thinking_delta",
+            "thought",
+            "analysis",
+            "analysis_delta",
+        }
+        REASONING_CONTAINER_KEYS = {"reasoning_content", "thinking_content", "analysis_content"}
+        REASONING_META_KEYS = {"content_kind", "channel", "kind", "role"}
+        REASONING_META_VALUES = {
+            "reasoning",
+            "thinking",
+            "analysis",
+            "reasoning_content",
+            "thinking_content",
+            "analysis_content",
+        }
+
+        def _is_reasoning_marker(value: Any) -> bool:
+            if not isinstance(value, str):
+                return False
+            return value.strip().lower() in REASONING_META_VALUES
+
         def _extract_text_deltas(envelope: Dict[str, Any]) -> List[str]:
             method = str(envelope.get("method") or "")
             method_l = method.lower()
             # Keep this permissive: sandbox-agent frequently emits text via session/update.
             if method and not any(k in method_l for k in ("message", "update", "output", "assistant")):
                 return []
-            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
             out: List[str] = []
 
-            def walk(node: Any) -> None:
+            def walk(node: Any, *, in_reasoning: bool = False) -> None:
                 if isinstance(node, dict):
+                    node_type = str(node.get("type") or "").strip().lower()
+                    node_reasoning = (
+                        in_reasoning
+                        or node_type in REASONING_NODE_TYPES
+                        or any(_is_reasoning_marker(node.get(meta_key)) for meta_key in REASONING_META_KEYS)
+                    )
+                    captured_stream_delta = False
                     for k, v in node.items():
                         lk = str(k).lower()
-                        if lk in {"delta", "textdelta"} and isinstance(v, str) and v:
+                        key_reasoning = (
+                            lk in REASONING_TEXT_KEYS
+                            or lk in REASONING_CONTAINER_KEYS
+                            or (lk in REASONING_META_KEYS and _is_reasoning_marker(v))
+                        )
+                        child_reasoning = node_reasoning or key_reasoning
+                        if lk in {"delta", "textdelta"} and isinstance(v, str) and v and not child_reasoning:
                             out.append(v)
+                            captured_stream_delta = True
                         if lk == "text" and isinstance(v, str) and v:
                             # Only treat as a delta when the surrounding object looks like a text part.
-                            t = str(node.get("type") or "").lower()
-                            if t == "text":
+                            if node_type == "text" and not child_reasoning and not captured_stream_delta:
                                 out.append(v)
-                        walk(v)
+                        if lk == "content" and isinstance(v, str) and v:
+                            # Some providers stream text as `content` on text-like nodes.
+                            if (
+                                node_type in {"text", "assistant_message", "message"}
+                                and not child_reasoning
+                                and not captured_stream_delta
+                            ):
+                                out.append(v)
+                        walk(v, in_reasoning=child_reasoning)
                 elif isinstance(node, list):
                     for item in node:
-                        walk(item)
+                        walk(item, in_reasoning=in_reasoning)
 
-            walk(params)
-            return out
+            walk(envelope)
+
+            # Keep the first instance of each exact delta to avoid duplicate emission
+            # from nested transport wrappers in a single ACP envelope.
+            seen: set[str] = set()
+            deduped: List[str] = []
+            for item in out:
+                if item in seen:
+                    continue
+                seen.add(item)
+                deduped.append(item)
+            return deduped
 
         def _extract_reasoning_deltas(envelope: Dict[str, Any]) -> List[str]:
-            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
             out: List[str] = []
 
             def push_reasoning(value: Any) -> None:
@@ -1655,21 +1720,34 @@ class SandboxAgentService:
                 if redacted and redacted.strip():
                     out.append(redacted)
 
-            def walk(node: Any) -> None:
+            def walk(node: Any, *, in_reasoning: bool = False) -> None:
                 if isinstance(node, dict):
                     node_type = str(node.get("type") or "").strip().lower()
+                    node_reasoning = (
+                        in_reasoning
+                        or node_type in REASONING_NODE_TYPES
+                        or any(_is_reasoning_marker(node.get(meta_key)) for meta_key in REASONING_META_KEYS)
+                    )
                     for k, v in node.items():
                         lk = str(k).lower()
-                        if lk in {"reasoning", "thinking", "reasoning_delta", "thinking_delta", "thought"}:
+                        key_reasoning = (
+                            lk in REASONING_TEXT_KEYS
+                            or lk in REASONING_CONTAINER_KEYS
+                            or (lk in REASONING_META_KEYS and _is_reasoning_marker(v))
+                        )
+                        child_reasoning = node_reasoning or key_reasoning
+                        if lk in REASONING_TEXT_KEYS:
                             push_reasoning(v)
-                        if lk in {"text", "delta"} and node_type in {"reasoning", "thinking"}:
+                        if lk in {"text", "delta", "textdelta"} and child_reasoning:
                             push_reasoning(v)
-                        walk(v)
+                        if lk == "content" and child_reasoning:
+                            push_reasoning(v)
+                        walk(v, in_reasoning=child_reasoning)
                 elif isinstance(node, list):
                     for item in node:
-                        walk(item)
+                        walk(item, in_reasoning=in_reasoning)
 
-            walk(params)
+            walk(envelope)
 
             # Preserve order while de-duping exact repeats from nested wrappers.
             seen: set[str] = set()
@@ -1680,6 +1758,72 @@ class SandboxAgentService:
                 seen.add(item)
                 deduped.append(item)
             return deduped
+
+        def _normalize_stream_text(value: Any) -> str:
+            return re.sub(r"\s+", " ", str(value or "")).strip()
+
+        def _looks_like_internal_reasoning_text(normalized_text: str) -> bool:
+            lowered = str(normalized_text or "").strip().lower()
+            if not lowered:
+                return False
+            if lowered.startswith(
+                (
+                    "the user wants",
+                    "the user is asking",
+                    "let me ",
+                    "i need to ",
+                    "i should ",
+                    "i will ",
+                    "i'll ",
+                    "my plan",
+                )
+            ):
+                return True
+            marker_hits = sum(
+                1
+                for marker in (
+                    "the user ",
+                    "let me ",
+                    "i need to ",
+                    "i should ",
+                    "i'll ",
+                    "my plan",
+                    "need to output",
+                    "let me analyze",
+                    "let me review",
+                )
+                if marker in lowered
+            )
+            return marker_hits >= 2
+
+        def _merge_stream_chunk(accumulated: str, chunk: str) -> tuple[str, str]:
+            """Normalize mixed incremental/snapshot stream chunks.
+
+            Some providers emit true deltas, while others emit "full text so far".
+            This returns `(next_accumulated, emit_delta)` where `emit_delta` is the
+            non-overlapping suffix to append to clients.
+            """
+            raw = str(chunk or "")
+            if not raw:
+                return accumulated, ""
+            if not accumulated:
+                return raw, raw
+            if raw.startswith(accumulated):
+                return raw, raw[len(accumulated) :]
+            if accumulated.endswith(raw):
+                return accumulated, ""
+
+            max_overlap = min(len(accumulated), len(raw))
+            overlap = 0
+            while max_overlap > 0:
+                if accumulated[-max_overlap:] == raw[:max_overlap]:
+                    overlap = max_overlap
+                    break
+                max_overlap -= 1
+            if overlap > 0:
+                emit = raw[overlap:]
+                return accumulated + emit, emit
+            return accumulated + raw, raw
 
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -1713,7 +1857,11 @@ class SandboxAgentService:
                                             envelopes = [env]
 
                                         for env2 in envelopes:
-                                            for reasoning_delta in _extract_reasoning_deltas(env2):
+                                            reasoning_deltas = _extract_reasoning_deltas(env2)
+                                            for reasoning_delta in reasoning_deltas:
+                                                normalized_reasoning = _normalize_stream_text(reasoning_delta)
+                                                if len(normalized_reasoning) >= 24:
+                                                    reasoning_norm_seen.add(normalized_reasoning)
                                                 if not reasoning_started:
                                                     reasoning_started = True
                                                     yield {"type": "reasoning_start", "data": {}}
@@ -1722,11 +1870,87 @@ class SandboxAgentService:
                                                     "data": {"reasoning": reasoning_delta},
                                                 }
 
-                                            for delta in _extract_text_deltas(env2):
-                                                full_text_parts.append(delta)
+                                            for raw_delta in _extract_text_deltas(env2):
+                                                normalized_delta = _normalize_stream_text(raw_delta)
+
+                                                if (
+                                                    len(normalized_delta) >= 24
+                                                    and _looks_like_internal_reasoning_text(normalized_delta)
+                                                ):
+                                                    redacted_reasoning = redact_reasoning_text(str(raw_delta or ""))
+                                                    normalized_reasoning = _normalize_stream_text(redacted_reasoning)
+                                                    if normalized_reasoning and normalized_reasoning not in reasoning_norm_seen:
+                                                        reasoning_norm_seen.add(normalized_reasoning)
+                                                        if not reasoning_started:
+                                                            reasoning_started = True
+                                                            yield {"type": "reasoning_start", "data": {}}
+                                                        yield {
+                                                            "type": "reasoning_delta",
+                                                            "data": {"reasoning": redacted_reasoning},
+                                                        }
+                                                    continue
+
+                                                if (
+                                                    len(normalized_delta) >= 24
+                                                    and normalized_delta in reasoning_norm_seen
+                                                ):
+                                                    continue
+
+                                                text_stream_accumulated, emit_delta = _merge_stream_chunk(
+                                                    text_stream_accumulated,
+                                                    str(raw_delta or ""),
+                                                )
+                                                if not emit_delta:
+                                                    continue
+
+                                                # Gate initial streamed text through a small classifier
+                                                # so tokenized internal monologue does not leak into the
+                                                # user-visible response lane as plain content.
+                                                if not full_text_parts:
+                                                    pending_precontent_buffer += emit_delta
+                                                    normalized_pending = _normalize_stream_text(pending_precontent_buffer)
+                                                    if (
+                                                        len(normalized_pending) >= 24
+                                                        and _looks_like_internal_reasoning_text(normalized_pending)
+                                                    ):
+                                                        redacted_reasoning = redact_reasoning_text(pending_precontent_buffer)
+                                                        normalized_reasoning = _normalize_stream_text(redacted_reasoning)
+                                                        if (
+                                                            normalized_reasoning
+                                                            and normalized_reasoning not in reasoning_norm_seen
+                                                        ):
+                                                            reasoning_norm_seen.add(normalized_reasoning)
+                                                            if not reasoning_started:
+                                                                reasoning_started = True
+                                                                yield {"type": "reasoning_start", "data": {}}
+                                                            yield {
+                                                                "type": "reasoning_delta",
+                                                                "data": {"reasoning": redacted_reasoning},
+                                                            }
+                                                        pending_precontent_buffer = ""
+                                                        continue
+
+                                                    # Wait for enough signal to classify tiny token chunks.
+                                                    if (
+                                                        len(normalized_pending) < 24
+                                                        and len(pending_precontent_buffer) < 64
+                                                        and "\n" not in pending_precontent_buffer
+                                                    ):
+                                                        continue
+
+                                                    emit_text = pending_precontent_buffer
+                                                    pending_precontent_buffer = ""
+                                                    full_text_parts.append(emit_text)
+                                                    yield {
+                                                        "type": "item.delta",
+                                                        "data": {"item_id": "item-1", "delta": emit_text},
+                                                    }
+                                                    continue
+
+                                                full_text_parts.append(emit_delta)
                                                 yield {
                                                     "type": "item.delta",
-                                                    "data": {"item_id": "item-1", "delta": delta},
+                                                    "data": {"item_id": "item-1", "delta": emit_delta},
                                                 }
 
                                             for tool_event in _extract_tool_events(env2):
@@ -1799,6 +2023,25 @@ class SandboxAgentService:
                 message="Sandbox Agent ACP stream request failed",
                 raw_detail=str(exc),
             ) from exc
+
+        if pending_precontent_buffer:
+            normalized_pending = _normalize_stream_text(pending_precontent_buffer)
+            if normalized_pending and _looks_like_internal_reasoning_text(normalized_pending):
+                redacted_reasoning = redact_reasoning_text(pending_precontent_buffer)
+                normalized_reasoning = _normalize_stream_text(redacted_reasoning)
+                if normalized_reasoning and normalized_reasoning not in reasoning_norm_seen:
+                    reasoning_norm_seen.add(normalized_reasoning)
+                    if not reasoning_started:
+                        reasoning_started = True
+                        yield {"type": "reasoning_start", "data": {}}
+                    yield {"type": "reasoning_delta", "data": {"reasoning": redacted_reasoning}}
+            else:
+                full_text_parts.append(pending_precontent_buffer)
+                yield {
+                    "type": "item.delta",
+                    "data": {"item_id": "item-1", "delta": pending_precontent_buffer},
+                }
+            pending_precontent_buffer = ""
 
         final_text = "".join(full_text_parts).strip()
         if final_text:

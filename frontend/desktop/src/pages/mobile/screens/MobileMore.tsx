@@ -7,12 +7,14 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useScopeStore } from '@/lib/stores/scope-store';
 import { cn } from '@/lib/utils';
 import { useMobileBasePath } from '../MobileNavContext';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
   const { signOut } = useAuth();
   const { profiles, activeProfile, setActiveProfile } = useBusiness();
+  const { availableWorkspaceDomains } = useBusinessAiAccess();
   const monthScope = useScopeStore((s) => s.monthScope);
   const setMonthScope = useScopeStore((s) => s.setMonthScope);
   const [searchParams] = useSearchParams();
@@ -25,6 +27,15 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
     const d = new Date(monthScope.year, monthScope.month - 1, 1);
     return d.toLocaleString(undefined, { month: 'long', year: 'numeric' });
   }, [monthScope.month, monthScope.year]);
+
+  const workspaceOptions = useMemo(
+    () =>
+      availableWorkspaceDomains.map((id) => ({
+        id,
+        label: id === 'engineering' ? 'Engineering' : id === 'growth' ? 'Growth' : 'Finance',
+      })),
+    [availableWorkspaceDomains]
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden pb-[calc(4rem+env(safe-area-inset-bottom))]">
@@ -80,12 +91,17 @@ export function MobileMore({ opsDomain }: { opsDomain: OpsDomain }) {
               <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
                 Ops workspace
               </div>
-              <div className="mt-2 grid grid-cols-3 gap-2">
-                {([
-                  ['finance', 'Finance'],
-                  ['engineering', 'Engineering'],
-                  ['growth', 'Growth'],
-                ] as Array<[OpsDomain, string]>).map(([id, label]) => {
+              <div
+                className={cn(
+                  'mt-2 grid gap-2',
+                  workspaceOptions.length <= 1
+                    ? 'grid-cols-1'
+                    : workspaceOptions.length === 2
+                      ? 'grid-cols-2'
+                      : 'grid-cols-3'
+                )}
+              >
+                {workspaceOptions.map(({ id, label }) => {
                   const active = opsDomain === id;
                   return (
                     <button

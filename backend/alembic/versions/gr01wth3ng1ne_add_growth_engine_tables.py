@@ -29,11 +29,27 @@ def upgrade() -> None:
     # =========================================================================
     # DEMAND RADAR TABLES
     # =========================================================================
-    
+
+    # Growth Projects - workspace/grouping for topics and signals
+    op.create_table(
+        "growth_projects",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
+        sa.Column("name", sa.String(), nullable=False),
+        sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("color", sa.String(), nullable=True),
+        sa.Column("icon", sa.String(), nullable=True),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default="true"),
+        sa.Column("is_default", sa.Boolean(), nullable=False, server_default="false"),
+        sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
+        sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
+    )
+    op.create_index("ix_growth_projects_is_active", "growth_projects", ["is_active"])
+
     # Growth Topics - what to monitor
     op.create_table(
         "growth_topics",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
+        sa.Column("project_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("growth_projects.id", ondelete="SET NULL"), nullable=True),
         sa.Column("name", sa.String(), nullable=False),
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("keywords", postgresql.JSONB(astext_type=sa.Text()), nullable=True, server_default="[]"),
@@ -47,7 +63,8 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_growth_topics_is_active", "growth_topics", ["is_active"])
-    
+    op.create_index("ix_growth_topics_project_id", "growth_topics", ["project_id"])
+
     # Growth ICPs - Ideal Customer Profiles (needed before leads)
     op.create_table(
         "growth_icps",
@@ -66,7 +83,7 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_growth_icps_is_active", "growth_icps", ["is_active"])
-    
+
     # Growth Leads - qualified leads
     op.create_table(
         "growth_leads",
@@ -105,11 +122,12 @@ def upgrade() -> None:
     op.create_index("ix_growth_leads_icp_id", "growth_leads", ["icp_id"])
     op.create_index("ix_growth_leads_company_domain", "growth_leads", ["company_domain"])
     op.create_index("ix_growth_leads_created_at", "growth_leads", ["created_at"])
-    
+
     # Demand Signals - captured from communities
     op.create_table(
         "demand_signals",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
+        sa.Column("project_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("growth_projects.id", ondelete="SET NULL"), nullable=True),
         sa.Column("topic_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("growth_topics.id", ondelete="SET NULL"), nullable=True),
         sa.Column("source", sa.String(), nullable=False, server_default="'manual'"),
         sa.Column("source_url", sa.String(), nullable=True),
@@ -130,16 +148,17 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
+    op.create_index("ix_demand_signals_project_id", "demand_signals", ["project_id"])
     op.create_index("ix_demand_signals_topic_id", "demand_signals", ["topic_id"])
     op.create_index("ix_demand_signals_source", "demand_signals", ["source"])
     op.create_index("ix_demand_signals_stage", "demand_signals", ["stage"])
     op.create_index("ix_demand_signals_dismissed", "demand_signals", ["dismissed"])
     op.create_index("ix_demand_signals_created_at", "demand_signals", ["created_at"])
-    
+
     # =========================================================================
     # PLAYBOOK & ARTIFACT TABLES
     # =========================================================================
-    
+
     # Growth Playbooks
     op.create_table(
         "growth_playbooks",
@@ -162,7 +181,7 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_growth_playbooks_icp_id", "growth_playbooks", ["icp_id"])
-    
+
     # Growth Artifacts
     op.create_table(
         "growth_artifacts",
@@ -186,11 +205,11 @@ def upgrade() -> None:
     op.create_index("ix_growth_artifacts_playbook_id", "growth_artifacts", ["playbook_id"])
     op.create_index("ix_growth_artifacts_artifact_type", "growth_artifacts", ["artifact_type"])
     op.create_index("ix_growth_artifacts_status", "growth_artifacts", ["status"])
-    
+
     # =========================================================================
     # OPERATOR SCORECARD TABLES
     # =========================================================================
-    
+
     # Growth Metrics - daily aggregated metrics
     op.create_table(
         "growth_metrics",
@@ -215,7 +234,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_growth_metrics_date", "growth_metrics", ["date"], unique=True)
-    
+
     # Growth Bottlenecks - identified issues in funnel
     op.create_table(
         "growth_bottlenecks",
@@ -236,11 +255,11 @@ def upgrade() -> None:
     )
     op.create_index("ix_growth_bottlenecks_status", "growth_bottlenecks", ["status"])
     op.create_index("ix_growth_bottlenecks_severity", "growth_bottlenecks", ["severity"])
-    
+
     # =========================================================================
     # EXPERIMENT LAB TABLES
     # =========================================================================
-    
+
     # Growth Personas - simulated buyer personas
     op.create_table(
         "growth_personas",
@@ -267,7 +286,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_growth_personas_persona_type", "growth_personas", ["persona_type"])
     op.create_index("ix_growth_personas_is_default", "growth_personas", ["is_default"])
-    
+
     # Growth Experiments - OASIS-style simulations
     op.create_table(
         "growth_experiments",
@@ -290,11 +309,11 @@ def upgrade() -> None:
     )
     op.create_index("ix_growth_experiments_status", "growth_experiments", ["status"])
     op.create_index("ix_growth_experiments_created_at", "growth_experiments", ["created_at"])
-    
+
     # =========================================================================
     # NOTION INTEGRATION TABLE
     # =========================================================================
-    
+
     op.create_table(
         "growth_notion_config",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
@@ -326,3 +345,4 @@ def downgrade() -> None:
     op.drop_table("growth_leads")
     op.drop_table("growth_icps")
     op.drop_table("growth_topics")
+    op.drop_table("growth_projects")

@@ -26,6 +26,7 @@ import type { Task } from '../types/api';
 import { useProfiles } from '../state/profile';
 import { useOpsDomain } from '../state/ops-domain';
 import { useMonthScope } from '../state/month-scope';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 import {
   useMobileOpsTasks,
   type MobileTaskFiltersState,
@@ -40,8 +41,6 @@ import { colors, mobileMetrics, radii, spacing, typography } from '../lib/theme'
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type HomeRoute = RouteProp<MainTabParamList, 'Home'>;
-
-type OpsDomainValue = 'finance' | 'engineering' | 'growth';
 
 type HeaderStat = {
   id: string;
@@ -59,12 +58,6 @@ type ConfidenceOption = {
 };
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-const OPS_DOMAINS: Array<{ value: OpsDomainValue; label: string }> = [
-  { value: 'finance', label: 'Finance' },
-  { value: 'engineering', label: 'Engineering' },
-  { value: 'growth', label: 'Growth' },
-];
 
 const CONFIDENCE_OPTIONS: ConfidenceOption[] = [
   { id: 'high', label: 'High (90-100%)', icon: 'trending-up', color: colors.success, range: [90, 100] },
@@ -361,6 +354,7 @@ export function OpsScreen() {
   const { profiles, selectedProfileId, setSelectedProfileId, loading: profilesLoading } = useProfiles();
   const { opsDomain, setOpsDomain } = useOpsDomain();
   const { monthScope, setMonthScope } = useMonthScope();
+  const { availableWorkspaces, defaultWorkspace, isWorkspaceAccessible } = useBusinessAiAccess(selectedProfileId);
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
 
   // Baseline visuals should match the original compact webview look on iPhone sizes.
@@ -484,6 +478,19 @@ export function OpsScreen() {
     () => profiles.find((profile) => profile.id === selectedProfileId) || null,
     [profiles, selectedProfileId]
   );
+  const workspaceOptions = useMemo(
+    () =>
+      availableWorkspaces.map((value) => ({
+        value,
+        label: value === 'engineering' ? 'Engineering' : value === 'growth' ? 'Growth' : 'Finance',
+      })),
+    [availableWorkspaces]
+  );
+
+  useEffect(() => {
+    if (isWorkspaceAccessible(opsDomain)) return;
+    void setOpsDomain(defaultWorkspace);
+  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
 
   const headerStats = useMemo(
     () => buildHeaderStats(opsDomain, attentionCounts, board.counts as Record<string, number>),
@@ -1001,6 +1008,7 @@ export function OpsScreen() {
         profiles={profiles}
         selectedProfileId={selectedProfileId}
         opsDomain={opsDomain}
+        workspaceOptions={workspaceOptions}
         compact={compactUi}
         short={shortHeight}
         onSelectProfile={(id) => {
@@ -1297,6 +1305,7 @@ function BusinessSheet({
   profiles,
   selectedProfileId,
   opsDomain,
+  workspaceOptions,
   compact,
   short,
   onSelectProfile,
@@ -1307,10 +1316,11 @@ function BusinessSheet({
   profiles: Array<{ id: string; name: string; industry?: string | null }>;
   selectedProfileId: string | null;
   opsDomain: OpsDomain;
+  workspaceOptions: Array<{ value: OpsDomain; label: string }>;
   compact: boolean;
   short: boolean;
   onSelectProfile: (id: string) => void;
-  onSelectDomain: (domain: OpsDomainValue) => void;
+  onSelectDomain: (domain: OpsDomain) => void;
   onClose: () => void;
 }) {
   const stopSheetDismiss = (event: GestureResponderEvent) => {
@@ -1365,7 +1375,7 @@ function BusinessSheet({
             <View style={styles.workspaceBlock}>
               <Text style={styles.workspaceLabel}>OPS WORKSPACE</Text>
               <View style={styles.workspaceRow}>
-                {OPS_DOMAINS.map((domain) => {
+                {workspaceOptions.map((domain) => {
                   const active = opsDomain === domain.value;
                   return (
                     <TouchableOpacity

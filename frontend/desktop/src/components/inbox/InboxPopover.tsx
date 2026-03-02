@@ -18,7 +18,6 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import apiClient from '@/lib/api/client';
 import { useBusiness } from '@/lib/business-context';
-import { useAuth } from '@/lib/auth/auth-context';
 import { useToast } from '@/components/ui/toaster';
 import { AgentInputForm } from '@/components/context/AgentInputForm';
 import {
@@ -30,6 +29,9 @@ import {
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
 import { readOverlayState, writeOverlayState } from '@/lib/ui/popover-continuity';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 
 // Simple relative time formatter (avoids date-fns dependency)
 function formatRelativeTime(dateString: string): string {
@@ -126,9 +128,11 @@ export function InboxPopover({
   const location = useLocation();
   const { addToast } = useToast();
   const { activeProfile } = useBusiness();
-  const { user } = useAuth();
-  const isOverlord = Boolean((user as any)?.is_superadmin);
-  const allowedDomains = useMemo(() => getAllowedChatDomains(isOverlord), [isOverlord]);
+  const { availableWorkspaceDomains } = useBusinessAiAccess();
+  const allowedDomains = useMemo(
+    () => getAllowedChatDomains(availableWorkspaceDomains),
+    [availableWorkspaceDomains]
+  );
 
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'chats' | 'notifications'>('chats');
@@ -381,12 +385,16 @@ export function InboxPopover({
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
-        if (now - lastVisibleFetchAtRef.current > 5000) {
+        if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleFetchAtRef.current = now;
           fetchUnreadCount();
         }
       }
     };
+
+    if (lastVisibleFetchAtRef.current === 0) {
+      lastVisibleFetchAtRef.current = Date.now();
+    }
 
     if (document.visibilityState === 'visible') {
       fetchUnreadCount();

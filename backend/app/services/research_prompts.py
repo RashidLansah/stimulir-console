@@ -525,7 +525,7 @@ def _parse_prose_research_output(text: str) -> dict | None:
     return None
 
 
-def _robust_parse(value: str) -> Any:
+def _robust_parse(value: str, *, allow_text_extract: bool = True) -> Any:
     """
     Robustly parse a string as JSON/dict using multiple strategies.
     Returns parsed dict/list or None if all strategies fail.
@@ -573,9 +573,10 @@ def _robust_parse(value: str) -> Any:
     # The prose regex would match flat keys (e.g. "found_invoice": true) and
     # return a lossy flat dict, discarding the full structured JSON block
     # that the legacy per-step worker would have captured via schema validation.
-    extracted = _extract_json_from_text(s)
-    if extracted is not None:
-        return extracted
+    if allow_text_extract:
+        extracted = _extract_json_from_text(s)
+        if extracted is not None:
+            return extracted
 
     # Strategy 6: Parse prose/markdown output (true last resort for non-JSON agent output)
     prose_result = _parse_prose_research_output(s)
@@ -729,7 +730,10 @@ def _extract_json_from_text(text: str) -> Any:
         return None
 
     json_str = text[start_idx:end_idx + 1]
-    return _robust_parse(json_str)
+    # Prevent infinite recursion with _robust_parse Strategy 5.
+    # _extract_json_from_text delegates back to _robust_parse, but the delegated
+    # parse must NOT attempt text-extraction again on the same substring.
+    return _robust_parse(json_str, allow_text_extract=False)
 
 
 def compute_confidence_from_binary_flags(step_outputs: Dict[str, Any]) -> float:
@@ -762,7 +766,6 @@ def compute_context_aware_confidence(
     is_travel = category and category.lower() in ('travel', 'transport', 'flights', 'hotels', 'accommodation')
 
     # Define what's required for this transaction
-    needs_invoice = True  # Always need invoice search
     needs_context = not is_low_value  # Only for higher value transactions
     needs_calendar = is_travel  # Only for travel-related
 

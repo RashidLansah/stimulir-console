@@ -2,6 +2,7 @@ import { API_URL } from './config';
 import { supabase } from './supabase';
 import type {
   AuditMode,
+  BusinessAiAccess,
   BusinessAuditSettings,
   BusinessProfile,
   BusinessProfileMember,
@@ -931,6 +932,10 @@ export async function updateBusinessAuditSettings(
     });
     return extractBusinessAuditSettings(legacy);
   }
+}
+
+export async function fetchBusinessAiAccess(profileId: string): Promise<BusinessAiAccess> {
+  return authFetch(`/api/v1/business-settings/${encodeURIComponent(profileId)}/ai-access`);
 }
 
 export async function addBusinessProfileMember(

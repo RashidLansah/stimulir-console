@@ -1,4 +1,5 @@
 from fastapi import Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List, Optional
@@ -17,6 +18,11 @@ async def get_db_user(
     user_id = uuid.UUID(current_user["id"])
     result = await db.execute(select(User).where(User.id == user_id))
     db_user = result.scalar_one_or_none()
+    if not db_user:
+        email = str(current_user.get("email") or "").strip().lower()
+        if email:
+            by_email = await db.execute(select(User).where(func.lower(User.email) == email))
+            db_user = by_email.scalar_one_or_none()
     if not db_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -53,10 +59,26 @@ async def get_user_role_in_profile(
         )
     )
     membership = result.scalar_one_or_none()
-    
+
     if membership:
         return membership.role
-    
+
+    # Fallback for cross-environment clones where auth UUID differs but email matches.
+    email = str(current_user.get("email") or "").strip().lower()
+    if email:
+        user_result = await db.execute(select(User).where(func.lower(User.email) == email))
+        local_user = user_result.scalar_one_or_none()
+        if local_user and local_user.id != user_id:
+            fallback_membership_result = await db.execute(
+                select(ProfileMember).where(
+                    ProfileMember.profile_id == profile_id,
+                    ProfileMember.user_id == local_user.id,
+                )
+            )
+            fallback_membership = fallback_membership_result.scalar_one_or_none()
+            if fallback_membership:
+                return fallback_membership.role
+
     return None
 
 def requires_role(allowed_roles: List[str], allow_superadmin: bool = False):
@@ -76,15 +98,15 @@ def requires_role(allowed_roles: List[str], allow_superadmin: bool = False):
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not a member of this business profile"
             )
-            
+
         if role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Role '{role}' does not have permission for this action. Required: {allowed_roles}"
             )
-        
+
         return True
-        
+
     return role_checker
 
 # Predefined role dependencies

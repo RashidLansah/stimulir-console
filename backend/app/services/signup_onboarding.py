@@ -5,7 +5,6 @@ import logging
 import secrets
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -13,8 +12,10 @@ from sqlalchemy.future import select
 from app.api.v1.notifications import create_notification
 from app.core.config import settings
 from app.models.notification import NotificationType
+from app.models.notification_delivery import NotificationChannel, NotificationOutbox, NotificationOutboxStatus
 from app.models.signup_action_token import SignupActionToken, SignupActionType
 from app.models.user import SignupStatus, User
+from app.services.notification_dispatcher import process_outbox_item
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +197,7 @@ async def queue_admin_signup_review_notifications(
         )
 
         try:
-            await create_notification(
+            notification = await create_notification(
                 db=db,
                 user_id=admin.id,
                 notification_type=notification_type,
@@ -216,6 +217,7 @@ async def queue_admin_signup_review_notifications(
                     "admin_url": "/admin/users",
                 },
             )
+            await _dispatch_signup_review_email_outbox_now(db, notification_id=getattr(notification, "id", None))
             sent += 1
         except Exception as exc:
             logger.warning(
@@ -229,6 +231,39 @@ async def queue_admin_signup_review_notifications(
         user.admin_nudge_count = int(user.admin_nudge_count or 0) + 1
         user.admin_last_nudged_at = now
     return sent
+
+
+async def _dispatch_signup_review_email_outbox_now(
+    db: AsyncSession,
+    *,
+    notification_id: uuid.UUID | None,
+) -> None:
+    if not notification_id:
+        return
+
+    outbox_result = await db.execute(
+        select(NotificationOutbox.id).where(
+            NotificationOutbox.notification_id == notification_id,
+            NotificationOutbox.channel == NotificationChannel.EMAIL.value,
+            NotificationOutbox.status.in_(
+                [
+                    NotificationOutboxStatus.PENDING.value,
+                    NotificationOutboxStatus.FAILED.value,
+                ]
+            ),
+        )
+    )
+    outbox_ids = list(outbox_result.scalars().all())
+    for outbox_id in outbox_ids:
+        try:
+            await process_outbox_item(outbox_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to process signup review email outbox id=%s notification_id=%s error=%s",
+                outbox_id,
+                notification_id,
+                exc,
+            )
 
 
 async def queue_signup_details_reminder(db: AsyncSession, user: User) -> bool:

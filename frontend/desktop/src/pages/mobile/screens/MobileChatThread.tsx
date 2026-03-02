@@ -15,6 +15,7 @@ import { parseMobileEntityId, type MobileEntityRef } from '../lib/entity-id';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 type Mode = 'new' | 'session';
 
@@ -69,6 +70,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   const monthScope = useScopeStore((s) => s.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const { addToast } = useToast();
+  const { isWorkerAccessible } = useBusinessAiAccess();
 
   const threadType = (searchParams.get('thread') || 'workspace') as 'task' | 'workspace';
   const taskId = searchParams.get('taskId') || '';
@@ -228,6 +230,14 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     if (!latestArtifactId) return;
     openArtifact(latestArtifactId);
   }, [latestArtifactId, openArtifact]);
+  const growthAvailableTools = useMemo(() => {
+    if (opsDomain !== 'growth') return undefined;
+    const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
+    if (isWorkerAccessible('growth_radar')) tools.push('growth_radar');
+    if (isWorkerAccessible('market_simulation')) tools.push('growth_experiment');
+    if (isWorkerAccessible('growth_worker')) tools.push('growth_apply_lead');
+    return tools;
+  }, [isWorkerAccessible, opsDomain]);
 
 
   return (
@@ -286,7 +296,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
             pinnedAttachments: taskAttachments.length > 0 ? taskAttachments : (taskAttachment ? [taskAttachment] : []),
             initialPrompt: prompt || undefined,
             availableTools:
-              opsDomain === 'growth' ? (['growth_radar', 'growth_experiment', 'growth_apply_lead'] as const) : undefined,
+              opsDomain === 'growth' ? (growthAvailableTools || []) : undefined,
             onInvokeTool:
               opsDomain === 'growth'
                 ? async (tool, payload) => {

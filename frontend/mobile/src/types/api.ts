@@ -341,6 +341,7 @@ export interface TaskExecutionDetail {
   auth_probe_at?: string | null;
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
+  managed_auth_provider?: 'xero' | 'google' | 'unknown' | string;
   browser_context_request_id?: string | null;
   fork_created_by?: string | null;
   audit_mode_preference?: AuditMode;
@@ -355,4 +356,30 @@ export interface TaskExecutionDetail {
 export interface BusinessAuditSettings {
   finance_mode: AuditMode;
   growth_mode: AuditMode;
+}
+
+export type AiAccessScope = 'workspace' | 'worker' | 'feature';
+export type OpsWorkspace = 'finance' | 'engineering' | 'growth';
+
+export interface BusinessAiAccessToggle {
+  scope: AiAccessScope;
+  key: string;
+  label: string;
+  workspace?: OpsWorkspace | null;
+  business_enabled: boolean;
+  platform_enabled: boolean;
+  effective_enabled: boolean;
+  is_preview: boolean;
+  superadmin_only: boolean;
+  accessible: boolean;
+}
+
+export interface BusinessAiAccess {
+  business_profile_id: string;
+  is_superadmin: boolean;
+  default_workspace: OpsWorkspace | null;
+  available_workspaces: OpsWorkspace[];
+  workspaces: BusinessAiAccessToggle[];
+  workers: BusinessAiAccessToggle[];
+  features: BusinessAiAccessToggle[];
 }

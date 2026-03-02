@@ -177,12 +177,19 @@ async def test_queue_admin_signup_review_notifications_sets_requested_at():
     admin_user = SimpleNamespace(id=uuid4(), is_superadmin=True)
 
     fake_db = SimpleNamespace()
-    fake_db.execute = AsyncMock(return_value=_QueryResult(scalars_rows=[admin_user]))
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalars_rows=[admin_user]),  # superadmin query
+            _QueryResult(scalars_rows=[]),           # email outbox query
+        ]
+    )
     fake_db.flush = AsyncMock()
     fake_db.add = lambda *_args, **_kwargs: None
 
     original_create_notification = signup_onboarding.create_notification
-    signup_onboarding.create_notification = AsyncMock(return_value=None)
+    original_process_outbox_item = signup_onboarding.process_outbox_item
+    signup_onboarding.create_notification = AsyncMock(return_value=SimpleNamespace(id=uuid4()))
+    signup_onboarding.process_outbox_item = AsyncMock(return_value=None)
     try:
         sent = await signup_onboarding.queue_admin_signup_review_notifications(
             fake_db,
@@ -191,6 +198,7 @@ async def test_queue_admin_signup_review_notifications_sets_requested_at():
         )
     finally:
         signup_onboarding.create_notification = original_create_notification
+        signup_onboarding.process_outbox_item = original_process_outbox_item
 
     assert sent == 1
     assert user.approval_requested_at is not None
@@ -229,3 +237,38 @@ async def test_admin_nudge_count_increments_only_if_admin_notifications_sent():
     assert sent == 0
     assert user.admin_nudge_count == 0
     assert user.admin_last_nudged_at is None
+
+
+async def test_queue_admin_signup_review_notifications_processes_email_outbox_immediately():
+    user = _build_user(
+        signup_business_name="Acme",
+        signup_industry="Agency",
+        signup_job_role="Founder / Operator",
+        approval_requested_at=None,
+    )
+    admin_user = SimpleNamespace(id=uuid4(), is_superadmin=True)
+    outbox_id = uuid4()
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalars_rows=[admin_user]),  # superadmin query
+            _QueryResult(scalars_rows=[outbox_id]),   # email outbox query
+        ]
+    )
+    fake_db.flush = AsyncMock()
+    fake_db.add = lambda *_args, **_kwargs: None
+
+    original_create_notification = signup_onboarding.create_notification
+    original_process_outbox_item = signup_onboarding.process_outbox_item
+    process_outbox_mock = AsyncMock(return_value=None)
+    signup_onboarding.create_notification = AsyncMock(return_value=SimpleNamespace(id=uuid4()))
+    signup_onboarding.process_outbox_item = process_outbox_mock
+    try:
+        sent = await signup_onboarding.queue_admin_signup_review_notifications(fake_db, user, reminder=False)
+        process_outbox_mock.assert_awaited_once_with(outbox_id)
+    finally:
+        signup_onboarding.create_notification = original_create_notification
+        signup_onboarding.process_outbox_item = original_process_outbox_item
+
+    assert sent == 1

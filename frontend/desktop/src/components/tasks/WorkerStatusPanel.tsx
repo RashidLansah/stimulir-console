@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { Clock, Globe, Cpu, RefreshCw, X, ChevronRight, Zap, Search, ArrowLeft, FileText, Brain, CheckCircle, XCircle, AlertTriangle, Eye, Play, Terminal } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth/auth-context';
@@ -11,9 +11,11 @@ import { LeadDiscovery } from '@/components/growth/LeadDiscovery';
 import { PlaybookBuilder } from '@/components/growth/PlaybookBuilder';
 import { growthOpsApi, workerApi, type GrowthOpsStatusResponse, type GrowthWorkerActivityResponse } from '@/lib/api/growth';
 import { useAppDialog } from '@/components/ui/app-dialog';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 // View modes for the popover
 type ViewMode = 'overview' | 'researched' | 'failed' | 'task-detail';
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
 
 // Extended research task with more details
 interface ResearchedTask {
@@ -198,6 +200,40 @@ export function WorkerStatusPopover({
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { alert } = useAppDialog();
+  const { isWorkerAccessible, getWorker, refresh: refreshAiAccess } = useBusinessAiAccess();
+
+  const growthWorkerEnabled = isWorkerAccessible('growth_worker');
+  const growthTabs = useMemo(
+    () =>
+      ([
+        { id: 'overview', label: 'Overview' },
+        { id: 'radar', label: 'Signal', workerKey: 'growth_radar' },
+        { id: 'simulation', label: 'Market Sim', workerKey: 'market_simulation' },
+        { id: 'leads', label: 'Leads' },
+        { id: 'playbook', label: 'Playbook' },
+      ] as Array<{ id: GrowthWorkerTab; label: string; workerKey?: string }>).filter((tab) => {
+        if (!growthWorkerEnabled) return false;
+        if (!tab.workerKey) return true;
+        return isWorkerAccessible(tab.workerKey);
+      }),
+    [growthWorkerEnabled, isWorkerAccessible]
+  );
+
+  useEffect(() => {
+    if (!isGrowthOps) return;
+    if (growthTabs.length === 0) {
+      setGrowthWorkerTab('overview');
+      return;
+    }
+    if (!growthTabs.some((tab) => tab.id === growthWorkerTab)) {
+      setGrowthWorkerTab(growthTabs[0].id);
+    }
+  }, [growthTabs, growthWorkerTab, isGrowthOps]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void refreshAiAccess();
+  }, [isOpen, refreshAiAccess]);
 
 
   const resetTask = async (taskId: string, options: { resetAttempts?: boolean; resetConfidence?: boolean } = {}) => {
@@ -507,11 +543,11 @@ export function WorkerStatusPopover({
   }, [isEngineeringOps, isGrowthOps, showLiveView, status?.currently_executing?.execution_mode, status?.currently_executing?.task_type, status?.novnc_url]);
 
   useEffect(() => {
-    if (!isGrowthOps || !isOpen) return;
+    if (!isGrowthOps || !isOpen || !growthWorkerEnabled) return;
     fetchGrowthStatus();
     const interval = setInterval(() => fetchGrowthStatus(), 5000);
     return () => clearInterval(interval);
-  }, [isGrowthOps, isOpen, session?.access_token]);
+  }, [growthWorkerEnabled, isGrowthOps, isOpen, session?.access_token]);
 
   const formatTimeAgo = (dateString: string) => {
     const date = new Date(dateString);
@@ -682,7 +718,7 @@ export function WorkerStatusPopover({
   }
 
   if (isGrowthOps) {
-    const runStateLabel = growthActivity?.has_activity ? 'Running' : 'Idle';
+    const runStateLabel = !growthWorkerEnabled ? 'Disabled' : growthActivity?.has_activity ? 'Running' : 'Idle';
     const queueByStatus = growthActivity?.queue?.by_status || {};
 
     return (
@@ -727,25 +763,24 @@ export function WorkerStatusPopover({
             <div className="mb-3 flex justify-center">
               <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
                 <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-white p-1 dark:bg-card">
-                {([
-                  ['overview', 'Overview'],
-                  ['radar', 'Signal'],
-                  ['simulation', 'Market Sim'],
-                  ['leads', 'Leads'],
-                  ['playbook', 'Playbook'],
-                ] as Array<[GrowthWorkerTab, string]>).map(([tabId, label]) => (
+                {growthTabs.map(({ id: tabId, label, workerKey }) => (
                   <button
                     key={tabId}
                     type="button"
                     onClick={() => setGrowthWorkerTab(tabId)}
                     className={cn(
-                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors',
+                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1.5',
                       growthWorkerTab === tabId
                         ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
                         : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20'
                     )}
                   >
                     {label}
+                    {workerKey && getWorker(workerKey)?.is_preview ? (
+                      <span className="rounded-full border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                        Preview
+                      </span>
+                    ) : null}
                   </button>
                 ))}
                 </div>
@@ -753,7 +788,12 @@ export function WorkerStatusPopover({
             </div>
 
             <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-white dark:bg-card">
-              {growthWorkerTab === 'overview' ? (
+              {!growthWorkerEnabled ? (
+                <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
+                  Growth Worker is disabled by platform controls.
+                </div>
+              ) : null}
+              {growthWorkerEnabled && growthWorkerTab === 'overview' ? (
                 <div className="flex h-full min-h-0 flex-col">
                   <div className="min-h-0 flex-1 overflow-auto p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch]">
                     <GrowthOverview compact />
@@ -774,25 +814,25 @@ export function WorkerStatusPopover({
                 </div>
               ) : null}
 
-              {growthWorkerTab === 'radar' ? (
+              {growthWorkerEnabled && growthWorkerTab === 'radar' ? (
                 <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <DemandRadar compact />
                 </div>
               ) : null}
 
-              {growthWorkerTab === 'simulation' ? (
+              {growthWorkerEnabled && growthWorkerTab === 'simulation' ? (
                 <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <ExperimentLab compact />
                 </div>
               ) : null}
 
-              {growthWorkerTab === 'leads' ? (
+              {growthWorkerEnabled && growthWorkerTab === 'leads' ? (
                 <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <LeadDiscovery compact />
                 </div>
               ) : null}
 
-              {growthWorkerTab === 'playbook' ? (
+              {growthWorkerEnabled && growthWorkerTab === 'playbook' ? (
                 <div className="h-full overflow-auto bg-white p-3 [touch-action:pan-y] [overscroll-behavior:contain] [-webkit-overflow-scrolling:touch] dark:bg-card">
                   <PlaybookBuilder compact />
                 </div>
@@ -1792,7 +1832,7 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
-        if (now - lastVisibleCheckAtRef.current > 5000) {
+        if (now - lastVisibleCheckAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleCheckAtRef.current = now;
           checkActivity();
         }
@@ -1802,6 +1842,9 @@ export function LiveButton({ onClick, isActive }: { onClick: () => void; isActiv
       }
     };
 
+    if (lastVisibleCheckAtRef.current === 0) {
+      lastVisibleCheckAtRef.current = Date.now();
+    }
     handleVisibility();
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {

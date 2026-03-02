@@ -13,9 +13,9 @@ import {
   type LocalChatHistorySession,
 } from '@/lib/agent-chat/history';
 import apiClient from '@/lib/api/client';
-import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useMobileBasePath } from '../MobileNavContext';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 function formatRelativeTime(dateString: string): string {
   const date = new Date(dateString);
@@ -54,10 +54,12 @@ type MobileInboxPersistedState = {
 export function MobileInbox({ opsDomain }: { opsDomain: OpsDomain }) {
   const navigate = useNavigate();
   const basePath = useMobileBasePath();
-  const { user } = useAuth();
   const { activeProfile } = useBusiness();
-  const isOverlord = Boolean((user as any)?.is_superadmin);
-  const allowedDomains = useMemo(() => getAllowedChatDomains(isOverlord), [isOverlord]);
+  const { availableWorkspaceDomains } = useBusinessAiAccess();
+  const allowedDomains = useMemo(
+    () => getAllowedChatDomains(availableWorkspaceDomains),
+    [availableWorkspaceDomains]
+  );
 
   const [tab, setTab] = useState<Tab>('chats');
   const [operationFilter, setOperationFilter] = useState<'all' | 'month_end_close' | 'reporting' | 'forecasting' | 'board_updates'>('all');

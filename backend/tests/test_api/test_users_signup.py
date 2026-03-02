@@ -92,15 +92,22 @@ def test_sync_new_user_persists_signup_metadata():
     fake_db.refresh = AsyncMock(side_effect=_refresh)
     fake_db.execute = AsyncMock(
         side_effect=[
-            _QueryResult(scalar_one_or_none=None),
-            _QueryResult(scalar=1),
-            _QueryResult(scalars_rows=[]),
+            _QueryResult(scalar_one_or_none=None),  # by auth id
+            _QueryResult(scalar_one_or_none=None),  # by email
+            _QueryResult(scalar=1),  # user count
+            _QueryResult(scalars_rows=[]),  # superadmins for admin review queue
         ]
     )
 
-    app = _build_users_app(fake_db, created_user)
-    with TestClient(app) as client:
-        response = client.post("/api/v1/users/sync")
+    original_claim_invites = users._claim_pending_profile_invites
+    users._claim_pending_profile_invites = AsyncMock(return_value=0)
+
+    try:
+        app = _build_users_app(fake_db, created_user)
+        with TestClient(app) as client:
+            response = client.post("/api/v1/users/sync")
+    finally:
+        users._claim_pending_profile_invites = original_claim_invites
 
     assert response.status_code == 200
     data = response.json()
@@ -147,14 +154,23 @@ def test_sync_updates_existing_user_from_metadata():
     fake_db = types.SimpleNamespace()
     fake_db.add = lambda *_args, **_kwargs: None
     fake_db.commit = AsyncMock()
-    fake_db.refresh = AsyncMock()
+    def _refresh(entity):
+        entity.created_at = datetime.utcnow()
+        entity.updated_at = datetime.utcnow()
+    fake_db.refresh = AsyncMock(side_effect=_refresh)
     fake_db.execute = AsyncMock(
         return_value=_QueryResult(scalar_one_or_none=existing_user),
     )
 
-    app = _build_users_app(fake_db, current_user)
-    with TestClient(app) as client:
-        response = client.post("/api/v1/users/sync")
+    original_claim_invites = users._claim_pending_profile_invites
+    users._claim_pending_profile_invites = AsyncMock(return_value=0)
+
+    try:
+        app = _build_users_app(fake_db, current_user)
+        with TestClient(app) as client:
+            response = client.post("/api/v1/users/sync")
+    finally:
+        users._claim_pending_profile_invites = original_claim_invites
 
     assert response.status_code == 200
     data = response.json()
@@ -163,3 +179,54 @@ def test_sync_updates_existing_user_from_metadata():
     assert data["signup_industry"] == "Fintech"
     assert data["signup_job_role"] == "Founder"
     assert data["signup_requested_at"] == existing_user.signup_requested_at.isoformat()
+
+
+def test_sync_auto_approves_user_when_invites_are_claimed():
+    from app.models.user import User
+
+    user_id = uuid4()
+    now = datetime.utcnow()
+    current_user = {
+        "id": str(user_id),
+        "email": "invitee@example.com",
+        "is_superadmin": False,
+        "metadata": {
+            "full_name": "Invitee",
+        },
+    }
+
+    fake_db = types.SimpleNamespace()
+    fake_db.add = lambda *_args, **_kwargs: None
+    fake_db.commit = AsyncMock()
+    def _refresh(entity):
+        entity.created_at = datetime.utcnow()
+        entity.updated_at = datetime.utcnow()
+    fake_db.refresh = AsyncMock(side_effect=_refresh)
+    fake_db.execute = AsyncMock(
+        side_effect=[
+            _QueryResult(scalar_one_or_none=None),  # by auth id
+            _QueryResult(scalar_one_or_none=None),  # by email
+            _QueryResult(scalar=5),  # user count
+        ]
+    )
+
+    async def _mock_claim_invites(_db, synced_user: User):
+        synced_user.signup_status = "approved"
+        synced_user.approved_at = now
+        synced_user.approval_notes = "Approved via business profile invite"
+        return 1
+
+    original_claim_invites = users._claim_pending_profile_invites
+    users._claim_pending_profile_invites = AsyncMock(side_effect=_mock_claim_invites)
+
+    try:
+        app = _build_users_app(fake_db, current_user)
+        with TestClient(app) as client:
+            response = client.post("/api/v1/users/sync")
+    finally:
+        users._claim_pending_profile_invites = original_claim_invites
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["signup_status"] == "approved"
+    assert data["approved_at"] is not None

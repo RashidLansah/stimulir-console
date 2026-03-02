@@ -14,6 +14,7 @@ import type { TaskHandoffPayload } from '@/lib/types/developer-worker';
 import { cn } from '@/lib/utils';
 import { X, Wrench } from 'lucide-react';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 
 function toMonthKey(year: number, month: number): string {
   return `${year}-${String(month).padStart(2, '0')}`;
@@ -55,6 +56,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const sessionRef = searchParams.get('session') || '';
 
   const { activeProfile } = useBusiness();
+  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerAccessible } = useBusinessAiAccess();
   const { addToast } = useToast();
   const { session } = useAuth();
   const { monthScope, setMonthScope } = useScopeStore();
@@ -62,6 +64,14 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const domainTag = opsDomain === 'engineering' ? 'engineering_ops' : opsDomain === 'growth' ? 'growth_ops' : 'finance_ops';
   const opsBasePath = opsDomain === 'engineering' ? '/ops/engineering' : opsDomain === 'growth' ? '/ops/growth' : '/ops/finance';
   const toolsIntended = useMemo(() => getToolsIntendedForOpsDomain(opsDomain), [opsDomain]);
+  const growthAvailableTools = useMemo(() => {
+    if (opsDomain !== 'growth') return undefined;
+    const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
+    if (isWorkerAccessible('growth_radar')) tools.push('growth_radar');
+    if (isWorkerAccessible('market_simulation')) tools.push('growth_experiment');
+    if (isWorkerAccessible('growth_worker')) tools.push('growth_apply_lead');
+    return tools;
+  }, [isWorkerAccessible, opsDomain]);
 
   // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {
@@ -366,6 +376,14 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
     [activeProfile?.id, addToast, frozenContext?.tasks, opsDomain]
   );
 
+  if (!aiAccessLoading && !isWorkspaceAccessible(opsDomain)) {
+    return (
+      <div className="finance-ops-theme flex h-full items-center justify-center px-6 text-center text-sm text-muted-foreground">
+        This workspace is disabled by platform controls.
+      </div>
+    );
+  }
+
   return (
     <>
       <WorkspaceContextStudio
@@ -421,7 +439,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
           systemPreamble: seed || undefined,
           initialPrompt: prompt || undefined,
           autoSendInitialPrompt: !!prompt,
-          availableTools: opsDomain === 'growth' ? ['growth_radar', 'growth_experiment', 'growth_apply_lead'] : undefined,
+          availableTools: opsDomain === 'growth' ? (growthAvailableTools || []) : undefined,
           onInvokeTool:
             opsDomain === 'growth'
               ? async (tool, payload) => {

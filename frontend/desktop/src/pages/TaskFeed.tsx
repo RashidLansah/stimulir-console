@@ -6,6 +6,8 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { Check, X, MessageSquare, SkipForward, Filter } from 'lucide-react';
 
+const VISIBILITY_RESUME_REFRESH_MS = 60_000;
+
 export function TaskFeed() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
@@ -20,7 +22,7 @@ export function TaskFeed() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (tasks.length === 0) return;
       const currentTask = tasks[0];
-      
+
       switch (e.key) {
         case 'ArrowRight':
         case ' ':
@@ -106,7 +108,7 @@ export function TaskFeed() {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         const now = Date.now();
-        if (now - lastVisibleFetchAtRef.current > 5000) {
+        if (now - lastVisibleFetchAtRef.current > VISIBILITY_RESUME_REFRESH_MS) {
           lastVisibleFetchAtRef.current = now;
           fetchTasks();
         }
@@ -116,6 +118,9 @@ export function TaskFeed() {
       }
     };
 
+    if (lastVisibleFetchAtRef.current === 0) {
+      lastVisibleFetchAtRef.current = Date.now();
+    }
     handleVisibility();
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
@@ -126,7 +131,7 @@ export function TaskFeed() {
 
   const handleSwipe = useCallback(async (taskId: string, direction: "left" | "right" | "up" | "down") => {
     console.log(`Swiped ${direction} on task ${taskId}`);
-    
+
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
 
@@ -172,7 +177,7 @@ export function TaskFeed() {
           </div>
           <p className="text-2xl font-semibold text-foreground">All caught up!</p>
           <p className="text-sm mt-2">No pending tasks to verify.</p>
-          <button 
+          <button
             onClick={fetchTasks}
             className="mt-6 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition-opacity"
           >
@@ -189,7 +194,7 @@ export function TaskFeed() {
   return (
     <div className="flex flex-col h-screen bg-background">
       <Header pendingCount={tasks.length} />
-      
+
       <div className="flex-1 flex items-center justify-center relative px-4 py-6">
         {/* Stack effect - background cards */}
         {tasks.length > 2 && (
@@ -198,41 +203,41 @@ export function TaskFeed() {
         {tasks.length > 1 && (
           <div className="absolute w-full max-w-md bg-card rounded-xl shadow-md border border-border h-[420px] scale-95 translate-y-4 opacity-70" />
         )}
-        
-        <SwipeArea 
-          key={currentTask.id} 
-          task={currentTask} 
-          onSwipe={(dir) => handleSwipe(currentTask.id, dir)} 
+
+        <SwipeArea
+          key={currentTask.id}
+          task={currentTask}
+          onSwipe={(dir) => handleSwipe(currentTask.id, dir)}
         />
       </div>
 
       {/* Bottom Action Bar */}
       <div className="bg-card border-t border-border px-6 py-4">
         <div className="flex justify-center gap-4 max-w-md mx-auto">
-          <ActionButton 
-            icon={<X className="w-6 h-6" />} 
-            label="Reject" 
+          <ActionButton
+            icon={<X className="w-6 h-6" />}
+            label="Reject"
             color="red"
             onClick={() => handleSwipe(currentTask.id, 'left')}
             shortcut="← or X"
           />
-          <ActionButton 
-            icon={<SkipForward className="w-6 h-6" />} 
-            label="Skip" 
+          <ActionButton
+            icon={<SkipForward className="w-6 h-6" />}
+            label="Skip"
             color="gray"
             onClick={() => handleSwipe(currentTask.id, 'up')}
             shortcut="↑"
           />
-          <ActionButton 
-            icon={<MessageSquare className="w-6 h-6" />} 
-            label="Context" 
+          <ActionButton
+            icon={<MessageSquare className="w-6 h-6" />}
+            label="Context"
             color="blue"
             onClick={() => handleSwipe(currentTask.id, 'down')}
             shortcut="↓ or C"
           />
-          <ActionButton 
-            icon={<Check className="w-6 h-6" />} 
-            label="Approve" 
+          <ActionButton
+            icon={<Check className="w-6 h-6" />}
+            label="Approve"
             color="green"
             onClick={() => handleSwipe(currentTask.id, 'right')}
             shortcut="→ or Space"
@@ -250,14 +255,14 @@ function Header({ pendingCount }: { pendingCount: number }) {
     <header className="bg-card border-b border-border px-6 py-4">
       <div className="flex justify-between items-center max-w-4xl mx-auto">
         <div className="flex items-center gap-3">
-          <img 
-            src="/icon-48.png" 
-            alt="Stimulir" 
+          <img
+            src="/icon-48.png"
+            alt="Stimulir"
             className="w-10 h-10"
           />
           <h1 className="text-xl font-bold text-foreground">Stimulir Console</h1>
         </div>
-        
+
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2 text-sm">
             <span className="px-3 py-1 bg-yellow-100 text-yellow-800 rounded-full font-medium">
@@ -273,15 +278,15 @@ function Header({ pendingCount }: { pendingCount: number }) {
   );
 }
 
-function ActionButton({ 
-  icon, 
-  label, 
-  color, 
+function ActionButton({
+  icon,
+  label,
+  color,
   onClick,
-  shortcut 
-}: { 
-  icon: React.ReactNode; 
-  label: string; 
+  shortcut
+}: {
+  icon: React.ReactNode;
+  label: string;
   color: 'red' | 'green' | 'blue' | 'gray';
   onClick: () => void;
   shortcut: string;
@@ -294,7 +299,7 @@ function ActionButton({
   };
 
   return (
-    <button 
+    <button
       onClick={onClick}
       className={`flex flex-col items-center gap-1 p-3 rounded-xl border transition-all hover:scale-105 ${colors[color]}`}
       title={`${label} (${shortcut})`}

@@ -225,8 +225,8 @@ export function ChatMessage({
             </div>
           )}
 
-          {/* Reasoning block is shown only when we have actual reasoning/steps content. */}
-          {(message.thinking || message.browserSteps) && (
+          {/* Keep reasoning card visible while streaming, even before reasoning deltas arrive. */}
+          {(message.thinking || message.browserSteps || typeof message.thinkingDurationMs === 'number' || (isAssistant && isStreaming)) && (
             <ThinkingBlock
               thinking={message.thinking}
               thinkingDurationMs={message.thinkingDurationMs}

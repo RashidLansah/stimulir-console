@@ -66,8 +66,9 @@ export function ThinkingBlock({
 }: ThinkingBlockProps) {
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const hasContent = thinking || (steps && steps.length > 0);
-  if (!hasContent && !isExecuting) return null;
+  const hasContent = Boolean(thinking && thinking.trim().length > 0) || Boolean(steps && steps.length > 0);
+  const hasLatency = typeof thinkingDurationMs === 'number' || (isExecuting && typeof liveDurationSeconds === 'number');
+  if (!hasContent && !hasLatency && !isExecuting) return null;
 
   const stepCount = steps?.length || 0;
   const hasSteps = stepCount > 0;
@@ -85,6 +86,7 @@ export function ThinkingBlock({
   const collapsedLabel = hasSteps && !hasReasoning
     ? (isExecuting ? 'Navigating...' : 'Navigated')
     : (compactReasoningLabel || (isExecuting ? 'Reasoning...' : 'Reasoning'));
+  const showExpandedBody = hasReasoning || hasSteps;
 
   return (
     <div className="my-2">
@@ -146,7 +148,7 @@ export function ThinkingBlock({
       </button>
 
       {/* Expanded Content */}
-      {isExpanded && (
+      {isExpanded && showExpandedBody && (
         <div className="mt-2 pl-4 border-l-2 border-[hsl(var(--chat-accent,27_55%_63%))]/20 space-y-3">
           {/* Reasoning Section */}
           {thinking && (

@@ -235,7 +235,19 @@ for secret_id in secret_ids:
 
     merged.update(parsed)
 
+# Preserve explicit local/.env values and only fill unset/placeholders from AWS.
+empty_markers = {"", "changeme", "replace_me", "todo", "placeholder"}
 for key, value in merged.items():
+    if not key:
+        continue
+    existing = os.getenv(key)
+    if existing is not None and existing.strip().lower() not in empty_markers:
+        continue
+    if value is None:
+        continue
+    value = str(value)
+    if value.strip() == "":
+        continue
     if key:
         print(f"{key}={shlex.quote(value)}")
 PY
@@ -252,6 +264,69 @@ PY
         log_success "Loaded runtime secrets from AWS Secrets Manager"
     else
         log_warn "No runtime secrets were loaded from AWS Secrets Manager"
+    fi
+}
+
+normalize_supabase_pooler_database_url() {
+    if [ -z "${DATABASE_URL:-}" ]; then
+        return 0
+    fi
+
+    local normalized_db_url
+    normalized_db_url="$(python3 <<'PY'
+import os
+import urllib.parse
+
+database_url = (os.getenv("DATABASE_URL", "") or "").strip()
+supabase_url = (os.getenv("SUPABASE_URL", "") or "").strip()
+if not database_url:
+    raise SystemExit(0)
+
+if (
+    (database_url.startswith('"') and database_url.endswith('"'))
+    or (database_url.startswith("'") and database_url.endswith("'"))
+):
+    database_url = database_url[1:-1]
+
+try:
+    parsed = urllib.parse.urlparse(database_url)
+except Exception:
+    raise SystemExit(0)
+
+host = parsed.hostname or ""
+if ".pooler.supabase.com" not in host:
+    raise SystemExit(0)
+
+username = urllib.parse.unquote(parsed.username or "")
+if username != "postgres":
+    raise SystemExit(0)
+
+sup_host = urllib.parse.urlparse(supabase_url).hostname or ""
+project_ref = sup_host.split(".")[0] if sup_host else ""
+if not project_ref:
+    raise SystemExit(0)
+
+new_username = f"postgres.{project_ref}"
+password = urllib.parse.unquote(parsed.password or "")
+
+netloc = urllib.parse.quote(new_username, safe=".")
+if password:
+    netloc += f":{urllib.parse.quote(password, safe='')}"
+netloc += f"@{host}"
+if parsed.port:
+    netloc += f":{parsed.port}"
+
+path = parsed.path or "/postgres"
+updated = urllib.parse.urlunparse(
+    (parsed.scheme, netloc, path, parsed.params, parsed.query, parsed.fragment)
+)
+print(updated)
+PY
+)"
+
+    if [ -n "$normalized_db_url" ] && [ "$normalized_db_url" != "${DATABASE_URL}" ]; then
+        export DATABASE_URL="$normalized_db_url"
+        log_info "Normalized DATABASE_URL user for Supabase pooler (postgres.<project_ref>)"
     fi
 }
 
@@ -280,6 +355,7 @@ load_env() {
     set +a
 
     hydrate_secrets_from_aws
+    normalize_supabase_pooler_database_url
 
     if [ -z "${HYBRIE_SERVER_IMAGE_TAG:-}" ] || [ "${HYBRIE_SERVER_IMAGE_TAG:-}" = "auto" ]; then
         local resolved_tag

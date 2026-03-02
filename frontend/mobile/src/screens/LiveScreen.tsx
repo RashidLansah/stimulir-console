@@ -52,9 +52,15 @@ import { fixturesEnabled, getFixtureLiveStatus, getFixtureTasks } from '../lib/p
 import { Icon } from '../components/mobile/Icon';
 import { MobileSegmentedControl } from '../components/mobile/MobileSegmentedControl';
 import { matchesOpsDomain } from '../lib/ops-domain';
+import { useBusinessAiAccess } from '../hooks/useBusinessAiAccess';
 
 type WorkerTab = 'ingestion' | 'research' | 'bookkeeper';
 type GrowthTab = 'overview' | 'signal' | 'market_sim' | 'leads' | 'playbook';
+type GrowthTabOption = {
+  id: GrowthTab;
+  label: string;
+  workerKey?: string;
+};
 type PlaybookViewMode = 'active' | 'archived';
 type GrowthTopicPlatform =
   | 'reddit'
@@ -318,10 +324,16 @@ function MiniMetric({
 }
 
 export function LiveScreen() {
-  const { opsDomain } = useOpsDomain();
+  const { opsDomain, setOpsDomain } = useOpsDomain();
   const { selectedProfileId } = useProfiles();
   const { width } = useWindowDimensions();
   const isCompact = width <= 393;
+  const {
+    defaultWorkspace,
+    isWorkspaceAccessible,
+    isWorkerAccessible,
+    getWorker,
+  } = useBusinessAiAccess(selectedProfileId);
 
   const [workerTab, setWorkerTab] = useState<WorkerTab>('ingestion');
   const [growthTab, setGrowthTab] = useState<GrowthTab>('overview');
@@ -354,6 +366,39 @@ export function LiveScreen() {
   const [newTopicName, setNewTopicName] = useState('');
   const [newTopicPlatform, setNewTopicPlatform] = useState<GrowthTopicPlatform>('reddit');
   const [newTopicKeywords, setNewTopicKeywords] = useState('');
+
+  const growthWorkerEnabled = isWorkerAccessible('growth_worker');
+  const growthTabs = useMemo<GrowthTabOption[]>(
+    () =>
+      ([
+        { id: 'overview', label: 'Overview' },
+        { id: 'signal', label: 'Signal', workerKey: 'growth_radar' },
+        { id: 'market_sim', label: 'Market Sim', workerKey: 'market_simulation' },
+        { id: 'leads', label: 'Leads' },
+        { id: 'playbook', label: 'Playbook' },
+      ] as GrowthTabOption[]).filter((tab) => {
+        if (!growthWorkerEnabled) return false;
+        if (!tab.workerKey) return true;
+        return isWorkerAccessible(tab.workerKey);
+      }),
+    [growthWorkerEnabled, isWorkerAccessible]
+  );
+
+  useEffect(() => {
+    if (isWorkspaceAccessible(opsDomain)) return;
+    void setOpsDomain(defaultWorkspace);
+  }, [defaultWorkspace, isWorkspaceAccessible, opsDomain, setOpsDomain]);
+
+  useEffect(() => {
+    if (opsDomain !== 'growth') return;
+    if (growthTabs.length === 0) {
+      setGrowthTab('overview');
+      return;
+    }
+    if (!growthTabs.some((tab) => tab.id === growthTab)) {
+      setGrowthTab(growthTabs[0].id);
+    }
+  }, [growthTab, growthTabs, opsDomain]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -1216,21 +1261,17 @@ export function LiveScreen() {
         <>
           <View style={styles.growthTabsContainer}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.growthTabsScroll}>
-              {([
-                ['overview', 'Overview'],
-                ['signal', 'Signal'],
-                ['market_sim', 'Market Sim'],
-                ['leads', 'Leads'],
-                ['playbook', 'Playbook'],
-              ] as Array<[GrowthTab, string]>).map(([value, label]) => {
-                const active = growthTab === value;
+              {growthTabs.map(({ id, label, workerKey }) => {
+                const active = growthTab === id;
+                const preview = workerKey ? Boolean(getWorker(workerKey)?.is_preview) : false;
                 return (
                   <TouchableOpacity
-                    key={value}
+                    key={id}
                     style={[styles.growthTabPill, active && styles.growthTabPillActive]}
-                    onPress={() => setGrowthTab(value)}
+                    onPress={() => setGrowthTab(id)}
                   >
                     <Text style={[styles.growthTabText, active && styles.growthTabTextActive]}>{label}</Text>
+                    {preview ? <Text style={styles.growthPreviewBadge}>Preview</Text> : null}
                   </TouchableOpacity>
                 );
               })}
@@ -1248,7 +1289,16 @@ export function LiveScreen() {
             >
               {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
-              {growthTab === 'overview' ? (
+              {!growthWorkerEnabled ? (
+                <View style={styles.growthDisabledPanel}>
+                  <Text style={styles.growthDisabledTitle}>Growth Worker disabled</Text>
+                  <Text style={styles.growthDisabledBody}>
+                    This workspace worker is currently disabled by Overlord controls.
+                  </Text>
+                </View>
+              ) : null}
+
+              {growthWorkerEnabled && growthTab === 'overview' ? (
                 <View style={styles.growthPanel}>
                   <Text style={styles.growthPanelTitle}>Growth Scorecard</Text>
                   <Text style={styles.growthPanelSub}>Real-time health metrics for your growth engine</Text>
@@ -1284,7 +1334,7 @@ export function LiveScreen() {
                 </View>
               ) : null}
 
-              {growthTab === 'signal' ? (
+              {growthWorkerEnabled && growthTab === 'signal' ? (
                 <View style={styles.growthPanel}>
                   <Text style={styles.growthPanelTitle}>Demand Radar</Text>
                   <Text style={styles.growthPanelSub}>Capture buying signals from communities and social platforms</Text>
@@ -1415,7 +1465,7 @@ export function LiveScreen() {
                 </View>
               ) : null}
 
-              {growthTab === 'market_sim' ? (
+              {growthWorkerEnabled && growthTab === 'market_sim' ? (
                 <View style={styles.growthPanel}>
                   <Text style={styles.growthPanelTitle}>Experiment Lab</Text>
                   <Text style={styles.growthPanelSub}>Run multi-agent simulations to test messaging</Text>
@@ -1499,7 +1549,7 @@ export function LiveScreen() {
                 </View>
               ) : null}
 
-              {growthTab === 'leads' ? (
+              {growthWorkerEnabled && growthTab === 'leads' ? (
                 <View style={styles.growthPanel}>
                   <Text style={styles.growthPanelTitle}>Lead Discovery</Text>
                   <Text style={styles.growthPanelSub}>Manage ICPs and discover qualified leads</Text>
@@ -1582,7 +1632,7 @@ export function LiveScreen() {
                 </View>
               ) : null}
 
-              {growthTab === 'playbook' ? (
+              {growthWorkerEnabled && growthTab === 'playbook' ? (
                 <View style={styles.growthPanel}>
                   <Text style={styles.growthPanelTitle}>Playbook Builder</Text>
                   <Text style={styles.growthPanelSub}>Create and manage messaging playbooks for each ICP</Text>
@@ -2189,6 +2239,8 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     backgroundColor: 'transparent',
     paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    gap: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2198,6 +2250,20 @@ const styles = StyleSheet.create({
   },
   growthTabText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '500', fontSize: 12, lineHeight: 16 },
   growthTabTextActive: { color: colors.foreground, fontWeight: '700' },
+  growthPreviewBadge: {
+    ...typography.caption,
+    fontSize: 9,
+    lineHeight: 11,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    color: colors.primary,
+    backgroundColor: colors.secondary,
+    borderColor: colors.border,
+    borderWidth: 1,
+    borderRadius: radii.pill,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
 
   growthPanel: {
     borderRadius: radii.lg,
@@ -2209,6 +2275,29 @@ const styles = StyleSheet.create({
   },
   growthPanelTitle: { ...typography.h3, color: colors.foreground, fontSize: 17, lineHeight: 24 },
   growthPanelSub: { ...typography.body, color: colors.mutedForeground, fontSize: 13, lineHeight: 18 },
+  growthDisabledPanel: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.lg,
+    gap: spacing.xs,
+    alignItems: 'center',
+  },
+  growthDisabledTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  growthDisabledBody: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    textAlign: 'center',
+    fontSize: 12,
+    lineHeight: 16,
+  },
 
   growthMetricGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -spacing.xs, rowGap: spacing.sm },
   miniMetricCard: {

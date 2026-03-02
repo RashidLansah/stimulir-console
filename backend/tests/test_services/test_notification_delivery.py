@@ -12,6 +12,7 @@ if "supabase" not in sys.modules:
     sys.modules["supabase"] = supabase_stub
 
 from app.models.notification import Notification
+from app.models.notification import NotificationType
 from app.models.notification_delivery import NotificationChannel, NotificationEndpoint, NotificationOutbox, NotificationPreference
 from app.services.notification_delivery import enqueue_notification_for_delivery
 from app.core.config import settings
@@ -141,3 +142,46 @@ async def test_enqueue_notification_for_delivery_prefers_apns_endpoint():
     assert len(outbox_items) == 1
     assert outbox_items[0].channel == NotificationChannel.APNS.value
     assert outbox_items[0].endpoint_id == endpoint.id
+
+
+async def test_enqueue_signup_review_notification_always_includes_email():
+    notification = _make_notification()
+    notification.type = NotificationType.USER_SIGNUP_APPROVAL_REQUESTED.value
+
+    preference = NotificationPreference(
+        user_id=notification.user_id,
+        push_enabled=True,
+        email_fallback_enabled=False,
+    )
+    endpoint = NotificationEndpoint(
+        id=uuid4(),
+        user_id=notification.user_id,
+        platform="ios",
+        channel=NotificationChannel.APNS.value,
+        token="token",
+        environment="production",
+        is_active=True,
+    )
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.flush = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _ScalarResult(one=preference),      # preference lookup
+            _ScalarResult(many=[endpoint]),     # active endpoint lookup
+            _ScalarResult(one=None),            # dedupe lookup for endpoint
+            _ScalarResult(one=None),            # dedupe lookup for mandatory email
+        ]
+    )
+
+    created = await enqueue_notification_for_delivery(db, notification)
+
+    assert created == 2
+    outbox_items = [
+        call.args[0]
+        for call in db.add.call_args_list
+        if isinstance(call.args[0], NotificationOutbox)
+    ]
+    channels = {item.channel for item in outbox_items}
+    assert channels == {NotificationChannel.APNS.value, NotificationChannel.EMAIL.value}

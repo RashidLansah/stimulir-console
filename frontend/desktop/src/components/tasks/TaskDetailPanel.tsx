@@ -100,6 +100,57 @@ function isPdfAttachment(doc: DocumentAccessUrlResponse): boolean {
   return contentType.includes('pdf') || key.endsWith('.pdf');
 }
 
+type ManagedAuthProvider = 'xero' | 'google' | 'unknown';
+
+function normalizeManagedAuthProvider(value: unknown): ManagedAuthProvider {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'xero' || normalized === 'google') return normalized;
+  return 'unknown';
+}
+
+function inferManagedAuthProvider(params: {
+  explicitProvider?: unknown;
+  authProbeFinalUrl?: unknown;
+  needsContextReason?: unknown;
+  taskType?: unknown;
+}): ManagedAuthProvider {
+  const explicit = normalizeManagedAuthProvider(params.explicitProvider);
+  if (explicit !== 'unknown') return explicit;
+
+  const probeUrl = String(params.authProbeFinalUrl || '').trim().toLowerCase();
+  if (probeUrl.includes('accounts.google.com') || probeUrl.includes('mail.google.com') || probeUrl.includes('calendar.google.com')) {
+    return 'google';
+  }
+  if (probeUrl.includes('xero.com')) {
+    return 'xero';
+  }
+
+  const reason = String(params.needsContextReason || '').trim().toLowerCase();
+  if (reason.includes('gmail') || reason.includes('calendar') || reason.includes('google')) {
+    return 'google';
+  }
+  if (reason.includes('xero')) {
+    return 'xero';
+  }
+
+  const taskType = String(params.taskType || '').trim().toLowerCase();
+  if (taskType === 'bank_transaction') return 'google';
+  if (taskType === 'bookkeeping' || taskType === 'reconciliation') return 'xero';
+
+  return 'unknown';
+}
+
+function providerDisplayName(provider: ManagedAuthProvider): string {
+  if (provider === 'google') return 'Google';
+  if (provider === 'xero') return 'Xero';
+  return 'Session';
+}
+
+function isAuthBlockedReason(value: unknown): boolean {
+  const reason = String(value || '').trim().toLowerCase();
+  return reason === 'login_wall' || reason === 'waf_block' || reason === 'policy_login_blocked';
+}
+
 export interface TaskEditableDraft {
   summary: string;
   amount: number | null;
@@ -402,6 +453,7 @@ interface ExecutionDetailResponse {
   auth_probe_at?: string | null;
   auth_profile_state?: 'healthy' | 'stale' | 'blocked' | 'unknown' | string;
   reauth_requested_at?: string | null;
+  managed_auth_provider?: 'xero' | 'google' | 'unknown' | string;
   browser_context_request_id?: string | null;
   bookkeeper_evidence?: Record<string, unknown> | null;
   completion_gate?: 'browser_verification' | 'json' | 'evidence' | 'none';
@@ -713,6 +765,24 @@ export function TaskDetailPanel({
   const authProfileState = executionDetail?.auth_profile_state || 'unknown';
   const authProbeFinalUrl = executionDetail?.auth_probe_final_url;
   const reauthRequestedAt = executionDetail?.reauth_requested_at;
+  const needsContextReasonRaw = String((task?.extractedData as any)?.needs_context_reason || '');
+  const managedAuthProvider = inferManagedAuthProvider({
+    explicitProvider: executionDetail?.managed_auth_provider || (task?.extractedData as any)?.managed_auth_provider,
+    authProbeFinalUrl,
+    needsContextReason: needsContextReasonRaw,
+    taskType: task?.type,
+  });
+  const managedAuthProviderName = providerDisplayName(managedAuthProvider);
+  const managedAuthSessionLabel =
+    managedAuthProvider === 'unknown' ? 'your session' : `your ${managedAuthProviderName} session`;
+  const hasAuthHandoffSignal =
+    reauthRequired ||
+    authState === 'unauthenticated' ||
+    authProfileState === 'blocked' ||
+    authProfileState === 'stale' ||
+    isAuthBlockedReason(executionDetail?.blocked_reason) ||
+    Boolean(reauthRequestedAt || executionDetail?.browser_context_request_id);
+  const showAuthStateCard = !!executionDetail && hasAuthHandoffSignal;
   const isBookkeeperFinalized =
     task?.status === 'approved' &&
     Boolean((task?.extractedData as Record<string, unknown> | undefined)?.bookkeeper_success);
@@ -1089,7 +1159,7 @@ export function TaskDetailPanel({
                 </p>
                 <p className="mt-1 text-sm text-amber-900">
                   {reauthRequired
-                    ? 'Session refresh is required to continue automation. Start takeover to refresh your Xero session.'
+                    ? `Session refresh is required to continue automation. Start takeover to refresh ${managedAuthSessionLabel}.`
                     : executionDetail?.graduation_reason === 'below_threshold'
                       ? 'Graduation score is below the configured threshold.'
                       : executionDetail?.graduation_reason === 'invoice_found'
@@ -1111,7 +1181,7 @@ export function TaskDetailPanel({
               </div>
             )}
 
-            {executionDetail && (
+            {showAuthStateCard && (
               <div className="rounded-xl border border-border bg-secondary/20 px-4 py-3 space-y-2">
                 <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   Auth State
@@ -1137,6 +1207,9 @@ export function TaskDetailPanel({
                   </span>
                   <span className="text-xs text-muted-foreground">
                     policy: {authPolicy}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    provider: {managedAuthProviderName}
                   </span>
                   {typeof executionDetail.context_quality_score === 'number' && (
                     <span className="text-xs text-muted-foreground">

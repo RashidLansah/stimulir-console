@@ -4,7 +4,6 @@ import type { GrowthPlaybook, GrowthICP, PlaybookCreate } from '@/lib/types/grow
 import { cn } from '@/lib/utils';
 import {
   BookOpen,
-  Plus,
   Edit,
   Copy,
   Trash2,
@@ -21,13 +20,9 @@ import {
   HelpCircle,
   Loader2,
   Wand2,
-  ExternalLink,
-  ScrollText,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toaster';
-import { Link } from 'react-router-dom';
 import { useAppDialog } from '@/components/ui/app-dialog';
-import { useAuth } from '@/lib/auth/auth-context';
 
 // Fallback prompt templates (used if no templates exist in Overlord)
 const FALLBACK_PROMPT_TEMPLATES = [
@@ -53,29 +48,110 @@ interface PlaybookBuilderProps {
   compact?: boolean;
 }
 
+interface PlaybookEditDraft {
+  icp_id: string;
+  name: string;
+  description: string;
+  positioning_statement: string;
+  tagline: string;
+  value_props_text: string;
+  objection_handlers_text: string;
+  discovery_questions_text: string;
+  proof_points_text: string;
+}
+
+const toValuePropsText = (valueProps?: any[]) =>
+  (valueProps || [])
+    .map((vp) => {
+      if (typeof vp === 'string') return vp;
+      const headline = String(vp?.headline || vp?.title || '').trim();
+      const description = String(vp?.description || '').trim();
+      if (headline && description) return `${headline} | ${description}`;
+      if (headline) return headline;
+      return JSON.stringify(vp);
+    })
+    .join('\n');
+
+const toObjectionHandlersText = (handlers?: Record<string, string>) =>
+  Object.entries(handlers || {})
+    .map(([objection, response]) => `${objection} | ${response}`)
+    .join('\n');
+
+const toDiscoveryQuestionsText = (questions?: string[]) => (questions || []).join('\n');
+
+const toProofPointsText = (proofPoints?: any[]) =>
+  (proofPoints || [])
+    .map((pp) => {
+      if (typeof pp === 'string') return pp;
+      const type = String(pp?.type || '').trim();
+      const content = String(pp?.content || pp?.text || '').trim();
+      if (type && content) return `${type} | ${content}`;
+      if (content) return content;
+      return JSON.stringify(pp);
+    })
+    .join('\n');
+
+const splitLines = (text: string) =>
+  text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+const parseValueProps = (text: string): any[] =>
+  splitLines(text).map((line) => {
+    const [headlineRaw, ...rest] = line.split('|');
+    const headline = headlineRaw.trim();
+    const description = rest.join('|').trim();
+    if (description) return { headline, description };
+    return { headline };
+  });
+
+const parseObjectionHandlers = (text: string): Record<string, string> =>
+  splitLines(text).reduce((acc, line) => {
+    const [objectionRaw, ...rest] = line.split('|');
+    const objection = objectionRaw.trim();
+    const response = rest.join('|').trim();
+    if (!objection) return acc;
+    acc[objection] = response;
+    return acc;
+  }, {} as Record<string, string>);
+
+const parseProofPoints = (text: string): any[] =>
+  splitLines(text).map((line) => {
+    const [typeRaw, ...rest] = line.split('|');
+    const type = typeRaw.trim();
+    const content = rest.join('|').trim();
+    if (content) return { type, content };
+    return { content: type };
+  });
+
+const makePlaybookDraft = (playbook: GrowthPlaybook): PlaybookEditDraft => ({
+  icp_id: playbook.icp_id || '',
+  name: playbook.name || '',
+  description: playbook.description || '',
+  positioning_statement: playbook.positioning_statement || '',
+  tagline: playbook.tagline || '',
+  value_props_text: toValuePropsText(playbook.value_props),
+  objection_handlers_text: toObjectionHandlersText(playbook.objection_handlers),
+  discovery_questions_text: toDiscoveryQuestionsText(playbook.discovery_questions),
+  proof_points_text: toProofPointsText(playbook.proof_points),
+});
+
 export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookBuilderProps) {
   const [playbooks, setPlaybooks] = useState<GrowthPlaybook[]>([]);
   const [icps, setICPs] = useState<GrowthICP[]>([]);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedPlaybook, setSelectedPlaybook] = useState<GrowthPlaybook | null>(null);
-  const [showForm, setShowForm] = useState(false);
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [regeneratingSection, setRegeneratingSection] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'active' | 'archived'>('active');
+  const [isEditMode, setIsEditMode] = useState(false);
+  const [savingPlaybook, setSavingPlaybook] = useState(false);
+  const [editDraft, setEditDraft] = useState<PlaybookEditDraft | null>(null);
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
-  const { user } = useAuth();
-  const isOverlord = Boolean((user as any)?.is_superadmin);
-
-  // New playbook form state
-  const [newPlaybook, setNewPlaybook] = useState({
-    name: '',
-    description: '',
-    stages: ['Stage 1'],
-    icp_id: '',
-  });
 
   // Generate playbook form state
   const [generateForm, setGenerateForm] = useState({
@@ -92,15 +168,27 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
     fetchPromptTemplates();
   }, []);
 
-  const fetchPlaybooks = async () => {
+  useEffect(() => {
+    if (!selectedPlaybook) {
+      setIsEditMode(false);
+      setEditDraft(null);
+      return;
+    }
+    setEditDraft(makePlaybookDraft(selectedPlaybook));
+  }, [selectedPlaybook]);
+
+  const fetchPlaybooks = async (): Promise<GrowthPlaybook[]> => {
     setLoading(true);
     try {
       const data = await playbooksApi.list();
-      setPlaybooks(data || []);
+      const list = data || [];
+      setPlaybooks(list);
+      return list;
     } catch (err: any) {
       console.error('Failed to fetch playbooks:', err);
       addToast('Failed to load playbooks', 'error');
       setPlaybooks([]);
+      return [];
     } finally {
       setLoading(false);
     }
@@ -123,6 +211,58 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
       console.error('Failed to fetch prompt templates:', err);
       // Will use fallback templates
     }
+  };
+
+  const openPlaybookDetails = (playbook: GrowthPlaybook) => {
+    setSelectedPlaybook(playbook);
+    setIsEditMode(false);
+    setEditDraft(makePlaybookDraft(playbook));
+    onSelectPlaybook?.(playbook);
+  };
+
+  const closePlaybookDetails = () => {
+    setSelectedPlaybook(null);
+    setIsEditMode(false);
+    setEditDraft(null);
+  };
+
+  const handleSavePlaybookEdits = async () => {
+    if (!selectedPlaybook || !editDraft) return;
+    if (!editDraft.name.trim()) {
+      addToast('Playbook name is required', 'warning');
+      return;
+    }
+
+    setSavingPlaybook(true);
+    try {
+      const updated = await playbooksApi.update(selectedPlaybook.id, {
+        icp_id: editDraft.icp_id || undefined,
+        name: editDraft.name.trim(),
+        description: editDraft.description.trim() || undefined,
+        positioning_statement: editDraft.positioning_statement.trim() || undefined,
+        tagline: editDraft.tagline.trim() || undefined,
+        value_props: parseValueProps(editDraft.value_props_text),
+        objection_handlers: parseObjectionHandlers(editDraft.objection_handlers_text),
+        discovery_questions: splitLines(editDraft.discovery_questions_text),
+        proof_points: parseProofPoints(editDraft.proof_points_text),
+      });
+      const refreshed = await fetchPlaybooks();
+      const synced = refreshed.find((playbook) => playbook.id === updated.id) || updated;
+      setSelectedPlaybook(synced);
+      setEditDraft(makePlaybookDraft(synced));
+      setIsEditMode(false);
+      addToast('Playbook updated', 'success');
+    } catch (err: any) {
+      addToast(err.response?.data?.detail || 'Failed to update playbook', 'error');
+    } finally {
+      setSavingPlaybook(false);
+    }
+  };
+
+  const handleCancelPlaybookEdits = () => {
+    if (!selectedPlaybook) return;
+    setEditDraft(makePlaybookDraft(selectedPlaybook));
+    setIsEditMode(false);
   };
 
   // Generate playbook with LLM
@@ -166,8 +306,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
       addToast('Playbook generated successfully!', 'success');
       setShowGenerateModal(false);
       setGenerateForm({ icp_id: '', name: '', competitors: '', selectedTemplateKey: '', additionalContext: '' });
-      setSelectedPlaybook(playbook);
-      onSelectPlaybook?.(playbook);
+      openPlaybookDetails(playbook);
       fetchPlaybooks();
     } catch (err: any) {
       addToast(err.response?.data?.detail || 'Failed to generate playbook', 'error');
@@ -182,38 +321,18 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
     try {
       await playbooksApi.regenerateSection(playbookId, section);
       addToast(`${section.replace('_', ' ')} regenerated`, 'success');
-      // Refresh the playbook
-      const updated = await playbooksApi.get(playbookId);
-      setSelectedPlaybook(updated);
-      fetchPlaybooks();
+      const refreshed = await fetchPlaybooks();
+      const updated = refreshed.find((playbook) => playbook.id === playbookId);
+      if (updated) {
+        setSelectedPlaybook(updated);
+        if (!isEditMode) {
+          setEditDraft(makePlaybookDraft(updated));
+        }
+      }
     } catch (err: any) {
       addToast(err.response?.data?.detail || `Failed to regenerate ${section}`, 'error');
     } finally {
       setRegeneratingSection(null);
-    }
-  };
-
-  const handleCreatePlaybook = async () => {
-    const playbookData: PlaybookCreate = {
-      name: newPlaybook.name,
-      description: newPlaybook.description || undefined,
-      stages: newPlaybook.stages,
-      icp_id: newPlaybook.icp_id || undefined,
-    };
-
-    if (!playbookData.name) {
-      addToast('Please provide a playbook name', 'warning');
-      return;
-    }
-
-    try {
-      await playbooksApi.create(playbookData);
-      addToast('Playbook created successfully', 'success');
-      setShowForm(false);
-      setNewPlaybook({ name: '', description: '', stages: ['Stage 1'], icp_id: '' });
-      fetchPlaybooks();
-    } catch (err: any) {
-      addToast(err.response?.data?.detail || 'Failed to create playbook', 'error');
     }
   };
 
@@ -273,26 +392,6 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
     }
   };
 
-  const addStage = () => {
-    setNewPlaybook({
-      ...newPlaybook,
-      stages: [...newPlaybook.stages, `Stage ${newPlaybook.stages.length + 1}`],
-    });
-  };
-
-  const updateStage = (index: number, value: string) => {
-    const stages = [...newPlaybook.stages];
-    stages[index] = value;
-    setNewPlaybook({ ...newPlaybook, stages });
-  };
-
-  const removeStage = (index: number) => {
-    if (newPlaybook.stages.length > 1) {
-      const stages = newPlaybook.stages.filter((_, i) => i !== index);
-      setNewPlaybook({ ...newPlaybook, stages });
-    }
-  };
-
   const statusColors = {
     draft: 'bg-white border border-slate-300 text-slate-600 dark:bg-card dark:border-slate-700 dark:text-slate-300',
     active: 'bg-white border border-green-300 text-green-700 dark:bg-card dark:border-green-700 dark:text-green-300',
@@ -326,17 +425,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
             )}
           >
             <Wand2 className="w-4 h-4" />
-            Generate with AI
-          </button>
-          <button
-            onClick={() => setShowForm(true)}
-            className={cn(
-              "flex w-full items-center justify-center gap-2 rounded-lg bg-primary font-medium text-primary-foreground transition-colors hover:bg-primary/90 sm:w-auto",
-              compact ? "px-3 py-1.5 text-sm" : "px-4 py-2"
-            )}
-          >
-            <Plus className="w-4 h-4" />
-            New Playbook
+            Generate
           </button>
         </div>
       </div>
@@ -405,19 +494,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
 
               {/* Prompt Template Selector */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-sm font-medium">Prompt Template (optional)</label>
-                  {isOverlord ? (
-                    <Link
-                      to="/admin?tab=prompts"
-                      className="flex items-center gap-1 text-xs text-primary hover:underline"
-                    >
-                      <ScrollText className="w-3 h-3" />
-                      Manage Templates
-                      <ExternalLink className="w-3 h-3" />
-                    </Link>
-                  ) : null}
-                </div>
+                <label className="text-sm font-medium mb-1.5 block">Prompt Template (optional)</label>
                 <select
                   value={generateForm.selectedTemplateKey}
                   onChange={(e) => setGenerateForm({ ...generateForm, selectedTemplateKey: e.target.value })}
@@ -439,9 +516,6 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     ))}
                   </optgroup>
                 </select>
-                <p className="text-xs text-muted-foreground mt-1">
-                  Tag prompts with "playbook-template" in Overlord to show here
-                </p>
               </div>
 
               {/* Playbook Name */}
@@ -528,22 +602,119 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                   <BookOpen className="w-5 h-5 text-primary" />
                 </div>
                 <div className="min-w-0">
-                  <h3 className="text-lg font-semibold truncate">{selectedPlaybook.name}</h3>
+                  <h3 className="text-lg font-semibold truncate">
+                    {isEditMode ? 'Edit Playbook' : selectedPlaybook.name}
+                  </h3>
                   {selectedPlaybook.icp_name && (
                     <span className="text-sm text-muted-foreground">For: {selectedPlaybook.icp_name}</span>
                   )}
                 </div>
               </div>
-              <button
-                onClick={() => setSelectedPlaybook(null)}
-                className="p-2 hover:bg-secondary rounded-lg transition-colors"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {isEditMode ? (
+                  <>
+                    <button
+                      onClick={handleCancelPlaybookEdits}
+                      disabled={savingPlaybook}
+                      className="rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      onClick={handleSavePlaybookEdits}
+                      disabled={savingPlaybook || !editDraft}
+                      className="flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {savingPlaybook ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                      Save
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => setIsEditMode(true)}
+                    className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-secondary"
+                  >
+                    <Edit className="w-4 h-4" />
+                    Edit
+                  </button>
+                )}
+                <button
+                  onClick={closePlaybookDetails}
+                  className="p-2 hover:bg-secondary rounded-lg transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Content */}
             <div className="flex-1 overflow-y-auto p-4 space-y-6">
+              {/* Basics */}
+              <div className="space-y-3">
+                <h4 className="font-semibold">Basics</h4>
+                {isEditMode && editDraft ? (
+                  <div className="space-y-3">
+                    <div>
+                      <label className="mb-1.5 block text-sm font-medium">Linked ICP</label>
+                      <select
+                        value={editDraft.icp_id}
+                        onChange={(e) => setEditDraft({ ...editDraft, icp_id: e.target.value })}
+                        className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                      >
+                        <option value="">No ICP linked</option>
+                        {icps.map((icp) => (
+                          <option key={icp.id} value={icp.id}>
+                            {icp.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <input
+                      type="text"
+                      value={editDraft.name}
+                      onChange={(e) => setEditDraft({ ...editDraft, name: e.target.value })}
+                      placeholder="Playbook name"
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <textarea
+                      value={editDraft.description}
+                      onChange={(e) => setEditDraft({ ...editDraft, description: e.target.value })}
+                      placeholder="Description"
+                      rows={2}
+                      className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <input
+                      type="text"
+                      value={editDraft.tagline}
+                      onChange={(e) => setEditDraft({ ...editDraft, tagline: e.target.value })}
+                      placeholder="Tagline"
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <textarea
+                      value={editDraft.positioning_statement}
+                      onChange={(e) => setEditDraft({ ...editDraft, positioning_statement: e.target.value })}
+                      placeholder="Positioning statement"
+                      rows={2}
+                      className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-2 rounded-lg border border-border bg-secondary/50 p-3">
+                    {selectedPlaybook.description ? (
+                      <p className="text-sm text-foreground">{selectedPlaybook.description}</p>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">No description set.</p>
+                    )}
+                    {selectedPlaybook.tagline ? (
+                      <p className="text-sm text-muted-foreground">Tagline: {selectedPlaybook.tagline}</p>
+                    ) : null}
+                    {selectedPlaybook.positioning_statement ? (
+                      <p className="text-sm text-muted-foreground">Positioning: {selectedPlaybook.positioning_statement}</p>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
               {/* Value Props */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -553,8 +724,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                   </div>
                   <button
                     onClick={() => handleRegenerateSection(selectedPlaybook.id, 'value_props')}
-                    disabled={regeneratingSection === 'value_props'}
-                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80"
+                    disabled={regeneratingSection === 'value_props' || isEditMode}
+                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {regeneratingSection === 'value_props' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -564,7 +735,18 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     Regenerate
                   </button>
                 </div>
-                {selectedPlaybook.value_props && selectedPlaybook.value_props.length > 0 ? (
+                {isEditMode && editDraft ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={editDraft.value_props_text}
+                      onChange={(e) => setEditDraft({ ...editDraft, value_props_text: e.target.value })}
+                      rows={7}
+                      placeholder="One per line. Use: Headline | Description"
+                      className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <p className="text-xs text-muted-foreground">Format: `Headline | Description`</p>
+                  </div>
+                ) : selectedPlaybook.value_props && selectedPlaybook.value_props.length > 0 ? (
                   <div className="space-y-2">
                     {selectedPlaybook.value_props.map((vp: any, i: number) => (
                       <div key={i} className="p-3 bg-secondary border border-green-500/30 rounded-lg">
@@ -589,8 +771,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                   </div>
                   <button
                     onClick={() => handleRegenerateSection(selectedPlaybook.id, 'objection_handlers')}
-                    disabled={regeneratingSection === 'objection_handlers'}
-                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80"
+                    disabled={regeneratingSection === 'objection_handlers' || isEditMode}
+                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {regeneratingSection === 'objection_handlers' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -600,7 +782,18 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     Regenerate
                   </button>
                 </div>
-                {selectedPlaybook.objection_handlers && Object.keys(selectedPlaybook.objection_handlers).length > 0 ? (
+                {isEditMode && editDraft ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={editDraft.objection_handlers_text}
+                      onChange={(e) => setEditDraft({ ...editDraft, objection_handlers_text: e.target.value })}
+                      rows={7}
+                      placeholder="One per line. Use: Objection | Response"
+                      className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <p className="text-xs text-muted-foreground">Format: `Objection | Response`</p>
+                  </div>
+                ) : selectedPlaybook.objection_handlers && Object.keys(selectedPlaybook.objection_handlers).length > 0 ? (
                   <div className="space-y-2">
                     {Object.entries(selectedPlaybook.objection_handlers).map(([objection, response], i) => (
                       <div key={i} className="p-3 bg-secondary border border-blue-500/30 rounded-lg">
@@ -623,8 +816,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                   </div>
                   <button
                     onClick={() => handleRegenerateSection(selectedPlaybook.id, 'discovery_questions')}
-                    disabled={regeneratingSection === 'discovery_questions'}
-                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80"
+                    disabled={regeneratingSection === 'discovery_questions' || isEditMode}
+                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {regeneratingSection === 'discovery_questions' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -634,7 +827,15 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     Regenerate
                   </button>
                 </div>
-                {selectedPlaybook.discovery_questions && selectedPlaybook.discovery_questions.length > 0 ? (
+                {isEditMode && editDraft ? (
+                  <textarea
+                    value={editDraft.discovery_questions_text}
+                    onChange={(e) => setEditDraft({ ...editDraft, discovery_questions_text: e.target.value })}
+                    rows={7}
+                    placeholder="One question per line"
+                    className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                  />
+                ) : selectedPlaybook.discovery_questions && selectedPlaybook.discovery_questions.length > 0 ? (
                   <div className="space-y-2">
                     {selectedPlaybook.discovery_questions.map((q: string, i: number) => (
                       <div key={i} className="p-3 bg-secondary border border-purple-500/30 rounded-lg">
@@ -648,12 +849,23 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
               </div>
 
               {/* Proof Points */}
-              {selectedPlaybook.proof_points && selectedPlaybook.proof_points.length > 0 && (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-amber-500" />
-                    <h4 className="font-semibold">Proof Points</h4>
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-amber-500" />
+                  <h4 className="font-semibold">Proof Points</h4>
+                </div>
+                {isEditMode && editDraft ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={editDraft.proof_points_text}
+                      onChange={(e) => setEditDraft({ ...editDraft, proof_points_text: e.target.value })}
+                      rows={6}
+                      placeholder="One per line. Optional: Type | Content"
+                      className="w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+                    />
+                    <p className="text-xs text-muted-foreground">Format: `Type | Content` or just `Content`</p>
                   </div>
+                ) : selectedPlaybook.proof_points && selectedPlaybook.proof_points.length > 0 ? (
                   <div className="space-y-2">
                     {selectedPlaybook.proof_points.map((pp: any, i: number) => (
                       <div key={i} className="p-3 bg-secondary border border-amber-500/30 rounded-lg">
@@ -662,8 +874,10 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : (
+                  <p className="text-sm text-muted-foreground">No proof points yet.</p>
+                )}
+              </div>
             </div>
 
             {/* Footer */}
@@ -674,7 +888,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => handleDuplicatePlaybook(selectedPlaybook)}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-secondary"
+                  disabled={isEditMode}
+                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   <Copy className="w-4 h-4" />
                   Duplicate
@@ -684,9 +899,10 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     <button
                       onClick={() => {
                         handleUnarchivePlaybook(selectedPlaybook.id);
-                        setSelectedPlaybook(null);
+                        closePlaybookDetails();
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-green-600 hover:bg-green-100 dark:hover:bg-green-900/30 rounded-lg transition-colors"
+                      disabled={isEditMode}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-green-600 hover:bg-green-100 dark:hover:bg-green-900/30 rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <ArchiveRestore className="w-4 h-4" />
                       Restore
@@ -694,9 +910,10 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                     <button
                       onClick={() => {
                         handleDeletePlaybook(selectedPlaybook.id);
-                        setSelectedPlaybook(null);
+                        closePlaybookDetails();
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-red-600 hover:bg-red-100 dark:hover:bg-red-900/30 rounded-lg transition-colors"
+                      disabled={isEditMode}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-red-600 hover:bg-red-100 dark:hover:bg-red-900/30 rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Trash2 className="w-4 h-4" />
                       Delete
@@ -706,86 +923,16 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                   <button
                     onClick={() => {
                       handleArchivePlaybook(selectedPlaybook.id);
-                      setSelectedPlaybook(null);
+                      closePlaybookDetails();
                     }}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/30 rounded-lg transition-colors"
+                    disabled={isEditMode}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-sm text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/30 rounded-lg transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Archive className="w-4 h-4" />
                     Archive
                   </button>
                 )}
               </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* New Playbook Form Modal */}
-      {showForm && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-card border border-border rounded-xl p-5 sm:p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
-            <h3 className="text-lg font-semibold mb-4">Create New Playbook</h3>
-            <div className="space-y-4">
-              <input
-                type="text"
-                placeholder="Playbook Name *"
-                value={newPlaybook.name}
-                onChange={(e) => setNewPlaybook({ ...newPlaybook, name: e.target.value })}
-                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
-              />
-              <textarea
-                placeholder="Description"
-                value={newPlaybook.description}
-                onChange={(e) => setNewPlaybook({ ...newPlaybook, description: e.target.value })}
-                className="w-full px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
-                rows={2}
-              />
-
-              <div>
-                <label className="text-sm font-medium mb-2 block">Stages</label>
-                <div className="space-y-2">
-                  {newPlaybook.stages.map((stage, index) => (
-                    <div key={index} className="flex items-center gap-2">
-                      <span className="text-xs text-muted-foreground w-6">{index + 1}.</span>
-                      <input
-                        type="text"
-                        value={stage}
-                        onChange={(e) => updateStage(index, e.target.value)}
-                        className="flex-1 px-3 py-1.5 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
-                      />
-                      {newPlaybook.stages.length > 1 && (
-                        <button
-                          onClick={() => removeStage(index)}
-                          className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-red-600"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                  <button
-                    onClick={addStage}
-                    className="flex items-center gap-1 text-sm text-primary hover:text-primary/80 transition-colors"
-                  >
-                    <Plus className="w-4 h-4" />
-                    Add Stage
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <button
-                onClick={() => setShowForm(false)}
-                className="rounded-lg px-4 py-2 text-sm transition-colors hover:bg-secondary"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => handleCreatePlaybook()}
-                className="rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground transition-colors hover:bg-primary/90"
-              >
-                Create Playbook
-              </button>
             </div>
           </div>
         </div>
@@ -868,8 +1015,8 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => {
-                      setSelectedPlaybook(playbook);
-                      onSelectPlaybook?.(playbook);
+                      openPlaybookDetails(playbook);
+                      setIsEditMode(true);
                     }}
                     className="p-1.5 hover:bg-secondary rounded transition-colors text-muted-foreground hover:text-foreground"
                     title="Edit"
@@ -912,8 +1059,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
                 </div>
                 <button
                   onClick={() => {
-                    setSelectedPlaybook(playbook);
-                    onSelectPlaybook?.(playbook);
+                    openPlaybookDetails(playbook);
                   }}
                   className="self-start text-sm font-medium text-primary transition-colors hover:text-primary/80 sm:self-auto"
                 >
@@ -944,7 +1090,7 @@ export function PlaybookBuilder({ onSelectPlaybook, compact = false }: PlaybookB
               )}
             >
               <Wand2 className="w-4 h-4" />
-              Generate with AI
+              Generate
             </button>
           )}
         </div>

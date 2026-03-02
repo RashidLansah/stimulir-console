@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { LiveSessionModal } from './LiveSessionModal';
 import type { Task } from './TaskCard';
@@ -80,5 +80,27 @@ describe('LiveSessionModal takeover state', () => {
 
     expect(screen.getByRole('button', { name: 'Start Takeover' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Resume Automation' })).toBeTruthy();
+  });
+
+  it('closes from close button and backdrop', async () => {
+    const onClose = vi.fn();
+    render(
+      <LiveSessionModal
+        isOpen
+        onClose={onClose}
+        task={makeTask()}
+      />
+    );
+
+    const closeButton = await screen.findByRole('button', { name: /close live session modal/i });
+    fireEvent.pointerDown(closeButton);
+    expect(onClose).toHaveBeenCalled();
+
+    const backdrop = screen.getByTestId('live-session-backdrop');
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    fireEvent.pointerDown(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(3);
   });
 });

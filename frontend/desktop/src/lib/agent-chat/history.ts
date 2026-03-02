@@ -23,9 +23,20 @@ const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
 const FINANCE_DOMAIN = 'finance_ops';
 const ENGINEERING_DOMAIN = 'engineering_ops';
+const GROWTH_DOMAIN = 'growth_ops';
 
-export function getAllowedChatDomains(isOverlord: boolean): string[] {
-  return isOverlord ? [FINANCE_DOMAIN, ENGINEERING_DOMAIN] : [FINANCE_DOMAIN];
+export function getAllowedChatDomains(input?: boolean | Array<'finance' | 'engineering' | 'growth'>): string[] {
+  if (Array.isArray(input)) {
+    const keys = new Set(input.map((value) => String(value).trim().toLowerCase()));
+    const domains: string[] = [];
+    if (keys.has('finance')) domains.push(FINANCE_DOMAIN);
+    if (keys.has('engineering')) domains.push(ENGINEERING_DOMAIN);
+    if (keys.has('growth')) domains.push(GROWTH_DOMAIN);
+    return domains.length > 0 ? domains : [FINANCE_DOMAIN];
+  }
+
+  const isOverlord = Boolean(input);
+  return isOverlord ? [FINANCE_DOMAIN, ENGINEERING_DOMAIN, GROWTH_DOMAIN] : [FINANCE_DOMAIN];
 }
 
 export function getLocalChatHistorySessions(options?: { allowedDomains?: string[] }): LocalChatHistorySession[] {
