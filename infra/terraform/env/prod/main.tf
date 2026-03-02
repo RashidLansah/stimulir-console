@@ -166,6 +166,14 @@ locals {
       secrets = {
         SANDBOX_AGENT_API_KEY = "${try(module.secrets_manager.secret_arns["backend/notification"], "")}:SANDBOX_AGENT_API_KEY::"
       }
+      autoscaling = {
+        min_capacity       = 1
+        max_capacity       = 2
+        cpu_target         = 60
+        memory_target      = 70
+        scale_in_cooldown  = 120
+        scale_out_cooldown = 60
+      }
     }
     "stimulir-execution-engine" = {
       cpu                   = 1024
@@ -297,6 +305,14 @@ locals {
         CHOREO__DATABASE__TYPE = "sqlite"
         CHOREO__DATABASE__PATH = "/tmp/choreo.db"
       }
+      autoscaling = {
+        min_capacity       = 1
+        max_capacity       = 2
+        cpu_target         = 70
+        memory_target      = 75
+        scale_in_cooldown  = 120
+        scale_out_cooldown = 60
+      }
     }
     "stimulir-hybrie" = {
       image         = trimspace(var.hybrie_image) != "" ? trimspace(var.hybrie_image) : "ghcr.io/tosi-n/hybrie-server:0.1.8-ci"
@@ -316,6 +332,14 @@ locals {
       }
       secrets = {
         HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
+      }
+      autoscaling = {
+        min_capacity       = 1
+        max_capacity       = 2
+        cpu_target         = 70
+        memory_target      = 75
+        scale_in_cooldown  = 120
+        scale_out_cooldown = 60
       }
     }
     "stimulir-agent-auth-service" = {
@@ -342,6 +366,14 @@ locals {
         { target_group_arn = aws_lb_target_group.agent_auth_ui.arn, container_port = 8888 },
         { target_group_arn = aws_lb_target_group.agent_auth_novnc.arn, container_port = 6080 },
       ]
+      autoscaling = {
+        min_capacity       = 1
+        max_capacity       = 2
+        cpu_target         = 60
+        memory_target      = 70
+        scale_in_cooldown  = 120
+        scale_out_cooldown = 60
+      }
     }
   }
 }

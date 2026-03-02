@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import html
 import logging
+import re
 import urllib.parse
 from typing import Any, Optional
 from uuid import UUID
@@ -8,9 +10,11 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
+from app.api.v1.business_settings import check_business_access
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.task import Task, TaskStatus, TaskType
@@ -18,6 +22,23 @@ from app.services.audit_mode import resolve_audit_mode_for_new_task
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+class ArtifactEmailSendIn(BaseModel):
+    business_profile_id: UUID
+    to_email: str = Field(..., min_length=3, max_length=320)
+    subject: str = Field(..., min_length=1, max_length=240)
+    artifact_title: str = Field(default="Generated artifact", min_length=1, max_length=2000)
+    artifact_type: str = Field(default="text/markdown", max_length=120)
+    artifact_content: str = Field(default="", max_length=120000)
+
+
+class ArtifactEmailSendOut(BaseModel):
+    success: bool
+    provider: str = "mailcli"
+    provider_message_id: Optional[str] = None
+    error_code: Optional[str] = None
+    error: Optional[str] = None
 
 
 def _internal_headers() -> dict[str, str]:
@@ -42,6 +63,30 @@ def _mailcli_error_detail(exc: httpx.HTTPStatusError) -> str:
     if body:
         return body[:512]
     return str(exc)
+
+
+def _artifact_to_text(artifact_type: str, artifact_content: str) -> str:
+    content = (artifact_content or "").strip()
+    if not content:
+        return ""
+    if (artifact_type or "").strip().lower() == "text/html":
+        text = re.sub(r"<[^>]+>", " ", content)
+        text = html.unescape(text)
+        return re.sub(r"\s+", " ", text).strip()[:8000]
+    return content[:8000]
+
+
+def _artifact_to_html(artifact_type: str, artifact_content: str) -> str:
+    content = (artifact_content or "").strip()
+    normalized = (artifact_type or "").strip().lower()
+    if normalized == "text/html" and content:
+        return content[:50000]
+    escaped = html.escape(content[:50000])
+    return f"<pre style=\"white-space:pre-wrap;font-family:system-ui,sans-serif;\">{escaped}</pre>"
+
+
+def _is_valid_email(value: str) -> bool:
+    return bool(re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", str(value or "").strip()))
 
 
 async def _mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -117,6 +162,69 @@ async def outlook_authorize_url(
         },
     )
     return out
+
+
+@router.post("/artifacts/send", response_model=ArtifactEmailSendOut)
+async def send_artifact_email(
+    payload: ArtifactEmailSendIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    await check_business_access(db, payload.business_profile_id, current_user["id"])
+
+    to_email = (payload.to_email or "").strip()
+    if not _is_valid_email(to_email):
+        raise HTTPException(status_code=400, detail="Invalid recipient email")
+
+    subject = (payload.subject or "").strip()[:240] or "Stimulir artifact"
+    artifact_title = (payload.artifact_title or "Generated artifact").strip()[:2000] or "Generated artifact"
+    text_body = _artifact_to_text(payload.artifact_type, payload.artifact_content)
+    html_body = _artifact_to_html(payload.artifact_type, payload.artifact_content)
+
+    wrapped_html = (
+        "<!doctype html><html><body style=\"margin:0;padding:24px;background:#f7f4ef;"
+        "font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#111827;\">"
+        f"<h2 style=\"margin:0 0 12px;\">{html.escape(artifact_title)}</h2>"
+        f"<p style=\"margin:0 0 16px;color:#6b7280;\">Sent from Stimulir artifact publish.</p>"
+        f"{html_body}"
+        "</body></html>"
+    )
+
+    try:
+        result = await _mailcli_post(
+            "/internal/mail/send",
+            json_body={
+                "business_profile_id": str(payload.business_profile_id),
+                "to_email": to_email,
+                "subject": subject,
+                "text": text_body or artifact_title,
+                "html": wrapped_html,
+                "provider": "auto",
+            },
+        )
+    except HTTPException as exc:
+        detail = str(exc.detail) if exc.detail is not None else str(exc)
+        detail_lower = detail.strip().lower()
+        error_code = None
+        if "no connected mail provider" in detail_lower:
+            error_code = "mail_provider_not_connected"
+        elif "invalid recipient email" in detail_lower:
+            error_code = "invalid_recipient_email"
+        logger.warning("Artifact email send failed via mailcli: %s", detail)
+        return ArtifactEmailSendOut(
+            success=False,
+            provider="mailcli",
+            error_code=error_code,
+            error=detail,
+        )
+
+    return ArtifactEmailSendOut(
+        success=str(result.get("status") or "").lower() == "sent",
+        provider=str(result.get("provider") or "mailcli"),
+        provider_message_id=(
+            str(result.get("provider_message_id") or "").strip() or None
+        ),
+    )
 
 
 @router.get("/oauth/{provider}/status")

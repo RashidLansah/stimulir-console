@@ -253,6 +253,8 @@ export type StreamEventType =
   | 'reasoning_delta'
   | 'reasoning_done'
   | 'phase'
+  | 'agent_input_request'
+  | 'agent_input_resolved'
   | 'error'
   | 'session_update'
   | 'browser_screenshot';
@@ -271,6 +273,14 @@ export interface StreamEvent {
     model?: string;
     quality_failures?: string[];
     reasoning?: string;
+    request_id?: string;
+    chat_session_id?: string;
+    task_id?: string;
+    workspace_domain?: string;
+    business_profile_id?: string;
+    input_schema?: Record<string, any>;
+    title?: string;
+    message?: string;
     phase?: string;
     session?: Partial<ChatSession>;
     screenshot?: string; // base64

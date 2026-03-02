@@ -19,7 +19,7 @@ image_tag = "latest"
 # Optional override for Choreo server image (full image URI)
 choreo_image = ""
 # Optional overrides for tool-service images (full image URI)
-mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.3"
+mailcli_api_image           = "ghcr.io/tosi-n/mailcli:v0.1.7"
 accountingcli_api_image     = "ghcr.io/tosi-n/accountingcli:v0.1.2"
 accountingcli_worker_image  = "ghcr.io/tosi-n/accountingcli:v0.1.2-worker"
 doccli_api_image            = "ghcr.io/tosi-n/doccli:v0.1.2"
@@ -41,15 +41,6 @@ choreo_desired_count            = 1
 agent_auth_desired_count        = 1
 execution_engine_desired_count  = 1
 execution_engine_enable_tool_sidecars = false
-growth_browser_service_desired_count     = 1
-agent_browser_service_desired_count      = 1
-bookkeeper_browser_service_desired_count = 1
-research_browser_service_desired_count   = 1
-mailcli_api_desired_count                = 0
-accountingcli_api_desired_count          = 0
-accountingcli_worker_desired_count       = 0
-doccli_api_desired_count                 = 0
-doccli_worker_desired_count              = 0
 
 # Runtime toggles
 enable_choreo               = true

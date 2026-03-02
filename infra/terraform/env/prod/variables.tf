@@ -90,7 +90,7 @@ variable "doccli_worker_image" {
 
 variable "mailcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/mailcli:v0.1.3"
+  default = "ghcr.io/tosi-n/mailcli:v0.1.7"
 }
 
 variable "environment" {
@@ -168,26 +168,6 @@ variable "agent_auth_desired_count" {
   default = 1
 }
 
-variable "growth_browser_service_desired_count" {
-  type    = number
-  default = 1
-}
-
-variable "agent_browser_service_desired_count" {
-  type    = number
-  default = 1
-}
-
-variable "bookkeeper_browser_service_desired_count" {
-  type    = number
-  default = 1
-}
-
-variable "research_browser_service_desired_count" {
-  type    = number
-  default = 1
-}
-
 variable "execution_engine_desired_count" {
   type    = number
   default = 1
@@ -198,30 +178,6 @@ variable "execution_engine_enable_tool_sidecars" {
   default = false
 }
 
-variable "accountingcli_api_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "accountingcli_worker_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "doccli_api_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "doccli_worker_desired_count" {
-  type    = number
-  default = 0
-}
-
-variable "mailcli_api_desired_count" {
-  type    = number
-  default = 0
-}
 
 variable "quickbooks_env" {
   type    = string

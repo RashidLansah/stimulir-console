@@ -78,7 +78,7 @@ function getKanbanStatus(task: Task): 'pending' | 'needs_context' | 'approved' |
   if (status === 'needs_context' || tags.includes('needs_context') || tags.includes('needs_reauth') || status === 'needs_human') {
     return 'needs_context';
   }
-  if (status === 'approved' || status === 'completed') return 'approved';
+  if (status === 'approved') return 'approved';
   if (status === 'rejected') return 'rejected';
   if (status === 'pending') return 'pending';
   return null;

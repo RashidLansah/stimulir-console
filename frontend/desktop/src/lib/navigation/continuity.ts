@@ -15,6 +15,10 @@ function isAuthRoute(path: string): boolean {
   );
 }
 
+function isAdminRoute(path: string): boolean {
+  return path === '/admin' || path.startsWith('/admin/');
+}
+
 export function toPathWithSearchAndHash(input: {
   pathname?: string;
   search?: string;
@@ -38,7 +42,7 @@ export function sanitizeInternalPath(path: unknown): string | null {
 export function storeLastRoute(path: string): void {
   if (!hasBrowserStorage()) return;
   const safe = sanitizeInternalPath(path);
-  if (!safe || safe === '/') return;
+  if (!safe || safe === '/' || isAdminRoute(safe)) return;
   try {
     localStorage.setItem(LAST_ROUTE_KEY, safe);
   } catch {
@@ -49,7 +53,12 @@ export function storeLastRoute(path: string): void {
 export function readLastRoute(): string | null {
   if (!hasBrowserStorage()) return null;
   try {
-    return sanitizeInternalPath(localStorage.getItem(LAST_ROUTE_KEY));
+    const safe = sanitizeInternalPath(localStorage.getItem(LAST_ROUTE_KEY));
+    if (!safe || isAdminRoute(safe)) {
+      localStorage.removeItem(LAST_ROUTE_KEY);
+      return null;
+    }
+    return safe;
   } catch {
     return null;
   }

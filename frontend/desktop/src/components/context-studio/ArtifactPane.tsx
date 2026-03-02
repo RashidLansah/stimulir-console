@@ -13,6 +13,12 @@ interface ArtifactPaneProps {
   onClose: () => void;
   onExpand: () => void;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
+  publishActions?: Array<{
+    id: string;
+    label: string;
+    description?: string;
+  }>;
+  onPublishAction?: (artifact: ArtifactRecord, actionId: string) => void | boolean | Promise<void | boolean>;
 }
 
 function HtmlArtifactFrame({ content, title }: { content: string; title: string }) {
@@ -206,6 +212,164 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   }
 }
 
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildWordDocumentHtml(title: string, bodyHtml: string): string {
+  const safeTitle = escapeHtml(title || 'Artifact');
+  return `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    body { font-family: Georgia, 'Times New Roman', serif; color: #111827; margin: 28px; line-height: 1.45; }
+    h1,h2,h3,h4,h5,h6 { margin: 0 0 10px; }
+    p { margin: 0 0 10px; }
+    table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+    th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; vertical-align: top; }
+    code, pre { font-family: 'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace; }
+    pre { white-space: pre-wrap; border: 1px solid #e5e7eb; padding: 10px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  ${bodyHtml}
+</body>
+</html>`;
+}
+
+function normalizeForPdf(value: string): string {
+  return String(value || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function wrapTextLines(text: string, maxChars = 95): string[] {
+  const out: string[] = [];
+  for (const rawLine of normalizeForPdf(text).split('\n')) {
+    const line = rawLine.trimEnd();
+    if (!line) {
+      out.push('');
+      continue;
+    }
+    const words = line.split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      out.push('');
+      continue;
+    }
+    let current = '';
+    for (const word of words) {
+      if (!current) {
+        current = word;
+        continue;
+      }
+      if (current.length + 1 + word.length <= maxChars) {
+        current = `${current} ${word}`;
+      } else {
+        out.push(current);
+        current = word;
+      }
+    }
+    out.push(current);
+  }
+  return out;
+}
+
+function pdfLiteralString(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (ch === '\\') {
+      out += '\\\\';
+    } else if (ch === '(') {
+      out += '\\(';
+    } else if (ch === ')') {
+      out += '\\)';
+    } else if (code >= 32 && code <= 126) {
+      out += ch;
+    } else if (code <= 255) {
+      out += `\\${code.toString(8).padStart(3, '0')}`;
+    } else {
+      out += '?';
+    }
+  }
+  return out;
+}
+
+function buildSimplePdfBlob(contentText: string): Blob {
+  const lines = wrapTextLines(contentText, 95);
+  const linesPerPage = 48;
+  const pages: string[][] = [];
+  for (let i = 0; i < lines.length; i += linesPerPage) {
+    pages.push(lines.slice(i, i + linesPerPage));
+  }
+  if (!pages.length) {
+    pages.push(['']);
+  }
+
+  const pageCount = pages.length;
+  const fontObjId = 3 + pageCount * 2;
+  const objects: Array<{ id: number; content: string }> = [];
+
+  objects.push({ id: 1, content: `<< /Type /Catalog /Pages 2 0 R >>` });
+  const pageObjIds = pages.map((_, idx) => 3 + idx * 2);
+  objects.push({
+    id: 2,
+    content: `<< /Type /Pages /Count ${pageCount} /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] >>`,
+  });
+
+  pages.forEach((pageLines, idx) => {
+    const pageObjId = 3 + idx * 2;
+    const contentObjId = pageObjId + 1;
+    const streamLines = [
+      'BT',
+      '/F1 11 Tf',
+      '14 TL',
+      '50 742 Td',
+      ...pageLines.flatMap((line, lineIdx) => {
+        const literal = pdfLiteralString(line);
+        return lineIdx === 0
+          ? [`(${literal}) Tj`]
+          : ['T*', `(${literal}) Tj`];
+      }),
+      'ET',
+    ];
+    const stream = streamLines.join('\n');
+    objects.push({
+      id: pageObjId,
+      content: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>`,
+    });
+    objects.push({
+      id: contentObjId,
+      content: `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    });
+  });
+
+  objects.push({
+    id: fontObjId,
+    content: `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>`,
+  });
+
+  const sorted = objects.sort((a, b) => a.id - b.id);
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of sorted) {
+    offsets[obj.id] = pdf.length;
+    pdf += `${obj.id} 0 obj\n${obj.content}\nendobj\n`;
+  }
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${fontObjId + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (let id = 1; id <= fontObjId; id += 1) {
+    const offset = offsets[id] || 0;
+    pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${fontObjId + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  return new Blob([pdf], { type: 'application/pdf' });
+}
+
 function looksLikeMarkdownInHtml(html: string): boolean {
   const hasMarkdownPatterns = /```|^\s*#{1,6}\s|^\s*[-*]\s+|\*\*[^*]+\*\*|^\s*\|.*\|\s*$/m.test(html);
   if (!hasMarkdownPatterns) return false;
@@ -309,7 +473,14 @@ function MermaidArtifact({ content }: { content: string }) {
   return <div ref={ref} className="h-full w-full overflow-x-auto rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-white p-4" />;
 }
 
-export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: ArtifactPaneProps) {
+export function ArtifactPane({
+  artifact,
+  onClose,
+  onExpand,
+  onPublish,
+  publishActions,
+  onPublishAction,
+}: ArtifactPaneProps) {
   const revisions = useMemo<ArtifactVersionSnapshot[]>(() => {
     const fromHistory = Array.isArray(artifact.history) ? artifact.history : [];
     const current: ArtifactVersionSnapshot = {
@@ -336,6 +507,9 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
   const [publishStatus, setPublishStatus] = useState<'idle' | 'working' | 'done' | 'error'>('idle');
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
   const downloadMenuRef = useRef<HTMLDivElement | null>(null);
+  const publishMenuRef = useRef<HTMLDivElement | null>(null);
+  const artifactRenderRef = useRef<HTMLDivElement | null>(null);
+  const [publishMenuOpen, setPublishMenuOpen] = useState<boolean>(false);
   const copyResetTimer = useRef<number | null>(null);
   const downloadResetTimer = useRef<number | null>(null);
   const publishResetTimer = useRef<number | null>(null);
@@ -345,6 +519,7 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
     setShowSource(false);
     setCopyMenuOpen(false);
     setDownloadMenuOpen(false);
+    setPublishMenuOpen(false);
     setCopyStatus('idle');
     setDownloadStatus('idle');
     setPublishStatus('idle');
@@ -360,13 +535,16 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
       if (downloadMenuOpen && downloadMenuRef.current && !downloadMenuRef.current.contains(target)) {
         setDownloadMenuOpen(false);
       }
+      if (publishMenuOpen && publishMenuRef.current && !publishMenuRef.current.contains(target)) {
+        setPublishMenuOpen(false);
+      }
     };
 
     document.addEventListener('mousedown', onDocumentClick);
     return () => {
       document.removeEventListener('mousedown', onDocumentClick);
     };
-  }, [copyMenuOpen, downloadMenuOpen]);
+  }, [copyMenuOpen, downloadMenuOpen, publishMenuOpen]);
 
   useEffect(
     () => () => {
@@ -406,6 +584,10 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
         : publishStatus === 'error'
           ? 'Publish failed'
           : 'Publish';
+  const hasPublishMenu = Boolean(onPublishAction && publishActions && publishActions.length > 0);
+  const sourceExtension = artifactFileExtension(displayedArtifact.type);
+  const supportsOfficeExport =
+    displayedArtifact.type === 'text/markdown' || displayedArtifact.type === 'text/html';
 
   const scheduleReset = (kind: 'copy' | 'download' | 'publish') => {
     if (kind === 'copy') {
@@ -446,20 +628,59 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
     }
   };
 
-  const handleDownload = () => {
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(objectUrl);
+  };
+
+  const handleDownloadSource = () => {
     try {
-      const extension = artifactFileExtension(displayedArtifact.type);
-      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.${extension}`;
+      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.${sourceExtension}`;
       const mimeType = artifactMimeType(displayedArtifact.type);
       const blob = new Blob([displayedArtifact.content || ''], { type: mimeType });
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(objectUrl);
+      triggerBlobDownload(blob, filename);
+      setDownloadStatus('done');
+      setDownloadMenuOpen(false);
+    } catch {
+      setDownloadStatus('error');
+    } finally {
+      scheduleReset('download');
+    }
+  };
+
+  const handleDownloadDoc = () => {
+    try {
+      const rawHtml = (artifactRenderRef.current?.innerHTML || '').trim();
+      const fallbackHtml = `<pre>${escapeHtml(displayedArtifact.content || '')}</pre>`;
+      const bodyHtml = rawHtml || fallbackHtml;
+      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.doc`;
+      const docHtml = buildWordDocumentHtml(displayedArtifact.title, bodyHtml);
+      const blob = new Blob([docHtml], { type: 'application/msword;charset=utf-8' });
+      triggerBlobDownload(blob, filename);
+      setDownloadStatus('done');
+      setDownloadMenuOpen(false);
+    } catch {
+      setDownloadStatus('error');
+    } finally {
+      scheduleReset('download');
+    }
+  };
+
+  const handleDownloadPdf = () => {
+    try {
+      const renderedText =
+        (artifactRenderRef.current?.innerText || '').trim() ||
+        renderArtifactTextForClipboard(displayedArtifact).trim() ||
+        String(displayedArtifact.content || '').trim();
+      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.pdf`;
+      const pdfBlob = buildSimplePdfBlob(renderedText);
+      triggerBlobDownload(pdfBlob, filename);
       setDownloadStatus('done');
       setDownloadMenuOpen(false);
     } catch {
@@ -475,6 +696,25 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
       setPublishStatus('working');
       await onPublish(displayedArtifact);
       setPublishStatus('done');
+    } catch {
+      setPublishStatus('error');
+    } finally {
+      scheduleReset('publish');
+    }
+  };
+
+  const handlePublishAction = async (actionId: string) => {
+    if (!onPublishAction) return;
+    try {
+      setPublishStatus('working');
+      const applied = await onPublishAction(displayedArtifact, actionId);
+      if (applied === false) {
+        setPublishStatus('idle');
+        setPublishMenuOpen(false);
+        return;
+      }
+      setPublishStatus('done');
+      setPublishMenuOpen(false);
     } catch {
       setPublishStatus('error');
     } finally {
@@ -561,25 +801,77 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
               <div className="absolute right-0 z-20 mt-1 min-w-[170px] rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-1 shadow-[var(--chat-shadow-md)]">
                 <button
                   type="button"
-                  onClick={handleDownload}
+                  onClick={handleDownloadSource}
                   className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
                 >
-                  Download as .{artifactFileExtension(displayedArtifact.type)}
+                  Download source (.{sourceExtension})
                 </button>
+                {supportsOfficeExport ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadDoc}
+                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                    >
+                      Download as .doc
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadPdf}
+                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                    >
+                      Download as .pdf
+                    </button>
+                  </>
+                ) : null}
               </div>
             ) : null}
           </div>
-          <button
-            type="button"
-            onClick={handlePublish}
-            disabled={!onPublish || publishStatus === 'working'}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-60"
-            title={onPublish ? 'Publish artifact to project context' : 'Publish is not configured for this workspace yet'}
-            aria-label="Publish artifact"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            {publishButtonLabel}
-          </button>
+          <div ref={publishMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (hasPublishMenu) {
+                  setPublishMenuOpen((prev) => !prev);
+                  setCopyMenuOpen(false);
+                  setDownloadMenuOpen(false);
+                  return;
+                }
+                handlePublish();
+              }}
+              disabled={(!hasPublishMenu && !onPublish) || publishStatus === 'working'}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-2.5 text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-60"
+              title={
+                hasPublishMenu
+                  ? 'Publish artifact'
+                  : onPublish
+                    ? 'Publish artifact to project context'
+                    : 'Publish is not configured for this workspace yet'
+              }
+              aria-label="Publish artifact"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              {publishButtonLabel}
+              {hasPublishMenu ? <ChevronDown className="h-3.5 w-3.5" /> : null}
+            </button>
+            {hasPublishMenu && publishMenuOpen ? (
+              <div className="absolute right-0 z-20 mt-1 min-w-[220px] rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-1 shadow-[var(--chat-shadow-md)]">
+                {(publishActions || []).map((action) => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    onClick={() => handlePublishAction(action.id)}
+                    className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                  >
+                    <span className="text-xs font-medium text-foreground">{action.label}</span>
+                    {action.description ? (
+                      <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/80">{action.description}</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           <button
             type="button"
             onClick={() => setShowSource((prev) => !prev)}
@@ -621,7 +913,9 @@ export function ArtifactPane({ artifact, onClose, onExpand, onPublish }: Artifac
             : "min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[hsl(var(--chat-bg,30_25%_98%))]"
         }
       >
-        <ArtifactContent artifact={displayedArtifact} showSource={showSource} />
+        <div ref={artifactRenderRef}>
+          <ArtifactContent artifact={displayedArtifact} showSource={showSource} />
+        </div>
       </div>
     </div>
   );
@@ -632,9 +926,22 @@ interface ArtifactFullscreenProps {
   onExit: () => void;
   onClose: () => void;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
+  publishActions?: Array<{
+    id: string;
+    label: string;
+    description?: string;
+  }>;
+  onPublishAction?: (artifact: ArtifactRecord, actionId: string) => void | boolean | Promise<void | boolean>;
 }
 
-export function ArtifactFullscreen({ artifact, onExit, onClose, onPublish }: ArtifactFullscreenProps) {
+export function ArtifactFullscreen({
+  artifact,
+  onExit,
+  onClose,
+  onPublish,
+  publishActions,
+  onPublishAction,
+}: ArtifactFullscreenProps) {
   return (
     <div className="fixed inset-0 z-50 bg-[hsl(var(--chat-bg,30_25%_98%))]">
       <div className="flex h-full flex-col">
@@ -665,7 +972,14 @@ export function ArtifactFullscreen({ artifact, onExit, onClose, onPublish }: Art
           </div>
         </div>
         <div className="min-h-0 flex-1">
-          <ArtifactPane artifact={artifact} onClose={onClose} onExpand={onExit} onPublish={onPublish} />
+          <ArtifactPane
+            artifact={artifact}
+            onClose={onClose}
+            onExpand={onExit}
+            onPublish={onPublish}
+            publishActions={publishActions}
+            onPublishAction={onPublishAction}
+          />
         </div>
       </div>
     </div>

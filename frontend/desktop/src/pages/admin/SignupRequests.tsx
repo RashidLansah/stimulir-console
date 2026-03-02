@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { CheckCircle2, RefreshCw, UserX, AlertCircle, UserCheck, Trash2 } from 'lucide-react';
+import { CheckCircle2, RefreshCw, UserX, AlertCircle, UserCheck, Trash2, BellRing } from 'lucide-react';
 import apiClient from '@/lib/api/client';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
@@ -136,6 +136,22 @@ export function SignupRequests({ embedded = false }: SignupRequestsProps) {
     }
   };
 
+  const handleNudge = async (request: SignupRequest) => {
+    try {
+      setActiveRequestId(request.id);
+      const response = await apiClient.post(`/api/v1/admin/signup-requests/${request.id}/nudge`);
+      const target = response?.data?.nudge_target === 'admin_review' ? 'admin reviewers' : 'the user';
+      addToast(`Nudge sent to ${target}`, 'success');
+      setRequests((current) =>
+        current.map((row) => (row.id === request.id ? { ...row, ...(response.data as Partial<SignupRequest>) } : row))
+      );
+    } catch (error: any) {
+      addToast(error?.response?.data?.detail || 'Failed to send nudge', 'error');
+    } finally {
+      setActiveRequestId(null);
+    }
+  };
+
   const statusBadge = (status: SignupStatusFilter) => {
     if (status === 'approved') {
       return (
@@ -264,6 +280,13 @@ export function SignupRequests({ embedded = false }: SignupRequestsProps) {
                           placeholder="Optional notes"
                         />
                         <div className="flex items-center justify-end gap-2">
+                          <button
+                            onClick={() => handleNudge(request)}
+                            disabled={activeRequestId === request.id}
+                            className="rounded bg-[#c9a07a]/20 px-2 py-1.5 text-xs font-medium text-[#6f5433] transition hover:bg-[#c9a07a]/30 disabled:opacity-60"
+                          >
+                            <BellRing className="w-3 h-3 inline mr-1" /> Nudge
+                          </button>
                           <button
                             onClick={() => handleReject(request.id)}
                             disabled={activeRequestId === request.id}

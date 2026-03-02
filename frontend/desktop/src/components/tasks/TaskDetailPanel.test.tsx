@@ -8,6 +8,10 @@ vi.mock('@/lib/auth/auth-context', () => ({
   useAuth: () => ({ session: null }),
 }));
 
+vi.mock('../growth/InsightsPanel', () => ({
+  InsightsPanel: () => <div data-testid="growth-insights-panel" />,
+}));
+
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
     id: 'task-1234-5678',

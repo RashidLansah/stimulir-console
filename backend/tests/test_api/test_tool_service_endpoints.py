@@ -273,6 +273,114 @@ def test_tool_mail_allows_empty_internal_key(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+
+    expected = [("POST", "http://mailcli:8000/internal/mail/send")]
+    responses = {
+        ("POST", "http://mailcli:8000/internal/mail/send"): (
+            {"provider": "gmail", "status": "sent", "provider_message_id": "msg-123"},
+            200,
+        ),
+    }
+
+    def _fake_ctor(*args, **kwargs):
+        return _FakeAsyncClient(expected=expected, responses=responses.copy())
+
+    async def _fake_db():
+        yield object()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_mail.get_db] = _fake_db
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/artifacts/send",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": "11111111-1111-1111-1111-111111111111",
+                "to_email": "recipient@example.com",
+                "subject": "Artifact",
+                "artifact_title": "Daily summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Heading\nBody",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["provider"] == "gmail"
+        assert body["provider_message_id"] == "msg-123"
+
+    assert expected == []
+    app.dependency_overrides.clear()
+
+
+def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
+    monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        tool_mail,
+        "_mailcli_error_detail",
+        lambda exc: "No connected mail provider for business profile",
+    )
+
+    expected = [("POST", "http://mailcli:8000/internal/mail/send")]
+    responses = {
+        ("POST", "http://mailcli:8000/internal/mail/send"): (
+            {"detail": "ignored by _mailcli_error_detail monkeypatch"},
+            404,
+        ),
+    }
+
+    def _fake_ctor(*args, **kwargs):
+        return _FakeAsyncClient(expected=expected, responses=responses.copy())
+
+    async def _fake_db():
+        yield object()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_mail.get_db] = _fake_db
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/artifacts/send",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": "11111111-1111-1111-1111-111111111111",
+                "to_email": "recipient@example.com",
+                "subject": "Artifact",
+                "artifact_title": "Daily summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Heading\nBody",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is False
+        assert body["provider"] == "mailcli"
+        assert body["error_code"] == "mail_provider_not_connected"
+        assert "No connected mail provider" in body["error"]
+
+    assert expected == []
+    app.dependency_overrides.clear()
+
+
 @pytest.mark.parametrize(
     "module_path,attr",
     [

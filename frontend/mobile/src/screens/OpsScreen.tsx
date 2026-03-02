@@ -289,6 +289,43 @@ function buildHeaderStats(
   ];
 }
 
+function engineeringPriority(task: Task): { label: string; tone: 'urgent' | 'high' | 'normal' | 'low' | 'none' } {
+  const extracted = (task.extracted_data || {}) as Record<string, unknown>;
+  const linear = (extracted.linear && typeof extracted.linear === 'object'
+    ? extracted.linear
+    : {}) as Record<string, unknown>;
+  const raw = typeof linear.priority === 'number' ? linear.priority : Number(linear.priority);
+  if (!Number.isFinite(raw)) return { label: 'N/A', tone: 'none' };
+  const priority = Math.round(raw);
+  if (priority === 1) return { label: 'Urgent', tone: 'urgent' };
+  if (priority === 2) return { label: 'High', tone: 'high' };
+  if (priority === 3) return { label: 'Normal', tone: 'normal' };
+  if (priority === 4) return { label: 'Low', tone: 'low' };
+  if (priority === 0) return { label: 'None', tone: 'none' };
+  return { label: 'N/A', tone: 'none' };
+}
+
+function growthRecommendation(extracted: Record<string, unknown>): {
+  label: 'Respond' | 'Qualify' | 'Monitor' | 'Ignore';
+  tone: 'respond' | 'qualify' | 'monitor' | 'ignore';
+  intentScore: number | null;
+} {
+  const insight =
+    extracted.insight && typeof extracted.insight === 'object'
+      ? (extracted.insight as Record<string, unknown>)
+      : extracted;
+  const rawAction = String(insight.recommended_action || insight.recommendedAction || '').trim().toLowerCase();
+  const tone: 'respond' | 'qualify' | 'monitor' | 'ignore' =
+    rawAction === 'respond' || rawAction === 'qualify' || rawAction === 'ignore' ? rawAction : 'monitor';
+  const label = tone.charAt(0).toUpperCase() + tone.slice(1);
+  const rawIntent = Number(insight.intent_score ?? insight.intentScore);
+  return {
+    label: label as 'Respond' | 'Qualify' | 'Monitor' | 'Ignore',
+    tone,
+    intentScore: Number.isFinite(rawIntent) ? Math.max(0, Math.min(100, Math.round(rawIntent))) : null,
+  };
+}
+
 function statusPillStyles(tone: HeaderStat['tone'], active: boolean) {
   if (tone === 'blue') {
     return {
@@ -363,6 +400,7 @@ export function OpsScreen() {
     viewMode,
     monthScope,
   });
+  const opsDomainRef = useRef<OpsDomain>(opsDomain);
 
   const pan = useRef(new Animated.ValueXY()).current;
   const panStartTsRef = useRef(0);
@@ -414,10 +452,14 @@ export function OpsScreen() {
   );
 
   useEffect(() => {
+    opsDomainRef.current = opsDomain;
+  }, [opsDomain]);
+
+  useEffect(() => {
     const incomingDomain = route.params?.opsDomain;
-    if (!incomingDomain || incomingDomain === opsDomain) return;
+    if (!incomingDomain || incomingDomain === opsDomainRef.current) return;
     void setOpsDomain(incomingDomain);
-  }, [opsDomain, route.params?.opsDomain, setOpsDomain]);
+  }, [route.params?.opsDomain, setOpsDomain]);
 
   useEffect(() => {
     setViewMode(defaultViewModeForDomain(opsDomain));
@@ -853,7 +895,7 @@ export function OpsScreen() {
             refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
             renderItem={({ item }) => {
               const confidence = clamp(item.confidence_score);
-              const amount = amountLabel(item);
+              const amount = opsDomain === 'finance' ? amountLabel(item) : '';
               const selected = selectedIds.has(item.id);
               return (
                 <TouchableOpacity
@@ -1022,12 +1064,68 @@ function SwipeCard({
   const chip = typeChip(task.task_type, opsDomain);
   const confidence = clamp(task.confidence_score);
   const fields = extractedFields(task);
-  const amount = amountLabel(task);
   const extracted = (task.extracted_data || {}) as Record<string, unknown>;
+  const taskType = String(task.task_type || '').toLowerCase();
+  const domainRaw = String(extracted.ops_domain || extracted.domain || '').toLowerCase();
+  const isGrowthTask = opsDomain === 'growth' || taskType.includes('growth') || domainRaw === 'growth_ops';
+  const isEngineeringTask =
+    opsDomain === 'engineering' ||
+    taskType.includes('engineering') ||
+    taskType.includes('developer') ||
+    taskType.includes('linear') ||
+    domainRaw === 'engineering_ops';
+  const showAmount = opsDomain === 'finance' && !isGrowthTask && !isEngineeringTask;
+  const amount = showAmount ? amountLabel(task) : '';
   const execMode = String(extracted.execution_mode ?? extracted.mode ?? '').toLowerCase();
   const showBrowserChip = execMode === 'browser';
-  const rawTags = Array.isArray(task.tags) ? task.tags.map((tag) => String(tag).toLowerCase().trim()) : [];
+  const showApiChip = execMode === 'api';
+  const rawTags = Array.isArray(task.tags) ? task.tags.map((tag) => String(tag).toLowerCase().trim()).filter(Boolean) : [];
   const badges: Array<{ label: string; tone: 'info' | 'success' }> = [];
+  const growthRec = growthRecommendation(extracted);
+  const engineeringPrio = engineeringPriority(task);
+  const fallbackStatusTag = String(task.status || '').toLowerCase().trim();
+  const visibleTaskTags = rawTags.filter((tag) => {
+    if (!tag) return false;
+    if (tag === 'growth_ops') return false;
+    if (tag.startsWith('growth_stage:')) return false;
+    return true;
+  });
+  if (isEngineeringTask && visibleTaskTags.length === 0) {
+    if (domainRaw) visibleTaskTags.push(domainRaw);
+    if (fallbackStatusTag === 'leased') visibleTaskTags.push('executing');
+    else if (fallbackStatusTag) visibleTaskTags.push(fallbackStatusTag);
+  }
+  const recommendationTone: Record<
+    'respond' | 'qualify' | 'monitor' | 'ignore',
+    { bg: string; border: string; text: string }
+  > = {
+    respond: { bg: colors.successSoft, border: colors.successBorder, text: colors.success },
+    qualify: { bg: 'rgba(59,130,246,0.12)', border: 'rgba(59,130,246,0.30)', text: '#1d4ed8' },
+    monitor: { bg: colors.warningSoft, border: colors.warningBorder, text: colors.warning },
+    ignore: { bg: colors.secondary, border: colors.border, text: colors.mutedForeground },
+  };
+  const priorityTone: Record<'urgent' | 'high' | 'normal' | 'low' | 'none', { bg: string; border: string; text: string }> =
+    {
+      urgent: { bg: colors.rejectSoft, border: colors.rejectBorder, text: colors.reject },
+      high: { bg: '#ffedd5', border: '#fdba74', text: '#c2410c' },
+      normal: { bg: '#dbeafe', border: '#bfdbfe', text: '#1d4ed8' },
+      low: { bg: colors.successSoft, border: colors.successBorder, text: colors.success },
+      none: { bg: colors.secondary, border: colors.border, text: colors.mutedForeground },
+    };
+  const vendorLabel = isEngineeringTask ? 'Issue' : isGrowthTask ? 'Source' : 'Vendor';
+  const categoryLabel = isEngineeringTask ? 'State' : isGrowthTask ? 'Stage' : 'Category';
+  const dateLabel = isEngineeringTask ? 'Updated' : isGrowthTask ? 'Captured' : 'Date';
+  const descriptionLabel = isGrowthTask ? 'Post Context' : 'Description';
+  const dateValue = isGrowthTask || isEngineeringTask ? fields.date : formatDate(fields.date);
+  const externalUrl = String(extracted.external_url || '').trim();
+  const originalPostUrl = String(extracted.original_post_url || '').trim();
+  const linkText = externalUrl
+    ? isEngineeringTask
+      ? 'Open Linear issue'
+      : 'Open source post'
+    : originalPostUrl
+      ? 'Open source post'
+      : '';
 
   if (rawTags.some((tag) => tag.includes('invoice'))) {
     badges.push({ label: 'Invoice Found', tone: 'info' });
@@ -1060,10 +1158,16 @@ function SwipeCard({
           <Text style={styles.browserChipText}>Browser</Text>
         </View>
       ) : null}
+      {showApiChip ? (
+        <View style={styles.apiChip}>
+          <Icon name="layers" size={11} color="#475569" />
+          <Text style={styles.apiChipText}>API</Text>
+        </View>
+      ) : null}
 
       <Text style={styles.swipeTitle}>{task.summary || task.task_type}</Text>
 
-      {badges.length > 0 ? (
+      {opsDomain === 'finance' && badges.length > 0 ? (
         <View style={styles.badgesRow}>
           {badges.slice(0, 2).map((badge) => (
             <View key={badge.label} style={[styles.badgeChip, badge.tone === 'success' ? styles.badgeChipSuccess : styles.badgeChipInfo]}>
@@ -1073,37 +1177,99 @@ function SwipeCard({
           ))}
         </View>
       ) : null}
+      {opsDomain !== 'finance' && visibleTaskTags.length > 0 ? (
+        <View style={styles.taskTagRow}>
+          {visibleTaskTags.slice(0, 3).map((tag) => (
+            <View key={tag} style={styles.taskTagChip}>
+              <Icon name="tag" size={10} color={colors.mutedForeground} />
+              <Text style={styles.taskTagChipText}>{tag}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
 
       <View style={styles.swipeDivider} />
 
-      <View style={styles.amountRow}>
-        <Text style={styles.amountLabel}>Amount</Text>
-        <Text style={styles.amountValue}>{amount || '—'}</Text>
-      </View>
+      {showAmount ? (
+        <View style={styles.amountRow}>
+          <Text style={styles.amountLabel}>Amount</Text>
+          <Text style={styles.amountValue}>{amount || '—'}</Text>
+        </View>
+      ) : isGrowthTask ? (
+        <View style={styles.signalRecommendationRow}>
+          <Text style={styles.signalRecommendationLabel}>Recommendation</Text>
+          <View style={styles.signalRecommendationRight}>
+            {typeof growthRec.intentScore === 'number' ? (
+              <Text style={styles.signalRecommendationScore}>{growthRec.intentScore}</Text>
+            ) : null}
+            <View
+              style={[
+                styles.signalRecommendationPill,
+                {
+                  backgroundColor: recommendationTone[growthRec.tone].bg,
+                  borderColor: recommendationTone[growthRec.tone].border,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.signalRecommendationPillText,
+                  { color: recommendationTone[growthRec.tone].text },
+                ]}
+              >
+                {growthRec.label}
+              </Text>
+            </View>
+          </View>
+        </View>
+      ) : isEngineeringTask ? (
+        <View style={styles.priorityRow}>
+          <Text style={styles.priorityLabel}>Priority</Text>
+          <View
+            style={[
+              styles.priorityBadge,
+              {
+                backgroundColor: priorityTone[engineeringPrio.tone].bg,
+                borderColor: priorityTone[engineeringPrio.tone].border,
+              },
+            ]}
+          >
+            <Text style={[styles.priorityBadgeText, { color: priorityTone[engineeringPrio.tone].text }]}>
+              {engineeringPrio.label}
+            </Text>
+          </View>
+        </View>
+      ) : null}
 
       <View style={styles.dataGrid}>
         <View style={styles.dataGridRow}>
           <View style={styles.dataCell}>
-            <Text style={styles.dataCellLabel}>Vendor</Text>
+            <Text style={styles.dataCellLabel}>{vendorLabel}</Text>
             <Text style={styles.dataCellValue} numberOfLines={2}>{fields.vendor || 'Not available'}</Text>
           </View>
           <View style={styles.dataCell}>
-            <Text style={styles.dataCellLabel}>Category</Text>
+            <Text style={styles.dataCellLabel}>{categoryLabel}</Text>
             <Text style={styles.dataCellValue} numberOfLines={2}>{fields.category || '—'}</Text>
           </View>
         </View>
 
         <View style={styles.dataGridRow}>
           <View style={styles.dataCell}>
-            <Text style={styles.dataCellLabel}>Date</Text>
-            <Text style={styles.dataCellValue}>{formatDate(fields.date) || '—'}</Text>
+            <Text style={styles.dataCellLabel}>{dateLabel}</Text>
+            <Text style={styles.dataCellValue}>{dateValue || '—'}</Text>
           </View>
           <View style={styles.dataCellGhost} />
         </View>
 
         <View style={styles.dataCellFull}>
-          <Text style={styles.dataCellLabel}>Description</Text>
+          <Text style={styles.dataCellLabel}>{descriptionLabel}</Text>
           <Text style={styles.dataCellValueMuted} numberOfLines={3}>{fields.description || 'No extracted context'}</Text>
+          {linkText ? (
+            <View style={styles.descriptionLinkRow}>
+              <Text style={styles.descriptionLinkText}>{linkText}</Text>
+              <Icon name="link" size={11} color={colors.mutedForeground} />
+            </View>
+          ) : null}
         </View>
       </View>
 
@@ -1640,6 +1806,24 @@ const styles = StyleSheet.create({
     color: '#6d28d9',
     fontWeight: '600',
   },
+  apiChip: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: 'rgba(100,116,139,0.35)',
+    backgroundColor: 'rgba(100,116,139,0.12)',
+    minHeight: 28,
+    paddingHorizontal: 10,
+    marginTop: -2,
+  },
+  apiChipText: {
+    ...typography.caption,
+    color: '#475569',
+    fontWeight: '600',
+  },
   badgesRow: {
     flexDirection: 'row',
     gap: spacing.sm,
@@ -1664,6 +1848,24 @@ const styles = StyleSheet.create({
     ...typography.caption,
     fontWeight: '600',
   },
+  taskTagRow: {
+    flexDirection: 'row',
+    gap: spacing.xs,
+    flexWrap: 'wrap',
+    marginTop: 2,
+  },
+  taskTagChip: {
+    minHeight: 24,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  taskTagChipText: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 14 },
 
   typeChip: {
     flexDirection: 'row',
@@ -1679,6 +1881,30 @@ const styles = StyleSheet.create({
   amountRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   amountLabel: { ...typography.h2, color: colors.mutedForeground, fontWeight: '500' },
   amountValue: { ...typography.h1, color: colors.foreground, fontWeight: '700' },
+  signalRecommendationRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm },
+  signalRecommendationLabel: { ...typography.body, color: colors.mutedForeground, fontSize: 18, lineHeight: 26 },
+  signalRecommendationRight: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  signalRecommendationScore: { ...typography.caption, color: colors.foreground, fontWeight: '700' },
+  signalRecommendationPill: {
+    borderRadius: radii.xs,
+    borderWidth: 1,
+    minHeight: 24,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  signalRecommendationPillText: { ...typography.caption, fontSize: 11, lineHeight: 14, fontWeight: '700' },
+  priorityRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm },
+  priorityLabel: { ...typography.body, color: colors.mutedForeground, fontSize: 18, lineHeight: 26 },
+  priorityBadge: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    minHeight: 24,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  priorityBadgeText: { ...typography.caption, fontSize: 11, lineHeight: 14, fontWeight: '700' },
 
   dataGrid: { gap: spacing.xs },
   dataGridRow: { flexDirection: 'row', gap: spacing.xs },
@@ -1705,6 +1931,14 @@ const styles = StyleSheet.create({
   dataCellLabel: { ...typography.caption, color: colors.mutedForeground },
   dataCellValue: { ...typography.bodyStrong, color: colors.foreground, marginTop: 2 },
   dataCellValueMuted: { ...typography.body, color: colors.mutedForeground, marginTop: 2 },
+  descriptionLinkRow: {
+    marginTop: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    alignSelf: 'flex-start',
+  },
+  descriptionLinkText: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
 
   swipeBodySpacer: { flex: 1, minHeight: 0 },
   confidenceSection: {

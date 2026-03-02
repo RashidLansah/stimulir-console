@@ -39,6 +39,48 @@ export interface GrowthSignal {
   engagement?: Record<string, unknown> | null;
 }
 
+export interface GrowthInsightPainPoint {
+  pain: string;
+  matched_trigger?: string | null;
+  severity?: string;
+  icp_match?: boolean;
+}
+
+export interface GrowthInsightCompetitorMention {
+  competitor: string;
+  sentiment?: string;
+  context?: string | null;
+  positioning_advice?: string | null;
+}
+
+export interface GrowthInsightContentOpportunity {
+  topic: string;
+  format?: string;
+  urgency?: string;
+  seed_content?: string;
+  target_keywords?: string[];
+}
+
+export interface GrowthSignalInsight {
+  id: string;
+  signal_id: string;
+  intent_score: number;
+  recommended_action: string;
+  action_rationale?: string | null;
+  pain_points: GrowthInsightPainPoint[];
+  suggested_response?: string | null;
+  response_platform?: string | null;
+  response_rationale?: string | null;
+  competitor_mentions: GrowthInsightCompetitorMention[];
+  content_opportunities: GrowthInsightContentOpportunity[];
+  trend_tags: string[];
+  playbook_used?: boolean;
+  model_used?: string | null;
+  analysis_duration_ms?: number | null;
+  status?: string;
+  created_at: string;
+}
+
 export interface GrowthLead {
   id: string;
   business_profile_id?: string | null;

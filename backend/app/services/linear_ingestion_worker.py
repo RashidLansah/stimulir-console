@@ -62,8 +62,8 @@ def _task_status_for_linear_state(state_type: str) -> str:
     if st in {"canceled", "cancelled"}:
         return TaskStatus.FAILED.value
     if st in {"started", "in_progress"}:
-        # Executing lane: developer worker (sandbox agent) is actively working on it.
-        return TaskStatus.LEASED.value
+        # Human-owned execution in Linear should not be auto-executed by Stimulir.
+        return TaskStatus.NEEDS_CONTEXT.value
     if st in {"in_review", "review", "blocked"}:
         # Human Review lane: needs sign-off before merging.
         return TaskStatus.NEEDS_CONTEXT.value
@@ -328,6 +328,80 @@ async def _ensure_task_for_issue(
     await db.flush()
 
 
+async def _mark_existing_issue_task_human_blocked(
+    db: AsyncSession,
+    *,
+    business_profile_id: UUID,
+    issue_id: str,
+    issue_identifier: Optional[str],
+    issue_title: Optional[str],
+    issue_url: Optional[str],
+    state_name: Optional[str],
+    state_type: Optional[str],
+) -> None:
+    """Mark existing linked task as blocked by human work in Linear.
+
+    We intentionally do not create new tasks for in-progress Linear issues.
+    If a task already exists, keep it visible as needs_context with a clear
+    blocked reason so automation does not attempt to execute it.
+    """
+    normalized_issue_id = str(issue_id or "").strip()
+    if not normalized_issue_id:
+        return
+
+    link_result = await db.execute(
+        select(EngineeringOpsLink).where(
+            EngineeringOpsLink.business_profile_id == business_profile_id,
+            EngineeringOpsLink.provider == "linear",
+            EngineeringOpsLink.external_id == normalized_issue_id,
+        )
+    )
+    link = link_result.scalar_one_or_none()
+    if not link:
+        return
+
+    task_result = await db.execute(select(Task).where(Task.id == link.task_id))
+    task = task_result.scalar_one_or_none()
+    if not task:
+        return
+
+    extracted = task.extracted_data if isinstance(task.extracted_data, dict) else {}
+    linear_payload = extracted.get("linear") if isinstance(extracted.get("linear"), dict) else {}
+    if not isinstance(linear_payload, dict):
+        linear_payload = {}
+
+    if issue_url:
+        linear_payload["url"] = issue_url
+    if state_name:
+        linear_payload["state"] = state_name
+    if state_type:
+        linear_payload["state_type"] = state_type
+
+    extracted = {
+        **extracted,
+        "linear_blocked_reason": "human_engineer_in_progress",
+        "linear": linear_payload,
+    }
+    if issue_url:
+        extracted["external_url"] = issue_url
+        extracted["external_url_label"] = "Open Linear issue"
+    if issue_identifier:
+        extracted["vendor"] = issue_identifier
+    if state_name or state_type:
+        extracted["category"] = state_name or state_type
+    if issue_title:
+        task.summary = f"[LINEAR] {issue_identifier or normalized_issue_id} {issue_title}".strip()
+
+    task.extracted_data = extracted
+    task.status = TaskStatus.NEEDS_CONTEXT.value
+    existing_tags = [str(t).lower().strip() for t in (task.tags or []) if str(t).strip()]
+    for tag in ("engineering_ops", "needs_context", "blocked_human_in_progress"):
+        if tag not in existing_tags:
+            existing_tags.append(tag)
+    task.tags = existing_tags
+    await db.flush()
+
+
 async def sync_linear_for_business(
     db: AsyncSession,
     *,
@@ -359,6 +433,21 @@ async def sync_linear_for_business(
                 tid = str(team.get("id") or "").strip()
                 if tid and tid not in team_ids:
                     continue
+
+            issue_state = item.get("state") if isinstance(item.get("state"), dict) else {}
+            state_type = _norm_state_type(str(issue_state.get("type") or ""))
+            if state_type in {"started", "in_progress"}:
+                await _mark_existing_issue_task_human_blocked(
+                    db,
+                    business_profile_id=business_profile_id,
+                    issue_id=str(item.get("id") or ""),
+                    issue_identifier=str(item.get("identifier") or ""),
+                    issue_title=str(item.get("title") or ""),
+                    issue_url=str(item.get("url") or ""),
+                    state_name=str(issue_state.get("name") or ""),
+                    state_type=str(issue_state.get("type") or ""),
+                )
+                continue
 
             row = await _upsert_issue(db, business_profile_id=business_profile_id, issue=item)
             await _ensure_task_for_issue(db, business_profile_id=business_profile_id, issue=row)

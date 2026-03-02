@@ -16,6 +16,8 @@ class CanonicalEventType(str, Enum):
     TOOL_ERROR = "tool_error"
     ARTIFACT = "artifact"
     PHASE = "phase"
+    AGENT_INPUT_REQUEST = "agent_input_request"
+    AGENT_INPUT_RESOLVED = "agent_input_resolved"
     ERROR = "error"
     DONE = "done"
 
@@ -117,6 +119,18 @@ def to_legacy_stream_chunk(event: CanonicalStreamEvent) -> Dict[str, Any]:
         return {
             "type": "phase",
             "phase": event.phase or "unknown",
+            **(event.meta or {}),
+        }
+
+    if event.type == CanonicalEventType.AGENT_INPUT_REQUEST:
+        return {
+            "type": "agent_input_request",
+            **(event.meta or {}),
+        }
+
+    if event.type == CanonicalEventType.AGENT_INPUT_RESOLVED:
+        return {
+            "type": "agent_input_resolved",
             **(event.meta or {}),
         }
 

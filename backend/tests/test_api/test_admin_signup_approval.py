@@ -230,6 +230,113 @@ def test_reject_signup_request_marks_rejected():
     assert notification_mock.await_args.kwargs["notification_type"] == NotificationType.USER_SIGNUP_REJECTED.value
 
 
+def test_nudge_signup_request_sends_user_details_reminder_when_details_missing():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    original_user_reminder = admin.queue_signup_details_reminder
+    original_admin_nudge = admin.queue_admin_signup_review_notifications
+    user_reminder_mock = AsyncMock(return_value=True)
+    admin_nudge_mock = AsyncMock(return_value=0)
+    admin.queue_signup_details_reminder = user_reminder_mock
+    admin.queue_admin_signup_review_notifications = admin_nudge_mock
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(f"/api/v1/admin/signup-requests/{candidate_id}/nudge")
+    finally:
+        admin.queue_signup_details_reminder = original_user_reminder
+        admin.queue_admin_signup_review_notifications = original_admin_nudge
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "nudge_sent"
+    assert payload["nudge_target"] == "missing_details"
+    assert payload["notifications_queued"] == 1
+    user_reminder_mock.assert_awaited_once_with(fake_db, candidate)
+    admin_nudge_mock.assert_not_awaited()
+    fake_db.commit.assert_awaited_once()
+
+
+def test_nudge_signup_request_sends_admin_review_reminder_when_details_complete():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.PENDING_APPROVAL.value,
+        signup_business_name="Acme",
+        signup_industry="Agency",
+        signup_job_role="Founder / Operator",
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    original_user_reminder = admin.queue_signup_details_reminder
+    original_admin_nudge = admin.queue_admin_signup_review_notifications
+    user_reminder_mock = AsyncMock(return_value=False)
+    admin_nudge_mock = AsyncMock(return_value=2)
+    admin.queue_signup_details_reminder = user_reminder_mock
+    admin.queue_admin_signup_review_notifications = admin_nudge_mock
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(f"/api/v1/admin/signup-requests/{candidate_id}/nudge")
+    finally:
+        admin.queue_signup_details_reminder = original_user_reminder
+        admin.queue_admin_signup_review_notifications = original_admin_nudge
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "nudge_sent"
+    assert payload["nudge_target"] == "admin_review"
+    assert payload["notifications_queued"] == 2
+    admin_nudge_mock.assert_awaited_once_with(fake_db, candidate, reminder=True)
+    user_reminder_mock.assert_not_awaited()
+    fake_db.commit.assert_awaited_once()
+
+
+def test_nudge_signup_request_rejects_non_pending_status():
+    superadmin_id = uuid4()
+    superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)
+
+    candidate_id = uuid4()
+    candidate = User(
+        id=candidate_id,
+        email="candidate@example.com",
+        signup_status=SignupStatus.APPROVED.value,
+    )
+
+    fake_db = SimpleNamespace()
+    fake_db.execute = AsyncMock(return_value=_QueryResult(scalar_one_or_none=candidate))
+    fake_db.commit = AsyncMock()
+
+    app = _build_admin_app(fake_db, superadmin_user)
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/admin/signup-requests/{candidate_id}/nudge")
+
+    assert response.status_code == 400
+    assert "pending signup requests" in response.json()["detail"]
+    fake_db.commit.assert_not_called()
+
+
 def test_delete_console_user_pending_request():
     superadmin_id = uuid4()
     superadmin_user = User(id=superadmin_id, email="admin@example.com", is_superadmin=True)

@@ -64,7 +64,11 @@ interface AgentContext {
 
 interface ContextRequest {
   id: string;
-  task_id: string;
+  task_id?: string | null;
+  chat_session_id?: string | null;
+  workspace_domain?: string | null;
+  business_profile_id?: string | null;
+  sandbox_session_id?: string | null;
   request_type: string;
   message: string;
   status: string;

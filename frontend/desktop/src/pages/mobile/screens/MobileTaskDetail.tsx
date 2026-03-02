@@ -10,7 +10,7 @@ import { TaskDetailPanel, type TaskEditCapabilities, type TaskEditableDraft } fr
 import { MobileActionBar } from '../components/MobileActionBar';
 import { useToast } from '@/components/ui/toaster';
 import { useMobileBasePath } from '../MobileNavContext';
-import { parseMobileEntityId } from '../lib/entity-id';
+import { parseMobileEntityId, type MobileEntityRef } from '../lib/entity-id';
 import { leadsApi, signalsApi } from '@/lib/api/growth';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 import {
@@ -42,6 +42,40 @@ function mapTask(raw: any): Task {
     leaseExpiresAt: raw.lease_expires_at,
     leasedBy: raw.leased_by,
   };
+}
+
+async function fetchTaskForMobileEntity(entity: MobileEntityRef, opsDomain: OpsDomain): Promise<Task | null> {
+  if (!entity.id) return null;
+
+  if (entity.kind === 'growth-signal') {
+    const signal = await signalsApi.get(entity.id);
+    const card = mapSignalToGrowthBoardCard(signal);
+    return mapGrowthBoardCardToTask(card);
+  }
+
+  if (entity.kind === 'growth-lead') {
+    const lead = await leadsApi.get(entity.id);
+    const card = mapLeadToGrowthBoardCard(lead);
+    return mapGrowthBoardCardToTask(card);
+  }
+
+  try {
+    const response = await apiClient.get(`/api/v1/tasks/${entity.id}`);
+    return mapTask(response.data);
+  } catch (taskError) {
+    // Growth task links can arrive as plain signal/lead ids (without growth-signal:/growth-lead: prefixes).
+    if (opsDomain !== 'growth') throw taskError;
+
+    try {
+      const signal = await signalsApi.get(entity.id);
+      const card = mapSignalToGrowthBoardCard(signal);
+      return mapGrowthBoardCardToTask(card);
+    } catch {
+      const lead = await leadsApi.get(entity.id);
+      const card = mapLeadToGrowthBoardCard(lead);
+      return mapGrowthBoardCardToTask(card);
+    }
+  }
 }
 
 function buildMobileEditCapabilities(
@@ -125,23 +159,9 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     const run = async () => {
       setLoading(true);
       try {
-        if (entity.kind === 'task') {
-          const resp = await apiClient.get(`/api/v1/tasks/${entity.id}`);
-          if (cancelled) return;
-          setTask(mapTask(resp.data));
-        } else if (entity.kind === 'growth-signal') {
-          const signal = await signalsApi.get(entity.id);
-          if (cancelled) return;
-          const card = mapSignalToGrowthBoardCard(signal);
-          setTask(mapGrowthBoardCardToTask(card));
-        } else if (entity.kind === 'growth-lead') {
-          const lead = await leadsApi.get(entity.id);
-          if (cancelled) return;
-          const card = mapLeadToGrowthBoardCard(lead);
-          setTask(mapGrowthBoardCardToTask(card));
-        } else {
-          setTask(null);
-        }
+        const resolved = await fetchTaskForMobileEntity(entity, opsDomain);
+        if (cancelled) return;
+        setTask(resolved);
       } catch {
         if (cancelled) return;
         setTask(null);
@@ -153,7 +173,7 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     return () => {
       cancelled = true;
     };
-  }, [entity.id, entity.kind]);
+  }, [entity.id, entity.kind, opsDomain]);
 
   useEffect(() => {
     if (!shouldFocusAsk) return;
@@ -458,10 +478,10 @@ export function MobileTaskDetail({ opsDomain }: { opsDomain: OpsDomain }) {
     } else if (opsDomain === 'finance') {
       items.push(
         {
-          key: 'xero',
-          label: 'Xero',
-          command: '@xero',
-          description: 'Accounting and invoices',
+          key: 'accounting',
+          label: 'Accounting',
+          command: '@accounting',
+          description: 'Use connected accounting integration context',
           icon: <FileText className="h-4 w-4" />,
         },
         {

@@ -34,6 +34,7 @@ from app.services.response_quality_gate import (
     enforce_quality,
 )
 from app.services.llm_runtime import redact_reasoning_text
+from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.models.growth import (
     GrowthProject,
     GrowthTopic,
@@ -6438,7 +6439,6 @@ from app.services.context_studio_artifacts import (  # noqa: E402
     _extract_unclosed_artifact_from_text,
     artifact_is_valid,
     extract_artifacts_from_text,
-    find_likely_html_start,
     looks_like_html_style_fragment,
     strip_artifact_markup_for_stream,
     strip_meta_lines,
@@ -6542,6 +6542,11 @@ def _growth_trivial_chat(prompt: str) -> bool:
     return bool(
         re.match(r"^(hi|hello|hey|thanks|thank you|yo|howdy)\b", text)
         or re.search(r"\b(what can you do|capabilit|who are you)\b", text)
+        or re.search(
+            r"\b(tell me about (this|the) (task|issue)|what(?:'s| is) (this|the) (task|issue)|"
+            r"summari[sz]e (this|the) (task|issue)|explain (this|the) (task|issue))\b",
+            text,
+        )
     )
 
 
@@ -6946,6 +6951,11 @@ async def chat_completion_stream(
 
     logger.info(f"Streaming chat request: mode={request.mode}, messages={len(request.messages)}")
     trace_id = f"growth-stream-{uuid.uuid4().hex[:16]}"
+    sse_headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
 
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]
@@ -6953,7 +6963,7 @@ async def chat_completion_stream(
         async def error_stream():
             yield f"data: {json.dumps(_build_growth_sse_error(error='No user message provided', error_code='invalid_request', model=None, trace_id=trace_id))}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        return StreamingResponse(error_stream(), media_type="text/event-stream")
+        return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
     last_user_message = user_messages[-1].content
     prompt = _build_prompt_from_messages(request.messages) or last_user_message
@@ -6972,7 +6982,7 @@ async def chat_completion_stream(
             yield f"data: {json.dumps(_build_growth_sse_error(error=error_msg, error_code='llm_unavailable', model='unavailable', trace_id=trace_id))}\n\n"
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
-        return StreamingResponse(unavailable_stream(), media_type="text/event-stream")
+        return StreamingResponse(unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
 
     llm = get_growth_llm()
     initial_require_artifact = _growth_artifact_required(request.context, last_user_message)
@@ -7025,6 +7035,68 @@ async def chat_completion_stream(
             "- Do NOT output chat summary lines, prose, or explanations.\n"
             "- Do NOT output anything before <antArtifact> or after </antArtifact>.\n"
             "</artifact_generation_phase>"
+        )
+
+    lane_decision = workspace_tool_runtime_orchestrator.resolve_lane(
+        domain="growth",
+        context=request.context,
+    )
+    if lane_decision.use_sandbox:
+        async def _llm_fallback_stream():
+            llm_fallback = get_growth_llm()
+            if not llm_fallback.is_configured():
+                error_msg = "LLM unavailable: HYBRIE provider is not configured."
+                yield f"data: {json.dumps(_build_growth_sse_error(error=error_msg, error_code='llm_unavailable', model='unavailable', trace_id=trace_id))}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+
+            model_name = getattr(llm_fallback, "model", None) or "unknown"
+            yield f"data: {json.dumps({'type': 'status', 'status': 'starting', 'lane': 'llm'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'analyzing', 'lane': 'llm'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'writing'})}\n\n"
+            reasoning_started = False
+            async for chunk in llm_fallback.generate_stream(
+                prompt=prompt,
+                system_prompt=chat_system_prompt,
+                temperature=0.5,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            ):
+                if str(chunk.get("type") or "") == "content":
+                    if str(chunk.get("content_kind") or "").strip().lower() == "reasoning":
+                        delta = redact_reasoning_text(str(chunk.get("content") or ""))
+                        if delta:
+                            if not reasoning_started:
+                                reasoning_started = True
+                                yield f"data: {json.dumps({'type': 'reasoning_start'})}\n\n"
+                            yield f"data: {json.dumps({'type': 'reasoning_delta', 'reasoning': delta})}\n\n"
+                        continue
+                    content = str(chunk.get("content") or "")
+                    if content:
+                        yield f"data: {json.dumps({'type': 'content', 'content': content})}\n\n"
+                    continue
+                if str(chunk.get("type") or "") == "error":
+                    reason = str(chunk.get("error") or "LLM fallback failed")
+                    yield f"data: {json.dumps(_build_growth_sse_error(error=reason, error_code='llm_generation_failed', model=model_name, trace_id=trace_id))}\n\n"
+                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                    return
+
+            if reasoning_started:
+                yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(
+            workspace_tool_runtime_orchestrator.stream_chat_turn(
+                domain="growth",
+                context=request.context,
+                messages=[message.model_dump() for message in request.messages],
+                system_prompt=chat_system_prompt,
+                db=db,
+                current_user=current_user,
+                llm_fallback_factory=_llm_fallback_stream if lane_decision.mode == "auto" else None,
+            ),
+            media_type="text/event-stream",
+            headers=sse_headers,
         )
 
     async def generate_stream():
@@ -7408,10 +7480,7 @@ async def chat_completion_stream(
     return StreamingResponse(
         generate_stream(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # Disable buffering in nginx
-        },
+        headers=sse_headers,
     )
 
 

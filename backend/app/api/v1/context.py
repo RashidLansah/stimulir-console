@@ -1,15 +1,17 @@
 """
 API endpoints for context requests and responses.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy import or_
 from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.config import settings
 from app.api import deps
 from app.models.context import ContextRequest, ContextResponse, ContextRequestStatus, ContextType
 from app.models.task import Task, TaskStatus, TaskType
+from app.models.user import ProfileMember
 from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
 from app.services.browser_context_rules import get_required_domains, get_required_storage_types
 from app.services.crypto import ContextCrypto
@@ -28,7 +30,11 @@ router = APIRouter()
 
 # Pydantic models
 class ContextRequestCreate(BaseModel):
-    task_id: UUID
+    task_id: Optional[UUID] = None
+    chat_session_id: Optional[str] = None
+    workspace_domain: Optional[str] = None
+    business_profile_id: Optional[UUID] = None
+    sandbox_session_id: Optional[str] = None
     request_type: str = "note"
     message: str
     requested_fields: List[str] = []
@@ -66,7 +72,11 @@ class ContextResponseOut(BaseModel):
 
 class ContextRequestOut(BaseModel):
     id: UUID
-    task_id: UUID
+    task_id: Optional[UUID] = None
+    chat_session_id: Optional[str] = None
+    workspace_domain: Optional[str] = None
+    business_profile_id: Optional[UUID] = None
+    sandbox_session_id: Optional[str] = None
     requested_by: Optional[UUID]
     request_type: str
     message: str
@@ -94,18 +104,26 @@ async def create_context_request(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
-    Create a new context request for a task.
-    This also updates the task status to 'needs_context'.
+    Create a new context request for a task or chat session.
+    Task-scoped requests update task status to 'needs_context'.
     """
-    # Verify task exists
-    result = await db.execute(select(Task).where(Task.id == request_data.task_id))
-    task = result.scalar_one_or_none()
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
+    if not request_data.task_id and not (request_data.chat_session_id and request_data.chat_session_id.strip()):
+        raise HTTPException(status_code=400, detail="Either task_id or chat_session_id is required")
+
+    task: Optional[Task] = None
+    if request_data.task_id:
+        result = await db.execute(select(Task).where(Task.id == request_data.task_id))
+        task = result.scalar_one_or_none()
+        if not task:
+            raise HTTPException(status_code=404, detail="Task not found")
+
     # Create context request
     context_request = ContextRequest(
         task_id=request_data.task_id,
+        chat_session_id=(request_data.chat_session_id or "").strip() or None,
+        workspace_domain=(request_data.workspace_domain or "").strip() or None,
+        business_profile_id=request_data.business_profile_id,
+        sandbox_session_id=(request_data.sandbox_session_id or "").strip() or None,
         requested_by=UUID(current_user["id"]),
         request_type=request_data.request_type,
         message=request_data.message,
@@ -113,13 +131,14 @@ async def create_context_request(
         status=ContextRequestStatus.PENDING.value
     )
     db.add(context_request)
-    
-    # Update task status to needs_context
-    task.status = "needs_context"
-    
+
+    # Update task status to needs_context for task-scoped requests only
+    if task is not None:
+        task.status = "needs_context"
+
     await db.commit()
     await db.refresh(context_request)
-    
+
     return context_request
 
 
@@ -138,6 +157,43 @@ async def get_task_context_requests(
     )
     requests = result.scalars().all()
     return requests
+
+
+@router.get("/requests/chat/{chat_session_id}", response_model=List[ContextRequestOut])
+async def get_chat_context_requests(
+    chat_session_id: str,
+    include_resolved: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Get context requests for a chat session."""
+    chat_key = str(chat_session_id or "").strip()
+    if not chat_key:
+        return []
+    user_uuid = UUID(current_user["id"])
+    member_profiles_subquery = (
+        select(ProfileMember.profile_id)
+        .where(ProfileMember.user_id == user_uuid)
+    )
+
+    stmt = (
+        select(ContextRequest)
+        .where(
+            ContextRequest.chat_session_id == chat_key,
+            or_(
+                ContextRequest.requested_by == user_uuid,
+                ContextRequest.business_profile_id.is_(None),
+                ContextRequest.business_profile_id.in_(member_profiles_subquery),
+            ),
+        )
+        .options(selectinload(ContextRequest.responses))
+        .order_by(ContextRequest.created_at.desc())
+    )
+    if not include_resolved:
+        stmt = stmt.where(ContextRequest.status == ContextRequestStatus.PENDING.value)
+
+    result = await db.execute(stmt)
+    return result.scalars().all()
 
 
 @router.get("/requests/{request_id}", response_model=ContextRequestOut)
@@ -175,7 +231,7 @@ async def create_context_response(
     context_request = result.scalar_one_or_none()
     if not context_request:
         raise HTTPException(status_code=404, detail="Context request not found")
-    
+
     # Create response
     context_response = ContextResponse(
         request_id=response_data.request_id,
@@ -191,7 +247,7 @@ async def create_context_response(
         source=response_data.source
     )
     db.add(context_response)
-    
+
     # Update request status to fulfilled
     context_request.status = ContextRequestStatus.FULFILLED.value
     context_request.fulfilled_at = datetime.utcnow()
@@ -205,7 +261,7 @@ async def create_context_response(
             context_request.input_response = input_response
             context_request.input_response_at = datetime.utcnow()
 
-        task = await db.get(Task, context_request.task_id)
+        task = await db.get(Task, context_request.task_id) if context_request.task_id else None
         if task:
             action = input_response.get("action") if isinstance(input_response, dict) else None
             _record_agent_input_on_task(task, input_response, action)
@@ -224,7 +280,7 @@ async def create_context_response(
                 # After commit, requeue the agent pipeline (Choreo) if enabled.
                 resume_task_id = str(task.id)
                 resume_business_profile_id = str(task.business_profile_id) if task.business_profile_id else None
-    
+
     await db.commit()
     await db.refresh(context_response)
 
@@ -276,7 +332,7 @@ async def create_context_response(
             logging.getLogger(__name__).warning(
                 f"Failed to requeue Choreo research after agent input for task {resume_task_id}: {e}"
             )
-    
+
     return context_response
 
 
@@ -384,10 +440,10 @@ async def cancel_context_request(
     context_request = result.scalar_one_or_none()
     if not context_request:
         raise HTTPException(status_code=404, detail="Context request not found")
-    
+
     context_request.status = ContextRequestStatus.CANCELLED.value
     await db.commit()
-    
+
     return {"status": "cancelled"}
 
 

@@ -90,7 +90,7 @@ variable "doccli_worker_image" {
 
 variable "mailcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/mailcli:v0.1.3"
+  default = "ghcr.io/tosi-n/mailcli:v0.1.7"
 }
 
 variable "environment" {

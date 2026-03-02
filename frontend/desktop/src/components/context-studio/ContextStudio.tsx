@@ -34,6 +34,11 @@ import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
 import { useAuth } from '@/lib/auth/auth-context';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 import { useToast } from '@/components/ui/toaster';
+import apiClient from '@/lib/api/client';
+import { AgentInputForm } from '@/components/context/AgentInputForm';
+import { useAppDialog } from '@/components/ui/app-dialog';
+import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '@/lib/api/notion-tools';
+import { toolMailApi } from '@/lib/api/tool-mail';
 import {
   createBankStatementJob,
   ingestBankStatementJob,
@@ -132,7 +137,7 @@ export interface ContextStudioPinnedItem {
 
 export type ContextStudioTool = 'growth_radar' | 'growth_experiment' | 'growth_apply_lead';
 
-type SoftToolTag = 'github' | 'linear' | 'notion' | 'xero' | 'radar' | 'leads' | 'experiment_lab';
+type SoftToolTag = 'github' | 'linear' | 'notion' | 'accounting' | 'radar' | 'leads' | 'experiment_lab';
 
 type DevWorkerPinnedPayload = {
   tool: 'developer_worker';
@@ -140,6 +145,24 @@ type DevWorkerPinnedPayload = {
   permissionProfile: 'default' | 'full';
   workspacePath?: string;
   clientPlatform: 'desktop' | 'web' | 'mobile';
+};
+
+type ChatAgentInputRequest = {
+  id: string;
+  task_id?: string | null;
+  chat_session_id?: string | null;
+  workspace_domain?: string | null;
+  business_profile_id?: string | null;
+  sandbox_session_id?: string | null;
+  request_type: string;
+  message: string;
+  status: string;
+  created_at: string;
+  input_schema?: Record<string, any>;
+  requested_by_agent?: boolean;
+  agent_context?: Record<string, any>;
+  input_response?: Record<string, any> | null;
+  input_response_at?: string | null;
 };
 
 const TOOL_DESCRIPTORS: Array<{
@@ -183,7 +206,7 @@ const SOFT_TOOL_COMMANDS: Array<{ tag: SoftToolTag; command: string }> = [
   { tag: 'github', command: '@github' },
   { tag: 'linear', command: '@linear' },
   { tag: 'notion', command: '@notion' },
-  { tag: 'xero', command: '@xero' },
+  { tag: 'accounting', command: '@accounting' },
 ];
 
 const SOFT_TOOL_DESCRIPTORS: Array<{
@@ -195,7 +218,7 @@ const SOFT_TOOL_DESCRIPTORS: Array<{
   { tag: 'github', command: '@github', label: 'GitHub', description: 'Repos and pull requests' },
   { tag: 'linear', command: '@linear', label: 'Linear', description: 'Issues and workflow' },
   { tag: 'notion', command: '@notion', label: 'Notion', description: 'Docs and databases' },
-  { tag: 'xero', command: '@xero', label: 'Xero', description: 'Accounting and invoices' },
+  { tag: 'accounting', command: '@accounting', label: 'Accounting', description: 'Use connected accounting integration context' },
 ];
 
 function PinnedItemMini({
@@ -277,7 +300,7 @@ function ChatInputArea({
   developerWorkerEnabled?: boolean;
   developerWorkerAttached?: boolean;
   onEnsureDeveloperWorker?: () => void;
-  onEnsureTool?: (tool: 'notion' | 'github' | 'linear' | 'xero') => void;
+  onEnsureTool?: (tool: 'notion' | 'github' | 'linear' | 'accounting') => void;
   availableTools?: ContextStudioTool[];
   toolTags?: string[];
   onInvokeTool?: (tool: ContextStudioTool) => void;
@@ -302,7 +325,12 @@ function ChatInputArea({
   const statementImageInputRef = useRef<HTMLInputElement | null>(null);
   const statementCameraInputRef = useRef<HTMLInputElement | null>(null);
   const connectedSoftTools = useMemo(() => {
-    const allowed = new Set((toolTags || []).map((t) => String(t || '').trim().toLowerCase()).filter(Boolean));
+    const allowed = new Set(
+      (toolTags || [])
+        .map((t) => String(t || '').trim().toLowerCase())
+        .filter(Boolean)
+        .map((t) => (t === 'xero' ? 'accounting' : t))
+    );
     return SOFT_TOOL_DESCRIPTORS.filter((soft) => allowed.has(soft.tag)).map((soft) => soft.command);
   }, [toolTags]);
 
@@ -424,7 +452,12 @@ function ChatInputArea({
       // "Soft" tools: show as suggestions (insert mention) but they do not trigger a special invoke.
       // They still help users coordinate with the agent without needing to remember tool names.
       if (toolTags && toolTags.length > 0) {
-        const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+        const allowed = new Set(
+          toolTags
+            .map((t) => String(t).trim().toLowerCase())
+            .filter(Boolean)
+            .map((t) => (t === 'xero' ? 'accounting' : t))
+        );
         for (const soft of SOFT_TOOL_DESCRIPTORS) {
           if (!allowed.has(soft.tag)) continue;
           if (!soft.command.toLowerCase().startsWith(needle) && !soft.label.toLowerCase().startsWith(needle.slice(1))) continue;
@@ -448,8 +481,8 @@ function ChatInputArea({
               if (soft.tag === 'linear') {
                 onEnsureTool?.('linear');
               }
-              if (soft.tag === 'xero') {
-                onEnsureTool?.('xero');
+              if (soft.tag === 'accounting') {
+                onEnsureTool?.('accounting');
               }
               setMentionDismissed(false);
               insertSuggestion(soft.command);
@@ -544,7 +577,12 @@ function ChatInputArea({
     }
 
     if (toolTags && toolTags.length > 0) {
-      const allowed = new Set(toolTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+      const allowed = new Set(
+        toolTags
+          .map((t) => String(t).trim().toLowerCase())
+          .filter(Boolean)
+          .map((t) => (t === 'xero' ? 'accounting' : t))
+      );
       for (const soft of SOFT_TOOL_DESCRIPTORS) {
         if (!allowed.has(soft.tag)) continue;
         const candidates = [soft.command, soft.label, soft.tag];
@@ -563,7 +601,7 @@ function ChatInputArea({
             if (soft.tag === 'notion') onEnsureTool?.('notion');
             if (soft.tag === 'github') onEnsureTool?.('github');
             if (soft.tag === 'linear') onEnsureTool?.('linear');
-            if (soft.tag === 'xero') onEnsureTool?.('xero');
+            if (soft.tag === 'accounting') onEnsureTool?.('accounting');
             setMentionDismissed(false);
             appendCommand(soft.command);
           },
@@ -730,7 +768,7 @@ function ChatInputArea({
                     ref={toolsSearchRef}
                     value={toolsDrawerQuery}
                     onChange={(e) => setToolsDrawerQuery(e.target.value)}
-                    placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
+                    placeholder="Search tools (e.g. developer, notion, accounting, radar, experiment, lead)"
                     className="w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[14px] outline-none"
                   />
                 </div>
@@ -1023,7 +1061,7 @@ function ChatInputArea({
                       ref={toolsSearchRef}
                       value={toolsDrawerQuery}
                       onChange={(e) => setToolsDrawerQuery(e.target.value)}
-                      placeholder="Search tools (e.g. developer, radar, experiment, lead, github, linear, notion)"
+                      placeholder="Search tools (e.g. developer, notion, accounting, radar, experiment, lead)"
                       className="mt-3 w-full rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-bg,30_25%_98%))] px-3 py-2 text-[16px] outline-none"
                     />
                   </div>
@@ -1170,9 +1208,12 @@ export function ContextStudio({
 }: ContextStudioProps) {
   const { user } = useAuth();
   const { addToast } = useToast();
+  const { prompt, alert, confirm, select: selectDialog } = useAppDialog();
   const [input, setInput] = useState(chat.initialPrompt || '');
   const [localError, setLocalError] = useState<string | null>(null);
   const [bankStatementUploadBusy, setBankStatementUploadBusy] = useState(false);
+  const [chatInputRequests, setChatInputRequests] = useState<ChatAgentInputRequest[]>([]);
+  const [chatInputLoading, setChatInputLoading] = useState(false);
   const seededOnceRef = useRef(false);
   const [lastParsedMessageIds, setLastParsedMessageIds] = useState<Set<string>>(new Set());
   const [artifactMenuOpen, setArtifactMenuOpen] = useState(false);
@@ -1193,6 +1234,7 @@ export function ContextStudio({
   const streamingArtifactsRef = useRef<Record<string, ParsedArtifactPayload>>({});
   const streamingArtifactIdsRef = useRef<Record<string, string>>({});
   const artifactSessionScopeRef = useRef<string>('');
+  const activeChatSessionIdRef = useRef<string>('');
 
   const {
     mode,
@@ -1220,6 +1262,283 @@ export function ContextStudio({
   }, [artifacts, openArtifactId, openArtifactRecordRaw]);
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
+  const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || '').trim();
+  const publishDomain = useMemo<OpsDomainTag>(() => {
+    const explicit = String(chat.sessionMetadata?.domain || '').trim().toLowerCase();
+    if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops') {
+      return explicit as OpsDomainTag;
+    }
+    if (chat.transport === 'growth') return 'growth_ops';
+    if (chat.transport === 'engineering') return 'engineering_ops';
+    return 'finance_ops';
+  }, [chat.sessionMetadata?.domain, chat.transport]);
+  const artifactPublishActions = useMemo(
+    () => [
+      { id: 'notion', label: 'Publish to Notion', description: 'Write artifact into your configured Notion destination' },
+      { id: 'email', label: 'Send via Email', description: 'Send artifact content by email' },
+      ...(onPinArtifactToContext
+        ? [{ id: 'context', label: 'Pin to Context', description: 'Attach artifact back into this chat context' }]
+        : []),
+    ],
+    [onPinArtifactToContext]
+  );
+
+  const handleArtifactPublishAction = useCallback(
+    async (artifact: ArtifactRecord, actionId: string): Promise<boolean> => {
+      try {
+        if (actionId === 'context') {
+          if (!onPinArtifactToContext) return false;
+          onPinArtifactToContext(artifact);
+          addToast('Artifact pinned to context', 'success', 1800);
+          return true;
+        }
+
+        if (!publishBusinessProfileId) {
+          await alert({
+            title: 'Missing business profile',
+            message: 'Select a business profile before publishing artifacts.',
+            confirmText: 'OK',
+          });
+          return false;
+        }
+
+        if (actionId === 'notion') {
+          const extractFailureDetail = (input: any): string => {
+            return String(
+              input?.response?.data?.detail ||
+              input?.error ||
+              input?.message ||
+              ''
+            ).trim();
+          };
+
+          const isDestinationIssue = (message: string): boolean =>
+            /no default notion destination configured/i.test(message) ||
+            /object_not_found/i.test(message) ||
+            /not found/i.test(message) ||
+            /does not have access/i.test(message) ||
+            /forbidden/i.test(message);
+
+          const pickAndSetNotionDestination = async (reason?: string): Promise<boolean> => {
+            const destinationQuery = await prompt({
+              title: 'Set Notion Destination',
+              message: reason
+                ? reason
+                : 'Enter a page/database name (or teamspace keyword) to search in Notion. Use "recent" to browse recently edited items.',
+              inputLabel: 'Search',
+              placeholder: 'e.g. Finance Teamspace, Month-End Close, recent',
+              defaultValue: 'recent',
+              confirmText: 'Search',
+              cancelText: 'Cancel',
+            });
+            if (!destinationQuery) return false;
+
+            const normalizedQuery = destinationQuery.trim().toLowerCase() === 'recent'
+              ? ''
+              : destinationQuery.trim();
+            const search = await notionToolsApi.searchDestinations({
+              business_profile_id: publishBusinessProfileId,
+              query: normalizedQuery,
+            });
+            const options: NotionTarget[] = (search.results || []).slice(0, 8);
+            if (!options.length) {
+              await alert({
+                title: 'No Notion destinations found',
+                message: 'No page/database results were found. Try another query or use "recent".',
+                confirmText: 'OK',
+              });
+              return false;
+            }
+
+            const pickedValue = await selectDialog({
+              title: 'Choose Destination',
+              message: 'Select one destination:',
+              inputLabel: 'Destinations',
+              options: options.map((item, idx) => {
+                const title = String(item.title || 'Untitled').trim() || 'Untitled';
+                return {
+                  value: String(idx),
+                  label: `${title} (${item.object})`,
+                  description: formatNotionTargetScope(item),
+                };
+              }),
+              confirmText: 'Set',
+              cancelText: 'Cancel',
+            });
+            if (pickedValue == null) return false;
+            const pickedIndex = Number.parseInt(String(pickedValue), 10);
+            if (!Number.isFinite(pickedIndex) || pickedIndex < 0 || pickedIndex >= options.length) return false;
+
+            const setRes = await notionToolsApi.setDefaultDestination({
+              business_profile_id: publishBusinessProfileId,
+              domain: publishDomain,
+              target: options[pickedIndex],
+            });
+
+            if (!setRes?.success) {
+              throw new Error('Unable to save Notion default destination. Please retry.');
+            }
+
+            if (!setRes?.defaults_by_domain?.[publishDomain]) {
+              // Safety fallback: if the immediate response does not include the saved default,
+              // try one capabilities read before failing.
+              const capabilities = await notionToolsApi.capabilities(publishBusinessProfileId).catch(() => null);
+              if (!capabilities?.defaults_by_domain?.[publishDomain]) {
+                throw new Error('Unable to save Notion default destination. Please retry.');
+              }
+            }
+            return true;
+          };
+
+          const publishPayload = {
+            business_profile_id: publishBusinessProfileId,
+            domain: publishDomain,
+            artifact_title: artifact.title,
+            artifact_type: artifact.type,
+            artifact_content: artifact.content,
+          } as const;
+
+          const capabilities = await notionToolsApi.capabilities(publishBusinessProfileId).catch(() => null);
+          if (!capabilities?.defaults_by_domain?.[publishDomain]) {
+            const selected = await pickAndSetNotionDestination(
+              'No default destination is set for this workspace. Search and choose where artifacts should be published.'
+            );
+            if (!selected) return false;
+          }
+
+          let res;
+          try {
+            res = await notionToolsApi.publishArtifact(publishPayload);
+          } catch (err: any) {
+            const failure = extractFailureDetail(err);
+            if (isDestinationIssue(failure)) {
+              const selected = await pickAndSetNotionDestination(
+                'The current Notion destination is missing or inaccessible. Select a new destination and retry.'
+              );
+              if (!selected) return false;
+              res = await notionToolsApi.publishArtifact(publishPayload);
+            } else {
+              throw err;
+            }
+          }
+
+          if (!res?.success) {
+            const failure = extractFailureDetail(res);
+            if (isDestinationIssue(failure)) {
+              const selected = await pickAndSetNotionDestination(
+                'The current Notion destination is missing or inaccessible. Select a new destination and retry.'
+              );
+              if (!selected) return false;
+              res = await notionToolsApi.publishArtifact(publishPayload);
+            }
+          }
+          if (!res?.success) {
+            throw new Error(extractFailureDetail(res) || 'Unable to publish artifact to Notion');
+          }
+          addToast(res.message || 'Artifact published to Notion', 'success');
+          return true;
+        }
+
+        if (actionId === 'email') {
+          const toEmail = await prompt({
+            title: 'Send Artifact Email',
+            message: 'Enter recipient email',
+            inputLabel: 'To',
+            placeholder: 'name@company.com',
+            confirmText: 'Next',
+            cancelText: 'Cancel',
+          });
+          if (!toEmail) return false;
+          const normalizedEmail = toEmail.trim();
+          const subject = await prompt({
+            title: 'Email subject',
+            inputLabel: 'Subject',
+            defaultValue: artifact.title || 'Stimulir artifact',
+            placeholder: 'Artifact subject',
+            confirmText: 'Send',
+            cancelText: 'Cancel',
+          });
+          if (!subject) return false;
+
+          let res;
+          try {
+            res = await toolMailApi.sendArtifactEmail({
+              business_profile_id: publishBusinessProfileId,
+              to_email: normalizedEmail,
+              subject,
+              artifact_title: artifact.title,
+              artifact_type: artifact.type,
+              artifact_content: artifact.content,
+            });
+          } catch (err: any) {
+            const detail = String(err?.response?.data?.detail || err?.message || '').trim();
+            if (/invalid recipient email/i.test(detail)) {
+              await alert({
+                title: 'Invalid email',
+                message: 'Please enter a valid recipient email address.',
+                confirmText: 'OK',
+              });
+              return false;
+            }
+            throw err;
+          }
+
+          const failure = String(res.error || '').trim();
+          const failureCode = String(res.error_code || '').trim().toLowerCase();
+          if (!res.success) {
+            if (
+              failureCode === 'mail_provider_not_connected' ||
+              /no connected mail provider/i.test(failure)
+            ) {
+              const shouldConnect = await confirm({
+                title: 'Connect Gmail to send email',
+                message: 'No connected mail provider was found for this business profile. Connect Gmail now?',
+                confirmText: 'Connect Gmail',
+                cancelText: 'Cancel',
+              });
+              if (!shouldConnect) return false;
+
+              const oauth = await toolMailApi.startOAuth({
+                provider: 'gmail',
+                business_profile_id: publishBusinessProfileId,
+                referrer_url: window.location.href,
+              });
+              const oauthUrl = String(oauth.authorization_url || oauth.auth_url || '').trim();
+              if (!oauthUrl) {
+                throw new Error('Unable to start Gmail OAuth flow');
+              }
+              window.location.assign(oauthUrl);
+              return false;
+            }
+            throw new Error(failure || 'Unable to send artifact email');
+          }
+          addToast(`Stimulir emailed "${normalizedEmail}"`, 'success');
+          return true;
+        }
+
+        return false;
+      } catch (err: any) {
+        const detail = String(err?.response?.data?.detail || err?.message || 'Publish failed').trim();
+        await alert({
+          title: 'Publish failed',
+          message: detail,
+          confirmText: 'OK',
+        });
+        addToast(detail, 'error');
+        return false;
+      }
+    },
+    [
+      addToast,
+      alert,
+      confirm,
+      onPinArtifactToContext,
+      prompt,
+      selectDialog,
+      publishBusinessProfileId,
+      publishDomain,
+    ]
+  );
   const toolTags = useMemo(() => {
     const raw = (chat.sessionMetadata as any)?.toolsIntended;
     if (!Array.isArray(raw)) return [];
@@ -1261,6 +1580,24 @@ export function ContextStudio({
     if (typeof raw !== 'string') return '';
     return raw.trim();
   }, [chat.sessionMetadata]);
+
+  const refreshChatInputRequests = useCallback(async (sessionId?: string) => {
+    const sid = String(sessionId || activeChatSessionIdRef.current || '').trim();
+    if (!sid) {
+      setChatInputRequests([]);
+      return;
+    }
+    setChatInputLoading(true);
+    try {
+      const response = await apiClient.get(`/api/v1/context/requests/chat/${encodeURIComponent(sid)}`);
+      const rows = Array.isArray(response.data) ? (response.data as ChatAgentInputRequest[]) : [];
+      setChatInputRequests(rows.filter((row) => String(row.status || '').toLowerCase() === 'pending'));
+    } catch {
+      // Best-effort only; stream events still surface request cards.
+    } finally {
+      setChatInputLoading(false);
+    }
+  }, []);
 
   const buildDeveloperWorkerPin = useCallback((): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
     const fallback = {
@@ -1338,8 +1675,15 @@ export function ContextStudio({
   }, [clientPlatform, localModeAllowed]);
 
   const buildToolPin = useCallback(
-    (tool: 'notion' | 'github' | 'linear' | 'xero'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
-      const label = tool === 'notion' ? 'Notion' : tool === 'github' ? 'GitHub' : tool === 'linear' ? 'Linear' : 'Xero';
+    (tool: 'notion' | 'github' | 'linear' | 'accounting'): { pinnedItem: ContextStudioPinnedItem; attachment: ChatAttachment } => {
+      const label =
+        tool === 'notion'
+          ? 'Notion'
+          : tool === 'github'
+          ? 'GitHub'
+          : tool === 'linear'
+          ? 'Linear'
+          : 'Accounting';
       const pinId = `${TOOL_PIN_PREFIX}${tool}`;
       const payload = {
         tool,
@@ -1367,7 +1711,7 @@ export function ContextStudio({
   );
 
   const ensureToolPinned = useCallback(
-    (tool: 'notion' | 'github' | 'linear' | 'xero') => {
+    (tool: 'notion' | 'github' | 'linear' | 'accounting') => {
       const pin = buildToolPin(tool);
       setRuntimePinnedItems((prev) => [pin.pinnedItem, ...prev.filter((item) => item.id !== pin.pinnedItem.id)]);
       setRuntimePinnedAttachments((prev) => [
@@ -1387,6 +1731,7 @@ export function ContextStudio({
       (Array.isArray(tagsRaw) ? tagsRaw : [])
         .map((t: any) => String(t || '').trim().toLowerCase())
         .filter(Boolean)
+        .map((t: string) => (t === 'xero' ? 'accounting' : t))
     );
     if (!allowed.size) return;
 
@@ -1408,7 +1753,7 @@ export function ContextStudio({
       if (soft.tag === 'notion') ensureToolPinned('notion');
       if (soft.tag === 'github') ensureToolPinned('github');
       if (soft.tag === 'linear') ensureToolPinned('linear');
-      if (soft.tag === 'xero') ensureToolPinned('xero');
+      if (soft.tag === 'accounting') ensureToolPinned('accounting');
     }
   }, [buildDeveloperWorkerPin, chat.sessionMetadata, ensureToolPinned, input]);
 
@@ -1604,6 +1949,46 @@ export function ContextStudio({
 
   const handleStreamEvent = useCallback(
     (event: StreamEvent) => {
+      if (event.type === 'agent_input_request') {
+        const requestId = String(event.data.request_id || '').trim();
+        if (!requestId) return;
+        const request: ChatAgentInputRequest = {
+          id: requestId,
+          task_id: event.data.task_id || null,
+          chat_session_id: event.data.chat_session_id || activeChatSessionIdRef.current || null,
+          workspace_domain: event.data.workspace_domain || null,
+          business_profile_id: event.data.business_profile_id || null,
+          sandbox_session_id: null,
+          request_type: 'agent_input',
+          message: String(event.data.message || event.data.content || 'Agent requested input'),
+          status: 'pending',
+          created_at: new Date().toISOString(),
+          input_schema: event.data.input_schema || undefined,
+          requested_by_agent: true,
+          agent_context: undefined,
+        };
+        setChatInputRequests((prev) => {
+          const existingIdx = prev.findIndex((row) => row.id === requestId);
+          if (existingIdx >= 0) {
+            const next = [...prev];
+            next[existingIdx] = { ...next[existingIdx], ...request };
+            return next;
+          }
+          return [request, ...prev];
+        });
+        return;
+      }
+
+      if (event.type === 'agent_input_resolved') {
+        const requestId = String(event.data.request_id || '').trim();
+        if (requestId) {
+          setChatInputRequests((prev) => prev.filter((row) => row.id !== requestId));
+        } else {
+          void refreshChatInputRequests();
+        }
+        return;
+      }
+
       const artifactData = event.data.artifact;
       if (!artifactData) return;
 
@@ -1710,12 +2095,10 @@ export function ContextStudio({
     [
       getArtifactsForScope,
       handleArtifactComplete,
-      isMobilePlatform,
-      mode,
-      openArtifact,
       scopeKey,
+      refreshChatInputRequests,
+      setChatInputRequests,
       setLastParsedMessageIds,
-      setMode,
       upsertArtifact,
     ]
   );
@@ -1735,6 +2118,11 @@ export function ContextStudio({
     autoConnect: true,
     onStreamEvent: handleStreamEvent,
   });
+
+  const activeChatSessionId = session?.id || chat.sessionId || '';
+  useEffect(() => {
+    activeChatSessionIdRef.current = activeChatSessionId;
+  }, [activeChatSessionId]);
 
   const autoResumeSessionId = useMemo(() => {
     if (chat.sessionId) return '';
@@ -1756,6 +2144,10 @@ export function ContextStudio({
       return '';
     }
   }, [chat.autoResume, chat.initialPrompt, chat.sessionId, chat.sessionMetadata, chat.sessionTopicId]);
+
+  useEffect(() => {
+    void refreshChatInputRequests(activeChatSessionId);
+  }, [activeChatSessionId, refreshChatInputRequests]);
 
   const activeArtifactSessionId = session?.id || chat.sessionId || autoResumeSessionId || '';
 
@@ -1857,6 +2249,12 @@ export function ContextStudio({
       const tokens = text.match(/@\S+/g) || [];
       const normalized = tokens.map((t) => t.toLowerCase());
       const extraPinnedAttachments: ChatAttachment[] = [];
+      const allowedSoftTags = new Set(
+        toolTags
+          .map((t) => String(t || '').trim().toLowerCase())
+          .filter(Boolean)
+          .map((t) => (t === 'xero' ? 'accounting' : t))
+      );
 
       if (normalized.some((t) => DEV_WORKER_MENTION_ALIASES.includes(t))) {
         const pin = ensureDeveloperWorkerPinned();
@@ -1865,17 +2263,17 @@ export function ContextStudio({
 
       // Keep tool behavior consistent: mentioning a tool pins it as context.
       // (Notion is implemented in chat; GitHub/Linear are pinned for context/intent parity.)
-      if (normalized.includes('@notion')) {
+      if (allowedSoftTags.has('notion') && normalized.includes('@notion')) {
         extraPinnedAttachments.push(ensureToolPinned('notion').attachment);
       }
-      if (normalized.includes('@github')) {
+      if (allowedSoftTags.has('github') && normalized.includes('@github')) {
         extraPinnedAttachments.push(ensureToolPinned('github').attachment);
       }
-      if (normalized.includes('@linear')) {
+      if (allowedSoftTags.has('linear') && normalized.includes('@linear')) {
         extraPinnedAttachments.push(ensureToolPinned('linear').attachment);
       }
-      if (normalized.includes('@xero')) {
-        extraPinnedAttachments.push(ensureToolPinned('xero').attachment);
+      if (allowedSoftTags.has('accounting') && normalized.includes('@accounting')) {
+        extraPinnedAttachments.push(ensureToolPinned('accounting').attachment);
       }
 
       const allowed = new Set(chat.availableTools || []);
@@ -1906,7 +2304,7 @@ export function ContextStudio({
         .replace(
           // Note: do NOT strip @notion here. The shared chat hook intercepts it
           // to run the Notion propose/confirm/execute workflow.
-          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@xero|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
+          /@radar|@demand-radar|@growth_radar|@experiment|@market-sim|@market-simulation|@growth_experiment|@lead-apply|@apply-lead|@apply_lead|@lead|@github|@linear|@accounting|@developer|@dev|@developer-worker|@dev-worker|@developer_worker/gi,
           ''
         )
         .replace(/\s{2,}/g, ' ')
@@ -1914,7 +2312,7 @@ export function ContextStudio({
 
       return { text: cleaned, extraPinnedAttachments };
     },
-    [chat.availableTools, ensureDeveloperWorkerPinned, ensureToolPinned, handleInvokeTool]
+    [chat.availableTools, ensureDeveloperWorkerPinned, ensureToolPinned, handleInvokeTool, toolTags]
   );
 
   const buildPinnedAttachmentsForSend = useCallback(
@@ -2063,6 +2461,24 @@ export function ContextStudio({
           {chatError}
         </div>
       ) : null}
+      {chatInputLoading ? (
+        <div className="mx-auto mt-4 max-w-3xl rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] px-4 py-3 text-sm text-[hsl(var(--chat-muted,30_10%_55%))]">
+          Loading pending agent input requests...
+        </div>
+      ) : null}
+      {chatInputRequests.length > 0 ? (
+        <div className="mx-auto mt-4 flex w-full max-w-3xl flex-col gap-3">
+          {chatInputRequests.map((request) => (
+            <AgentInputForm
+              key={request.id}
+              request={request as any}
+              onResponseAdded={() => {
+                void refreshChatInputRequests();
+              }}
+            />
+          ))}
+        </div>
+      ) : null}
       {messages.map((msg, index) => (
         <ChatMessage
           key={msg.id}
@@ -2188,6 +2604,8 @@ export function ContextStudio({
               onExit={() => setMode(isMobilePlatform ? 'chat_only' : 'split_artifact')}
               onClose={closeArtifact}
               onPublish={onPinArtifactToContext}
+              publishActions={artifactPublishActions}
+              onPublishAction={handleArtifactPublishAction}
             />
           ) : openSplit ? (
             <Group
@@ -2244,6 +2662,8 @@ export function ContextStudio({
                   onClose={closeArtifact}
                   onExpand={() => setMode('artifact_fullscreen')}
                   onPublish={onPinArtifactToContext}
+                  publishActions={artifactPublishActions}
+                  onPublishAction={handleArtifactPublishAction}
                 />
               </Panel>
             </Group>

@@ -8,6 +8,25 @@ export interface NotionTarget {
   object: NotionObject;
   title?: string;
   url?: string;
+  parent_kind?: string;
+  parent_id?: string;
+}
+
+function shortId(value?: string): string {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return raw.length <= 12 ? raw : `${raw.slice(0, 8)}…${raw.slice(-4)}`;
+}
+
+export function formatNotionTargetScope(target: NotionTarget): string {
+  const kind = String(target.parent_kind || '').trim().toLowerCase();
+  const parentId = String(target.parent_id || '').trim();
+
+  if (kind === 'workspace') return 'Teamspace / workspace root';
+  if (kind === 'page') return parentId ? `Under page ${shortId(parentId)}` : 'Under page';
+  if (kind === 'database') return parentId ? `Under database ${shortId(parentId)}` : 'Under database';
+  if (kind === 'block') return parentId ? `Under block ${shortId(parentId)}` : 'Under block';
+  return 'Location unavailable';
 }
 
 export interface NotionCapabilitiesResponse {
@@ -78,6 +97,22 @@ export interface ExecuteNotionActionResponse {
   error?: string;
 }
 
+export interface PublishNotionArtifactRequest {
+  business_profile_id: string;
+  domain: OpsDomainTag;
+  artifact_title: string;
+  artifact_type: string;
+  artifact_content: string;
+}
+
+export interface PublishNotionArtifactResponse {
+  success: boolean;
+  message?: string;
+  url?: string;
+  id?: string;
+  error?: string;
+}
+
 export const notionToolsApi = {
   capabilities: async (businessProfileId: string): Promise<NotionCapabilitiesResponse> => {
     const res = await apiClient.get('/api/v1/notion/capabilities', {
@@ -103,6 +138,11 @@ export const notionToolsApi = {
 
   executeAction: async (req: ExecuteNotionActionRequest): Promise<ExecuteNotionActionResponse> => {
     const res = await apiClient.post('/api/v1/notion/actions/execute', req);
+    return res.data;
+  },
+
+  publishArtifact: async (req: PublishNotionArtifactRequest): Promise<PublishNotionArtifactResponse> => {
+    const res = await apiClient.post('/api/v1/notion/artifacts/publish', req);
     return res.data;
   },
 };

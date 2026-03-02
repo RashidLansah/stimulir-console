@@ -10,7 +10,7 @@ Flow:
 """
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Text, Enum, JSON, Float, Boolean
+from sqlalchemy import Column, String, DateTime, ForeignKey, Text, JSON, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -46,19 +46,23 @@ class ContextRequest(Base):
     __tablename__ = "context_requests"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=False)
+    task_id = Column(UUID(as_uuid=True), ForeignKey("tasks.id"), nullable=True)
     requested_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
-    
+    chat_session_id = Column(String, nullable=True)
+    workspace_domain = Column(String, nullable=True)
+    business_profile_id = Column(UUID(as_uuid=True), ForeignKey("business_profiles.id"), nullable=True)
+    sandbox_session_id = Column(String, nullable=True)
+
     # What context is being requested
     request_type = Column(String, default=ContextType.NOTE.value)  # Type of context needed
     message = Column(Text, nullable=False)  # Description of what's needed
-    
+
     # Optional: specific data being requested
     # e.g., "vendor_email", "receipt_image", "calendar_event"
     requested_fields = Column(JSON, default=[])
-    
+
     status = Column(String, default=ContextRequestStatus.PENDING.value)
-    
+
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
     fulfilled_at = Column(DateTime, nullable=True)
@@ -95,27 +99,27 @@ class ContextResponse(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     request_id = Column(UUID(as_uuid=True), ForeignKey("context_requests.id"), nullable=False)
     provided_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
-    
+
     # The context being provided
     context_type = Column(String, default=ContextType.NOTE.value)
     title = Column(String, nullable=False)  # Display title
     content = Column(Text, nullable=True)   # Text content or description
     url = Column(String, nullable=True)     # URL if applicable
-    
+
     # For file/image attachments
     file_url = Column(String, nullable=True)
     file_name = Column(String, nullable=True)
     file_type = Column(String, nullable=True)
-    
+
     # Metadata from source (e.g., email headers, calendar details)
     metadata_ = Column("metadata", JSON, default={})
-    
+
     # Source of the context
     source = Column(String, default="manual")  # manual, browser_extension, email, calendar, etc.
     source_id = Column(String, nullable=True)  # External ID if from integration
-    
+
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
-    
+
     # Relationships
     request = relationship("ContextRequest", back_populates="responses")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import contextlib
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from uuid import UUID, uuid4
@@ -27,8 +28,10 @@ from app.services.response_quality_gate import (
     QualityGateError,
     enforce_quality,
 )
+from app.services.growth_llm import get_growth_llm
 from app.services.sandbox_agent_service import sandbox_agent_service
 from app.services.mcp_bootstrap import bootstrap_engineering_ops_mcp_files
+from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.context_studio_artifacts import (
     _extract_unclosed_artifact_from_text,
     artifact_is_valid,
@@ -69,6 +72,7 @@ DEFAULT_PROVIDER = "sandbox-agent/opencode"
 # Match current HybrIE catalog for MiniMaxAI/MiniMax-M2.1.
 MAX_CONTEXT_WINDOW_TOKENS = 256_000
 MAX_CONTEXT_PROMPT_CHARS = MAX_CONTEXT_WINDOW_TOKENS * 4  # rough char->token budget
+MAX_OUTPUT_TOKENS = 32_000
 STREAM_KEEPALIVE_SECONDS = 10
 STREAM_FIRST_ACTIVITY_TIMEOUT_SECONDS = 120
 STREAM_TOTAL_TIMEOUT_SECONDS = 600
@@ -122,6 +126,13 @@ def _clean_text(value: str) -> str:
     return (value or "").strip()
 
 
+def redact_reasoning_text(value: str) -> str:
+    # Keep reasoning human-readable while stripping control chars that can
+    # degrade SSE/message rendering.
+    cleaned = "".join(ch for ch in str(value or "") if ord(ch) >= 32 or ch in {"\n", "\t", "\r"})
+    return cleaned
+
+
 def _looks_like_trivial_chat(prompt: str) -> bool:
     text = (prompt or "").strip().lower()
     if not text:
@@ -131,6 +142,11 @@ def _looks_like_trivial_chat(prompt: str) -> bool:
     return bool(
         re.match(r"^(hi|hello|hey|thanks|thank you|yo|howdy)\b", text)
         or re.search(r"\b(what can you do|capabilit|who are you)\b", text)
+        or re.search(
+            r"\b(tell me about (this|the) (task|issue)|what(?:'s| is) (this|the) (task|issue)|"
+            r"summari[sz]e (this|the) (task|issue)|explain (this|the) (task|issue))\b",
+            text,
+        )
     )
 
 
@@ -442,20 +458,86 @@ async def engineering_chat(
         user_prompt=last_user_message,
         context=request.context or {},
     )
+    ctx = request.context or {}
+    allow_sandbox_chat_execution = bool(ctx.get("sandbox_chat_execution"))
 
-    # Non-streaming convenience wrapper: collect stream and return full text.
-    chunks: List[str] = []
+    if allow_sandbox_chat_execution:
+        # Non-streaming convenience wrapper: collect stream and return full text.
+        chunks: List[str] = []
+        async for chunk in _engineering_chat_stream_impl(
+            request,
+            db,
+            current_user,
+            db_user,
+            persona_selection=persona_selection,
+        ):
+            chunks.append(chunk)
+        content = "".join(chunks)
+    else:
+        # Default policy: keep engineering chat non-sandbox. Coding execution is
+        # triggered explicitly via approve/swipe dispatch flow.
+        business_profile_id_raw = str(
+            ctx.get("business_profile_id")
+            or ctx.get("businessProfileId")
+            or ""
+        ).strip()
+        if not business_profile_id_raw:
+            return _build_chat_error(
+                error="Missing context.business_profile_id",
+                error_code="invalid_request",
+                model=model_name,
+                trace_id=None,
+            )
+        try:
+            business_profile_id = UUID(business_profile_id_raw)
+        except Exception:
+            return _build_chat_error(
+                error="Invalid context.business_profile_id",
+                error_code="invalid_request",
+                model=model_name,
+                trace_id=None,
+            )
 
-    async for chunk in _engineering_chat_stream_impl(
-        request,
-        db,
-        current_user,
-        db_user,
-        persona_selection=persona_selection,
-    ):
-        chunks.append(chunk)
+        profile = await _require_business_access_or_superadmin(
+            db,
+            business_profile_id,
+            current_user,
+            db_user,
+        )
+        assembled_system = await _build_engineering_assembled_prompt(
+            db,
+            business_profile_id=str(business_profile_id),
+            context=request.context,
+            persona_selection=persona_selection,
+            profile_name=str(profile.name or ""),
+            profile_industry=str(profile.industry or ""),
+        )
+        prompt = _build_prompt_from_messages(request.messages) or last_user_message
 
-    content = "".join(chunks)
+        llm = get_growth_llm()
+        if not llm.is_configured():
+            return _build_chat_error(
+                error="LLM unavailable: HYBRIE provider is not configured.",
+                error_code="llm_unavailable",
+                model="unavailable",
+                trace_id=None,
+            )
+
+        llm_response = await llm.generate(
+            prompt=prompt,
+            system_prompt=assembled_system or None,
+            temperature=0.2,
+            max_tokens=MAX_OUTPUT_TOKENS,
+        )
+        if not llm_response.get("success"):
+            return _build_chat_error(
+                error=str(llm_response.get("message") or llm_response.get("error") or "LLM request failed"),
+                error_code="llm_generation_failed",
+                model=str(llm_response.get("model") or model_name or "unknown"),
+                trace_id=None,
+            )
+        model_name = str(llm_response.get("model") or model_name or "unknown")
+        content = str(llm_response.get("content") or "")
     require_artifact = _explicit_artifact_required(request.context)
     preferred_type = _preferred_artifact_type(request.context)
     artifact_allowed = require_artifact
@@ -545,6 +627,11 @@ async def engineering_chat_stream(
     current_user: dict = Depends(deps.get_current_user),
     db_user: Any = Depends(rbac.get_db_user),
 ):
+    sse_headers = {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
     model_name = getattr(settings, "SANDBOX_AGENT_DEFAULT_MODEL", None)
     logger.info(
         "engineering_chat_stream start mode=%s message_count=%s",
@@ -558,7 +645,7 @@ async def engineering_chat_stream(
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(_invalid_request_stream(), media_type="text/event-stream")
+        return StreamingResponse(_invalid_request_stream(), media_type="text/event-stream", headers=sse_headers)
 
     last_user_message = user_messages[-1].content
     persona_selection = select_persona(
@@ -566,6 +653,79 @@ async def engineering_chat_stream(
         user_prompt=last_user_message,
         context=request.context or {},
     )
+
+    ctx = dict(request.context or {})
+    if not bool(ctx.get("sandbox_chat_execution")):
+        ctx["sandbox_enabled"] = False
+        ctx["sandbox_mode"] = "off"
+    use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))
+    if use_unified_runtime:
+        async def _llm_fallback_stream() -> AsyncGenerator[str, None]:
+            llm = get_growth_llm()
+            if not llm.is_configured():
+                yield f"data: {json.dumps(_build_sse_error_payload(error='LLM unavailable: HYBRIE provider is not configured.', error_code='llm_unavailable', model='unavailable', trace_id=None))}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                return
+            model = getattr(llm, "model", None) or "unknown"
+            system_prompt = ""
+            business_profile_id = str(ctx.get("business_profile_id") or "").strip()
+            if business_profile_id:
+                with contextlib.suppress(Exception):
+                    system_prompt = await _build_engineering_assembled_prompt(
+                        db,
+                        business_profile_id=business_profile_id,
+                        context=request.context,
+                        persona_selection=persona_selection,
+                        profile_name="",
+                        profile_industry="",
+                    )
+            prompt = _build_prompt_from_messages(request.messages) or last_user_message
+            yield f"data: {json.dumps({'type': 'status', 'status': 'starting', 'lane': 'llm'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'analyzing', 'lane': 'llm'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'writing'})}\n\n"
+            reasoning_started = False
+            async for chunk in llm.generate_stream(
+                prompt=prompt,
+                system_prompt=system_prompt or None,
+                temperature=0.2,
+                max_tokens=MAX_OUTPUT_TOKENS,
+            ):
+                if str(chunk.get("type") or "") == "content":
+                    if str(chunk.get("content_kind") or "").strip().lower() == "reasoning":
+                        reasoning_delta = redact_reasoning_text(str(chunk.get("content") or ""))
+                        if reasoning_delta:
+                            if not reasoning_started:
+                                reasoning_started = True
+                                yield f"data: {json.dumps({'type': 'reasoning_start'})}\n\n"
+                            yield f"data: {json.dumps({'type': 'reasoning_delta', 'reasoning': reasoning_delta})}\n\n"
+                        continue
+                    content = str(chunk.get("content") or "")
+                    if content:
+                        yield f"data: {json.dumps({'type': 'content', 'content': content})}\n\n"
+                    continue
+                if str(chunk.get("type") or "") == "error":
+                    yield f"data: {json.dumps(_build_sse_error_payload(error=str(chunk.get('error') or 'LLM fallback failed'), error_code='llm_generation_failed', model=model, trace_id=None))}\n\n"
+                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                    return
+            if reasoning_started:
+                yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
+            yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            workspace_tool_runtime_orchestrator.stream_chat_turn(
+                domain="engineering",
+                context=ctx,
+                messages=[message.model_dump() for message in request.messages],
+                system_prompt=None,
+                db=db,
+                current_user=current_user,
+                llm_fallback_factory=_llm_fallback_stream,
+            ),
+            media_type="text/event-stream",
+            headers=sse_headers,
+        )
 
     async def gen() -> AsyncGenerator[str, None]:
         import asyncio
@@ -911,7 +1071,11 @@ async def engineering_chat_stream(
                 except Exception:
                     pass
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers=sse_headers,
+    )
 
 
 async def _engineering_chat_stream_impl(

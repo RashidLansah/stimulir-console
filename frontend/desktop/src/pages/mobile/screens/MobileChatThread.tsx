@@ -11,7 +11,7 @@ import type { ContextStudioPinnedItem } from '@/components/context-studio/Contex
 import { growthOpsApi, experimentsApi, leadsApi, signalsApi } from '@/lib/api/growth';
 import { useToast } from '@/components/ui/toaster';
 import { useAuth } from '@/lib/auth/auth-context';
-import { parseMobileEntityId } from '../lib/entity-id';
+import { parseMobileEntityId, type MobileEntityRef } from '../lib/entity-id';
 import { mapGrowthBoardCardToTask, mapLeadToGrowthBoardCard, mapSignalToGrowthBoardCard } from '@/lib/growth/board-mapper';
 import { getToolsIntendedForOpsDomain } from '@/lib/context-studio/intended-tools';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
@@ -24,6 +24,40 @@ function domainTag(opsDomain: OpsDomain): string {
 
 function transportTag(opsDomain: OpsDomain): 'finance' | 'engineering' | 'growth' {
   return opsDomain === 'growth' ? 'growth' : opsDomain === 'engineering' ? 'engineering' : 'finance';
+}
+
+async function fetchThreadTaskForEntity(parsed: MobileEntityRef, opsDomain: OpsDomain): Promise<any | null> {
+  if (!parsed.id) return null;
+
+  if (parsed.kind === 'growth-signal') {
+    const signal = await signalsApi.get(parsed.id);
+    const card = mapSignalToGrowthBoardCard(signal);
+    return mapGrowthBoardCardToTask(card);
+  }
+
+  if (parsed.kind === 'growth-lead') {
+    const lead = await leadsApi.get(parsed.id);
+    const card = mapLeadToGrowthBoardCard(lead);
+    return mapGrowthBoardCardToTask(card);
+  }
+
+  try {
+    const response = await apiClient.get(`/api/v1/tasks/${parsed.id}`);
+    return response.data;
+  } catch (taskError) {
+    // Growth task links can arrive as plain signal/lead ids (without growth-signal:/growth-lead: prefixes).
+    if (opsDomain !== 'growth') throw taskError;
+
+    try {
+      const signal = await signalsApi.get(parsed.id);
+      const card = mapSignalToGrowthBoardCard(signal);
+      return mapGrowthBoardCardToTask(card);
+    } catch {
+      const lead = await leadsApi.get(parsed.id);
+      const card = mapLeadToGrowthBoardCard(lead);
+      return mapGrowthBoardCardToTask(card);
+    }
+  }
 }
 
 export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mode: Mode }) {
@@ -66,22 +100,8 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
 
         for (const rawId of idsToLoad) {
           const parsed = parseMobileEntityId(rawId);
-          let t: any = null;
-          if (parsed.kind === 'task') {
-            // eslint-disable-next-line no-await-in-loop
-            const resp = await apiClient.get(`/api/v1/tasks/${parsed.id}`);
-            t = resp.data;
-          } else if (parsed.kind === 'growth-signal') {
-            // eslint-disable-next-line no-await-in-loop
-            const signal = await signalsApi.get(parsed.id);
-            const card = mapSignalToGrowthBoardCard(signal);
-            t = mapGrowthBoardCardToTask(card);
-          } else if (parsed.kind === 'growth-lead') {
-            // eslint-disable-next-line no-await-in-loop
-            const lead = await leadsApi.get(parsed.id);
-            const card = mapLeadToGrowthBoardCard(lead);
-            t = mapGrowthBoardCardToTask(card);
-          }
+          // eslint-disable-next-line no-await-in-loop
+          const t = await fetchThreadTaskForEntity(parsed, opsDomain);
           if (t) loaded.push(t);
         }
 
@@ -128,7 +148,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
     return () => {
       cancelled = true;
     };
-  }, [entity.id, entity.kind, taskId, taskIds, threadType]);
+  }, [entity.id, entity.kind, opsDomain, taskId, taskIds, threadType]);
 
   const handleRemovePinned = useCallback((removeId: string) => {
     setPinnedItems((prev) => prev.filter((p) => p.id !== removeId));

@@ -69,6 +69,15 @@ OUTPUT_HYGIENE = (
     "</output_hygiene>"
 )
 
+TOOL_INTENT_SCHEMA = (
+    "<tool_intent_schema>\n"
+    "- When requesting deterministic runtime tools, output a JSON object with key `tool_intents`.\n"
+    "- `tool_intents` must be an array of objects: {\"tool\": string, \"operation\": string, \"args\": object, \"call_id\"?: string}.\n"
+    "- Do not invent tool capabilities. Unsupported operations return a capability error.\n"
+    "- Keep `tool_tags` as hints only; runtime validation decides execution.\n"
+    "</tool_intent_schema>"
+)
+
 
 class PromptAssembly:
     """Assembles a multi-layer system prompt from modular YAML blocks."""
@@ -178,6 +187,7 @@ class PromptAssembly:
 
         # ── 4. Output hygiene ─────────────────────────────────────────────
         parts.append(OUTPUT_HYGIENE)
+        parts.append(TOOL_INTENT_SCHEMA)
 
         # ── 5. Runtime context ────────────────────────────────────────────
         ctx = runtime_context or {}

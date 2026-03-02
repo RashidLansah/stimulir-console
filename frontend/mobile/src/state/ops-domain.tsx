@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import type { OpsDomain } from '../lib/ops-domain';
@@ -21,6 +21,7 @@ function normalizeDomain(value: unknown): OpsDomain {
 
 export function OpsDomainProvider({ children }: { children: React.ReactNode }) {
   const [opsDomain, setOpsDomainState] = useState<OpsDomain>('finance');
+  const runtimeOverrideRef = useRef(false);
 
   useEffect(() => {
     let mounted = true;
@@ -28,6 +29,7 @@ export function OpsDomainProvider({ children }: { children: React.ReactNode }) {
       try {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
         if (!mounted || !raw) return;
+        if (runtimeOverrideRef.current) return;
         setOpsDomainState(normalizeDomain(raw));
       } catch {
         // ignore
@@ -40,6 +42,7 @@ export function OpsDomainProvider({ children }: { children: React.ReactNode }) {
 
   const setOpsDomain = useCallback(async (next: OpsDomain) => {
     const normalized = normalizeDomain(next);
+    runtimeOverrideRef.current = true;
     setOpsDomainState(normalized);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, normalized);

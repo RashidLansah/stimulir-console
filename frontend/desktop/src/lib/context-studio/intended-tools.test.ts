@@ -7,7 +7,7 @@ describe('getToolsIntendedForOpsDomain', () => {
   });
 
   it('returns finance tool tags', () => {
-    expect(getToolsIntendedForOpsDomain('finance')).toEqual(['xero', 'notion', 'developer_worker']);
+    expect(getToolsIntendedForOpsDomain('finance')).toEqual(['accounting', 'notion', 'developer_worker']);
   });
 
   it('returns growth tool tags', () => {

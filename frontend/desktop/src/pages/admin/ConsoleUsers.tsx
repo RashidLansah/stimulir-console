@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
+  BellRing,
   MailQuestion,
   ShieldCheck,
   ShieldX,
@@ -188,6 +189,20 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
     }
   };
 
+  const handleNudge = async (user: ConsoleUser) => {
+    try {
+      setActiveUserId(user.id);
+      const response = await apiClient.post(`/api/v1/admin/signup-requests/${user.id}/nudge`);
+      const target = response?.data?.nudge_target === 'admin_review' ? 'admin reviewers' : 'the user';
+      addToast(`Nudge sent to ${target}`, 'success');
+      await loadUsers();
+    } catch (error: any) {
+      addToast(error?.response?.data?.detail || 'Failed to send nudge', 'error');
+    } finally {
+      setActiveUserId(null);
+    }
+  };
+
   const usersTableSection = (
     <div className="rounded-xl border border-[#c9a07a]/30 bg-card/95 p-4 shadow-sm">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
@@ -257,6 +272,15 @@ export function ConsoleUsers({ embedded = false }: ConsoleUsersProps) {
                       <td className="px-4 py-3">
                         {user.signup_status === 'pending_approval' ? (
                           <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleNudge(user)}
+                              disabled={activeUserId === user.id}
+                              className="inline-flex items-center gap-1 rounded bg-[#c9a07a]/20 px-2.5 py-1.5 text-xs text-[#6f5433] transition hover:bg-[#c9a07a]/30 disabled:opacity-50"
+                            >
+                              <BellRing className="h-3 w-3" />
+                              Nudge
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleReject(user.id)}

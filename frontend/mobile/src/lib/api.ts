@@ -13,6 +13,7 @@ import type {
   GrowthExperiment,
   GrowthProject,
   GrowthSignal,
+  GrowthSignalInsight,
   GrowthTopic,
   IntegrationConnection,
   IntegrationProvider,
@@ -487,6 +488,23 @@ export async function getGrowthSignal(id: string): Promise<GrowthSignal> {
   return authFetch(`/api/v1/growth/signals/${encodeURIComponent(id)}`);
 }
 
+export async function getGrowthSignalInsight(id: string): Promise<GrowthSignalInsight> {
+  return authFetch(`/api/v1/growth/signals/${encodeURIComponent(id)}/insight`);
+}
+
+export async function analyzeGrowthSignals(signalIds: string[]): Promise<{
+  success: boolean;
+  message?: string;
+  signal_count?: number;
+  tasks_created?: number;
+  already_queued?: number;
+}> {
+  return authFetch('/api/v1/growth/insights/analyze', {
+    method: 'POST',
+    body: JSON.stringify({ signal_ids: signalIds }),
+  });
+}
+
 export async function updateGrowthSignal(params: {
   id: string;
   source?: string | null;
@@ -732,6 +750,48 @@ export async function disconnectMailOAuth(params: {
     method: 'POST',
     body: JSON.stringify({
       business_profile_id: params.businessProfileId,
+    }),
+  });
+}
+
+export type NotionOpsDomainTag = 'finance_ops' | 'growth_ops' | 'engineering_ops';
+
+export async function publishArtifactToNotion(params: {
+  businessProfileId: string;
+  domain: NotionOpsDomainTag;
+  artifactTitle: string;
+  artifactType: string;
+  artifactContent: string;
+}): Promise<{ success: boolean; message?: string; url?: string; id?: string; error?: string }> {
+  return authFetch('/api/v1/notion/artifacts/publish', {
+    method: 'POST',
+    body: JSON.stringify({
+      business_profile_id: params.businessProfileId,
+      domain: params.domain,
+      artifact_title: params.artifactTitle,
+      artifact_type: params.artifactType,
+      artifact_content: params.artifactContent,
+    }),
+  });
+}
+
+export async function sendArtifactEmail(params: {
+  businessProfileId: string;
+  toEmail: string;
+  subject: string;
+  artifactTitle: string;
+  artifactType: string;
+  artifactContent: string;
+}): Promise<{ success: boolean; provider: string; provider_message_id?: string; error?: string }> {
+  return authFetch('/api/v1/tool-mail/artifacts/send', {
+    method: 'POST',
+    body: JSON.stringify({
+      business_profile_id: params.businessProfileId,
+      to_email: params.toEmail,
+      subject: params.subject,
+      artifact_title: params.artifactTitle,
+      artifact_type: params.artifactType,
+      artifact_content: params.artifactContent,
     }),
   });
 }

@@ -26,6 +26,7 @@ from app.services.worker_runtime import (
     SessionState as DevSessionState,
     UpstreamHealth,
 )
+from app.services.llm_runtime.events import redact_reasoning_text
 
 logger = logging.getLogger(__name__)
 
@@ -472,6 +473,10 @@ class SandboxAgentService:
         sandbox_session_id: str,
         prompt: str,
         timeout_seconds: int = 90,
+        chat_session_id: Optional[str] = None,
+        business_profile_id: Optional[UUID | str] = None,
+        workspace_domain: Optional[str] = None,
+        task_id: Optional[UUID | str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream raw sandbox-agent events for a prompt."""
         await self._ensure_upstream_available()
@@ -479,6 +484,10 @@ class SandboxAgentService:
             sandbox_session_id,
             prompt,
             timeout_seconds=timeout_seconds,
+            chat_session_id=chat_session_id,
+            business_profile_id=business_profile_id,
+            workspace_domain=workspace_domain,
+            task_id=task_id,
         ):
             yield event
 
@@ -1276,6 +1285,10 @@ class SandboxAgentService:
         sandbox_session_id: str,
         prompt: str,
         timeout_seconds: Optional[int] = None,
+        chat_session_id: Optional[str] = None,
+        business_profile_id: Optional[UUID | str] = None,
+        workspace_domain: Optional[str] = None,
+        task_id: Optional[UUID | str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         if not self._base_url:
             raise self._unavailable_error(
@@ -1326,21 +1339,46 @@ class SandboxAgentService:
         }
 
         full_text_parts: List[str] = []
+        reasoning_started = False
 
         async def _post_prompt() -> None:
             await self._acp_call(server_id, prompt_env)
 
-        async def _create_context_request_from_envelope(envelope: Dict[str, Any]) -> None:
+        def _coerce_uuid(value: Any) -> Optional[UUID]:
+            raw = str(value or "").strip()
+            if not raw:
+                return None
+            with contextlib.suppress(Exception):
+                return UUID(raw)
+            return None
+
+        def _resolve_scope_from_chat_session_id(raw_chat_session_id: str) -> tuple[Optional[UUID], Optional[UUID]]:
+            business_id, task_uuid = self._try_extract_engineering_dev_ids(raw_chat_session_id)
+            if business_id:
+                return business_id, task_uuid
+
+            # Generic parser fallback: use last UUID tokens in the session key.
+            uuid_tokens = re.findall(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                raw_chat_session_id,
+            )
+            if not uuid_tokens:
+                return None, None
+            business_uuid = _coerce_uuid(uuid_tokens[0])
+            task_uuid_fallback = _coerce_uuid(uuid_tokens[1]) if len(uuid_tokens) > 1 else None
+            return business_uuid, task_uuid_fallback
+
+        async def _create_context_request_from_envelope(envelope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             method = str(envelope.get("method") or "").lower()
             if "question" not in method and "permission" not in method:
-                return
+                return None
             # We rely on envelope notifications to include a stable id.
             params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
             req_id = (
                 str(params.get("questionId") or params.get("permissionId") or params.get("id") or "").strip()
             )
             if not req_id:
-                return
+                return None
 
             # Find internal session to parse task/business ids.
             session: Optional[DevSessionState] = None
@@ -1349,12 +1387,14 @@ class SandboxAgentService:
                     if s.sandbox_session_id == sandbox_session_id:
                         session = s
                         break
-            if not session:
-                return
 
-            business_profile_id, task_id = self._try_extract_engineering_dev_ids(session.chat_session_id)
-            if not business_profile_id or not task_id:
-                return
+            effective_chat_session_id = str(chat_session_id or (session.chat_session_id if session else "") or "").strip() or None
+            effective_business_profile_id = _coerce_uuid(business_profile_id)
+            effective_task_id = _coerce_uuid(task_id)
+            if not effective_business_profile_id and effective_chat_session_id:
+                parsed_business_profile_id, parsed_task_id = _resolve_scope_from_chat_session_id(effective_chat_session_id)
+                effective_business_profile_id = effective_business_profile_id or parsed_business_profile_id
+                effective_task_id = effective_task_id or parsed_task_id
 
             title = "EngineeringOps agent needs input" if "question" in method else "EngineeringOps agent needs permission"
             message = str(params.get("prompt") or params.get("message") or "Agent is waiting for your response.").strip()
@@ -1400,17 +1440,27 @@ class SandboxAgentService:
                     }
 
             async with AsyncSessionLocal() as db:
-                stmt = select(ContextRequest.id).where(
-                    ContextRequest.task_id == task_id,
-                    ContextRequest.request_type == ContextType.AGENT_INPUT.value,
-                    ContextRequest.agent_context["upstream_request_id"].astext == req_id,  # type: ignore[attr-defined]
+                stmt = (
+                    select(ContextRequest.id)
+                    .where(
+                        ContextRequest.request_type == ContextType.AGENT_INPUT.value,
+                        ContextRequest.agent_context["upstream_request_id"].astext == req_id,  # type: ignore[attr-defined]
+                    )
                 )
+                if effective_task_id:
+                    stmt = stmt.where(ContextRequest.task_id == effective_task_id)
+                elif effective_chat_session_id:
+                    stmt = stmt.where(ContextRequest.chat_session_id == effective_chat_session_id)
                 res = await db.execute(stmt)
                 if res.scalar_one_or_none():
-                    return
+                    return None
 
                 context_request = ContextRequest(
-                    task_id=task_id,
+                    task_id=effective_task_id,
+                    chat_session_id=effective_chat_session_id,
+                    workspace_domain=(workspace_domain or "engineering"),
+                    business_profile_id=effective_business_profile_id,
+                    sandbox_session_id=sandbox_session_id,
                     requested_by=None,
                     request_type=ContextType.AGENT_INPUT.value,
                     message=message,
@@ -1431,23 +1481,83 @@ class SandboxAgentService:
                 await db.commit()
                 await db.refresh(context_request)
 
-                await notify_profile_members(
-                    db=db,
-                    business_profile_id=business_profile_id,
-                    notification_type=NotificationType.AGENT_NEEDS_INPUT.value,
-                    title=title,
-                    message=message,
-                    priority=NotificationPriority.HIGH.value,
-                    task_id=task_id,
-                    context_request_id=context_request.id,
-                    data={
-                        "source": "developer_worker",
-                        "kind": "permission" if "permission" in method else "question",
-                        "upstream_request_id": req_id,
-                        "acp_server_id": server_id,
-                        "acp_session_id": session_id,
-                    },
-                )
+                if effective_business_profile_id:
+                    await notify_profile_members(
+                        db=db,
+                        business_profile_id=effective_business_profile_id,
+                        notification_type=NotificationType.AGENT_NEEDS_INPUT.value,
+                        title=title,
+                        message=message,
+                        priority=NotificationPriority.HIGH.value,
+                        task_id=effective_task_id,
+                        context_request_id=context_request.id,
+                        data={
+                            "source": "developer_worker",
+                            "kind": "permission" if "permission" in method else "question",
+                            "upstream_request_id": req_id,
+                            "acp_server_id": server_id,
+                            "acp_session_id": session_id,
+                            "chat_session_id": effective_chat_session_id,
+                        },
+                    )
+
+                return {
+                    "request_id": str(context_request.id),
+                    "chat_session_id": effective_chat_session_id,
+                    "task_id": str(effective_task_id) if effective_task_id else None,
+                    "workspace_domain": str(workspace_domain or "engineering"),
+                    "business_profile_id": str(effective_business_profile_id) if effective_business_profile_id else None,
+                    "input_schema": input_schema,
+                    "message": message,
+                    "title": title,
+                }
+
+        def _extract_tool_events(envelope: Dict[str, Any]) -> List[Dict[str, Any]]:
+            method = str(envelope.get("method") or "").strip().lower()
+            if "tool" not in method:
+                return []
+            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
+            tool_call_id = str(
+                params.get("toolCallId") or params.get("callId") or params.get("id") or ""
+            ).strip() or None
+            tool_name = str(
+                params.get("toolName") or params.get("name") or params.get("tool") or "tool"
+            ).strip()
+
+            if any(token in method for token in ("start", "begin")):
+                return [
+                    {
+                        "type": "tool_call_start",
+                        "data": {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "arguments": params.get("arguments") if isinstance(params.get("arguments"), dict) else {},
+                        },
+                    }
+                ]
+            if any(token in method for token in ("result", "completed", "complete", "finish")):
+                return [
+                    {
+                        "type": "tool_call_result",
+                        "data": {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "result": params.get("result") if "result" in params else params.get("output"),
+                        },
+                    }
+                ]
+            if "error" in method or "failed" in method:
+                return [
+                    {
+                        "type": "tool_call_error",
+                        "data": {
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "error": str(params.get("error") or params.get("message") or "Tool call failed"),
+                        },
+                    }
+                ]
+            return []
 
         def _iter_acp_envelopes(root: Any) -> List[Dict[str, Any]]:
             """Extract candidate JSON-RPC envelopes from ACP SSE payloads.
@@ -1534,6 +1644,43 @@ class SandboxAgentService:
             walk(params)
             return out
 
+        def _extract_reasoning_deltas(envelope: Dict[str, Any]) -> List[str]:
+            params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
+            out: List[str] = []
+
+            def push_reasoning(value: Any) -> None:
+                if not isinstance(value, str):
+                    return
+                redacted = redact_reasoning_text(value)
+                if redacted and redacted.strip():
+                    out.append(redacted)
+
+            def walk(node: Any) -> None:
+                if isinstance(node, dict):
+                    node_type = str(node.get("type") or "").strip().lower()
+                    for k, v in node.items():
+                        lk = str(k).lower()
+                        if lk in {"reasoning", "thinking", "reasoning_delta", "thinking_delta", "thought"}:
+                            push_reasoning(v)
+                        if lk in {"text", "delta"} and node_type in {"reasoning", "thinking"}:
+                            push_reasoning(v)
+                        walk(v)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item)
+
+            walk(params)
+
+            # Preserve order while de-duping exact repeats from nested wrappers.
+            seen: set[str] = set()
+            deduped: List[str] = []
+            for item in out:
+                if item in seen:
+                    continue
+                seen.add(item)
+                deduped.append(item)
+            return deduped
+
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream(
@@ -1566,6 +1713,15 @@ class SandboxAgentService:
                                             envelopes = [env]
 
                                         for env2 in envelopes:
+                                            for reasoning_delta in _extract_reasoning_deltas(env2):
+                                                if not reasoning_started:
+                                                    reasoning_started = True
+                                                    yield {"type": "reasoning_start", "data": {}}
+                                                yield {
+                                                    "type": "reasoning_delta",
+                                                    "data": {"reasoning": reasoning_delta},
+                                                }
+
                                             for delta in _extract_text_deltas(env2):
                                                 full_text_parts.append(delta)
                                                 yield {
@@ -1573,8 +1729,16 @@ class SandboxAgentService:
                                                     "data": {"item_id": "item-1", "delta": delta},
                                                 }
 
+                                            for tool_event in _extract_tool_events(env2):
+                                                yield tool_event
+
                                             with contextlib.suppress(Exception):
-                                                await _create_context_request_from_envelope(env2)
+                                                context_request_payload = await _create_context_request_from_envelope(env2)
+                                                if context_request_payload:
+                                                    yield {
+                                                        "type": "agent_input_request",
+                                                        "data": context_request_payload,
+                                                    }
 
                                             if env2.get("id") == prompt_rpc_id and ("result" in env2 or "error" in env2):
                                                 # If the prompt RPC returns an error, convert it into the runtime's
@@ -1642,6 +1806,8 @@ class SandboxAgentService:
                 "type": "item.completed",
                 "data": {"item": {"item_id": "item-1", "content": [{"type": "text", "text": final_text}]}},
             }
+        if reasoning_started:
+            yield {"type": "reasoning_done", "data": {}}
         yield {"type": "turn.ended", "data": {}}
 
     def _decode_stream_event(self, raw_data: str, event_name: Optional[str]) -> Optional[Dict[str, Any]]:

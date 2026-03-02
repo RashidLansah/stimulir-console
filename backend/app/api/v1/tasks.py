@@ -6,7 +6,8 @@ from app.core.config import settings
 from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from app.models.task import Task, TaskStatus, TaskType
+from sqlalchemy import or_
+from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
 from typing import List, Optional, Any
@@ -173,18 +174,25 @@ async def read_tasks(
     result = await db.execute(membership_query)
     user_profile_ids = result.scalars().all()
 
+    active_source_filter = or_(
+        Task.source_status == SourceStatus.ACTIVE.value,
+        Task.source_status.is_(None),
+    )
+
     if business_profile_id:
         if business_profile_id not in user_profile_ids:
             raise HTTPException(status_code=403, detail="Not a member of this business profile")
 
         query = select(Task).where(
             Task.business_profile_id == business_profile_id,
-            Task.deleted_at.is_(None)  # Exclude soft-deleted tasks
+            Task.deleted_at.is_(None),  # Exclude soft-deleted tasks
+            active_source_filter,  # Exclude superseded/inactive duplicate lineage tasks
         )
     else:
         query = select(Task).where(
             Task.business_profile_id.in_(user_profile_ids),
-            Task.deleted_at.is_(None)
+            Task.deleted_at.is_(None),
+            active_source_filter,  # Exclude superseded/inactive duplicate lineage tasks
         )
 
     result = await db.execute(query.offset(skip).limit(limit).order_by(Task.confidence_score.desc()))

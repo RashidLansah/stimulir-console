@@ -5,7 +5,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { agentChatApi, createChatStream, simpleChatApi, growthSimpleChatApi, financeChatApi, actionChatApi, autoModeApi, browserModeApi, codeModeApi, SimpleChatMessage } from '../api/agent-chat';
-import { notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
+import { formatNotionTargetScope, notionToolsApi, type NotionTarget, type OpsDomainTag } from '../api/notion-tools';
 import type { AutoModeActionProposal, AutoModeResponse, BrowserExecuteResponse, BrowserVncUrlResponse, CodeExecuteResponse } from '../api/agent-chat';
 import type {
   AgentMode,
@@ -360,7 +360,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const [error, setError] = useState<string | null>(null);
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [useSimpleMode, setUseSimpleMode] = useState(true); // Use simple API by default
-  const [useStreaming, setUseStreaming] = useState(true); // Enable streaming by default
+  const [useStreaming, setUseStreaming] = useState(() => transport !== 'engineering');
   const [pendingActions, setPendingActions] = useState<ActionProposal[]>([]); // Proposed actions awaiting confirmation
 
   type NotionPickerState = {
@@ -499,6 +499,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       case 'browser_screenshot':
         // Screenshot events can be used for live preview
         // Store in session context or emit to parent
+        break;
+      case 'agent_input_request':
+      case 'agent_input_resolved':
         break;
     }
   }, [onMessage, onStreamEvent, onError, onSessionChange, session]);
@@ -794,8 +797,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         const lines = results.map((r, idx) => {
           const title = (r.title || 'Untitled').trim();
           const kind = r.object;
+          const scope = formatNotionTargetScope(r);
           const url = r.url ? ` - ${r.url}` : '';
-          return `${idx + 1}) ${title} (${kind})${url}`;
+          return `${idx + 1}) ${title} (${kind}) - ${scope}${url}`;
         });
         return [
           `Pick a Notion destination for this workspace (${domain.replace('_ops', '')}).`,
@@ -1064,8 +1068,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         status: 'streaming',
         activity: 'Starting',
         activityStartedAt: new Date().toISOString(),
-        thinking: 'Reasoning...',
-        thinkingStartedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
       setMessages(prev => [...prev, assistantMessage]);
@@ -1479,6 +1481,27 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const artifactPreferences = inferArtifactPreferences(content, taskAttachmentCount);
       const sessionMetadata = (currentSession?.context?.metadata || session?.context?.metadata || {}) as Record<string, any>;
       const sessionTopicId = currentSession?.context?.topicId || session?.context?.topicId;
+      const sandboxModeRaw = String(sessionMetadata.sandboxMode ?? sessionMetadata.sandbox_mode ?? '').trim();
+      const sandboxMode =
+        sandboxModeRaw === 'off' || sandboxModeRaw === 'force' || sandboxModeRaw === 'auto'
+          ? sandboxModeRaw
+          : undefined;
+      const sandboxEnabled =
+        typeof sessionMetadata.sandboxEnabled === 'boolean'
+          ? sessionMetadata.sandboxEnabled
+          : typeof sessionMetadata.sandbox_enabled === 'boolean'
+          ? sessionMetadata.sandbox_enabled
+          : undefined;
+      const sandboxExecutionTarget = String(
+        sessionMetadata.sandboxExecutionTarget ?? sessionMetadata.sandbox_execution_target ?? ''
+      ).trim();
+      const sandboxPermissionProfile = String(
+        sessionMetadata.sandboxPermissionProfile ?? sessionMetadata.sandbox_permission_profile ?? ''
+      ).trim();
+      const sandboxWorkspacePath = String(
+        sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
+      ).trim();
+      const isEngineeringTransport = transport === 'engineering';
       const financeContext = {
         domain: sessionMetadata.domain || 'finance_ops',
         operation_type: sessionMetadata.operationType || 'month_end_close',
@@ -1497,6 +1520,19 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         task_ids: (attachments || [])
           .filter((att) => att.type === 'task')
           .map((att) => att.id),
+        // Engineering chat UX is non-stream/non-sandbox; sandbox execution is triggered
+        // explicitly via approve/swipe dispatch flow.
+        sandbox_enabled: isEngineeringTransport ? false : sandboxEnabled,
+        sandbox_mode: isEngineeringTransport ? 'off' : sandboxMode,
+        sandbox_execution_target:
+          sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
+            ? sandboxExecutionTarget
+            : undefined,
+        sandbox_permission_profile:
+          sandboxPermissionProfile === 'default' || sandboxPermissionProfile === 'full'
+            ? sandboxPermissionProfile
+            : undefined,
+        sandbox_workspace_path: sandboxWorkspacePath || undefined,
       };
 
       // Check if we have attachments - use action-aware API for non-chat modes.
@@ -1578,7 +1614,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setStreamingMessageId(null);
           abortControllerRef.current = null;
         }
-      } else if (useStreaming) {
+      } else if (useStreaming && !isEngineeringTransport) {
         // Use streaming API (no attachments)
         try {
           // First event should arrive quickly; once streaming starts we switch to idle watchdog.
@@ -1845,7 +1881,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   msg.id === assistantMsgId
                     ? {
                         ...msg,
-                        thinking: msg.thinking || 'Reasoning...',
                         thinkingStartedAt: msg.thinkingStartedAt || nowIso,
                       }
                     : msg
@@ -1978,6 +2013,29 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     ? { ...msg, content: artifactPreview }
                     : msg
                 ));
+              } else if (eventType === 'agent_input_request') {
+                const note = String(event.message || event.content || 'Agent requested additional input.');
+                const nowIso = new Date().toISOString();
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        activity: 'Waiting For Input',
+                        activityStartedAt: nowIso,
+                        content: msg.content ? `${msg.content}\n\n${note}` : note,
+                      }
+                    : msg
+                ));
+              } else if (eventType === 'agent_input_resolved') {
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        activity: 'Resuming',
+                        activityStartedAt: new Date().toISOString(),
+                      }
+                    : msg
+                ));
               }
 
               const eventToolCall: ToolCall | undefined =
@@ -2013,6 +2071,13 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   quality_failures: event.quality_failures,
                   reasoning: event.reasoning,
                   phase: event.phase,
+                  request_id: event.request_id,
+                  chat_session_id: event.chat_session_id,
+                  task_id: event.task_id,
+                  workspace_domain: event.workspace_domain,
+                  business_profile_id: event.business_profile_id,
+                  input_schema: event.input_schema,
+                  title: event.title,
                 },
                 timestamp: event.timestamp || new Date().toISOString(),
               });

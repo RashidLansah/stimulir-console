@@ -4,12 +4,20 @@ import { createContext, useContext } from 'react';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-type AppDialogMode = 'alert' | 'confirm' | 'prompt';
+type AppDialogMode = 'alert' | 'confirm' | 'prompt' | 'select';
 type AppDialogResult<T extends AppDialogMode> = T extends 'prompt'
   ? string | null
+  : T extends 'select'
+    ? string | null
   : T extends 'alert'
     ? void
     : boolean;
+
+type AppDialogSelectOption = {
+  value: string;
+  label: string;
+  description?: ReactNode;
+};
 
 type AppDialogRequest<T extends AppDialogMode = AppDialogMode> = {
   mode: T;
@@ -18,6 +26,7 @@ type AppDialogRequest<T extends AppDialogMode = AppDialogMode> = {
   inputLabel?: string;
   defaultValue?: string;
   placeholder?: string;
+  options?: AppDialogSelectOption[];
   confirmText?: string;
   cancelText?: string;
   destructive?: boolean;
@@ -28,6 +37,7 @@ interface AppDialogContextValue {
   alert: (options: Omit<AppDialogRequest<'alert'>, 'mode' | 'resolve'>) => Promise<void>;
   confirm: (options: Omit<AppDialogRequest<'confirm'>, 'mode' | 'resolve'>) => Promise<boolean>;
   prompt: (options: Omit<AppDialogRequest<'prompt'>, 'mode' | 'resolve'>) => Promise<string | null>;
+  select: (options: Omit<AppDialogRequest<'select'>, 'mode' | 'resolve'>) => Promise<string | null>;
 }
 
 const AppDialogContext = createContext<AppDialogContextValue | undefined>(undefined);
@@ -75,6 +85,9 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
       });
       if (request.mode === 'prompt') {
         setInputValue((request.defaultValue || '').trim());
+      } else if (request.mode === 'select') {
+        const fallback = String((request.options || [])[0]?.value || '').trim();
+        setInputValue((request.defaultValue || fallback || '').trim());
       } else {
         setInputValue('');
       }
@@ -89,11 +102,13 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
 
   const prompt = useCallback((options: Omit<AppDialogRequest<'prompt'>, 'mode' | 'resolve'>) =>
     openDialog({ ...options, mode: 'prompt' }), [openDialog]);
+  const select = useCallback((options: Omit<AppDialogRequest<'select'>, 'mode' | 'resolve'>) =>
+    openDialog({ ...options, mode: 'select' }), [openDialog]);
 
   const handleCancel = useCallback(() => {
     setDialog((current) => {
       if (current) {
-        const value = current.mode === 'prompt'
+        const value = current.mode === 'prompt' || current.mode === 'select'
           ? null
           : current.mode === 'alert'
             ? undefined
@@ -109,6 +124,8 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
       if (current) {
         const value = current.mode === 'prompt'
           ? ((inputValue || '').trim() || null)
+          : current.mode === 'select'
+            ? ((inputValue || '').trim() || null)
           : current.mode === 'alert'
             ? undefined
             : true;
@@ -122,7 +139,8 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
     alert,
     confirm,
     prompt,
-  }), [alert, confirm, prompt]);
+    select,
+  }), [alert, confirm, prompt, select]);
 
   const messageElement = useMemo(() => {
     if (!dialog) {
@@ -157,9 +175,13 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
                 {dialog?.title}
               </h3>
               {dialog?.message && (
-                <p className="mt-1 text-sm text-muted-foreground leading-relaxed">
-                  {dialog?.message}
-                </p>
+                <div className="mt-1 text-sm text-muted-foreground leading-relaxed">
+                  {typeof dialog.message === 'string' ? (
+                    <p className="whitespace-pre-wrap">{dialog.message}</p>
+                  ) : (
+                    dialog.message
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -181,8 +203,41 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
             </div>
           )}
 
+          {(dialog?.mode === 'select') && (
+            <div className="px-5 py-4 space-y-2">
+              {dialog?.inputLabel && (
+                <label className="text-xs font-medium text-muted-foreground">
+                  {dialog.inputLabel}
+                </label>
+              )}
+              <div className="max-h-56 space-y-2 overflow-y-auto rounded-lg border border-[hsl(var(--chat-border,30_10%_90%))] bg-background p-2">
+                {(dialog.options || []).map((option) => {
+                  const selected = String(inputValue) === String(option.value);
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => setInputValue(String(option.value))}
+                      className={cn(
+                        'w-full rounded-lg border px-3 py-2 text-left transition-colors',
+                        selected
+                          ? 'border-[hsl(var(--chat-accent,28_41%_63%))] bg-[hsl(var(--chat-accent-soft,28_30%_95%))]'
+                          : 'border-[hsl(var(--chat-border,30_10%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] hover:bg-[hsl(var(--chat-accent-soft,28_30%_95%))]'
+                      )}
+                    >
+                      <div className="text-sm font-medium text-foreground">{option.label}</div>
+                      {option.description ? (
+                        <div className="mt-0.5 text-xs text-muted-foreground">{option.description}</div>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="px-5 py-3 border-t border-[hsl(var(--chat-border,30_10%_90%))] flex justify-end gap-2">
-            {(dialog?.mode === 'confirm' || dialog?.mode === 'prompt') && (
+            {(dialog?.mode === 'confirm' || dialog?.mode === 'prompt' || dialog?.mode === 'select') && (
               <button
                 type="button"
                 onClick={handleCancel}
@@ -194,12 +249,13 @@ export function AppDialogProvider({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={handleConfirm}
+              disabled={dialog?.mode === 'select' && !(inputValue || '').trim()}
               className={cn(
-                "px-3 py-2 rounded-lg text-sm font-medium transition-colors",
+                "px-3 py-2 rounded-lg text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                 style.confirmClass
               )}
             >
-              {dialog?.confirmText || (dialog?.mode === 'prompt' ? 'Submit' : 'Confirm')}
+              {dialog?.confirmText || (dialog?.mode === 'prompt' ? 'Submit' : dialog?.mode === 'select' ? 'Select' : 'Confirm')}
             </button>
           </div>
         </div>

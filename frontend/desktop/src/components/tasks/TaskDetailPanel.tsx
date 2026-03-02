@@ -33,6 +33,7 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { VideoReplayViewer } from '../replay/VideoReplayViewer';
 import { BookkeeperFlowDiagram } from './BookkeeperFlowDiagram';
 import { ExecutionTimeline } from './ExecutionTimeline';
+import { InsightsPanel } from '../growth/InsightsPanel';
 import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 import { createDocumentAccessUrl, type DocumentAccessUrlResponse } from '@/lib/api/documents';
 
@@ -468,11 +469,16 @@ export function TaskDetailPanel({
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<DocumentAccessUrlResponse[]>([]);
+  const [growthPostExpanded, setGrowthPostExpanded] = useState(false);
 
   useEffect(() => {
     // Reset managed-auth UI when switching tasks.
     setManagedAuthOpen(false);
     setManagedAuthUrl(null);
+  }, [task?.id]);
+
+  useEffect(() => {
+    setGrowthPostExpanded(false);
   }, [task?.id]);
 
   useEffect(() => {
@@ -507,6 +513,8 @@ export function TaskDetailPanel({
   const isEngineeringTask = detailsWorkspace === 'engineering';
   const growthPostUrl = extracted.original_post_url || extracted.raw?.source_url || null;
   const growthPostContent = extracted.post_content || extracted.raw?.content || null;
+  const growthPostText = String(growthPostContent || '').trim();
+  const growthPostCanExpand = growthPostText.length > 320;
   const growthComments: Array<{ author?: string; text?: string; score?: number; posted_ago?: string }> = Array.isArray(extracted.post_comments)
     ? extracted.post_comments
     : Array.isArray(extracted.raw?.comments)
@@ -527,6 +535,31 @@ export function TaskDetailPanel({
     extracted.comments_count ??
     extracted.raw?.num_comments ??
     (growthComments.length > 0 ? growthComments.length : null);
+  const growthSignalId = (() => {
+    const fromGrowthEntity =
+      String(extracted.growth_entity_type || '').toLowerCase().trim() === 'signal'
+        ? extracted.growth_entity_id
+        : null;
+    const candidates = [
+      fromGrowthEntity,
+      extracted.signal_id,
+      extracted.raw?.id,
+    ];
+    for (const candidate of candidates) {
+      const value = String(candidate || '').trim();
+      if (value) return value;
+    }
+    const rawTaskId = String(task?.id || '').trim();
+    const signalPrefix = 'growth-signal:';
+    if (rawTaskId.toLowerCase().startsWith(signalPrefix)) {
+      const value = rawTaskId.slice(signalPrefix.length).trim();
+      if (value) return value;
+    }
+    if (String(task?.type || '').toLowerCase().trim() === 'growth_signal' && rawTaskId && !rawTaskId.includes(':')) {
+      return rawTaskId;
+    }
+    return null;
+  })();
   const shouldFetchExecutionDetail =
     Boolean(task) && !String(task?.id || '').includes(':');
 
@@ -1175,6 +1208,12 @@ export function TaskDetailPanel({
                 <h4 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
                   Growth Signal Context
                 </h4>
+                {growthSignalId && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">AI Analysis</p>
+                    <InsightsPanel signalId={growthSignalId} />
+                  </div>
+                )}
                 {growthPostUrl && (
                   <a
                     href={String(growthPostUrl)}
@@ -1186,12 +1225,27 @@ export function TaskDetailPanel({
                     Open Original Post
                   </a>
                 )}
-                {growthPostContent && (
+                {growthPostText && (
                   <div className="rounded-lg border border-border bg-card p-3">
                     <p className="text-xs font-medium text-muted-foreground">Post</p>
-                    <p className="mt-1 text-sm text-foreground whitespace-pre-wrap">
-                      {String(growthPostContent)}
+                    <p
+                      className={cn(
+                        "mt-1 text-sm text-foreground whitespace-pre-wrap",
+                        !growthPostExpanded && growthPostCanExpand && "line-clamp-6"
+                      )}
+                    >
+                      {growthPostText}
                     </p>
+                    {growthPostCanExpand && !growthPostExpanded ? (
+                      <button
+                        type="button"
+                        onClick={() => setGrowthPostExpanded(true)}
+                        className="mt-2 text-xs font-semibold text-primary hover:underline"
+                        aria-label="Expand post content"
+                      >
+                        ...
+                      </button>
+                    ) : null}
                   </div>
                 )}
                 <div className="grid grid-cols-3 gap-2">

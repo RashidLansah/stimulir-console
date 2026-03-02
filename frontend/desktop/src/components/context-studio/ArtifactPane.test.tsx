@@ -182,7 +182,7 @@ describe('ArtifactPane', () => {
       try {
         render(<ArtifactPane artifact={makeArtifact({ content: '# Download me' })} {...defaultProps} />);
         fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
-        fireEvent.click(screen.getByText('Download as .md'));
+        fireEvent.click(screen.getByText('Download source (.md)'));
         expect(createObjectURL).toHaveBeenCalled();
         expect(revokeObjectURL).toHaveBeenCalledWith('blob:artifact');
       } finally {

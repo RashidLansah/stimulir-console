@@ -41,6 +41,8 @@ from app.api.v1.notifications import create_notification
 from app.services.signup_onboarding import (
     consume_signup_action_token,
     has_required_signup_details,
+    queue_admin_signup_review_notifications,
+    queue_signup_details_reminder,
     signup_action_error_message,
 )
 from pydantic import BaseModel, Field
@@ -406,6 +408,17 @@ class SignupRequestReviewRequest(BaseModel):
     approval_notes: str | None = None
 
 
+class SignupRequestNudgeResponse(BaseModel):
+    status: str
+    user_id: uuid.UUID
+    nudge_target: str
+    notifications_queued: int
+    details_reminder_count: int
+    details_last_reminder_at: datetime | None
+    admin_nudge_count: int
+    admin_last_nudged_at: datetime | None
+
+
 class ConsoleUserMembership(BaseModel):
     profile_id: uuid.UUID
     profile_name: str
@@ -750,6 +763,61 @@ async def reject_signup_request(
         actor=admin,
         approval_notes=request.approval_notes,
         source="admin_console",
+    )
+
+
+@router.post("/signup-requests/{user_id}/nudge", response_model=SignupRequestNudgeResponse)
+async def nudge_signup_request(
+    user_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(superadmin_only),
+):
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.signup_status != SignupStatus.PENDING_APPROVAL.value:
+        raise HTTPException(
+            status_code=400,
+            detail="Nudges are only available for pending signup requests",
+        )
+
+    if has_required_signup_details(user):
+        queued = await queue_admin_signup_review_notifications(db, user, reminder=True)
+        if queued <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail="No admin review reminder could be sent for this request",
+            )
+        await db.commit()
+        return SignupRequestNudgeResponse(
+            status="nudge_sent",
+            user_id=user.id,
+            nudge_target="admin_review",
+            notifications_queued=int(queued),
+            details_reminder_count=int(user.details_reminder_count or 0),
+            details_last_reminder_at=user.details_last_reminder_at,
+            admin_nudge_count=int(user.admin_nudge_count or 0),
+            admin_last_nudged_at=user.admin_last_nudged_at,
+        )
+
+    sent = await queue_signup_details_reminder(db, user)
+    if not sent:
+        raise HTTPException(
+            status_code=409,
+            detail="No user reminder could be sent for this request",
+        )
+    await db.commit()
+    return SignupRequestNudgeResponse(
+        status="nudge_sent",
+        user_id=user.id,
+        nudge_target="missing_details",
+        notifications_queued=1,
+        details_reminder_count=int(user.details_reminder_count or 0),
+        details_last_reminder_at=user.details_last_reminder_at,
+        admin_nudge_count=int(user.admin_nudge_count or 0),
+        admin_last_nudged_at=user.admin_last_nudged_at,
     )
 
 
@@ -2408,6 +2476,7 @@ async def _hard_delete_tasks_with_cleanup(
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
+    from app.models.finance_documents import FinanceDocument, IngestionRun
 
     recordings_deleted = 0
     traces_deleted = 0
@@ -2494,6 +2563,15 @@ async def _hard_delete_tasks_with_cleanup(
         BrowserSession.__table__.update()
         .where(BrowserSession.task_id.in_(task_ids))
         .values(task_id=None)
+    )
+    await db.execute(
+        FinanceDocument.__table__.update()
+        .where(FinanceDocument.task_id.in_(task_ids))
+        .values(task_id=None)
+    )
+    await db.execute(
+        IngestionRun.__table__.delete()
+        .where(IngestionRun.task_id.in_(task_ids))
     )
     await db.execute(
         Task.__table__.update()
@@ -2810,6 +2888,7 @@ async def admin_delete_single_task(
     from app.models.session import BrowserSession
     from app.models.browser_context import BrowserContextRequest, BrowserContextAuditLog
     from app.models.context import ContextRequest, ContextResponse
+    from app.models.finance_documents import FinanceDocument, IngestionRun
 
     # Verify business exists
     biz_result = await db.execute(select(BusinessProfile).where(BusinessProfile.id == business_id))
@@ -2948,6 +3027,15 @@ async def admin_delete_single_task(
                 BrowserSession.__table__.update()
                 .where(BrowserSession.task_id == tid)
                 .values(task_id=None)
+            )
+            await db.execute(
+                FinanceDocument.__table__.update()
+                .where(FinanceDocument.task_id == tid)
+                .values(task_id=None)
+            )
+            await db.execute(
+                IngestionRun.__table__.delete()
+                .where(IngestionRun.task_id == tid)
             )
 
         if notifications_deleted > 0:

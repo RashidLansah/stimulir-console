@@ -225,7 +225,7 @@ export function ChatMessage({
             </div>
           )}
 
-          {/* Reasoning block stays anchored above response text while streaming */}
+          {/* Reasoning block is shown only when we have actual reasoning/steps content. */}
           {(message.thinking || message.browserSteps) && (
             <ThinkingBlock
               thinking={message.thinking}

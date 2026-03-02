@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import html
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
@@ -23,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.api import deps
 from app.core.database import get_db
@@ -45,6 +47,8 @@ class NotionTarget(BaseModel):
     object: NotionObject
     title: Optional[str] = None
     url: Optional[str] = None
+    parent_kind: Optional[str] = None
+    parent_id: Optional[str] = None
 
 
 class CapabilitiesOut(BaseModel):
@@ -117,6 +121,22 @@ class ExecuteOut(BaseModel):
     error: Optional[str] = None
 
 
+class PublishArtifactIn(BaseModel):
+    business_profile_id: UUID
+    domain: Domain
+    artifact_title: str = Field(default="Generated artifact", min_length=1, max_length=2000)
+    artifact_type: str = Field(default="text/markdown", max_length=120)
+    artifact_content: str = Field(default="", max_length=120000)
+
+
+class PublishArtifactOut(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    url: Optional[str] = None
+    id: Optional[str] = None
+    error: Optional[str] = None
+
+
 def _extract_title(item: Dict[str, Any]) -> str:
     """Best-effort title extraction for Notion search results."""
     obj = str(item.get("object") or "")
@@ -140,6 +160,63 @@ def _extract_title(item: Dict[str, Any]) -> str:
                         return out.strip()
     # Fallback
     return (str(item.get("id") or "")[:8] or "Untitled").strip()
+
+
+def _extract_parent_meta(item: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    parent = item.get("parent")
+    if not isinstance(parent, dict):
+        return None, None
+
+    parent_type = str(parent.get("type") or "").strip().lower()
+    if parent_type == "workspace" or bool(parent.get("workspace")):
+        return "workspace", None
+
+    page_id = str(parent.get("page_id") or "").strip()
+    if not page_id and parent_type == "page_id":
+        page_id = str(parent.get("id") or "").strip()
+    if page_id:
+        return "page", page_id
+
+    database_id = str(parent.get("database_id") or "").strip()
+    if not database_id and parent_type == "database_id":
+        database_id = str(parent.get("id") or "").strip()
+    if database_id:
+        return "database", database_id
+
+    block_id = str(parent.get("block_id") or "").strip()
+    if not block_id and parent_type == "block_id":
+        block_id = str(parent.get("id") or "").strip()
+    if block_id:
+        return "block", block_id
+
+    return None, None
+
+
+def _normalize_destination_query(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    cleaned = re.sub(
+        r"(?i)\b(teamspace|workspace|page|pages|database|databases|notion)\b",
+        " ",
+        raw,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _dedupe_notion_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if not item_id or item_id in seen:
+            continue
+        seen.add(item_id)
+        out.append(item)
+    return out
 
 
 def _get_defaults_by_domain(cfg: EngineeringIntegrationConfig) -> Dict[str, NotionTarget]:
@@ -219,9 +296,28 @@ async def search_destinations(
 
     client = NotionMCPClient(integration_token=token)
     try:
-        raw = await client.search(payload.query, filter_type=payload.filter)
+        query_raw = str(payload.query or "").strip()
+        query_normalized = _normalize_destination_query(query_raw)
+        attempts: List[str] = []
+        if query_raw:
+            attempts.append(query_raw)
+        if query_normalized and query_normalized not in attempts:
+            attempts.append(query_normalized)
+        if query_raw:
+            attempts.append("")
+        if not attempts:
+            attempts.append("")
+
+        raw: List[Dict[str, Any]] = []
+        for attempt in attempts:
+            batch = await client.search(attempt, filter_type=payload.filter)
+            if batch:
+                raw = batch
+                break
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+    raw = _dedupe_notion_items(raw)
 
     results: List[NotionTarget] = []
     for item in raw[:20]:
@@ -230,12 +326,15 @@ async def search_destinations(
         obj = str(item.get("object") or "")
         if obj not in ("page", "database"):
             continue
+        parent_kind, parent_id = _extract_parent_meta(item)
         results.append(
             NotionTarget(
                 id=str(item.get("id") or ""),
                 object=obj,  # type: ignore[arg-type]
                 title=_extract_title(item),
                 url=str(item.get("url") or "") or None,
+                parent_kind=parent_kind,
+                parent_id=parent_id,
             )
         )
 
@@ -254,13 +353,14 @@ async def set_default_destination(
     if not cfg:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Notion integration not configured")
 
-    config = cfg.config if isinstance(cfg.config, dict) else {}
-    defaults = config.get("notion_defaults")
-    if not isinstance(defaults, dict):
-        defaults = {}
+    # Use fresh dict objects so SQLAlchemy reliably detects JSON updates.
+    config = dict(cfg.config) if isinstance(cfg.config, dict) else {}
+    defaults_raw = config.get("notion_defaults")
+    defaults = dict(defaults_raw) if isinstance(defaults_raw, dict) else {}
     defaults[payload.domain] = payload.target.model_dump(exclude_none=True)
     config["notion_defaults"] = defaults
     cfg.config = config
+    flag_modified(cfg, "config")
     await db.commit()
     await db.refresh(cfg)
     return SetDefaultOut(success=True, defaults_by_domain=_get_defaults_by_domain(cfg))
@@ -412,6 +512,23 @@ def _blocks_from_markdown(markdown: str) -> List[Dict[str, Any]]:
     return blocks
 
 
+def _artifact_content_to_markdown(artifact_type: str, artifact_content: str) -> str:
+    content = (artifact_content or "").strip()
+    if not content:
+        return ""
+    normalized = (artifact_type or "").strip().lower()
+    if normalized == "text/html":
+        text = re.sub(r"<[^>]+>", " ", content)
+        text = html.unescape(text)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:12000]
+    if normalized == "application/vnd.ant.mermaid":
+        return f"```mermaid\n{content}\n```"
+    if normalized == "application/vnd.ant.react":
+        return f"```tsx\n{content}\n```"
+    return content[:12000]
+
+
 def _coerce_properties_for_database(db_schema: Dict[str, Any], raw: Any) -> Dict[str, Any]:
     if not isinstance(db_schema, dict):
         return {}
@@ -547,3 +664,73 @@ async def execute_action(
     except Exception as exc:
         logger.warning("Notion execute failed: %s", exc)
         return ExecuteOut(success=False, error=str(exc))
+
+
+@router.post("/artifacts/publish", response_model=PublishArtifactOut)
+async def publish_artifact(
+    payload: PublishArtifactIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(deps.get_current_user),
+):
+    """Deterministically publish a chat artifact to the configured Notion destination."""
+    await check_business_access(db, payload.business_profile_id, current_user["id"])
+
+    cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
+    if not cfg or not cfg.enabled:
+        return PublishArtifactOut(success=False, error="Notion is not connected")
+
+    defaults = _get_defaults_by_domain(cfg)
+    target = defaults.get(payload.domain)
+    if not target:
+        return PublishArtifactOut(
+            success=False,
+            error=f"No default Notion destination configured for {payload.domain}. Use @notion to set one first.",
+        )
+
+    try:
+        token = _decrypted_token(cfg)
+    except Exception as exc:
+        return PublishArtifactOut(success=False, error=str(exc))
+
+    client = NotionMCPClient(integration_token=token)
+    page_title = (payload.artifact_title or "Generated artifact").strip()[:2000] or "Generated artifact"
+    body_markdown = _artifact_content_to_markdown(payload.artifact_type, payload.artifact_content)
+    children = _blocks_from_markdown(body_markdown)
+
+    try:
+        if target.object == "page":
+            created = await client.create_page(parent_id=target.id, title=page_title, children=children)
+            return PublishArtifactOut(
+                success=True,
+                message=f"Published to Notion page target: {page_title}",
+                url=str(created.get("url") or "") or None,
+                id=str(created.get("id") or "") or None,
+            )
+
+        if target.object == "database":
+            db_obj = await client.get_database(target.id)
+            schema_props = db_obj.get("properties") if isinstance(db_obj, dict) else None
+            title_key: Optional[str] = None
+            if isinstance(schema_props, dict):
+                for key, spec in schema_props.items():
+                    if isinstance(spec, dict) and spec.get("type") == "title":
+                        title_key = key
+                        break
+            if not title_key:
+                raise ValueError("Database title property not found")
+
+            properties: Dict[str, Any] = {
+                title_key: {"title": [{"text": {"content": page_title}}]},
+            }
+            created = await client.add_database_item(database_id=target.id, properties=properties, children=children)
+            return PublishArtifactOut(
+                success=True,
+                message=f"Published to Notion database: {page_title}",
+                url=str(created.get("url") or "") or None,
+                id=str(created.get("id") or "") or None,
+            )
+
+        return PublishArtifactOut(success=False, error="Unsupported Notion target type")
+    except Exception as exc:
+        logger.warning("Notion artifact publish failed: %s", exc)
+        return PublishArtifactOut(success=False, error=str(exc))

@@ -23,8 +23,16 @@ import type { RouteProp } from '@react-navigation/native';
 
 import type { OpsDomain } from '../lib/ops-domain';
 import type { RootStackParamList } from '../navigation/types';
-import type { AuditVideoEntry, Task, TaskExecutionDetail, TaskExecutionFlowStep, WorkerFlowSection } from '../types/api';
+import type {
+  AuditVideoEntry,
+  GrowthSignalInsight,
+  Task,
+  TaskExecutionDetail,
+  TaskExecutionFlowStep,
+  WorkerFlowSection,
+} from '../types/api';
 import {
+  analyzeGrowthSignals,
   completeBrowserContextTakeover,
   createDocumentAccessUrl,
   startBrowserContextTakeover,
@@ -33,6 +41,7 @@ import {
   fetchTaskById,
   getGrowthLead,
   getGrowthSignal,
+  getGrowthSignalInsight,
   qualifyGrowthSignal,
   unqualifyGrowthLead,
   updateGrowthLead,
@@ -62,6 +71,8 @@ type DetailFieldRow = {
   key: string;
   label: string;
   value: string;
+  icon?: IconName;
+  valueTone?: 'default' | 'urgent' | 'high' | 'normal' | 'low' | 'muted';
 };
 
 type ToolItem = {
@@ -249,6 +260,55 @@ function buildExtractedRows(task: Task): DetailFieldRow[] {
   return fallback;
 }
 
+function buildEngineeringIssueRows(task: Task): DetailFieldRow[] {
+  const extracted = (task.extracted_data || {}) as Record<string, unknown>;
+  const linear = (extracted.linear && typeof extracted.linear === 'object'
+    ? extracted.linear
+    : {}) as Record<string, unknown>;
+  const rows: DetailFieldRow[] = [];
+
+  const identifier = String(linear.identifier || extracted.vendor || '').trim();
+  const state = String(linear.state || extracted.category || '').trim();
+  const priorityRaw = typeof linear.priority === 'number' ? linear.priority : Number(linear.priority);
+  const team = String(
+    (linear.team && typeof linear.team === 'object'
+      ? (linear.team as Record<string, unknown>).name
+      : '') || ''
+  ).trim();
+  const project = String(
+    (linear.project && typeof linear.project === 'object'
+      ? (linear.project as Record<string, unknown>).name
+      : '') || ''
+  ).trim();
+  const assignee = String(
+    (linear.assignee && typeof linear.assignee === 'object'
+      ? (linear.assignee as Record<string, unknown>).name || (linear.assignee as Record<string, unknown>).email
+      : '') || ''
+  ).trim();
+  const updatedAt = String(linear.updated_at || extracted.date || '').trim();
+  const createdAt = String(linear.created_at || '').trim();
+
+  if (identifier) rows.push({ key: 'identifier', icon: 'tag', label: 'Identifier', value: identifier });
+  if (state) rows.push({ key: 'state', icon: 'tag', label: 'State', value: state });
+
+  if (Number.isFinite(priorityRaw)) {
+    const p = Math.round(priorityRaw);
+    if (p === 1) rows.push({ key: 'priority', icon: 'minus', label: 'Priority', value: 'Urgent', valueTone: 'urgent' });
+    else if (p === 2) rows.push({ key: 'priority', icon: 'minus', label: 'Priority', value: 'High', valueTone: 'high' });
+    else if (p === 3) rows.push({ key: 'priority', icon: 'minus', label: 'Priority', value: 'Normal', valueTone: 'normal' });
+    else if (p === 4) rows.push({ key: 'priority', icon: 'minus', label: 'Priority', value: 'Low', valueTone: 'low' });
+    else rows.push({ key: 'priority', icon: 'minus', label: 'Priority', value: 'None', valueTone: 'muted' });
+  }
+
+  if (team) rows.push({ key: 'team', icon: 'building-2', label: 'Team', value: team });
+  if (project) rows.push({ key: 'project', icon: 'layers', label: 'Project', value: project });
+  if (assignee) rows.push({ key: 'assignee', icon: 'tag', label: 'Assignee', value: assignee });
+  if (updatedAt) rows.push({ key: 'updated', icon: 'calendar', label: 'Updated', value: formatDateTime(updatedAt) || updatedAt });
+  if (createdAt) rows.push({ key: 'created', icon: 'calendar', label: 'Created', value: formatDateTime(createdAt) || createdAt });
+
+  return rows;
+}
+
 function collectEvidenceDocumentIds(extracted: Record<string, unknown>): string[] {
   const ids: string[] = [];
   const pushIfPresent = (value: unknown) => {
@@ -432,6 +492,37 @@ function normalizeSignalSource(value: string): string | null {
   return allowed.has(resolved) ? resolved : null;
 }
 
+function isInsightMissingError(error: unknown): boolean {
+  const message =
+    error && typeof error === 'object' && 'message' in error
+      ? String((error as any).message || '')
+      : String(error || '');
+  const lower = message.toLowerCase();
+  return lower.includes('404') || lower.includes('no insight found');
+}
+
+function formatInsightAction(action: string): string {
+  const normalized = String(action || '').trim().toLowerCase();
+  if (!normalized) return 'Monitor';
+  return normalized.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function insightActionColors(action: string): { bg: string; border: string; text: string } {
+  const normalized = String(action || '').trim().toLowerCase();
+  if (normalized === 'respond') return { bg: colors.successSoft, border: colors.successBorder, text: colors.success };
+  if (normalized === 'qualify') return { bg: '#dbeafe', border: '#bfdbfe', text: '#1d4ed8' };
+  if (normalized === 'ignore') return { bg: colors.secondary, border: colors.border, text: colors.mutedForeground };
+  return { bg: colors.warningSoft, border: colors.warningBorder, text: colors.warning };
+}
+
+function insightSeverityColor(severity: string | undefined): string {
+  const normalized = String(severity || '').trim().toLowerCase();
+  if (normalized === 'critical') return colors.reject;
+  if (normalized === 'high') return '#ea580c';
+  if (normalized === 'low') return colors.success;
+  return '#d97706';
+}
+
 function buildToolItems(domain: OpsDomain, query: string): ToolItem[] {
   const tools: ToolItem[] = [
     {
@@ -452,10 +543,10 @@ function buildToolItems(domain: OpsDomain, query: string): ToolItem[] {
 
   if (domain === 'finance') {
     tools.push({
-      id: 'xero',
-      name: 'Xero',
-      handle: '@xero',
-      desc: 'Accounting and invoices',
+      id: 'accounting',
+      name: 'Accounting',
+      handle: '@accounting',
+      desc: 'Use connected accounting integration context',
       icon: 'file-text',
     });
   }
@@ -691,6 +782,12 @@ export function TaskDetailScreen() {
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<DocumentAccessUrlResponse[]>([]);
+  const [growthInsight, setGrowthInsight] = useState<GrowthSignalInsight | null>(null);
+  const [growthInsightLoading, setGrowthInsightLoading] = useState(false);
+  const [growthInsightAnalyzing, setGrowthInsightAnalyzing] = useState(false);
+  const [growthInsightError, setGrowthInsightError] = useState<string | null>(null);
+  const [growthInsightExpanded, setGrowthInsightExpanded] = useState(false);
+  const [growthPostExpanded, setGrowthPostExpanded] = useState(false);
   const askInputRef = useRef<TextInput | null>(null);
 
   const toolItems = useMemo(() => buildToolItems(activeDomain, toolQuery), [activeDomain, toolQuery]);
@@ -769,9 +866,110 @@ export function TaskDetailScreen() {
     setTakeoverLoading(false);
     setTakeoverMessage(null);
     setTakeoverError(null);
+    setGrowthPostExpanded(false);
   }, [entity.id]);
 
   const taskWorkspace: TaskDetailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
+  const growthSignalId = useMemo(() => {
+    if (!task) return null;
+    if (entity.kind === 'growth-signal' && entity.id) return entity.id;
+
+    const extracted = (task.extracted_data || {}) as Record<string, any>;
+    const fromGrowthEntity =
+      String(extracted.growth_entity_type || '').toLowerCase().trim() === 'signal'
+        ? extracted.growth_entity_id
+        : null;
+    const candidates = [fromGrowthEntity, extracted.signal_id, extracted.raw?.id];
+    for (const candidate of candidates) {
+      const value = String(candidate || '').trim();
+      if (value) return value;
+    }
+
+    const taskId = String(task.id || '').trim();
+    const signalPrefix = 'growth-signal:';
+    if (taskId.toLowerCase().startsWith(signalPrefix)) {
+      const value = taskId.slice(signalPrefix.length).trim();
+      if (value) return value;
+    }
+    if (String(task.task_type || '').toLowerCase().trim() === 'growth_signal' && taskId && !taskId.includes(':')) {
+      return taskId;
+    }
+    return null;
+  }, [entity.id, entity.kind, task]);
+
+  const fetchGrowthInsight = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}): Promise<GrowthSignalInsight | null> => {
+      if (!growthSignalId) {
+        setGrowthInsight(null);
+        setGrowthInsightError(null);
+        if (!silent) setGrowthInsightLoading(false);
+        return null;
+      }
+
+      if (!silent) setGrowthInsightLoading(true);
+      setGrowthInsightError(null);
+      try {
+        const insight = await getGrowthSignalInsight(growthSignalId);
+        setGrowthInsight(insight);
+        setGrowthInsightExpanded(true);
+        return insight;
+      } catch (err) {
+        if (isInsightMissingError(err)) {
+          setGrowthInsight(null);
+          return null;
+        }
+        const message =
+          err && typeof err === 'object' && 'message' in err
+            ? String((err as any).message)
+            : 'Failed to load AI analysis.';
+        setGrowthInsightError(message);
+        return null;
+      } finally {
+        if (!silent) setGrowthInsightLoading(false);
+      }
+    },
+    [growthSignalId]
+  );
+
+  const handleAnalyzeGrowthSignal = useCallback(async () => {
+    if (!growthSignalId || growthInsightAnalyzing) return;
+    setGrowthInsightAnalyzing(true);
+    setGrowthInsightError(null);
+    try {
+      await analyzeGrowthSignals([growthSignalId]);
+      let resolved: GrowthSignalInsight | null = null;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1200 : 1800));
+        // eslint-disable-next-line no-await-in-loop
+        resolved = await fetchGrowthInsight({ silent: true });
+        if (resolved) break;
+      }
+      if (!resolved) {
+        setGrowthInsightError('Analysis queued. It may take a few seconds to appear.');
+      }
+    } catch (err) {
+      const message =
+        err && typeof err === 'object' && 'message' in err
+          ? String((err as any).message)
+          : 'Failed to trigger analysis.';
+      setGrowthInsightError(message);
+    } finally {
+      setGrowthInsightAnalyzing(false);
+    }
+  }, [fetchGrowthInsight, growthInsightAnalyzing, growthSignalId]);
+
+  useEffect(() => {
+    const shouldLoad = taskWorkspace === 'growth-signal' && !!growthSignalId;
+    if (!shouldLoad) {
+      setGrowthInsight(null);
+      setGrowthInsightError(null);
+      setGrowthInsightLoading(false);
+      setGrowthInsightAnalyzing(false);
+      return;
+    }
+    void fetchGrowthInsight();
+  }, [fetchGrowthInsight, growthSignalId, taskWorkspace]);
 
   const handleEditFieldChange = useCallback((field: keyof TaskEditFormState, value: string) => {
     setEditForm((prev) => (prev ? { ...prev, [field]: value } : prev));
@@ -803,11 +1001,15 @@ export function TaskDetailScreen() {
           category: editForm.category,
           date: editForm.date,
           description: editForm.description,
-          currency: editForm.currency,
         };
-        if (editForm.amount.trim()) {
-          const amountNum = Number(editForm.amount);
-          if (Number.isFinite(amountNum)) patchedExtracted.amount = amountNum;
+        if (taskWorkspace === 'finance') {
+          patchedExtracted.currency = editForm.currency;
+          if (editForm.amount.trim()) {
+            const amountNum = Number(editForm.amount);
+            if (Number.isFinite(amountNum)) patchedExtracted.amount = amountNum;
+          } else {
+            patchedExtracted.amount = null;
+          }
         }
         setTask({ ...task, summary: editForm.summary, extracted_data: patchedExtracted });
         setEditOpen(false);
@@ -823,7 +1025,7 @@ export function TaskDetailScreen() {
           date: normalizeOptionalText(editForm.date),
           description: normalizeOptionalText(editForm.description),
         };
-        if (taskWorkspace !== 'engineering') {
+        if (taskWorkspace === 'finance') {
           const rawAmount = editForm.amount.trim();
           if (rawAmount === '') {
             payload.amount = null;
@@ -984,11 +1186,73 @@ export function TaskDetailScreen() {
   const bottomReserved = compactUi ? 248 : 270;
   const confidence = clamp(task?.confidence_score);
   const isHighConf = confidence >= 70;
+  const showFinanceAmount = taskWorkspace === 'finance';
+  const showAuthStateCard = taskWorkspace === 'finance' || taskWorkspace === 'engineering';
+  const showExtractedData = taskWorkspace !== 'engineering' && taskWorkspace !== 'growth-lead';
   const amount = task ? amountLabel(task) : '';
   const statusColors = statusPillColors(task?.status || 'pending');
   const eventTime = formatDateTime(task?.created_at || task?.verified_at || null);
   const extractedRows = task ? buildExtractedRows(task) : [];
+  const engineeringIssueRows = taskWorkspace === 'engineering' && task ? buildEngineeringIssueRows(task) : [];
   const extracted = (task?.extracted_data || {}) as Record<string, unknown>;
+  const linearUrl =
+    extracted.linear && typeof extracted.linear === 'object'
+      ? String((extracted.linear as Record<string, unknown>).url || '').trim()
+      : '';
+  const engineeringDescription =
+    taskWorkspace === 'engineering'
+      ? String(extracted.description || '').trim()
+      : '';
+  const engineeringExternalUrl =
+    taskWorkspace === 'engineering'
+      ? String(extracted.external_url || linearUrl || '').trim()
+      : '';
+  const extractedRaw = extracted.raw && typeof extracted.raw === 'object' ? (extracted.raw as Record<string, unknown>) : null;
+  const extractedRawEngagement =
+    extractedRaw?.engagement && typeof extractedRaw.engagement === 'object'
+      ? (extractedRaw.engagement as Record<string, unknown>)
+      : null;
+  const growthPostUrl = String(extracted.original_post_url || extractedRaw?.source_url || '').trim();
+  const growthPostContent = String(extracted.post_content || extractedRaw?.content || extractedRaw?.title || '').trim();
+  const growthPostCanExpand = growthPostContent.length > 320;
+  const growthCommentsRaw = Array.isArray(extracted.post_comments)
+    ? extracted.post_comments
+    : Array.isArray(extractedRaw?.comments)
+      ? extractedRaw.comments
+      : [];
+  const growthComments = growthCommentsRaw
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const row = item as Record<string, unknown>;
+      const text = String(row.text || '').trim();
+      if (!text) return null;
+      return {
+        author: String(row.author || 'Unknown author').trim(),
+        postedAgo: String(row.posted_ago || '').trim(),
+        text,
+      };
+    })
+    .filter((value): value is { author: string; postedAgo: string; text: string } => Boolean(value));
+  const growthImpressions =
+    extracted.impressions ??
+    extractedRawEngagement?.impressions ??
+    extractedRaw?.impressions ??
+    extractedRaw?.views ??
+    null;
+  const growthReactions =
+    extracted.reactions ??
+    extractedRawEngagement?.likes ??
+    extractedRaw?.score ??
+    null;
+  const growthCommentsCount =
+    extracted.comments_count ??
+    extractedRaw?.num_comments ??
+    (growthComments.length > 0 ? growthComments.length : null);
+  const insightActionTone = insightActionColors(growthInsight?.recommended_action || '');
+  const insightIntentScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(growthInsight?.intent_score || 0)))
+  );
   const attachmentDocIds = collectEvidenceDocumentIds(extracted);
   const attachmentSignature = attachmentDocIds.join('|');
   const authState = String(executionDetail?.auth_state || extracted.auth_state || 'unknown')
@@ -1266,10 +1530,12 @@ export function TaskDetailScreen() {
             ) : null}
           </View>
 
-          <View style={styles.amountCard}>
-            <Text style={styles.amountLabel}>Amount</Text>
-            <Text style={styles.amountValue}>{amount || '—'}</Text>
-          </View>
+          {showFinanceAmount ? (
+            <View style={styles.amountCard}>
+              <Text style={styles.amountLabel}>Amount</Text>
+              <Text style={styles.amountValue}>{amount || '—'}</Text>
+            </View>
+          ) : null}
 
           <View style={styles.confCard}>
             <View style={styles.confHeader}>
@@ -1298,6 +1564,7 @@ export function TaskDetailScreen() {
             </View>
           ) : null}
 
+          {showAuthStateCard ? (
           <View style={styles.authCard}>
             <Text style={styles.sectionLabel}>AUTH STATE</Text>
             <View style={styles.authStateRow}>
@@ -1389,19 +1656,309 @@ export function TaskDetailScreen() {
               </View>
             ) : null}
           </View>
+          ) : null}
 
-          <Text style={styles.sectionLabel}>EXTRACTED DATA</Text>
-          <View style={styles.dataCard}>
-            {extractedRows.map((row, index) => (
-              <View key={`${row.key}-${index}`} style={[styles.dataRow, index === extractedRows.length - 1 && styles.dataRowLast]}>
-                <View style={styles.dataRowLeft}>
-                  <Icon name="file-text" size={16} color={colors.mutedForeground} />
-                  <Text style={styles.dataRowLabel}>{row.label}</Text>
+          {taskWorkspace === 'growth-signal' ? (
+            <View style={styles.growthInsightCard}>
+              <Text style={styles.sectionLabel}>AI ANALYSIS</Text>
+
+              {!growthInsight ? (
+                <View style={styles.growthInsightEmptyRow}>
+                  <View style={styles.growthInsightEmptyLeft}>
+                    {growthInsightLoading || growthInsightAnalyzing ? (
+                      <ActivityIndicator size="small" color={colors.mutedForeground} />
+                    ) : (
+                      <Icon name="zap" size={14} color={colors.mutedForeground} />
+                    )}
+                    <Text style={styles.growthInsightEmptyText}>
+                      {growthInsightLoading ? 'Loading AI analysis...' : 'No AI analysis yet'}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.growthAnalyzeBtn, (growthInsightLoading || growthInsightAnalyzing) && styles.growthAnalyzeBtnDisabled]}
+                    onPress={() => void handleAnalyzeGrowthSignal()}
+                    disabled={growthInsightLoading || growthInsightAnalyzing || !growthSignalId}
+                  >
+                    {growthInsightAnalyzing ? (
+                      <ActivityIndicator size="small" color={colors.primaryForeground} />
+                    ) : (
+                      <Icon name="zap" size={12} color={colors.primaryForeground} />
+                    )}
+                    <Text style={styles.growthAnalyzeBtnText}>
+                      {growthInsightAnalyzing ? 'Analyzing...' : 'Analyze'}
+                    </Text>
+                  </TouchableOpacity>
                 </View>
-                <Text style={styles.dataRowValue} numberOfLines={2}>{row.value}</Text>
+              ) : null}
+
+              {growthInsightError ? (
+                <Text style={styles.growthInsightErrorText}>{growthInsightError}</Text>
+              ) : null}
+
+              {growthInsight ? (
+                <View style={styles.growthInsightResultWrap}>
+                  <View style={styles.growthInsightHeader}>
+                    <Text style={styles.growthInsightHeaderLabel}>Latest Analysis</Text>
+                    <TouchableOpacity
+                      style={[styles.growthAnalyzeBtn, styles.growthAnalyzeBtnSmall, growthInsightAnalyzing && styles.growthAnalyzeBtnDisabled]}
+                      onPress={() => void handleAnalyzeGrowthSignal()}
+                      disabled={growthInsightAnalyzing || !growthSignalId}
+                    >
+                      {growthInsightAnalyzing ? (
+                        <ActivityIndicator size="small" color={colors.primaryForeground} />
+                      ) : (
+                        <Icon name="refresh-cw" size={12} color={colors.primaryForeground} />
+                      )}
+                      <Text style={styles.growthAnalyzeBtnText}>Re-analyze</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <View style={styles.growthInsightPanel}>
+                    <TouchableOpacity
+                      style={styles.growthInsightSummaryRow}
+                      activeOpacity={0.85}
+                      onPress={() => setGrowthInsightExpanded((prev) => !prev)}
+                    >
+                      <View style={styles.growthInsightSummaryLeft}>
+                        <Icon name="zap" size={15} color={insightIntentScore >= 70 ? colors.success : colors.warning} />
+                        <Text style={styles.growthInsightIntentText}>Intent {insightIntentScore}</Text>
+                        <View
+                          style={[
+                            styles.growthInsightActionPill,
+                            {
+                              backgroundColor: insightActionTone.bg,
+                              borderColor: insightActionTone.border,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.growthInsightActionText, { color: insightActionTone.text }]}>
+                            {formatInsightAction(growthInsight.recommended_action)}
+                          </Text>
+                        </View>
+                        {Array.isArray(growthInsight.pain_points) && growthInsight.pain_points.length > 0 ? (
+                          <Text style={styles.growthInsightMetaText}>
+                            {growthInsight.pain_points.length} pain point{growthInsight.pain_points.length > 1 ? 's' : ''}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Icon name={growthInsightExpanded ? 'chevron-down' : 'chevron-right'} size={16} color={colors.mutedForeground} />
+                    </TouchableOpacity>
+
+                    {growthInsightExpanded ? (
+                      <View style={styles.growthInsightBody}>
+                        {growthInsight.action_rationale ? (
+                          <Text style={styles.growthInsightRationaleText}>
+                            Why {formatInsightAction(growthInsight.recommended_action)}: {growthInsight.action_rationale}
+                          </Text>
+                        ) : null}
+
+                        {Array.isArray(growthInsight.pain_points) && growthInsight.pain_points.length > 0 ? (
+                          <View style={styles.growthInsightSection}>
+                            <Text style={styles.growthInsightSectionTitle}>Pain Points</Text>
+                            {growthInsight.pain_points.slice(0, 5).map((point, idx) => (
+                              <View key={`${growthInsight.id}-pain-${idx}`} style={styles.growthInsightPainRow}>
+                                <View
+                                  style={[
+                                    styles.growthInsightPainDot,
+                                    { backgroundColor: insightSeverityColor(point?.severity) },
+                                  ]}
+                                />
+                                <View style={styles.growthInsightPainBody}>
+                                  <Text style={styles.growthInsightPainText}>{String(point?.pain || '')}</Text>
+                                  {point?.matched_trigger ? (
+                                    <Text style={styles.growthInsightPainMatch}>
+                                      Matches: {String(point.matched_trigger)}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                              </View>
+                            ))}
+                          </View>
+                        ) : null}
+
+                        {growthInsight.suggested_response ? (
+                          <View style={styles.growthInsightSection}>
+                            <Text style={styles.growthInsightSectionTitle}>Draft Response</Text>
+                            <Text style={styles.growthInsightResponseText}>{String(growthInsight.suggested_response)}</Text>
+                            {growthInsight.response_rationale ? (
+                              <Text style={styles.growthInsightSubtleText}>{String(growthInsight.response_rationale)}</Text>
+                            ) : null}
+                          </View>
+                        ) : null}
+
+                        {Array.isArray(growthInsight.content_opportunities) && growthInsight.content_opportunities.length > 0 ? (
+                          <View style={styles.growthInsightSection}>
+                            <Text style={styles.growthInsightSectionTitle}>Content Opportunities</Text>
+                            {growthInsight.content_opportunities.slice(0, 4).map((opportunity, idx) => (
+                              <Text key={`${growthInsight.id}-op-${idx}`} style={styles.growthInsightOpportunityText}>
+                                {String(opportunity?.format || 'item').replace(/_/g, ' ').toUpperCase()} · {String(opportunity?.topic || '')}
+                              </Text>
+                            ))}
+                          </View>
+                        ) : null}
+
+                        {Array.isArray(growthInsight.trend_tags) && growthInsight.trend_tags.length > 0 ? (
+                          <View style={styles.growthTagWrap}>
+                            {growthInsight.trend_tags.slice(0, 8).map((tag, idx) => (
+                              <View key={`${growthInsight.id}-tag-${idx}`} style={styles.growthTagChip}>
+                                <Text style={styles.growthTagText}>#{String(tag || '')}</Text>
+                              </View>
+                            ))}
+                          </View>
+                        ) : null}
+
+                        <Text style={styles.growthInsightSubtleText}>
+                          Analyzed {formatDateTime(growthInsight.created_at)}
+                          {typeof growthInsight.analysis_duration_ms === 'number'
+                            ? ` (${(growthInsight.analysis_duration_ms / 1000).toFixed(1)}s)`
+                            : ''}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {taskWorkspace === 'growth-signal' ? (
+            <View style={styles.growthSignalContextCard}>
+              <Text style={styles.sectionLabel}>GROWTH SIGNAL CONTEXT</Text>
+              {growthPostUrl ? (
+                <TouchableOpacity
+                  style={styles.growthPostLink}
+                  onPress={() => void openExternalUrl(growthPostUrl, 'Cannot open original post')}
+                >
+                  <Icon name="link" size={14} color={colors.primary} />
+                  <Text style={styles.growthPostLinkText} numberOfLines={1}>Open Original Post</Text>
+                </TouchableOpacity>
+              ) : null}
+
+              {growthPostContent ? (
+                <View style={styles.growthPostBodyCard}>
+                  <Text style={styles.growthPostBodyTitle}>Post</Text>
+                  <Text
+                    style={styles.growthPostBodyText}
+                    numberOfLines={!growthPostExpanded && growthPostCanExpand ? 8 : undefined}
+                  >
+                    {growthPostContent}
+                  </Text>
+                  {growthPostCanExpand ? (
+                    <TouchableOpacity
+                      style={styles.growthPostExpandBtn}
+                      onPress={() => setGrowthPostExpanded((prev) => !prev)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={growthPostExpanded ? styles.growthPostCollapseText : styles.growthPostExpandText}>
+                        {growthPostExpanded ? 'Show less' : '...'}
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              ) : null}
+
+              <View style={styles.growthMetricRow}>
+                <View style={styles.growthMetricCard}>
+                  <Text style={styles.growthMetricLabel}>Impressions</Text>
+                  <Text style={styles.growthMetricValue}>{String(growthImpressions ?? 'N/A')}</Text>
+                </View>
+                <View style={styles.growthMetricCard}>
+                  <Text style={styles.growthMetricLabel}>Reactions</Text>
+                  <Text style={styles.growthMetricValue}>{String(growthReactions ?? 'N/A')}</Text>
+                </View>
+                <View style={styles.growthMetricCard}>
+                  <Text style={styles.growthMetricLabel}>Comments</Text>
+                  <Text style={styles.growthMetricValue}>{String(growthCommentsCount ?? 'N/A')}</Text>
+                </View>
               </View>
-            ))}
-          </View>
+
+              {growthComments.length > 0 ? (
+                <View style={styles.growthCommentsWrap}>
+                  <Text style={styles.growthCommentsTitle}>Top Comments</Text>
+                  {growthComments.slice(0, 5).map((comment, idx) => (
+                    <View key={`growth-comment-${idx}`} style={styles.growthCommentRow}>
+                      <View style={styles.growthCommentMeta}>
+                        <Text style={styles.growthCommentAuthor} numberOfLines={1}>{comment.author || 'Unknown author'}</Text>
+                        {comment.postedAgo ? <Text style={styles.growthCommentAgo}>{comment.postedAgo}</Text> : null}
+                      </View>
+                      <Text style={styles.growthCommentText}>{comment.text}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {taskWorkspace === 'engineering' ? (
+            <>
+              <Text style={styles.sectionLabel}>LINEAR ISSUE</Text>
+              <View style={styles.dataCard}>
+                {engineeringIssueRows.map((row, index) => (
+                  <View key={`${row.key}-${index}`} style={[styles.dataRow, index === engineeringIssueRows.length - 1 && styles.dataRowLast]}>
+                    <View style={styles.dataRowLeft}>
+                      <Icon name={row.icon || 'file-text'} size={16} color={colors.mutedForeground} />
+                      <Text style={styles.dataRowLabel}>{row.label}</Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.dataRowValue,
+                        row.valueTone === 'urgent'
+                          ? styles.dataRowValueUrgent
+                          : row.valueTone === 'high'
+                            ? styles.dataRowValueHigh
+                            : row.valueTone === 'normal'
+                              ? styles.dataRowValueNormal
+                              : row.valueTone === 'low'
+                                ? styles.dataRowValueLow
+                                : row.valueTone === 'muted'
+                                  ? styles.dataRowValueMutedTone
+                                  : null,
+                      ]}
+                      numberOfLines={2}
+                    >
+                      {row.value}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+
+              {engineeringDescription ? (
+                <View style={styles.engineeringDescriptionCard}>
+                  <Text style={styles.engineeringDescriptionLabel}>DESCRIPTION</Text>
+                  <Text style={styles.engineeringDescriptionText}>{engineeringDescription}</Text>
+                </View>
+              ) : null}
+
+              {engineeringExternalUrl ? (
+                <TouchableOpacity
+                  style={styles.engineeringExternalLink}
+                  onPress={() => void openExternalUrl(engineeringExternalUrl, 'Cannot open issue link')}
+                >
+                  <Icon name="link" size={14} color={colors.foreground} />
+                  <Text style={styles.engineeringExternalLinkText} numberOfLines={1}>
+                    Open in Linear
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
+            </>
+          ) : null}
+
+          {showExtractedData ? (
+            <>
+              <Text style={styles.sectionLabel}>EXTRACTED DATA</Text>
+              <View style={styles.dataCard}>
+                {extractedRows.map((row, index) => (
+                  <View key={`${row.key}-${index}`} style={[styles.dataRow, index === extractedRows.length - 1 && styles.dataRowLast]}>
+                    <View style={styles.dataRowLeft}>
+                      <Icon name={row.icon || 'file-text'} size={16} color={colors.mutedForeground} />
+                      <Text style={styles.dataRowLabel}>{row.label}</Text>
+                    </View>
+                    <Text style={styles.dataRowValue} numberOfLines={2}>{row.value}</Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          ) : null}
 
           {attachmentDocIds.length > 0 ? (
             <>
@@ -1761,7 +2318,7 @@ export function TaskDetailScreen() {
                         placeholder="YYYY-MM-DD or ISO timestamp"
                         autoCapitalize="none"
                       />
-                      {taskWorkspace !== 'engineering' ? (
+                      {showFinanceAmount ? (
                         <View style={styles.editRow}>
                           <View style={styles.editCol}>
                             <EditField
@@ -2235,6 +2792,200 @@ const styles = StyleSheet.create({
     flex: 1,
   },
 
+  growthInsightCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+  },
+  growthInsightHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  growthInsightHeaderLabel: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
+  growthInsightResultWrap: { gap: spacing.sm },
+  growthInsightEmptyRow: {
+    minHeight: 44,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  growthInsightEmptyLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flex: 1, minWidth: 0 },
+  growthAnalyzeBtn: {
+    minHeight: 32,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.foreground,
+    backgroundColor: colors.foreground,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+  },
+  growthAnalyzeBtnSmall: {
+    minHeight: 28,
+    paddingHorizontal: spacing.xs,
+  },
+  growthAnalyzeBtnDisabled: { opacity: 0.7 },
+  growthAnalyzeBtnText: { ...typography.caption, color: colors.primaryForeground, fontWeight: '700' },
+  growthInsightLoadingRow: {
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  growthInsightLoadingText: { ...typography.caption, color: colors.mutedForeground },
+  growthInsightEmptyText: { ...typography.body, color: colors.mutedForeground, flexShrink: 1 },
+  growthInsightErrorText: { ...typography.caption, color: colors.reject },
+  growthInsightPanel: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    overflow: 'hidden',
+  },
+  growthInsightSummaryRow: {
+    minHeight: 42,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  growthInsightSummaryLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  growthInsightIntentText: { ...typography.bodyStrong, color: colors.foreground, fontSize: 13, lineHeight: 18 },
+  growthInsightActionPill: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    minHeight: 22,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthInsightActionText: { ...typography.caption, fontSize: 11, lineHeight: 14, fontWeight: '700' },
+  growthInsightMetaText: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 14 },
+  growthInsightBody: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.sm,
+  },
+  growthInsightRationaleText: { ...typography.body, color: colors.mutedForeground },
+  growthInsightSection: { gap: spacing.xs },
+  growthInsightSectionTitle: { ...typography.caption, color: colors.foreground, fontWeight: '700', letterSpacing: 0.4 },
+  growthInsightPainRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.xs },
+  growthInsightPainDot: { width: 8, height: 8, borderRadius: radii.pill, marginTop: 6 },
+  growthInsightPainBody: { flex: 1, minWidth: 0, gap: 2 },
+  growthInsightPainText: { ...typography.bodyStrong, color: colors.foreground, fontSize: 13, lineHeight: 18 },
+  growthInsightPainMatch: { ...typography.caption, color: colors.primary, fontSize: 11, lineHeight: 14 },
+  growthInsightResponseText: { ...typography.body, color: colors.foreground },
+  growthInsightSubtleText: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 15 },
+  growthInsightOpportunityText: { ...typography.caption, color: colors.foreground, fontSize: 12, lineHeight: 16 },
+  growthTagWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  growthTagChip: {
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    backgroundColor: colors.warningSoft,
+    minHeight: 20,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  growthTagText: { ...typography.caption, color: colors.foreground, fontSize: 11, lineHeight: 14 },
+
+  growthSignalContextCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+  },
+  growthPostLink: {
+    minHeight: 30,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  growthPostLinkText: { ...typography.caption, color: colors.primary, fontWeight: '700', flex: 1 },
+  growthPostBodyCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  growthPostBodyTitle: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
+  growthPostBodyText: { ...typography.body, color: colors.foreground },
+  growthPostExpandBtn: {
+    marginTop: spacing.xs,
+    alignSelf: 'flex-start',
+    paddingHorizontal: spacing.xs,
+    paddingVertical: 2,
+  },
+  growthPostExpandText: { ...typography.bodyStrong, color: colors.primary, fontSize: 16, lineHeight: 18 },
+  growthPostCollapseText: { ...typography.caption, color: colors.primary, fontWeight: '700' },
+  growthMetricRow: { flexDirection: 'row', gap: spacing.xs },
+  growthMetricCard: {
+    flex: 1,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: 2,
+  },
+  growthMetricLabel: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 14 },
+  growthMetricValue: { ...typography.bodyStrong, color: colors.foreground, fontSize: 16, lineHeight: 22 },
+  growthCommentsWrap: { gap: spacing.xs },
+  growthCommentsTitle: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700' },
+  growthCommentRow: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    gap: spacing.xs,
+  },
+  growthCommentMeta: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.xs },
+  growthCommentAuthor: { ...typography.caption, color: colors.mutedForeground, flex: 1, fontSize: 11, lineHeight: 14 },
+  growthCommentAgo: { ...typography.caption, color: colors.mutedForeground, fontSize: 11, lineHeight: 14 },
+  growthCommentText: { ...typography.body, color: colors.foreground, fontSize: 13, lineHeight: 18 },
+
   dataCard: {
     borderRadius: radii.lg,
     borderWidth: 1,
@@ -2257,6 +3008,32 @@ const styles = StyleSheet.create({
   dataRowLeft: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 },
   dataRowLabel: { ...typography.body, color: colors.mutedForeground, fontSize: 17, lineHeight: 24, flexShrink: 1 },
   dataRowValue: { ...typography.bodyStrong, color: colors.foreground, fontSize: 17, lineHeight: 24, textAlign: 'right', maxWidth: '55%' },
+  dataRowValueUrgent: { color: colors.reject },
+  dataRowValueHigh: { color: '#c2410c' },
+  dataRowValueNormal: { color: '#1d4ed8' },
+  dataRowValueLow: { color: colors.success },
+  dataRowValueMutedTone: { color: colors.mutedForeground },
+  engineeringDescriptionCard: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondary,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  engineeringDescriptionLabel: { ...typography.caption, color: colors.mutedForeground, fontWeight: '700', letterSpacing: 0.4 },
+  engineeringDescriptionText: { ...typography.body, color: colors.foreground },
+  engineeringExternalLink: {
+    minHeight: 30,
+    borderRadius: radii.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    alignSelf: 'flex-start',
+    paddingHorizontal: spacing.xs,
+  },
+  engineeringExternalLinkText: { ...typography.bodyStrong, color: colors.foreground, fontSize: 13, lineHeight: 18 },
 
   attachmentsCard: {
     borderRadius: radii.lg,

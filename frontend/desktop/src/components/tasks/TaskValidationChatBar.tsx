@@ -283,12 +283,12 @@ export function TaskValidationChatBar({
         ),
       });
     }
-    if (intended.has('xero') && '@xero'.startsWith(needle)) {
+    if (intended.has('accounting') && '@accounting'.startsWith(needle)) {
       suggestions.push({
-        key: 'xero',
-        command: '@xero',
-        label: 'Xero',
-        description: 'Accounting and invoices',
+        key: 'accounting',
+        command: '@accounting',
+        label: 'Accounting',
+        description: 'Use connected accounting integration context',
         icon: (
           <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-secondary/60 text-foreground/70">
             <FileText className="h-4 w-4" />
@@ -353,8 +353,7 @@ export function TaskValidationChatBar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentMention]);
 
-  // Disable @-triggered tool suggestions in this chat bar.
-  const suggestionsOpen = false;
+  const suggestionsOpen = !mentionDismissed && mentionSuggestions.length > 0;
   const toolsOpen = toolsMenuOpen && toolsSuggestions.length > 0;
 
   useEffect(() => {

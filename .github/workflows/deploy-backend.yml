@@ -164,13 +164,8 @@ jobs:
           docker tag "$CHOREO_SOURCE_IMAGE" "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
           docker push "$REGISTRY/$REPO_PREFIX/stimulir-choreo:$IMAGE_TAG"
 
-          # Browser service: same base image reused by multiple services; build once and multi-tag.
-          build_and_push_multi docker/browser-service docker/browser-service/Dockerfile \
-            stimulir-growth-browser-service \
-            stimulir-agent-browser-service \
-            stimulir-bookkeeper-browser-service
-
-          build_and_push_one "stimulir-research-browser-service" docker/research-browser-service docker/research-browser-service/Dockerfile
+          # Browser service: execution engine now uses only the consolidated agent browser image.
+          build_and_push_one "stimulir-agent-browser-service" docker/browser-service docker/browser-service/Dockerfile
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3

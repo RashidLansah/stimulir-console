@@ -150,6 +150,14 @@ class Settings(BaseSettings):
     NOTION_INTEGRATION_TOKEN: str = ""
 
     # ============================================
+    # Context Studio sandbox runtime rollout flags
+    # ============================================
+    ENGINEERING_SANDBOX_CHAT_ENABLED: bool = True
+    GROWTH_SANDBOX_CHAT_ENABLED: bool = True
+    FINANCE_SANDBOX_CHAT_ENABLED: bool = True
+    CONTEXT_STUDIO_INLINE_HITL_ENABLED: bool = True
+
+    # ============================================
     # Public Origins (OAuth callbacks + frontend redirects)
     # ============================================
     # Used to redirect OAuth provider callbacks back into the desktop/web app.
@@ -388,6 +396,8 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
+    # Per-event idle guard for chat streaming; prevents long UI hangs when upstream stops emitting.
+    SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 35
 
     # GitHub App (EngineeringOps write access)
     GITHUB_APP_ID: str = ""
