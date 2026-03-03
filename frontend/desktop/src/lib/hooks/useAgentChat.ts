@@ -2127,11 +2127,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
     const strictStreamingMsg = 'Streaming transport is required. Legacy WebSocket fallback is disabled.';
     setError(strictStreamingMsg);
     onError?.(strictStreamingMsg);
-    setMessages(prev => prev.map(msg =>
-      msg.id === assistantMsgId
-        ? { ...msg, content: strictStreamingMsg, status: 'error' as MessageStatus }
-        : msg
-    ));
     setIsLoading(false);
     setIsStreaming(false);
     setStreamingMessageId(null);
