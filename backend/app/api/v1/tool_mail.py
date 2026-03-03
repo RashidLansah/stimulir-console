@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import re
 import urllib.parse
 from typing import Any, Optional
@@ -15,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.api.v1.business_settings import check_business_access
+from app.api.v1.business_settings import check_business_access, is_business_ai_feature_accessible
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.business_settings import BusinessSettings
@@ -23,6 +24,7 @@ from app.models.integration import PlatformIntegrationSetting
 from app.models.task import Task, TaskStatus, TaskType
 from app.models.user import User
 from app.services.audit_mode import resolve_audit_mode_for_new_task
+from app.services.tool_endpoint_resolver import resolve_tool_base_url
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -31,6 +33,7 @@ MAIL_PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "gmail": {"enabled": True, "superadmin_only": False},
     "outlook": {"enabled": False, "superadmin_only": False},
 }
+FEATURE_ARTIFACT_PUBLISH_EMAIL = "artifact_publish_email"
 
 
 class ArtifactEmailSendIn(BaseModel):
@@ -53,9 +56,17 @@ class ArtifactEmailSendOut(BaseModel):
 
 
 def _internal_headers() -> dict[str, str]:
-    if not settings.MAILCLI_INTERNAL_API_KEY:
+    api_key = str(settings.MAILCLI_INTERNAL_API_KEY or "").strip()
+    if not api_key and str(getattr(settings, "ENVIRONMENT", "development")).lower() in {
+        "development",
+        "dev",
+        "local",
+        "test",
+    }:
+        api_key = str(os.getenv("MAILCLI_DEV_FALLBACK_INTERNAL_API_KEY", "mailcli-dev-token")).strip()
+    if not api_key:
         return {}
-    return {"X-Internal-API-Key": settings.MAILCLI_INTERNAL_API_KEY}
+    return {"X-Internal-API-Key": api_key}
 
 
 def _mailcli_error_detail(exc: httpx.HTTPStatusError) -> str:
@@ -89,10 +100,26 @@ def _artifact_to_text(
     rendered_html = (artifact_rendered_html or "").strip()
     if rendered_html:
         text = re.sub(r"<\s*br\s*/?>", "\n", rendered_html, flags=re.IGNORECASE)
-        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(
+            r"</\s*(p|div|section|article|li|tr|h[1-6]|pre|blockquote|table|thead|tbody|tfoot|ul|ol)\s*>",
+            "\n",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"<[^>]+>", "", text)
         text = html.unescape(text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        text = re.sub(r"[ \t]+", " ", text).strip()
+        normalized_lines: list[str] = []
+        empty_pending = False
+        for line in text.splitlines():
+            cleaned = re.sub(r"[ \t]+", " ", line).strip()
+            if cleaned:
+                if empty_pending and normalized_lines:
+                    normalized_lines.append("")
+                normalized_lines.append(cleaned)
+                empty_pending = False
+            elif normalized_lines:
+                empty_pending = True
+        text = "\n".join(normalized_lines).strip()
         if text:
             return text[:8000]
 
@@ -134,7 +161,7 @@ def _is_valid_email(value: str) -> bool:
 
 
 async def _mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
-    base = settings.MAILCLI_URL.rstrip("/")
+    base = resolve_tool_base_url(settings.MAILCLI_URL)
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(
             f"{base}{path}",
@@ -151,7 +178,7 @@ async def _mailcli_post(path: str, *, json_body: dict[str, Any], params: dict[st
 
 
 async def _mailcli_get(path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    base = settings.MAILCLI_URL.rstrip("/")
+    base = resolve_tool_base_url(settings.MAILCLI_URL)
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.get(
             f"{base}{path}",
@@ -289,6 +316,17 @@ async def send_artifact_email(
     current_user: dict = Depends(deps.get_current_user),
 ):
     await check_business_access(db, payload.business_profile_id, current_user["id"])
+    can_publish_email = await is_business_ai_feature_accessible(
+        db,
+        payload.business_profile_id,
+        current_user,
+        FEATURE_ARTIFACT_PUBLISH_EMAIL,
+    )
+    if not can_publish_email:
+        raise HTTPException(
+            status_code=403,
+            detail="Artifact publish via email is disabled for this workspace",
+        )
 
     to_email = (payload.to_email or "").strip()
     if not _is_valid_email(to_email):

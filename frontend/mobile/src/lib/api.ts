@@ -265,6 +265,16 @@ export interface BillingCancelRequest {
   business_profile_id?: string;
 }
 
+export interface BillingPortalRequest {
+  return_url?: string;
+  business_profile_id?: string;
+}
+
+export interface BillingPortalResponse {
+  customer_id: string;
+  url: string;
+}
+
 function normalizeAuditMode(value: unknown): AuditMode {
   return String(value || '').toLowerCase() === 'retro_video' ? 'retro_video' : 'timeline';
 }
@@ -1060,6 +1070,13 @@ export async function billingAttach(request: BillingAttachRequest): Promise<Bill
 
 export async function billingCancel(request: BillingCancelRequest): Promise<BillingActionResponse> {
   return authFetch('/api/v1/billing/cancel', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
+export async function openBillingPortal(request: BillingPortalRequest): Promise<BillingPortalResponse> {
+  return authFetch('/api/v1/billing/portal', {
     method: 'POST',
     body: JSON.stringify(request),
   });

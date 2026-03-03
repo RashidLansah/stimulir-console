@@ -27,7 +27,6 @@ from app.services.response_quality_gate import (
 from app.services.context_studio_artifacts import (
     redact_uuids,
     extract_pinned_tasks_from_messages,
-    find_likely_html_start,
     looks_like_html_style_fragment,
     normalize_markdown_artifact_content,
     strip_meta_lines,
@@ -1445,8 +1444,31 @@ async def finance_chat_completion(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
+    ctx = request.context or {}
+    business_profile_id_raw = str(
+        ctx.get("business_profile_id")
+        or ctx.get("businessProfileId")
+        or ""
+    ).strip()
+    if not business_profile_id_raw:
+        return _build_chat_error(
+            error="Missing context.business_profile_id",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+    try:
+        UUID(business_profile_id_raw)
+    except Exception:
+        return _build_chat_error(
+            error="Invalid context.business_profile_id",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+
     charge = prepare_cloud_query_charge(
-        context=request.context,
+        context=ctx,
         current_user=current_user,
         model=None,
     )
@@ -1697,8 +1719,6 @@ async def finance_chat_stream(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
 ):
-    import asyncio
-    import time
     sse_headers = {
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
@@ -1714,12 +1734,10 @@ async def finance_chat_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
     last_user_message = user_messages[-1].content
-    prompt = _build_prompt_from_messages(request.messages)
     pinned_tasks = extract_pinned_tasks_from_messages(request.messages)
     ctx_for_policy = _context_with_task_ids_from_pins(request.context, pinned_tasks)
     require_artifact = _artifact_required(ctx_for_policy, last_user_message)
     preferred_artifact_type = _preferred_artifact_type(ctx_for_policy, last_user_message)
-    artifact_allowed = require_artifact
     visualization_required = bool(ctx_for_policy.get("visualization_required"))
     persona_selection = select_persona(
         "finance_ops",
@@ -1748,7 +1766,6 @@ async def finance_chat_stream(
 
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
-    llm = get_growth_llm()
     try:
         if trace is not None:
             await trace.log_prompt_loaded("prompt_assembly", version=None, source="assembly")

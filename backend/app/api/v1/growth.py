@@ -33,7 +33,6 @@ from app.services.response_quality_gate import (
     QualityGateError,
     enforce_quality,
 )
-from app.services.llm_runtime import redact_reasoning_text
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
 from app.services.credit_meter import (
     guard_cloud_query_credits,
@@ -6441,7 +6440,6 @@ def _build_growth_sse_error(
 
 # Context Studio artifact safety helpers (shared, hardcoded reliability layer).
 from app.services.context_studio_artifacts import (  # noqa: E402
-    _extract_unclosed_artifact_from_text,
     artifact_is_valid,
     extract_artifacts_from_text,
     looks_like_html_style_fragment,
@@ -6782,6 +6780,17 @@ def _build_prompt_from_messages(messages: List[ChatMessage]) -> str:
     return prompt[-MAX_CONTEXT_PROMPT_CHARS:] if len(prompt) > MAX_CONTEXT_PROMPT_CHARS else prompt
 
 
+def _parse_billing_business_profile_id(context: Optional[Dict[str, Any]]) -> str | None:
+    ctx = context or {}
+    raw = str(ctx.get("business_profile_id") or ctx.get("businessProfileId") or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(UUID(raw))
+    except Exception:
+        return None
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat_completion(
     request: ChatRequest,
@@ -6795,8 +6804,18 @@ async def chat_completion(
     """
     logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     trace_id = f"growth-chat-{uuid.uuid4().hex[:16]}"
+    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
+    if not billing_business_profile_id:
+        return _build_growth_chat_error(
+            error="Missing or invalid context.business_profile_id",
+            error_code="invalid_request",
+            model=None,
+            trace_id=trace_id,
+        )
+    billing_context = dict(request.context or {})
+    billing_context["business_profile_id"] = billing_business_profile_id
     charge = prepare_cloud_query_charge(
-        context=request.context,
+        context=billing_context,
         current_user=current_user,
         model=None,
     )
@@ -6998,7 +7017,6 @@ async def chat_completion_stream(
         return StreamingResponse(error_stream(), media_type="text/event-stream", headers=sse_headers)
 
     last_user_message = user_messages[-1].content
-    prompt = _build_prompt_from_messages(request.messages) or last_user_message
     logger.info(f"User message (stream): {last_user_message[:100]}...")
     persona_selection = select_persona(
         "growth",
@@ -7016,10 +7034,8 @@ async def chat_completion_stream(
 
         return StreamingResponse(unavailable_stream(), media_type="text/event-stream", headers=sse_headers)
 
-    llm = get_growth_llm()
     initial_require_artifact = _growth_artifact_required(request.context, last_user_message)
     initial_preferred_type = _growth_preferred_artifact_type(request.context, last_user_message)
-    artifact_allowed = initial_require_artifact
     chat_context = (
         _growth_context_with_artifact_flags(
             request.context,
@@ -7294,8 +7310,13 @@ async def action_aware_chat(
     """
 
     logger.info(f"Action chat request: mode={request.mode}, attachments={len(request.attachments or [])}")
+    billing_business_profile_id = _parse_billing_business_profile_id(request.context)
+    if not billing_business_profile_id:
+        return ActionChatResponse(success=False, error="Missing or invalid context.business_profile_id")
+    billing_context = dict(request.context or {})
+    billing_context["business_profile_id"] = billing_business_profile_id
     charge = prepare_cloud_query_charge(
-        context=request.context,
+        context=billing_context,
         current_user=current_user,
         model=None,
     )

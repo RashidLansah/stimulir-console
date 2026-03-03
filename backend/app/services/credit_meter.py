@@ -95,9 +95,8 @@ def resolve_customer_id(context: Mapping[str, Any] | None, current_user: Mapping
         value = str(ctx.get(key) or "").strip()
         if value:
             return value
-    current_user = current_user if isinstance(current_user, Mapping) else {}
-    fallback = str(current_user.get("id") or "").strip()
-    return fallback or None
+    # Billing is organization-scoped: never fall back to per-user IDs.
+    return None
 
 
 def infer_query_tier(*, context: Mapping[str, Any] | None, model: str | None) -> str:
@@ -152,7 +151,7 @@ async def guard_cloud_query_credits(
 ) -> T | None:
     customer_id = str(charge.customer_id or "").strip()
     if not customer_id:
-        return None
+        return on_limit_reached("Missing billing context.business_profile_id")
 
     try:
         allowed, reason = await check_credits_access(

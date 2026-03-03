@@ -328,6 +328,11 @@ def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
     monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        tool_mail,
+        "is_business_ai_feature_accessible",
+        AsyncMock(return_value=True),
+    )
 
     expected = [("POST", "http://mailcli:8000/internal/mail/send")]
     responses = {
@@ -381,6 +386,11 @@ def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
     monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
     monkeypatch.setattr(
         tool_mail,
+        "is_business_ai_feature_accessible",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        tool_mail,
         "_mailcli_error_detail",
         lambda exc: "No connected mail provider for business profile",
     )
@@ -428,6 +438,62 @@ def test_tool_mail_artifact_send_returns_not_connected_error_code(monkeypatch):
 
     assert expected == []
     app.dependency_overrides.clear()
+
+
+def test_tool_mail_artifact_send_forbidden_when_feature_disabled(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        tool_mail,
+        "is_business_ai_feature_accessible",
+        AsyncMock(return_value=False),
+    )
+
+    async def _fake_db():
+        yield object()
+
+    app = FastAPI()
+    app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_mail.get_db] = _fake_db
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/tool-mail/artifacts/send",
+            headers={"Authorization": "Bearer test"},
+            json={
+                "business_profile_id": "11111111-1111-1111-1111-111111111111",
+                "to_email": "recipient@example.com",
+                "subject": "Artifact",
+                "artifact_title": "Daily summary",
+                "artifact_type": "text/markdown",
+                "artifact_content": "# Heading\nBody",
+            },
+        )
+        assert resp.status_code == 403
+        assert "disabled" in str(resp.json().get("detail", "")).lower()
+
+    app.dependency_overrides.clear()
+
+
+def test_tool_mail_prefers_rendered_snapshot_over_raw_markdown():
+    from app.api.v1 import tool_mail
+
+    text = tool_mail._artifact_to_text(
+        "text/markdown",
+        "# Raw heading\nRaw body",
+        artifact_rendered_text="Rendered heading\nRendered body",
+    )
+    html = tool_mail._artifact_to_html(
+        "text/markdown",
+        "# Raw heading\nRaw body",
+        artifact_rendered_html="<h1>Rendered heading</h1><p>Rendered body</p>",
+    )
+
+    assert text == "Rendered heading\nRendered body"
+    assert "Rendered heading" in html
+    assert "<h1>Rendered heading</h1>" in html
 
 
 @pytest.mark.parametrize(

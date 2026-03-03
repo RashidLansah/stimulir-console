@@ -60,6 +60,16 @@ class BillingActionResponse(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
+class BillingPortalRequest(BaseModel):
+    return_url: str | None = None
+    business_profile_id: str | None = None
+
+
+class BillingPortalResponse(BaseModel):
+    customer_id: str
+    url: str
+
+
 class BillingAdminCustomerResponse(BaseModel):
     customer_id: str
     has_customer: bool = False
@@ -123,14 +133,6 @@ class BillingAdminCreateCustomerRequest(BaseModel):
 
 class BillingAdminCreateCustomerResponse(BillingAdminCustomerResponse):
     created: bool = False
-
-
-def _get_customer_id(current_user: dict[str, Any]) -> str:
-    raw = current_user.get("id")
-    customer_id = str(raw or "").strip()
-    if not customer_id:
-        raise HTTPException(status_code=401, detail="Invalid user identity")
-    return customer_id
 
 
 def _get_customer_data(current_user: dict[str, Any]) -> dict[str, str]:
@@ -319,14 +321,17 @@ async def _resolve_customer_context(
     business_profile_id: str | None,
     require_manage_role: bool,
 ) -> tuple[str, dict[str, str]]:
-    if business_profile_id:
-        return await _resolve_customer_id_for_profile(
-            db=db,
-            current_user=current_user,
-            business_profile_id=business_profile_id,
-            require_manage_role=require_manage_role,
+    if not business_profile_id:
+        raise HTTPException(
+            status_code=400,
+            detail="business_profile_id is required for organization-scoped billing",
         )
-    return _get_customer_id(current_user), _get_customer_data(current_user)
+    return await _resolve_customer_id_for_profile(
+        db=db,
+        current_user=current_user,
+        business_profile_id=business_profile_id,
+        require_manage_role=require_manage_role,
+    )
 
 
 def _normalize_product_ids(primary_product_id: str, extra_product_ids: list[str]) -> list[str]:
@@ -761,6 +766,53 @@ async def get_billing_customer(
             _raise_autumn_error(create_exc)
 
     return BillingCustomerResponse(customer_id=customer_id, customer=customer)
+
+
+@router.post("/portal", response_model=BillingPortalResponse)
+async def open_billing_portal(
+    payload: BillingPortalRequest,
+    current_user: dict = Depends(deps.get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> BillingPortalResponse:
+    customer_id, customer_data = await _resolve_customer_context(
+        current_user=current_user,
+        db=db,
+        business_profile_id=payload.business_profile_id,
+        require_manage_role=True,
+    )
+
+    try:
+        customer = await autumn_service.get_customer(customer_id=customer_id)
+        if _should_sync_customer_profile(customer, customer_data):
+            customer = await autumn_service.create_customer(
+                customer_id=customer_id,
+                name=customer_data.get("name"),
+                email=customer_data.get("email"),
+            )
+    except AutumnError as exc:
+        if exc.status_code != 404:
+            _raise_autumn_error(exc)
+        try:
+            customer = await autumn_service.create_customer(
+                customer_id=customer_id,
+                name=customer_data.get("name"),
+                email=customer_data.get("email"),
+            )
+        except AutumnError as create_exc:
+            _raise_autumn_error(create_exc)
+
+    try:
+        url = await autumn_service.open_billing_portal(
+            customer_id=customer_id,
+            return_url=payload.return_url,
+        )
+    except AutumnError as exc:
+        _raise_autumn_error(exc)
+
+    if not url:
+        raise HTTPException(status_code=502, detail="Billing portal URL not returned by provider")
+
+    return BillingPortalResponse(customer_id=customer_id, url=url)
 
 
 @router.post("/checkout", response_model=BillingActionResponse)

@@ -190,7 +190,9 @@ class AutumnService:
         payload: dict[str, Any] = {}
         if return_url:
             payload["return_url"] = return_url
-        for path in (f"/customers/{customer_id}/billing-portal", f"/customers/{customer_id}/billing_portal"):
+        # Autumn's documented endpoint is `billing_portal` (underscore).
+        # Keep dashed path as compatibility fallback for older deployments/proxies.
+        for path in (f"/customers/{customer_id}/billing_portal", f"/customers/{customer_id}/billing-portal"):
             try:
                 response = await self._request(
                     "POST",
@@ -198,7 +200,13 @@ class AutumnService:
                     json_body=payload if payload else None,
                 )
             except AutumnError as exc:
-                if exc.status_code == 404:
+                details = exc.details if isinstance(exc.details, dict) else {}
+                error_code = str(details.get("code") or "").strip().lower()
+                # Continue to alternate path when endpoint shape is unsupported.
+                if exc.status_code in {404, 405}:
+                    continue
+                # `no_auth_header` can occur when hitting a non-API route on the wrong path.
+                if exc.status_code == 401 and error_code == "no_auth_header":
                     continue
                 raise
 

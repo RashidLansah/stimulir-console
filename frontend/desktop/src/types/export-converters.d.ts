@@ -5,7 +5,7 @@ declare module 'html-docx-js-typescript' {
 declare module 'html2pdf.js' {
   export interface Html2PdfWorker {
     set(options: Record<string, unknown>): Html2PdfWorker;
-    from(source: HTMLElement | string): Html2PdfWorker;
+    from(source: HTMLElement | string, sourceType?: 'element' | 'string' | 'canvas' | 'img'): Html2PdfWorker;
     toPdf(): Html2PdfWorker;
     outputPdf(type?: string, options?: unknown): Promise<Blob | string | ArrayBuffer>;
   }

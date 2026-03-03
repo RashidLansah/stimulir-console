@@ -3,10 +3,31 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ArtifactPane, ArtifactFullscreen } from './ArtifactPane';
 import type { ArtifactRecord } from '@/lib/types/artifacts';
 
+const html2pdfFromSpy = vi.fn();
+const html2pdfOutputSpy = vi.fn().mockResolvedValue(new Blob(['%PDF-1.4'], { type: 'application/pdf' }));
+
 vi.mock('mermaid', () => ({
   default: {
     initialize: vi.fn(),
     render: vi.fn().mockResolvedValue({ svg: '<svg>mock</svg>' }),
+  },
+}));
+
+vi.mock('html2pdf.js', () => ({
+  default: () => {
+    const chain = {
+      set: vi.fn().mockReturnThis(),
+      from: vi.fn((...args: unknown[]) => {
+        html2pdfFromSpy(...args);
+        return chain;
+      }),
+      toPdf: vi.fn().mockReturnThis(),
+      outputPdf: vi.fn((...args: unknown[]) => {
+        html2pdfOutputSpy(...args);
+        return Promise.resolve(new Blob(['%PDF-1.4'], { type: 'application/pdf' }));
+      }),
+    };
+    return chain;
   },
 }));
 
@@ -191,6 +212,66 @@ describe('ArtifactPane', () => {
       }
     });
 
+    it('renders PDF from HTML string converter path', async () => {
+      const createObjectURL = vi.fn().mockReturnValue('blob:artifact-pdf');
+      const revokeObjectURL = vi.fn();
+      const originalCreateObjectURL = URL.createObjectURL;
+      const originalRevokeObjectURL = URL.revokeObjectURL;
+      (URL as any).createObjectURL = createObjectURL;
+      (URL as any).revokeObjectURL = revokeObjectURL;
+
+      try {
+        html2pdfFromSpy.mockClear();
+        html2pdfOutputSpy.mockClear();
+        render(<ArtifactPane artifact={makeArtifact({ content: '# PDF title\n\n| A | B |\n| --- | --- |\n| 1 | 2 |' })} {...defaultProps} />);
+        fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
+        fireEvent.click(screen.getByText('Download as .pdf'));
+        await waitFor(() => {
+          expect(html2pdfFromSpy).toHaveBeenCalled();
+        });
+        const fromArgs = html2pdfFromSpy.mock.calls[0] || [];
+        expect(typeof fromArgs[0]).toBe('string');
+        expect(fromArgs[1]).toBe('string');
+        expect(html2pdfOutputSpy).toHaveBeenCalledWith('blob');
+        expect(createObjectURL).toHaveBeenCalled();
+      } finally {
+        (URL as any).createObjectURL = originalCreateObjectURL;
+        (URL as any).revokeObjectURL = originalRevokeObjectURL;
+      }
+    });
+
+    it('hides docx/pdf options when download actions are disabled', () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact()}
+          {...defaultProps}
+          downloadActions={{ docx: false, pdf: false }}
+        />
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
+      expect(screen.queryByText('Download as .docx')).toBeNull();
+      expect(screen.queryByText('Download as .pdf')).toBeNull();
+      expect(screen.getByText('Download source (.md)')).toBeTruthy();
+    });
+
+    it('shows preview download options as disabled', () => {
+      render(
+        <ArtifactPane
+          artifact={makeArtifact()}
+          {...defaultProps}
+          downloadActions={{
+            docx: { visible: true, enabled: false, preview: true, disabledReason: 'Preview' },
+            pdf: { visible: true, enabled: false, preview: true, disabledReason: 'Preview' },
+          }}
+        />
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Download artifact' }));
+      const docx = screen.getByRole('button', { name: /Download as \.docx/ });
+      const pdf = screen.getByRole('button', { name: /Download as \.pdf/ });
+      expect(docx.getAttribute('disabled')).not.toBeNull();
+      expect(pdf.getAttribute('disabled')).not.toBeNull();
+    });
+
     it('publishes artifact through callback', async () => {
       const onPublish = vi.fn().mockResolvedValue(undefined);
       render(<ArtifactPane artifact={makeArtifact()} {...defaultProps} onPublish={onPublish} />);
@@ -221,6 +302,30 @@ describe('ArtifactPane', () => {
       const [, , renderSnapshot] = onPublishAction.mock.calls[0];
       expect(renderSnapshot?.html).toContain('Snapshot Title');
       expect(renderSnapshot?.text).toContain('Export body text.');
+    });
+
+    it('shows preview publish action as disabled', () => {
+      const onPublishAction = vi.fn().mockResolvedValue(true);
+      render(
+        <ArtifactPane
+          artifact={makeArtifact()}
+          {...defaultProps}
+          publishActions={[
+            {
+              id: 'email',
+              label: 'Send via Email',
+              enabled: false,
+              preview: true,
+              disabledReason: 'Preview',
+            },
+          ]}
+          onPublishAction={onPublishAction}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish artifact' }));
+      const action = screen.getByRole('button', { name: /Send via Email/ });
+      expect(action.getAttribute('disabled')).not.toBeNull();
     });
   });
 });

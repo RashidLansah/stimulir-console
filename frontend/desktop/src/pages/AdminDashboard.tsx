@@ -356,6 +356,79 @@ interface WorkerOverview {
   businesses: WorkerBusinessStatus[];
 }
 
+const PLATFORM_AI_SCOPE_DEFAULTS: Record<
+  'workspace' | 'worker' | 'feature',
+  Array<{
+    key: string;
+    label: string;
+    workspace?: string;
+    enabled: boolean;
+    is_preview: boolean;
+    superadmin_only: boolean;
+  }>
+> = {
+  workspace: [
+    { key: 'finance', label: 'Finance Ops', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'engineering', label: 'Engineering Ops', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'growth', label: 'Growth Ops', enabled: true, is_preview: false, superadmin_only: false },
+  ],
+  worker: [
+    { key: 'research_worker', label: 'Research Worker', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'bookkeeper_worker', label: 'Bookkeeper Worker', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'developer_worker', label: 'Developer Worker', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'growth_worker', label: 'Growth Worker', workspace: 'growth', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'growth_radar', label: 'Growth Radar', workspace: 'growth', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'market_simulation', label: 'Market Simulation', workspace: 'growth', enabled: false, is_preview: true, superadmin_only: false },
+  ],
+  feature: [
+    { key: 'context_studio', label: 'Context Studio', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'artifact_generation', label: 'Artifact Generation', workspace: 'finance', enabled: true, is_preview: false, superadmin_only: false },
+    { key: 'artifact_download_docx', label: 'Artifact Download .docx', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
+    { key: 'artifact_download_pdf', label: 'Artifact Download .pdf', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
+    { key: 'artifact_publish_notion', label: 'Artifact Publish Notion', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
+    { key: 'artifact_publish_email', label: 'Artifact Publish Email', workspace: 'finance', enabled: true, is_preview: true, superadmin_only: false },
+    { key: 'agent_chat', label: 'Agent Chat', workspace: 'engineering', enabled: true, is_preview: false, superadmin_only: false },
+  ],
+};
+
+function withPlatformAiScopeFallback(
+  scope: 'workspace' | 'worker' | 'feature',
+  rows: PlatformAiToggle[],
+  businessCount: number,
+): PlatformAiToggle[] {
+  const defaults = PLATFORM_AI_SCOPE_DEFAULTS[scope] || [];
+  const rowMap = new Map<string, PlatformAiToggle>();
+  for (const row of rows || []) {
+    if (!row?.key) continue;
+    rowMap.set(row.key, row);
+  }
+
+  for (const def of defaults) {
+    if (rowMap.has(def.key)) continue;
+    rowMap.set(def.key, {
+      scope,
+      key: def.key,
+      label: def.label,
+      workspace: def.workspace ?? null,
+      enabled: def.enabled,
+      is_preview: def.is_preview,
+      superadmin_only: def.superadmin_only,
+      enabled_business_count: def.enabled ? businessCount : 0,
+      total_business_count: businessCount,
+    });
+  }
+
+  const orderIndex = new Map<string, number>();
+  defaults.forEach((def, idx) => orderIndex.set(def.key, idx));
+
+  return Array.from(rowMap.values()).sort((a, b) => {
+    const ai = orderIndex.has(a.key) ? Number(orderIndex.get(a.key)) : Number.MAX_SAFE_INTEGER;
+    const bi = orderIndex.has(b.key) ? Number(orderIndex.get(b.key)) : Number.MAX_SAFE_INTEGER;
+    if (ai !== bi) return ai - bi;
+    return String(a.label || a.key).localeCompare(String(b.label || b.key));
+  });
+}
+
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
@@ -1470,24 +1543,44 @@ export function AdminDashboard() {
 
   const aiScopeGroups = useMemo(
     () => [
-      { scope: 'workspace' as const, title: 'Workspaces', rows: aiWorkspaceOverview?.workspaces || [] },
-      { scope: 'worker' as const, title: 'Workers', rows: aiWorkspaceOverview?.workers || [] },
-      { scope: 'feature' as const, title: 'Features', rows: aiWorkspaceOverview?.features || [] },
+      {
+        scope: 'workspace' as const,
+        title: 'Workspaces',
+        rows: withPlatformAiScopeFallback(
+          'workspace',
+          aiWorkspaceOverview?.workspaces || [],
+          aiWorkspaceOverview?.business_count || 0,
+        ),
+      },
+      {
+        scope: 'worker' as const,
+        title: 'Workers',
+        rows: withPlatformAiScopeFallback(
+          'worker',
+          aiWorkspaceOverview?.workers || [],
+          aiWorkspaceOverview?.business_count || 0,
+        ),
+      },
+      {
+        scope: 'feature' as const,
+        title: 'Features',
+        rows: withPlatformAiScopeFallback(
+          'feature',
+          aiWorkspaceOverview?.features || [],
+          aiWorkspaceOverview?.business_count || 0,
+        ),
+      },
     ],
     [aiWorkspaceOverview]
   );
 
   const aiTelemetry = useMemo(() => {
-    const allRows = [
-      ...(aiWorkspaceOverview?.workspaces || []),
-      ...(aiWorkspaceOverview?.workers || []),
-      ...(aiWorkspaceOverview?.features || []),
-    ];
+    const allRows = aiScopeGroups.flatMap((group) => group.rows);
     return {
       previewControls: allRows.filter((row) => row.is_preview).length,
       superadminControls: allRows.filter((row) => row.superadmin_only).length,
     };
-  }, [aiWorkspaceOverview]);
+  }, [aiScopeGroups]);
 
   // Show loading state ONLY on first ever visit (no cached verification)
   // If we have cached superadmin status OR stats, skip the loading screen entirely

@@ -32,10 +32,11 @@ from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.services.integration_crypto import decrypt_secret, has_configured_key
 from app.services.notion_mcp import NotionMCPClient
 from app.services.growth_llm import get_growth_llm
-from app.api.v1.business_settings import check_business_access
+from app.api.v1.business_settings import check_business_access, is_business_ai_feature_accessible
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notion", tags=["notion"])
+FEATURE_ARTIFACT_PUBLISH_NOTION = "artifact_publish_notion"
 
 
 Domain = Literal["finance_ops", "growth_ops", "engineering_ops"]
@@ -484,34 +485,257 @@ Rules:
     return ProposeOut(success=True, requires_target=False, proposal=proposal, model=model)
 
 
+def _rt(text: str, *, limit: int = 2000) -> List[Dict[str, Any]]:
+    value = str(text or "").strip()
+    if not value:
+        return []
+    return [{"type": "text", "text": {"content": value[:limit]}}]
+
+
+def _split_markdown_table_row(raw: str) -> List[str]:
+    line = str(raw or "").strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|"):
+        line = line[:-1]
+    return [cell.strip() for cell in line.split("|")]
+
+
+def _is_markdown_table_separator(raw: str) -> bool:
+    cells = _split_markdown_table_row(raw)
+    if len(cells) < 2:
+        return False
+    return all(bool(re.fullmatch(r":?-{3,}:?", cell.replace(" ", ""))) for cell in cells)
+
+
+def _table_block_from_rows(rows: List[List[str]], has_column_header: bool) -> Optional[Dict[str, Any]]:
+    normalized_rows = [row for row in rows if any(str(cell).strip() for cell in row)]
+    if not normalized_rows:
+        return None
+
+    width = max(len(row) for row in normalized_rows)
+    if width <= 0:
+        return None
+
+    notion_rows: List[Dict[str, Any]] = []
+    for row in normalized_rows[:80]:
+        padded = list(row[:width]) + [""] * max(0, width - len(row))
+        notion_rows.append(
+            {
+                "object": "block",
+                "type": "table_row",
+                "table_row": {
+                    "cells": [_rt(cell, limit=1800) for cell in padded],
+                },
+            }
+        )
+
+    return {
+        "object": "block",
+        "type": "table",
+        "table": {
+            "table_width": width,
+            "has_column_header": bool(has_column_header),
+            "has_row_header": False,
+            "children": notion_rows,
+        },
+    }
+
+
+def _html_fragment_to_text(fragment: str) -> str:
+    text = re.sub(r"<\s*br\s*/?>", "\n", str(fragment or ""), flags=re.IGNORECASE)
+    text = re.sub(
+        r"</\s*(p|div|section|article|li|tr|h[1-6]|pre|blockquote|table|thead|tbody|tfoot|ul|ol)\s*>",
+        "\n",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    out: List[str] = []
+    pending_blank = False
+    for line in lines:
+        if line:
+            if pending_blank and out:
+                out.append("")
+            out.append(line)
+            pending_blank = False
+        elif out:
+            pending_blank = True
+    return "\n".join(out).strip()
+
+
+def _rendered_html_to_markdownish(rendered_html: str) -> str:
+    source = str(rendered_html or "").strip()
+    if not source:
+        return ""
+
+    table_pattern = re.compile(r"<table\b[^>]*>[\s\S]*?</table>", flags=re.IGNORECASE)
+
+    def _table_to_markdown(match: re.Match[str]) -> str:
+        table_html = match.group(0)
+        row_matches = re.findall(r"<tr\b[^>]*>([\s\S]*?)</tr>", table_html, flags=re.IGNORECASE)
+        rows: List[List[str]] = []
+        for row_html in row_matches:
+            cells = re.findall(r"<t[hd]\b[^>]*>([\s\S]*?)</t[hd]>", row_html, flags=re.IGNORECASE)
+            parsed = [_html_fragment_to_text(cell) for cell in cells]
+            if parsed:
+                rows.append(parsed)
+        if not rows:
+            return "\n\n"
+        col_count = max(len(row) for row in rows)
+        lines = [
+            "| " + " | ".join((rows[0] + [""] * max(0, col_count - len(rows[0])))[:col_count]) + " |",
+            "| " + " | ".join(["---"] * col_count) + " |",
+        ]
+        for row in rows[1:]:
+            padded = (row + [""] * max(0, col_count - len(row)))[:col_count]
+            lines.append("| " + " | ".join(padded) + " |")
+        return "\n\n" + "\n".join(lines) + "\n\n"
+
+    with_tables = table_pattern.sub(_table_to_markdown, source)
+    with_headings = re.sub(
+        r"<h([1-6])\b[^>]*>([\s\S]*?)</h\1>",
+        lambda m: f"\n\n{'#' * int(m.group(1))} {_html_fragment_to_text(m.group(2))}\n\n",
+        with_tables,
+        flags=re.IGNORECASE,
+    )
+    with_lists = re.sub(
+        r"<li\b[^>]*>([\s\S]*?)</li>",
+        lambda m: f"\n- {_html_fragment_to_text(m.group(1))}\n",
+        with_headings,
+        flags=re.IGNORECASE,
+    )
+    return _html_fragment_to_text(with_lists)
+
+
 def _blocks_from_markdown(markdown: str) -> List[Dict[str, Any]]:
-    text = (markdown or "").strip()
+    text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return []
-    # Very small markdown-to-blocks: split paragraphs; treat leading # as heading_2.
+
     blocks: List[Dict[str, Any]] = []
-    for raw in re.split(r"\n\s*\n", text)[:40]:
-        p = raw.strip()
-        if not p:
-            continue
-        if p.startswith("#"):
-            heading = p.lstrip("#").strip()[:2000]
-            blocks.append(
-                {
-                    "object": "block",
-                    "type": "heading_2",
-                    "heading_2": {"rich_text": [{"text": {"content": heading}}]},
-                }
-            )
-            continue
+    lines = text.split("\n")
+    i = 0
+    para_lines: List[str] = []
+
+    def flush_paragraph() -> None:
+        nonlocal para_lines
+        if not para_lines:
+            return
+        paragraph = " ".join(part.strip() for part in para_lines if part.strip()).strip()
+        para_lines = []
+        if not paragraph:
+            return
         blocks.append(
             {
                 "object": "block",
                 "type": "paragraph",
-                "paragraph": {"rich_text": [{"text": {"content": p[:2000]}}]},
+                "paragraph": {"rich_text": _rt(paragraph)},
             }
         )
-    return blocks
+
+    while i < len(lines):
+        raw = lines[i]
+        line = raw.strip()
+
+        if not line:
+            flush_paragraph()
+            i += 1
+            continue
+
+        fence_match = re.match(r"^```([A-Za-z0-9_+-]*)\s*$", line)
+        if fence_match:
+            flush_paragraph()
+            language = fence_match.group(1).strip().lower() or "plain text"
+            i += 1
+            code_lines: List[str] = []
+            while i < len(lines) and not re.match(r"^```\s*$", lines[i].strip()):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            code_text = "\n".join(code_lines).strip()
+            if code_text:
+                blocks.append(
+                    {
+                        "object": "block",
+                        "type": "code",
+                        "code": {
+                            "rich_text": _rt(code_text),
+                            "language": language,
+                        },
+                    }
+                )
+            continue
+
+        heading_match = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if heading_match:
+            flush_paragraph()
+            depth = len(heading_match.group(1))
+            heading_text = heading_match.group(2).strip()
+            if heading_text:
+                heading_type = "heading_1" if depth == 1 else "heading_2" if depth == 2 else "heading_3"
+                blocks.append(
+                    {
+                        "object": "block",
+                        "type": heading_type,
+                        heading_type: {"rich_text": _rt(heading_text)},
+                    }
+                )
+            i += 1
+            continue
+
+        if "|" in line and i + 1 < len(lines) and _is_markdown_table_separator(lines[i + 1]):
+            flush_paragraph()
+            rows: List[List[str]] = [_split_markdown_table_row(line)]
+            i += 2
+            while i < len(lines):
+                candidate = lines[i].strip()
+                if not candidate or "|" not in candidate:
+                    break
+                if _is_markdown_table_separator(candidate):
+                    i += 1
+                    continue
+                rows.append(_split_markdown_table_row(candidate))
+                i += 1
+            table_block = _table_block_from_rows(rows, has_column_header=True)
+            if table_block:
+                blocks.append(table_block)
+            continue
+
+        bullet_match = re.match(r"^[-*+]\s+(.*)$", line)
+        if bullet_match:
+            flush_paragraph()
+            blocks.append(
+                {
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": _rt(bullet_match.group(1).strip())},
+                }
+            )
+            i += 1
+            continue
+
+        numbered_match = re.match(r"^\d+\.\s+(.*)$", line)
+        if numbered_match:
+            flush_paragraph()
+            blocks.append(
+                {
+                    "object": "block",
+                    "type": "numbered_list_item",
+                    "numbered_list_item": {"rich_text": _rt(numbered_match.group(1).strip())},
+                }
+            )
+            i += 1
+            continue
+
+        para_lines.append(raw)
+        i += 1
+
+    flush_paragraph()
+    return blocks[:100]
 
 
 def _artifact_content_to_markdown(
@@ -520,6 +744,12 @@ def _artifact_content_to_markdown(
     artifact_rendered_html: Optional[str] = None,
     artifact_rendered_text: Optional[str] = None,
 ) -> str:
+    normalized = (artifact_type or "").strip().lower()
+    content = (artifact_content or "").strip()
+    if normalized == "text/markdown" and content:
+        # Preserve markdown semantics (tables/lists/headings) when available.
+        return content[:12000]
+
     rendered_text = (artifact_rendered_text or "").strip()
     if rendered_text:
         return rendered_text[:12000]
@@ -527,17 +757,31 @@ def _artifact_content_to_markdown(
     rendered_html = (artifact_rendered_html or "").strip()
     if rendered_html:
         text = re.sub(r"<\s*br\s*/?>", "\n", rendered_html, flags=re.IGNORECASE)
-        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(
+            r"</\s*(p|div|section|article|li|tr|h[1-6]|pre|blockquote|table|thead|tbody|tfoot|ul|ol)\s*>",
+            "\n",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"<[^>]+>", "", text)
         text = html.unescape(text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        text = re.sub(r"[ \t]+", " ", text).strip()
+        normalized_lines: list[str] = []
+        empty_pending = False
+        for line in text.splitlines():
+            cleaned = re.sub(r"[ \t]+", " ", line).strip()
+            if cleaned:
+                if empty_pending and normalized_lines:
+                    normalized_lines.append("")
+                normalized_lines.append(cleaned)
+                empty_pending = False
+            elif normalized_lines:
+                empty_pending = True
+        text = "\n".join(normalized_lines).strip()
         if text:
             return text[:12000]
 
-    content = (artifact_content or "").strip()
     if not content:
         return ""
-    normalized = (artifact_type or "").strip().lower()
     if normalized == "text/html":
         text = re.sub(r"<[^>]+>", " ", content)
         text = html.unescape(text)
@@ -695,6 +939,17 @@ async def publish_artifact(
 ):
     """Deterministically publish a chat artifact to the configured Notion destination."""
     await check_business_access(db, payload.business_profile_id, current_user["id"])
+    can_publish_notion = await is_business_ai_feature_accessible(
+        db,
+        payload.business_profile_id,
+        current_user,
+        FEATURE_ARTIFACT_PUBLISH_NOTION,
+    )
+    if not can_publish_notion:
+        return PublishArtifactOut(
+            success=False,
+            error="Artifact publish to Notion is disabled for this workspace",
+        )
 
     cfg = await _get_notion_integration(db, business_profile_id=payload.business_profile_id)
     if not cfg or not cfg.enabled:
@@ -715,7 +970,8 @@ async def publish_artifact(
 
     client = NotionMCPClient(integration_token=token)
     page_title = (payload.artifact_title or "Generated artifact").strip()[:2000] or "Generated artifact"
-    body_markdown = _artifact_content_to_markdown(
+    rendered_markdown = _rendered_html_to_markdownish(payload.artifact_rendered_html or "")
+    body_markdown = rendered_markdown or _artifact_content_to_markdown(
         payload.artifact_type,
         payload.artifact_content,
         artifact_rendered_html=payload.artifact_rendered_html,

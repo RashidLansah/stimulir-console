@@ -200,9 +200,11 @@ export function WorkerStatusPopover({
   const [growthWorkerTab, setGrowthWorkerTab] = useState<GrowthWorkerTab>('overview');
   const panelRef = useRef<HTMLDivElement | null>(null);
   const { alert } = useAppDialog();
-  const { isWorkerAccessible, getWorker, refresh: refreshAiAccess } = useBusinessAiAccess();
+  const { isWorkerActionable, getWorker, refresh: refreshAiAccess } = useBusinessAiAccess();
 
-  const growthWorkerEnabled = isWorkerAccessible('growth_worker');
+  const growthWorkerRow = getWorker('growth_worker');
+  const growthWorkerEnabled = isWorkerActionable('growth_worker');
+  const growthWorkerPreview = Boolean(growthWorkerRow?.is_preview);
   const growthTabs = useMemo(
     () =>
       ([
@@ -212,11 +214,12 @@ export function WorkerStatusPopover({
         { id: 'leads', label: 'Leads' },
         { id: 'playbook', label: 'Playbook' },
       ] as Array<{ id: GrowthWorkerTab; label: string; workerKey?: string }>).filter((tab) => {
-        if (!growthWorkerEnabled) return false;
+        if (!growthWorkerEnabled && !growthWorkerPreview) return false;
         if (!tab.workerKey) return true;
-        return isWorkerAccessible(tab.workerKey);
+        const worker = getWorker(tab.workerKey);
+        return Boolean(worker?.accessible || worker?.is_preview);
       }),
-    [growthWorkerEnabled, isWorkerAccessible]
+    [getWorker, growthWorkerEnabled, growthWorkerPreview]
   );
 
   useEffect(() => {
@@ -763,13 +766,19 @@ export function WorkerStatusPopover({
             <div className="mb-3 flex justify-center">
               <div className="max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch] [touch-action:pan-x]">
                 <div className="inline-flex min-w-max items-center rounded-xl border border-border bg-white p-1 dark:bg-card">
-                {growthTabs.map(({ id: tabId, label, workerKey }) => (
+                {growthTabs.map(({ id: tabId, label, workerKey }) => {
+                  const tabActionable = workerKey ? isWorkerActionable(workerKey) : growthWorkerEnabled;
+                  return (
                   <button
                     key={tabId}
                     type="button"
-                    onClick={() => setGrowthWorkerTab(tabId)}
+                    onClick={() => {
+                      if (!tabActionable) return;
+                      setGrowthWorkerTab(tabId);
+                    }}
+                    disabled={!tabActionable}
                     className={cn(
-                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1.5',
+                      'rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-55',
                       growthWorkerTab === tabId
                         ? 'bg-white text-foreground shadow-sm border border-border dark:bg-card'
                         : 'text-muted-foreground hover:text-foreground hover:bg-secondary/20'
@@ -782,7 +791,7 @@ export function WorkerStatusPopover({
                       </span>
                     ) : null}
                   </button>
-                ))}
+                )})}
                 </div>
               </div>
             </div>
@@ -790,7 +799,9 @@ export function WorkerStatusPopover({
             <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-white dark:bg-card">
               {!growthWorkerEnabled ? (
                 <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
-                  Growth Worker is disabled by platform controls.
+                  {growthWorkerPreview
+                    ? 'Growth Worker is in preview mode for this workspace.'
+                    : 'Growth Worker is disabled by platform controls.'}
                 </div>
               ) : null}
               {growthWorkerEnabled && growthWorkerTab === 'overview' ? (

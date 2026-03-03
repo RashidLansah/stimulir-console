@@ -10,16 +10,37 @@ import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifa
 import { normalizeArtifactContentForType, normalizeMarkdownForDisplay } from '@/lib/artifacts/parser';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 
+type ArtifactActionControl =
+  | boolean
+  | {
+      visible?: boolean;
+      enabled?: boolean;
+      preview?: boolean;
+      disabledReason?: string;
+    };
+
+export interface ArtifactDownloadActions {
+  docx?: ArtifactActionControl;
+  pdf?: ArtifactActionControl;
+}
+
+export interface ArtifactPublishAction {
+  id: string;
+  label: string;
+  description?: string;
+  visible?: boolean;
+  enabled?: boolean;
+  preview?: boolean;
+  disabledReason?: string;
+}
+
 interface ArtifactPaneProps {
   artifact: ArtifactRecord;
   onClose: () => void;
   onExpand: () => void;
+  downloadActions?: ArtifactDownloadActions;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
-  publishActions?: Array<{
-    id: string;
-    label: string;
-    description?: string;
-  }>;
+  publishActions?: ArtifactPublishAction[];
   onPublishAction?: (
     artifact: ArtifactRecord,
     actionId: string,
@@ -30,6 +51,41 @@ interface ArtifactPaneProps {
 export interface ArtifactRenderSnapshot {
   html: string;
   text: string;
+}
+
+interface NormalizedArtifactActionControl {
+  visible: boolean;
+  enabled: boolean;
+  preview: boolean;
+  disabledReason: string | null;
+}
+
+function normalizeArtifactActionControl(
+  input: ArtifactActionControl | undefined,
+  fallback: { visible?: boolean; enabled?: boolean } = { visible: true, enabled: true }
+): NormalizedArtifactActionControl {
+  if (typeof input === 'boolean') {
+    return {
+      visible: input,
+      enabled: input,
+      preview: false,
+      disabledReason: input ? null : null,
+    };
+  }
+
+  const visible = input?.visible ?? input?.enabled ?? fallback.visible ?? true;
+  const preview = Boolean(input?.preview);
+  const enabled = Boolean(input?.enabled ?? fallback.enabled ?? visible) && visible && !preview;
+  const disabledReason = enabled
+    ? null
+    : input?.disabledReason || (preview ? 'Preview' : null);
+
+  return {
+    visible,
+    enabled,
+    preview,
+    disabledReason,
+  };
 }
 
 function HtmlArtifactFrame({ content, title }: { content: string; title: string }) {
@@ -329,51 +385,67 @@ async function buildRenderedPdfBlob(title: string, bodyHtml: string): Promise<Bl
   if (typeof html2pdfFactory !== 'function') {
     throw new Error('html2pdf.js is unavailable');
   }
-
-  const mount = document.createElement('div');
-  mount.style.position = 'fixed';
-  mount.style.left = '-10000px';
-  mount.style.top = '0';
-  mount.style.width = '794px';
-  mount.style.background = '#ffffff';
-  mount.style.color = '#111827';
-  mount.style.padding = '24px';
-  mount.innerHTML = `
-    <h1 style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:26px;line-height:1.2;">
-      ${escapeHtml(title || 'Artifact')}
-    </h1>
-    <div style="font-family:Georgia,'Times New Roman',serif;font-size:14px;line-height:1.55;">
-      ${bodyHtml}
-    </div>
-  `;
-  document.body.appendChild(mount);
-
-  try {
-    const worker = html2pdfFactory()
-      .set({
-        margin: [18, 18, 18, 18],
-        pagebreak: { mode: ['css', 'legacy'] },
-        html2canvas: {
-          scale: 2,
-          useCORS: true,
-          backgroundColor: '#ffffff',
-        },
-        jsPDF: {
-          unit: 'pt',
-          format: 'a4',
-          orientation: 'portrait',
-        },
-      })
-      .from(mount)
-      .toPdf();
-    const result = await worker.outputPdf('blob');
-    if (result instanceof Blob) {
-      return result;
+  const htmlSource = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      margin: 0;
+      padding: 24px;
+      color: #111827;
+      background: #ffffff;
+      font-family: Georgia, 'Times New Roman', serif;
+      font-size: 14px;
+      line-height: 1.55;
     }
-    return new Blob([result], { type: 'application/pdf' });
-  } finally {
-    mount.remove();
+    h1 { margin: 0 0 16px; font-size: 26px; line-height: 1.2; }
+    h2, h3, h4, h5, h6 { margin: 14px 0 8px; }
+    p { margin: 0 0 10px; }
+    table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+    th, td { border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; vertical-align: top; }
+    code, pre {
+      font-family: 'IBM Plex Mono', 'SFMono-Regular', Menlo, monospace;
+      font-size: 12px;
+    }
+    pre {
+      white-space: pre-wrap;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 10px;
+      margin: 10px 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>${escapeHtml(title || 'Artifact')}</h1>
+  <div>${bodyHtml}</div>
+</body>
+</html>`;
+
+  const worker = html2pdfFactory()
+    .set({
+      margin: [18, 18, 18, 18],
+      pagebreak: { mode: ['css', 'legacy'] },
+      html2canvas: {
+        scale: 2,
+        useCORS: true,
+        backgroundColor: '#ffffff',
+        logging: false,
+      },
+      jsPDF: {
+        unit: 'pt',
+        format: 'a4',
+        orientation: 'portrait',
+      },
+    })
+    .from(htmlSource, 'string')
+    .toPdf();
+  const result = await worker.outputPdf('blob');
+  if (result instanceof Blob) {
+    return result;
   }
+  return new Blob([result], { type: 'application/pdf' });
 }
 
 function normalizeForPdf(value: string): string {
@@ -611,6 +683,7 @@ export function ArtifactPane({
   artifact,
   onClose,
   onExpand,
+  downloadActions,
   onPublish,
   publishActions,
   onPublishAction,
@@ -718,10 +791,34 @@ export function ArtifactPane({
         : publishStatus === 'error'
           ? 'Publish failed'
           : 'Publish';
-  const hasPublishMenu = Boolean(onPublishAction && publishActions && publishActions.length > 0);
+  const normalizedPublishActions = useMemo(
+    () =>
+      (publishActions || [])
+        .map((action) => {
+          const visible = action.visible ?? true;
+          const preview = Boolean(action.preview);
+          const enabled = Boolean(action.enabled ?? true) && !preview;
+          return {
+            ...action,
+            visible,
+            preview,
+            enabled,
+            disabledReason: enabled ? null : action.disabledReason || (preview ? 'Preview' : null),
+          };
+        })
+        .filter((action) => action.visible),
+    [publishActions]
+  );
+  const hasPublishMenu = Boolean(onPublishAction && normalizedPublishActions.length > 0);
   const sourceExtension = artifactFileExtension(displayedArtifact.type);
   const supportsOfficeExport =
     displayedArtifact.type === 'text/markdown' || displayedArtifact.type === 'text/html';
+  const docxAction = supportsOfficeExport
+    ? normalizeArtifactActionControl(downloadActions?.docx, { visible: true, enabled: true })
+    : normalizeArtifactActionControl(false);
+  const pdfAction = supportsOfficeExport
+    ? normalizeArtifactActionControl(downloadActions?.pdf, { visible: true, enabled: true })
+    : normalizeArtifactActionControl(false);
 
   const scheduleReset = (kind: 'copy' | 'download' | 'publish') => {
     if (kind === 'copy') {
@@ -840,6 +937,11 @@ export function ArtifactPane({
 
   const handlePublishAction = async (actionId: string) => {
     if (!onPublishAction) return;
+    const action = normalizedPublishActions.find((item) => item.id === actionId);
+    if (action && !action.enabled) {
+      setPublishMenuOpen(false);
+      return;
+    }
     try {
       setPublishStatus('working');
       const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
@@ -944,20 +1046,34 @@ export function ArtifactPane({
                 </button>
                 {supportsOfficeExport ? (
                   <>
-                    <button
-                      type="button"
-                      onClick={handleDownloadDoc}
-                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-                    >
-                      Download as .docx
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadPdf}
-                      className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
-                    >
-                      Download as .pdf
-                    </button>
+                    {docxAction.visible ? (
+                      <button
+                        type="button"
+                        onClick={handleDownloadDoc}
+                        disabled={!docxAction.enabled}
+                        className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Download as .docx
+                        {docxAction.preview ? ' (Preview)' : ''}
+                        {!docxAction.enabled && !docxAction.preview && docxAction.disabledReason
+                          ? ` (${docxAction.disabledReason})`
+                          : ''}
+                      </button>
+                    ) : null}
+                    {pdfAction.visible ? (
+                      <button
+                        type="button"
+                        onClick={handleDownloadPdf}
+                        disabled={!pdfAction.enabled}
+                        className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Download as .pdf
+                        {pdfAction.preview ? ' (Preview)' : ''}
+                        {!pdfAction.enabled && !pdfAction.preview && pdfAction.disabledReason
+                          ? ` (${pdfAction.disabledReason})`
+                          : ''}
+                      </button>
+                    ) : null}
                   </>
                 ) : null}
               </div>
@@ -992,16 +1108,23 @@ export function ArtifactPane({
             </button>
             {hasPublishMenu && publishMenuOpen ? (
               <div className="absolute right-0 z-20 mt-1 min-w-[220px] rounded-xl border border-[hsl(var(--chat-border,30_15%_90%))] bg-[hsl(var(--chat-surface,0_0%_100%))] p-1 shadow-[var(--chat-shadow-md)]">
-                {(publishActions || []).map((action) => (
+                {normalizedPublishActions.map((action) => (
                   <button
                     key={action.id}
                     type="button"
                     onClick={() => handlePublishAction(action.id)}
-                    className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
+                    disabled={!action.enabled}
+                    className="flex w-full flex-col items-start rounded-lg px-2 py-1.5 text-left hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))] disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <span className="text-xs font-medium text-foreground">{action.label}</span>
+                    <span className="text-xs font-medium text-foreground">
+                      {action.label}
+                      {action.preview ? ' (Preview)' : ''}
+                    </span>
                     {action.description ? (
                       <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/80">{action.description}</span>
+                    ) : null}
+                    {!action.enabled && action.disabledReason ? (
+                      <span className="text-[11px] text-[hsl(var(--chat-muted,30_10%_55%))]/80">{action.disabledReason}</span>
                     ) : null}
                   </button>
                 ))}
@@ -1061,12 +1184,9 @@ interface ArtifactFullscreenProps {
   artifact: ArtifactRecord;
   onExit: () => void;
   onClose: () => void;
+  downloadActions?: ArtifactDownloadActions;
   onPublish?: (artifact: ArtifactRecord) => void | Promise<void>;
-  publishActions?: Array<{
-    id: string;
-    label: string;
-    description?: string;
-  }>;
+  publishActions?: ArtifactPublishAction[];
   onPublishAction?: (
     artifact: ArtifactRecord,
     actionId: string,
@@ -1078,6 +1198,7 @@ export function ArtifactFullscreen({
   artifact,
   onExit,
   onClose,
+  downloadActions,
   onPublish,
   publishActions,
   onPublishAction,
@@ -1116,6 +1237,7 @@ export function ArtifactFullscreen({
             artifact={artifact}
             onClose={onClose}
             onExpand={onExit}
+            downloadActions={downloadActions}
             onPublish={onPublish}
             publishActions={publishActions}
             onPublishAction={onPublishAction}

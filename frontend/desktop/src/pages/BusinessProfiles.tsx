@@ -368,12 +368,6 @@ export function BusinessProfiles() {
               <BusinessSwitcher />
               <div className="h-6 w-px bg-border" />
               <button
-                onClick={() => setBusinessViewTab('billing')}
-                className="flex items-center gap-2 px-4 py-2 border border-border text-foreground rounded-xl hover:bg-secondary transition-colors"
-              >
-                Billing
-              </button>
-              <button
                 onClick={() => { setEditorTab('general'); setIsCreating(true); setIsEditorOpen(true); }}
                 className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
               >

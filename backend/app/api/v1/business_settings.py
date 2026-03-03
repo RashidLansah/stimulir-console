@@ -393,6 +393,65 @@ def _coerce_workspace_key(value: Any) -> Optional[AiAccessWorkspaceKey]:
     return None
 
 
+async def is_business_ai_feature_accessible(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: Dict[str, Any],
+    feature_key: str,
+) -> bool:
+    """
+    Resolve whether a feature toggle is currently accessible for the caller.
+
+    This mirrors the runtime ai-access endpoint logic so API guards and UI state
+    derive from the same platform/business/superadmin + workspace gating rules.
+    """
+    normalized_feature_key = str(feature_key or "").strip()
+    if not normalized_feature_key:
+        return False
+
+    settings = await get_or_create_settings(db, business_profile_id)
+    is_superadmin = _is_superadmin_claim(current_user)
+
+    # Imported lazily to avoid circular imports at module load time.
+    from app.api.v1 import admin as admin_api
+
+    workspace_platform = await admin_api._get_platform_ai_settings_map(db, "workspace")
+    feature_platform = await admin_api._get_platform_ai_settings_map(db, "feature")
+
+    workspace_rows = admin_api._compute_business_ai_scope_rows(
+        "workspace",
+        admin_api._resolve_business_ai_overrides(settings, "workspace"),
+        workspace_platform,
+    )
+    workspace_access_map: Dict[str, bool] = {}
+    for row in workspace_rows:
+        workspace_key = str(row.get("key") or "").strip()
+        if not workspace_key:
+            continue
+        role_access = (not bool(row.get("superadmin_only", False))) or is_superadmin
+        workspace_access_map[workspace_key] = bool(row.get("effective_enabled", False)) and role_access
+
+    feature_rows = admin_api._compute_business_ai_scope_rows(
+        "feature",
+        admin_api._resolve_business_ai_overrides(settings, "feature"),
+        feature_platform,
+    )
+    for row in feature_rows:
+        row_key = str(row.get("key") or "").strip()
+        if row_key != normalized_feature_key:
+            continue
+        role_access = (not bool(row.get("superadmin_only", False))) or is_superadmin
+        workspace_key = _coerce_workspace_key(row.get("workspace"))
+        parent_workspace_access = (
+            workspace_access_map.get(workspace_key, False)
+            if workspace_key is not None
+            else True
+        )
+        return bool(row.get("effective_enabled", False)) and role_access and parent_workspace_access
+
+    return False
+
+
 # ============================================
 # API ENDPOINTS
 # ============================================

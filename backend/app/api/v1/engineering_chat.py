@@ -37,7 +37,6 @@ from app.services.credit_meter import (
     track_cloud_query_credits,
 )
 from app.services.context_studio_artifacts import (
-    _extract_unclosed_artifact_from_text,
     artifact_is_valid,
     extract_artifacts_from_text,
     looks_like_html_style_fragment,
@@ -447,8 +446,31 @@ async def engineering_chat(
     current_user: dict = Depends(deps.get_current_user),
     db_user: Any = Depends(rbac.get_db_user),
 ):
+    ctx = request.context or {}
+    business_profile_id_raw = str(
+        ctx.get("business_profile_id")
+        or ctx.get("businessProfileId")
+        or ""
+    ).strip()
+    if not business_profile_id_raw:
+        return _build_chat_error(
+            error="Missing context.business_profile_id",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+    try:
+        business_profile_id = UUID(business_profile_id_raw)
+    except Exception:
+        return _build_chat_error(
+            error="Invalid context.business_profile_id",
+            error_code="invalid_request",
+            model=None,
+            trace_id=None,
+        )
+
     charge = prepare_cloud_query_charge(
-        context=request.context,
+        context=ctx,
         current_user=current_user,
         model=None,
     )
@@ -483,9 +505,8 @@ async def engineering_chat(
     persona_selection = select_persona(
         "engineering_ops",
         user_prompt=last_user_message,
-        context=request.context or {},
+        context=ctx,
     )
-    ctx = request.context or {}
     allow_sandbox_chat_execution = bool(ctx.get("sandbox_chat_execution"))
 
     if allow_sandbox_chat_execution:
@@ -503,28 +524,6 @@ async def engineering_chat(
     else:
         # Default policy: keep engineering chat non-sandbox. Coding execution is
         # triggered explicitly via approve/swipe dispatch flow.
-        business_profile_id_raw = str(
-            ctx.get("business_profile_id")
-            or ctx.get("businessProfileId")
-            or ""
-        ).strip()
-        if not business_profile_id_raw:
-            return _build_chat_error(
-                error="Missing context.business_profile_id",
-                error_code="invalid_request",
-                model=model_name,
-                trace_id=None,
-            )
-        try:
-            business_profile_id = UUID(business_profile_id_raw)
-        except Exception:
-            return _build_chat_error(
-                error="Invalid context.business_profile_id",
-                error_code="invalid_request",
-                model=model_name,
-                trace_id=None,
-            )
-
         profile = await _require_business_access_or_superadmin(
             db,
             business_profile_id,
@@ -678,13 +677,6 @@ async def engineering_chat_stream(
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(_invalid_request_stream(), media_type="text/event-stream", headers=sse_headers)
-
-    last_user_message = user_messages[-1].content
-    persona_selection = select_persona(
-        "engineering_ops",
-        user_prompt=last_user_message,
-        context=request.context or {},
-    )
 
     ctx = dict(request.context or {})
     use_unified_runtime = bool(getattr(settings, "ENGINEERING_SANDBOX_CHAT_ENABLED", True))

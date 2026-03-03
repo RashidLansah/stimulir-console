@@ -39,6 +39,7 @@ import {
   fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
+  openBillingPortal,
   removeBusinessProfileMember,
   resyncIntegration,
   startEngineeringOAuth,
@@ -678,6 +679,7 @@ function BusinessProfileBillingPanel({ profile }: { profile: BusinessProfile }) 
   const [products, setProducts] = useState<BillingProduct[]>([]);
   const [customerSnapshot, setCustomerSnapshot] = useState<BillingCustomerResponse | null>(null);
   const [actingProductId, setActingProductId] = useState<string | null>(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
   const [proBillingCycle, setProBillingCycle] = useState<'monthly' | 'annual'>('monthly');
 
   const loadBillingData = async (showLoading = true) => {
@@ -861,6 +863,26 @@ function BusinessProfileBillingPanel({ profile }: { profile: BusinessProfile }) 
     }
   };
 
+  const handleOpenBillingPortal = async () => {
+    if (!businessProfileId) return;
+    try {
+      setOpeningPortal(true);
+      const result = await openBillingPortal({
+        business_profile_id: businessProfileId,
+      });
+      if (!result?.url) {
+        Alert.alert('Billing Error', 'Billing portal URL not returned by provider.');
+        return;
+      }
+      await openInAppAuthUrl(result.url);
+      await loadBillingData(false);
+    } catch (error) {
+      Alert.alert('Billing Error', extractApiErrorMessage(error, 'Failed to open billing portal.'));
+    } finally {
+      setOpeningPortal(false);
+    }
+  };
+
   const renderProductCard = (
     product: BillingProduct,
     opts?: {
@@ -924,6 +946,28 @@ function BusinessProfileBillingPanel({ profile }: { profile: BusinessProfile }) 
               <Text style={styles.currentPlanPillText}>Plan: —</Text>
             </View>
           )}
+        </View>
+        <View style={styles.billingSummaryActions}>
+          <TouchableOpacity
+            style={[
+              styles.billingSummaryPortalBtn,
+              openingPortal && styles.billingSummaryPortalBtnDisabled,
+            ]}
+            onPress={() => void handleOpenBillingPortal()}
+            disabled={openingPortal}
+          >
+            <Text
+              style={[
+                styles.billingSummaryPortalBtnText,
+                openingPortal && styles.billingSummaryPortalBtnTextDisabled,
+              ]}
+            >
+              {openingPortal ? 'Opening…' : 'Manage Payment Methods'}
+            </Text>
+          </TouchableOpacity>
+          <Text style={styles.billingSummaryHintText}>
+            Remove or update saved cards in secure billing portal. If a paid plan is active, downgrade/cancel first.
+          </Text>
         </View>
       </View>
 
@@ -3675,6 +3719,36 @@ const styles = StyleSheet.create({
     ...typography.caption,
     color: colors.mutedForeground,
     marginTop: 1,
+  },
+  billingSummaryActions: {
+    gap: spacing.xs,
+  },
+  billingSummaryPortalBtn: {
+    alignSelf: 'flex-start',
+    minHeight: 34,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  billingSummaryPortalBtnDisabled: {
+    backgroundColor: colors.cardSoft,
+  },
+  billingSummaryPortalBtnText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  billingSummaryPortalBtnTextDisabled: {
+    color: colors.mutedForeground,
+  },
+  billingSummaryHintText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
   },
   currentPlanPills: {
     flexDirection: 'row',

@@ -283,6 +283,16 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     [data, workspaceMap]
   );
 
+  const isWorkspaceActionable = useCallback(
+    (workspace: OpsWorkspace) => {
+      if (!data) return workspace === 'finance';
+      const row = workspaceMap.get(workspace);
+      if (!row) return false;
+      return Boolean(row.accessible) && !row.is_preview;
+    },
+    [data, workspaceMap]
+  );
+
   const isWorkerAccessible = useCallback(
     (workerKey: string) => {
       if (!data) return false;
@@ -293,12 +303,32 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     [data, workerMap]
   );
 
+  const isWorkerActionable = useCallback(
+    (workerKey: string) => {
+      if (!data) return false;
+      const row = workerMap.get(workerKey);
+      if (!row) return false;
+      return Boolean(row.accessible) && !row.is_preview;
+    },
+    [data, workerMap]
+  );
+
   const isFeatureAccessible = useCallback(
     (featureKey: string) => {
       if (!data) return false;
       const row = featureMap.get(featureKey);
       if (!row) return false;
       return Boolean(row.accessible);
+    },
+    [data, featureMap]
+  );
+
+  const isFeatureActionable = useCallback(
+    (featureKey: string) => {
+      if (!data) return false;
+      const row = featureMap.get(featureKey);
+      if (!row) return false;
+      return Boolean(row.accessible) && !row.is_preview;
     },
     [data, featureMap]
   );
@@ -314,8 +344,11 @@ export function useBusinessAiAccess(options?: { businessProfileId?: string | nul
     availableWorkspaceDomains,
     defaultWorkspace,
     isWorkspaceAccessible,
+    isWorkspaceActionable,
     isWorkerAccessible,
+    isWorkerActionable,
     isFeatureAccessible,
+    isFeatureActionable,
     getFeature,
     getWorker,
   };

@@ -202,6 +202,7 @@ export function BillingPlansPanel({
   const [customerSnapshot, setCustomerSnapshot] = useState<BillingCustomerResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [actingProductId, setActingProductId] = useState<string | null>(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
 
   const billingParams = useMemo(
     () => (businessProfileId ? { business_profile_id: businessProfileId } : undefined),
@@ -211,6 +212,13 @@ export function BillingPlansPanel({
   useEffect(() => {
     let mounted = true;
     const load = async () => {
+      if (!businessProfileId) {
+        if (!mounted) return;
+        setProducts([]);
+        setCustomerSnapshot(null);
+        setLoading(false);
+        return;
+      }
       setLoading(true);
       const [productsResult, customerResult] = await Promise.allSettled([
         billingApi.listProducts(billingParams),
@@ -325,6 +333,11 @@ export function BillingPlansPanel({
   }, [activeCustomerProductIds]);
 
   const refreshBillingData = async () => {
+    if (!businessProfileId) {
+      setProducts([]);
+      setCustomerSnapshot(null);
+      return;
+    }
     const [refreshedProducts, refreshedCustomer] = await Promise.all([
       billingApi.listProducts(billingParams),
       billingApi.getCustomer(billingParams),
@@ -334,6 +347,14 @@ export function BillingPlansPanel({
   };
 
   const handleProductAction = async (product: BillingProduct) => {
+    if (!businessProfileId) {
+      await alert({
+        title: 'Billing Error',
+        message: 'Select a business profile before updating billing.',
+        confirmText: 'Close',
+      });
+      return;
+    }
     const productId = String(product.id || '').trim();
     if (!productId) return;
 
@@ -402,6 +423,42 @@ export function BillingPlansPanel({
     }
   };
 
+  const handleOpenBillingPortal = async () => {
+    if (!businessProfileId) {
+      await alert({
+        title: 'Billing Error',
+        message: 'Select a business profile before opening billing portal.',
+        confirmText: 'Close',
+      });
+      return;
+    }
+    try {
+      setOpeningPortal(true);
+      const result = await billingApi.openPortal({
+        business_profile_id: businessProfileId || undefined,
+        return_url: typeof window !== 'undefined' ? window.location.href : undefined,
+      });
+      if (!result?.url) {
+        await alert({
+          title: 'Billing Error',
+          message: 'Billing portal URL not returned by provider.',
+          confirmText: 'Close',
+        });
+        return;
+      }
+      window.location.href = result.url;
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      const msg =
+        (typeof detail === 'string' ? detail : detail?.message) ||
+        error?.message ||
+        'Failed to open billing portal';
+      await alert({ title: 'Billing Error', message: msg, confirmText: 'Close' });
+    } finally {
+      setOpeningPortal(false);
+    }
+  };
+
   return (
     <div className={cn('w-full', embedded ? 'space-y-4' : 'mx-auto max-w-6xl px-4 py-5 sm:px-6 sm:py-6')}>
       <div className="rounded-xl border border-border bg-card p-4">
@@ -419,6 +476,24 @@ export function BillingPlansPanel({
               ))}
             </div>
           ) : null}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={cn(
+              'inline-flex items-center justify-center rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+              openingPortal || !businessProfileId
+                ? 'cursor-not-allowed bg-muted text-muted-foreground'
+                : 'border border-border bg-background text-foreground hover:bg-secondary',
+            )}
+            onClick={() => void handleOpenBillingPortal()}
+            disabled={openingPortal || !businessProfileId}
+          >
+            {openingPortal ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Manage Payment Methods'}
+          </button>
+          <p className="text-xs text-muted-foreground">
+            Remove or update saved cards in secure billing portal. If a paid plan is active, downgrade/cancel first.
+          </p>
         </div>
       </div>
 
@@ -456,7 +531,11 @@ export function BillingPlansPanel({
         ) : null}
       </div>
 
-      {loading ? (
+      {!businessProfileId ? (
+        <div className="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+          Select a business profile to load billing plans.
+        </div>
+      ) : loading ? (
         <div className="flex h-40 items-center justify-center rounded-xl border border-border bg-card">
           <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
         </div>

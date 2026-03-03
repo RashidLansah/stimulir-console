@@ -56,7 +56,7 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const sessionRef = searchParams.get('session') || '';
 
   const { activeProfile } = useBusiness();
-  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerAccessible } = useBusinessAiAccess();
+  const { loading: aiAccessLoading, isWorkspaceAccessible, isWorkerActionable } = useBusinessAiAccess();
   const { addToast } = useToast();
   const { session } = useAuth();
   const { monthScope, setMonthScope } = useScopeStore();
@@ -67,11 +67,11 @@ export function ContextStudio({ opsDomain = 'finance' }: ContextStudioProps) {
   const growthAvailableTools = useMemo(() => {
     if (opsDomain !== 'growth') return undefined;
     const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
-    if (isWorkerAccessible('growth_radar')) tools.push('growth_radar');
-    if (isWorkerAccessible('market_simulation')) tools.push('growth_experiment');
-    if (isWorkerAccessible('growth_worker')) tools.push('growth_apply_lead');
+    if (isWorkerActionable('growth_radar')) tools.push('growth_radar');
+    if (isWorkerActionable('market_simulation')) tools.push('growth_experiment');
+    if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;
-  }, [isWorkerAccessible, opsDomain]);
+  }, [isWorkerActionable, opsDomain]);
 
   // Keep month scope in sync with URL (preserves existing deep links).
   useEffect(() => {

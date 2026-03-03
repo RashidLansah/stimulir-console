@@ -70,7 +70,7 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   const monthScope = useScopeStore((s) => s.monthScope);
   const monthKey = `${monthScope.year}-${String(monthScope.month).padStart(2, '0')}`;
   const { addToast } = useToast();
-  const { isWorkerAccessible } = useBusinessAiAccess();
+  const { isWorkerActionable } = useBusinessAiAccess();
 
   const threadType = (searchParams.get('thread') || 'workspace') as 'task' | 'workspace';
   const taskId = searchParams.get('taskId') || '';
@@ -233,11 +233,11 @@ export function MobileChatThread({ opsDomain, mode }: { opsDomain: OpsDomain; mo
   const growthAvailableTools = useMemo(() => {
     if (opsDomain !== 'growth') return undefined;
     const tools: Array<'growth_radar' | 'growth_experiment' | 'growth_apply_lead'> = [];
-    if (isWorkerAccessible('growth_radar')) tools.push('growth_radar');
-    if (isWorkerAccessible('market_simulation')) tools.push('growth_experiment');
-    if (isWorkerAccessible('growth_worker')) tools.push('growth_apply_lead');
+    if (isWorkerActionable('growth_radar')) tools.push('growth_radar');
+    if (isWorkerActionable('market_simulation')) tools.push('growth_experiment');
+    if (isWorkerActionable('growth_worker')) tools.push('growth_apply_lead');
     return tools;
-  }, [isWorkerAccessible, opsDomain]);
+  }, [isWorkerActionable, opsDomain]);
 
 
   return (

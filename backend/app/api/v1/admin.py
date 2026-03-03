@@ -1,3 +1,6 @@
+import asyncio
+import os
+
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +55,7 @@ from app.services.signup_onboarding import (
     signup_action_error_message,
 )
 from app.services.notification_dispatcher import process_outbox_item
+from app.services.tool_endpoint_resolver import resolve_tool_base_url
 from pydantic import BaseModel, Field
 import logging
 
@@ -95,6 +99,10 @@ AI_WORKER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 AI_FEATURE_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "context_studio": {"label": "Context Studio", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
     "artifact_generation": {"label": "Artifact Generation", "workspace": "finance", "enabled": True, "is_preview": False, "superadmin_only": False},
+    "artifact_download_docx": {"label": "Artifact Download .docx", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
+    "artifact_download_pdf": {"label": "Artifact Download .pdf", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
+    "artifact_publish_notion": {"label": "Artifact Publish Notion", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
+    "artifact_publish_email": {"label": "Artifact Publish Email", "workspace": "finance", "enabled": True, "is_preview": True, "superadmin_only": False},
     "agent_chat": {"label": "Agent Chat", "workspace": "engineering", "enabled": True, "is_preview": False, "superadmin_only": False},
 }
 
@@ -125,6 +133,112 @@ def _default_business_provider_enabled(provider: str) -> bool:
 
 def _empty_provider_counts() -> Dict[str, int]:
     return {provider: 0 for provider in ALL_PROVIDER_KEYS}
+
+
+def _mailcli_internal_headers() -> Dict[str, str]:
+    api_key = str(settings.MAILCLI_INTERNAL_API_KEY or "").strip()
+    if not api_key and str(getattr(settings, "ENVIRONMENT", "development")).lower() in {
+        "development",
+        "dev",
+        "local",
+        "test",
+    }:
+        api_key = str(os.getenv("MAILCLI_DEV_FALLBACK_INTERNAL_API_KEY", "mailcli-dev-token")).strip()
+    if not api_key:
+        return {}
+    return {"X-Internal-API-Key": api_key}
+
+
+def _map_mailcli_status_to_connection_status(raw_status: Any) -> str:
+    status_value = str(raw_status or "").strip().lower()
+    if status_value in {"connected", "active"}:
+        return ConnectionStatus.ACTIVE.value
+    if status_value in {"expired", "token_expired", "reauth_required"}:
+        return ConnectionStatus.EXPIRED.value
+    if status_value in {"error", "failed", "invalid"}:
+        return ConnectionStatus.ERROR.value
+    return ConnectionStatus.DISCONNECTED.value
+
+
+def _parse_optional_datetime(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = f"{raw[:-1]}+00:00"
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+async def _fetch_mailcli_connection_snapshots(
+    business_ids: List[uuid.UUID],
+    providers: List[str],
+) -> List[Dict[str, Any]]:
+    if not business_ids or not providers:
+        return []
+
+    base = resolve_tool_base_url(settings.MAILCLI_URL)
+    if not base:
+        return []
+
+    headers = _mailcli_internal_headers()
+    # Keep this fast for admin dashboards; skip mail snapshots if mailcli is slow/unavailable.
+    timeout = httpx.Timeout(4.0, connect=2.0)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async def _fetch_one(provider: str, business_profile_id: uuid.UUID) -> Optional[Dict[str, Any]]:
+            try:
+                response = await client.get(
+                    f"{base}/internal/oauth/{provider}/status",
+                    headers=headers,
+                    params={"business_profile_id": str(business_profile_id)},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except Exception as exc:
+                logger.debug(
+                    "Skipping mailcli status provider=%s business=%s error=%s",
+                    provider,
+                    business_profile_id,
+                    exc,
+                )
+                return None
+
+            if not isinstance(payload, dict):
+                return None
+            mapped_status = _map_mailcli_status_to_connection_status(payload.get("status"))
+            if mapped_status not in {
+                ConnectionStatus.ACTIVE.value,
+                ConnectionStatus.ERROR.value,
+                ConnectionStatus.EXPIRED.value,
+            }:
+                return None
+
+            return {
+                "provider": provider,
+                "business_profile_id": business_profile_id,
+                "status": mapped_status,
+                "connected_email": payload.get("connected_email"),
+                "connected_at": _parse_optional_datetime(payload.get("connected_at")),
+                "last_sync_at": _parse_optional_datetime(payload.get("last_sync_at")),
+                "error_message": str(payload.get("error") or "").strip() or None,
+            }
+
+        tasks = [
+            _fetch_one(provider, business_profile_id)
+            for business_profile_id in business_ids
+            for provider in providers
+            if provider in MAIL_PROVIDER_KEYS
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=False)
+
+    return [item for item in results if isinstance(item, dict)]
 
 
 def _ai_scope_defaults(scope: AI_TOGGLE_SCOPE) -> Dict[str, Dict[str, Any]]:
@@ -1516,6 +1630,21 @@ async def list_all_businesses(
         if conn.business_profile_id not in integrations_by_profile:
             integrations_by_profile[conn.business_profile_id] = conn
 
+    mail_snapshots = await _fetch_mailcli_connection_snapshots(profile_ids, list(MAIL_PROVIDER_KEYS))
+    mail_by_profile: Dict[uuid.UUID, Dict[str, Any]] = {}
+    for snapshot in mail_snapshots:
+        business_profile_id = snapshot.get("business_profile_id")
+        provider = str(snapshot.get("provider") or "").strip().lower()
+        if not isinstance(business_profile_id, uuid.UUID) or provider not in MAIL_PROVIDER_KEYS:
+            continue
+        existing = mail_by_profile.get(business_profile_id)
+        if existing is None:
+            mail_by_profile[business_profile_id] = snapshot
+            continue
+        # Prefer Gmail in summary when both Gmail/Outlook are connected.
+        if str(existing.get("provider") or "").strip().lower() != "gmail" and provider == "gmail":
+            mail_by_profile[business_profile_id] = snapshot
+
     summaries = []
     for p in profiles:
         active_integration = integrations_by_profile.get(p.id)
@@ -1527,6 +1656,15 @@ async def list_all_businesses(
                 "enabled": bool(getattr(active_integration, "enabled", True)),
                 "tenant_name": active_integration.tenant_name,
                 "last_sync_at": active_integration.last_sync_at,
+            }
+        elif p.id in mail_by_profile:
+            mail_snapshot = mail_by_profile[p.id]
+            integration_data = {
+                "provider": str(mail_snapshot.get("provider") or ""),
+                "status": str(mail_snapshot.get("status") or ConnectionStatus.DISCONNECTED.value),
+                "enabled": True,
+                "tenant_name": mail_snapshot.get("connected_email"),
+                "last_sync_at": mail_snapshot.get("last_sync_at"),
             }
 
         summaries.append({
@@ -2590,7 +2728,82 @@ async def admin_list_integrations(
             )
         )
 
-    merged = nango_connections + mcp_connections
+    business_rows_query = select(BusinessProfile.id, BusinessProfile.name)
+    if business_id:
+        business_rows_query = business_rows_query.where(BusinessProfile.id == business_id)
+    business_rows = (await db.execute(business_rows_query)).all()
+    business_name_by_id: Dict[uuid.UUID, str] = {row[0]: row[1] for row in business_rows}
+    mail_providers_to_check = (
+        [provider]
+        if provider in MAIL_PROVIDER_KEYS
+        else list(MAIL_PROVIDER_KEYS) if provider is None else []
+    )
+    mail_snapshots = await _fetch_mailcli_connection_snapshots(
+        list(business_name_by_id.keys()),
+        mail_providers_to_check,
+    )
+
+    mail_connections: List[AdminConnectionOut] = []
+    for snapshot in mail_snapshots:
+        provider_key = str(snapshot.get("provider") or "").strip().lower()
+        if provider_key not in MAIL_PROVIDER_KEYS:
+            continue
+        status_value = str(snapshot.get("status") or "").strip().lower()
+        if status_filter and status_filter != status_value:
+            continue
+
+        business_profile_id = snapshot.get("business_profile_id")
+        if not isinstance(business_profile_id, uuid.UUID):
+            continue
+
+        business_enabled = business_integrations_enabled.get(business_profile_id, True)
+        provider_enabled_for_business = business_provider_overrides.get(business_profile_id, {}).get(
+            provider_key,
+            _default_business_provider_enabled(provider_key),
+        )
+        platform_enabled = platform_provider_enabled.get(
+            provider_key,
+            _default_platform_provider_enabled(provider_key),
+        )
+        platform_superadmin_only = bool(
+            platform_provider_settings_map.get(
+                provider_key,
+                {},
+            ).get(
+                "superadmin_only",
+                _default_platform_provider_superadmin_only(provider_key),
+            )
+        )
+        connection_id = f"mail:{provider_key}:{business_profile_id}"
+        connected_email = snapshot.get("connected_email")
+        mail_connections.append(
+            AdminConnectionOut(
+                id=uuid.uuid5(uuid.NAMESPACE_URL, connection_id),
+                business_profile_id=business_profile_id,
+                business_name=business_name_by_id.get(business_profile_id),
+                provider=provider_key,
+                source="mailcli",
+                connection_id=connection_id,
+                tenant_name=str(connected_email).strip() if connected_email else None,
+                status=status_value,
+                enabled=True,
+                business_integrations_enabled=business_enabled,
+                business_provider_enabled=provider_enabled_for_business,
+                platform_provider_enabled=platform_enabled,
+                platform_provider_superadmin_only=platform_superadmin_only,
+                effective_enabled=(
+                    business_enabled
+                    and provider_enabled_for_business
+                    and platform_enabled
+                ),
+                error_message=snapshot.get("error_message"),
+                connected_at=snapshot.get("connected_at"),
+                last_sync_at=snapshot.get("last_sync_at"),
+                connected_by_email=str(connected_email).strip() if connected_email else None,
+            )
+        )
+
+    merged = nango_connections + mcp_connections + mail_connections
     merged.sort(key=lambda c: c.connected_at or datetime.min, reverse=True)
     return merged
 
@@ -2706,6 +2919,43 @@ async def admin_integration_health(
             by_status[ConnectionStatus.ERROR.value] = by_status.get(ConnectionStatus.ERROR.value, 0) + 1
         else:
             by_status[ConnectionStatus.DISCONNECTED.value] = by_status.get(ConnectionStatus.DISCONNECTED.value, 0) + 1
+
+    business_profile_ids = (await db.execute(select(BusinessProfile.id))).scalars().all()
+    mail_snapshots = await _fetch_mailcli_connection_snapshots(
+        business_profile_ids,
+        list(MAIL_PROVIDER_KEYS),
+    )
+    for snapshot in mail_snapshots:
+        provider = str(snapshot.get("provider") or "").strip().lower()
+        if provider not in MAIL_PROVIDER_KEYS or _is_deprecated_provider(provider):
+            continue
+        status_value = str(snapshot.get("status") or ConnectionStatus.DISCONNECTED.value).strip().lower()
+        business_profile_id = snapshot.get("business_profile_id")
+        if not isinstance(business_profile_id, uuid.UUID):
+            continue
+
+        by_provider[provider] = by_provider.get(provider, 0) + 1
+        total += 1
+        business_enabled = business_integrations_enabled.get(business_profile_id, True)
+        provider_enabled_for_business = business_provider_overrides.get(business_profile_id, {}).get(
+            provider,
+            _default_business_provider_enabled(provider),
+        )
+        platform_enabled = platform_provider_enabled.get(provider, _default_platform_provider_enabled(provider))
+        effective_status = (
+            "disabled"
+            if (not business_enabled or not provider_enabled_for_business or not platform_enabled)
+            else status_value
+        )
+        by_status[effective_status] = by_status.get(effective_status, 0) + 1
+
+        last_sync_at = snapshot.get("last_sync_at")
+        if (
+            effective_status == ConnectionStatus.ACTIVE.value
+            and isinstance(last_sync_at, datetime)
+            and last_sync_at < yesterday
+        ):
+            stale_connections += 1
 
     # Recent failures (last 24h)
     recent_failures = (await db.execute(

@@ -93,6 +93,16 @@ export interface BillingCancelRequest {
   business_profile_id?: string;
 }
 
+export interface BillingPortalRequest {
+  return_url?: string;
+  business_profile_id?: string;
+}
+
+export interface BillingPortalResponse {
+  customer_id: string;
+  url: string;
+}
+
 export interface BillingAdminCustomerSnapshot {
   customer_id: string;
   has_customer?: boolean;
@@ -179,6 +189,11 @@ export const billingApi = {
   cancel: async (request: BillingCancelRequest): Promise<BillingActionResponse> => {
     const res = await apiClient.post('/api/v1/billing/cancel', request);
     return res.data as BillingActionResponse;
+  },
+
+  openPortal: async (request?: BillingPortalRequest): Promise<BillingPortalResponse> => {
+    const res = await apiClient.post('/api/v1/billing/portal', request || {});
+    return res.data as BillingPortalResponse;
   },
 
   adminGetCustomerSnapshot: async (customerId: string): Promise<BillingAdminCustomerSnapshot> => {

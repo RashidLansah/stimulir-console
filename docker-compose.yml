@@ -156,10 +156,14 @@ services:
     ports:
       - "8888:8888"
       - "8091:8091"
+      - "${EXECUTION_ENGINE_MAILCLI_HOST_PORT:-8101}:8001"
+      - "${EXECUTION_ENGINE_ACCOUNTINGCLI_HOST_PORT:-8102}:8002"
+      - "${EXECUTION_ENGINE_DOCCLI_HOST_PORT:-8103}:8003"
     volumes:
       - /tmp/execution-engine-browser-sessions:/tmp/browser-sessions
       - /tmp/execution-engine-recordings:/tmp/recordings
       - /tmp/execution-engine-workspace:/tmp/code-workspace
+      - execution-engine-tools-data:/tmp/embedded-tools
       - agent-ping-data:/home/appuser/.agent-ping
     depends_on:
       - hybrie
@@ -434,4 +438,5 @@ networks:
 volumes:
   choreo-data:
   agent-ping-data:
+  execution-engine-tools-data:
   sandbox-agent-data:

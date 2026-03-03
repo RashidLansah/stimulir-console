@@ -27,10 +27,13 @@ import {
   ArtifactContent,
   ArtifactPane,
   ArtifactFullscreen,
+  type ArtifactDownloadActions,
+  type ArtifactPublishAction,
   type ArtifactRenderSnapshot,
 } from '@/components/context-studio/ArtifactPane';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
+import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
 import { normalizeArtifactContentForType, parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
@@ -1310,6 +1313,51 @@ export function ContextStudio({
   const userInitials = useMemo(() => initialsFromUser(user), [user]);
   const developerWorkerAttached = runtimePinnedItems.some((item) => item.id === DEV_WORKER_PIN_ID);
   const publishBusinessProfileId = String(chat.sessionMetadata?.businessProfileId || '').trim();
+  const {
+    data: aiAccessData,
+    getFeature,
+  } = useBusinessAiAccess({
+    businessProfileId: publishBusinessProfileId || null,
+    enabled: Boolean(publishBusinessProfileId),
+  });
+  const getAiFeatureControlState = useCallback(
+    (
+      featureKey: string
+    ): { visible: boolean; enabled: boolean; preview: boolean; disabledReason?: string } => {
+      // Fail open until access payload is loaded so UX does not flash-disable.
+      if (!publishBusinessProfileId || !aiAccessData) {
+        return { visible: true, enabled: true, preview: false };
+      }
+      const row = getFeature(featureKey);
+      if (!row) return { visible: false, enabled: false, preview: false };
+      if (row.is_preview) {
+        return { visible: true, enabled: false, preview: true, disabledReason: 'Preview' };
+      }
+      if (row.accessible) {
+        return { visible: true, enabled: true, preview: false };
+      }
+      return { visible: false, enabled: false, preview: false };
+    },
+    [aiAccessData, getFeature, publishBusinessProfileId]
+  );
+  const artifactDownloadActions = useMemo<ArtifactDownloadActions>(() => {
+    const docx = getAiFeatureControlState('artifact_download_docx');
+    const pdf = getAiFeatureControlState('artifact_download_pdf');
+    return {
+      docx: {
+        visible: docx.visible,
+        enabled: docx.enabled,
+        preview: docx.preview,
+        disabledReason: docx.disabledReason,
+      },
+      pdf: {
+        visible: pdf.visible,
+        enabled: pdf.enabled,
+        preview: pdf.preview,
+        disabledReason: pdf.disabledReason,
+      },
+    };
+  }, [getAiFeatureControlState]);
   const publishDomain = useMemo<OpsDomainTag>(() => {
     const explicit = String(chat.sessionMetadata?.domain || '').trim().toLowerCase();
     if (explicit === 'finance_ops' || explicit === 'growth_ops' || explicit === 'engineering_ops') {
@@ -1319,16 +1367,43 @@ export function ContextStudio({
     if (chat.transport === 'engineering') return 'engineering_ops';
     return 'finance_ops';
   }, [chat.sessionMetadata?.domain, chat.transport]);
-  const artifactPublishActions = useMemo(
-    () => [
-      { id: 'notion', label: 'Publish to Notion', description: 'Write artifact into your configured Notion destination' },
-      { id: 'email', label: 'Send via Email', description: 'Send artifact content by email' },
-      ...(onPinArtifactToContext
-        ? [{ id: 'context', label: 'Pin to Context', description: 'Attach artifact back into this chat context' }]
-        : []),
-    ],
-    [onPinArtifactToContext]
-  );
+  const artifactPublishActions = useMemo<ArtifactPublishAction[]>(() => {
+    const actions: ArtifactPublishAction[] = [];
+    const notion = getAiFeatureControlState('artifact_publish_notion');
+    const email = getAiFeatureControlState('artifact_publish_email');
+
+    if (notion.visible) {
+      actions.push({
+        id: 'notion',
+        label: 'Publish to Notion',
+        description: 'Write artifact into your configured Notion destination',
+        enabled: notion.enabled,
+        preview: notion.preview,
+        disabledReason: notion.disabledReason,
+      });
+    }
+
+    if (email.visible) {
+      actions.push({
+        id: 'email',
+        label: 'Send via Email',
+        description: 'Send artifact content by email',
+        enabled: email.enabled,
+        preview: email.preview,
+        disabledReason: email.disabledReason,
+      });
+    }
+
+    if (onPinArtifactToContext) {
+      actions.push({
+        id: 'context',
+        label: 'Pin to Context',
+        description: 'Attach artifact back into this chat context',
+        enabled: true,
+      });
+    }
+    return actions;
+  }, [getAiFeatureControlState, onPinArtifactToContext]);
 
   const handleArtifactPublishAction = useCallback(
     async (
@@ -2687,6 +2762,7 @@ export function ContextStudio({
               artifact={openArtifactRecord}
               onExit={() => setMode(isMobilePlatform ? 'chat_only' : 'split_artifact')}
               onClose={closeArtifact}
+              downloadActions={artifactDownloadActions}
               onPublish={onPinArtifactToContext}
               publishActions={artifactPublishActions}
               onPublishAction={handleArtifactPublishAction}
@@ -2745,6 +2821,7 @@ export function ContextStudio({
                   artifact={openArtifactRecord}
                   onClose={closeArtifact}
                   onExpand={() => setMode('artifact_fullscreen')}
+                  downloadActions={artifactDownloadActions}
                   onPublish={onPinArtifactToContext}
                   publishActions={artifactPublishActions}
                   onPublishAction={handleArtifactPublishAction}
