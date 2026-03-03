@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { marked } from 'marked';
 import mermaid from 'mermaid';
 import { Check, ChevronDown, Copy, Download, Expand, Minimize2, PanelRightClose, Upload } from 'lucide-react';
 import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifacts';
@@ -19,7 +20,16 @@ interface ArtifactPaneProps {
     label: string;
     description?: string;
   }>;
-  onPublishAction?: (artifact: ArtifactRecord, actionId: string) => void | boolean | Promise<void | boolean>;
+  onPublishAction?: (
+    artifact: ArtifactRecord,
+    actionId: string,
+    renderSnapshot?: ArtifactRenderSnapshot
+  ) => void | boolean | Promise<void | boolean>;
+}
+
+export interface ArtifactRenderSnapshot {
+  html: string;
+  text: string;
 }
 
 function HtmlArtifactFrame({ content, title }: { content: string; title: string }) {
@@ -221,6 +231,68 @@ function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
   }
 }
 
+async function renderMarkdownToHtml(markdown: string): Promise<string> {
+  const rendered = await marked.parse(markdown, { gfm: true, breaks: false });
+  return typeof rendered === 'string' ? rendered : String(rendered || '');
+}
+
+function htmlToPlainText(content: string): string {
+  const source = String(content || '').trim();
+  if (!source) return '';
+
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(source, 'text/html');
+    const body = doc.body;
+    if (!body) return '';
+
+    body.querySelectorAll('br').forEach((node) => node.replaceWith('\n'));
+    body
+      .querySelectorAll('p,div,section,article,li,tr,h1,h2,h3,h4,h5,h6,pre,blockquote')
+      .forEach((node) => {
+        if (!node.textContent?.endsWith('\n')) {
+          node.append('\n');
+        }
+      });
+
+    return (body.textContent || '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  } catch {
+    return '';
+  }
+}
+
+async function buildArtifactRenderSnapshot(artifact: ArtifactRecord): Promise<ArtifactRenderSnapshot> {
+  const normalizedType = String(artifact.type || '').trim().toLowerCase();
+  const rawContent = String(artifact.content || '');
+  const normalizedMarkdown = normalizeMarkdownForDisplay(
+    normalizeArtifactContentForType('text/markdown', rawContent)
+  );
+
+  let renderedHtml = '';
+  if (normalizedType === 'text/markdown') {
+    renderedHtml = await renderMarkdownToHtml(normalizedMarkdown);
+  } else if (normalizedType === 'text/html') {
+    renderedHtml = looksLikeMarkdownInHtml(rawContent)
+      ? await renderMarkdownToHtml(normalizedMarkdown)
+      : rawContent;
+  } else {
+    renderedHtml = `<pre>${escapeHtml(rawContent)}</pre>`;
+  }
+
+  const renderedText =
+    htmlToPlainText(renderedHtml) ||
+    renderArtifactTextForClipboard(artifact).trim() ||
+    rawContent.trim();
+
+  return {
+    html: renderedHtml || `<pre>${escapeHtml(renderedText)}</pre>`,
+    text: renderedText,
+  };
+}
+
 function escapeHtml(value: string): string {
   return String(value || '')
     .replace(/&/g, '&amp;')
@@ -249,6 +321,59 @@ function buildWordDocumentHtml(title: string, bodyHtml: string): string {
   ${bodyHtml}
 </body>
 </html>`;
+}
+
+async function buildRenderedPdfBlob(title: string, bodyHtml: string): Promise<Blob> {
+  const html2pdfModule = await import('html2pdf.js');
+  const html2pdfFactory = (html2pdfModule.default || html2pdfModule) as any;
+  if (typeof html2pdfFactory !== 'function') {
+    throw new Error('html2pdf.js is unavailable');
+  }
+
+  const mount = document.createElement('div');
+  mount.style.position = 'fixed';
+  mount.style.left = '-10000px';
+  mount.style.top = '0';
+  mount.style.width = '794px';
+  mount.style.background = '#ffffff';
+  mount.style.color = '#111827';
+  mount.style.padding = '24px';
+  mount.innerHTML = `
+    <h1 style="margin:0 0 16px;font-family:Georgia,'Times New Roman',serif;font-size:26px;line-height:1.2;">
+      ${escapeHtml(title || 'Artifact')}
+    </h1>
+    <div style="font-family:Georgia,'Times New Roman',serif;font-size:14px;line-height:1.55;">
+      ${bodyHtml}
+    </div>
+  `;
+  document.body.appendChild(mount);
+
+  try {
+    const worker = html2pdfFactory()
+      .set({
+        margin: [18, 18, 18, 18],
+        pagebreak: { mode: ['css', 'legacy'] },
+        html2canvas: {
+          scale: 2,
+          useCORS: true,
+          backgroundColor: '#ffffff',
+        },
+        jsPDF: {
+          unit: 'pt',
+          format: 'a4',
+          orientation: 'portrait',
+        },
+      })
+      .from(mount)
+      .toPdf();
+    const result = await worker.outputPdf('blob');
+    if (result instanceof Blob) {
+      return result;
+    }
+    return new Blob([result], { type: 'application/pdf' });
+  } finally {
+    mount.remove();
+  }
 }
 
 function normalizeForPdf(value: string): string {
@@ -663,15 +788,14 @@ export function ArtifactPane({
     }
   };
 
-  const handleDownloadDoc = () => {
+  const handleDownloadDoc = async () => {
     try {
-      const rawHtml = (artifactRenderRef.current?.innerHTML || '').trim();
-      const fallbackHtml = `<pre>${escapeHtml(displayedArtifact.content || '')}</pre>`;
-      const bodyHtml = rawHtml || fallbackHtml;
-      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.doc`;
-      const docHtml = buildWordDocumentHtml(displayedArtifact.title, bodyHtml);
-      const blob = new Blob([docHtml], { type: 'application/msword;charset=utf-8' });
-      triggerBlobDownload(blob, filename);
+      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
+      const docHtml = buildWordDocumentHtml(displayedArtifact.title, renderSnapshot.html);
+      const { asBlob } = await import('html-docx-js-typescript');
+      const docxBlob = asBlob(docHtml);
+      const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.docx`;
+      triggerBlobDownload(docxBlob, filename);
       setDownloadStatus('done');
       setDownloadMenuOpen(false);
     } catch {
@@ -681,14 +805,16 @@ export function ArtifactPane({
     }
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     try {
-      const renderedText =
-        (artifactRenderRef.current?.innerText || '').trim() ||
-        renderArtifactTextForClipboard(displayedArtifact).trim() ||
-        String(displayedArtifact.content || '').trim();
+      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
       const filename = `${slugifyArtifactTitle(displayedArtifact.title)}-v${displayedArtifact.version}.pdf`;
-      const pdfBlob = buildSimplePdfBlob(renderedText);
+      let pdfBlob: Blob;
+      try {
+        pdfBlob = await buildRenderedPdfBlob(displayedArtifact.title, renderSnapshot.html);
+      } catch {
+        pdfBlob = buildSimplePdfBlob(renderSnapshot.text);
+      }
       triggerBlobDownload(pdfBlob, filename);
       setDownloadStatus('done');
       setDownloadMenuOpen(false);
@@ -716,7 +842,8 @@ export function ArtifactPane({
     if (!onPublishAction) return;
     try {
       setPublishStatus('working');
-      const applied = await onPublishAction(displayedArtifact, actionId);
+      const renderSnapshot = await buildArtifactRenderSnapshot(displayedArtifact);
+      const applied = await onPublishAction(displayedArtifact, actionId, renderSnapshot);
       if (applied === false) {
         setPublishStatus('idle');
         setPublishMenuOpen(false);
@@ -822,7 +949,7 @@ export function ArtifactPane({
                       onClick={handleDownloadDoc}
                       className="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-xs font-medium text-foreground hover:bg-[hsl(var(--chat-accent-soft,27_40%_94%))]"
                     >
-                      Download as .doc
+                      Download as .docx
                     </button>
                     <button
                       type="button"
@@ -940,7 +1067,11 @@ interface ArtifactFullscreenProps {
     label: string;
     description?: string;
   }>;
-  onPublishAction?: (artifact: ArtifactRecord, actionId: string) => void | boolean | Promise<void | boolean>;
+  onPublishAction?: (
+    artifact: ArtifactRecord,
+    actionId: string,
+    renderSnapshot?: ArtifactRenderSnapshot
+  ) => void | boolean | Promise<void | boolean>;
 }
 
 export function ArtifactFullscreen({

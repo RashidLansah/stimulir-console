@@ -34,6 +34,18 @@ function splitPipeCells(value: string): string[] {
   return cells;
 }
 
+function isMarkdownSeparatorLine(value: string): boolean {
+  const cells = splitPipeCells(value);
+  if (cells.length < 2) return false;
+  return cells.every((cell) => /^:?-{2,}:?$/.test(cell.replace(/\s+/g, '')));
+}
+
+function formatMarkdownRow(cells: string[], colCount: number): string {
+  const normalized = [...cells.slice(0, colCount)];
+  while (normalized.length < colCount) normalized.push('');
+  return `| ${normalized.join(' | ')} |`;
+}
+
 function coercePseudoPipeSeparators(line: string): string {
   let raw = String(line || '');
   if (!raw.trim()) return raw;
@@ -116,6 +128,63 @@ function expandCollapsedMarkdownTableLine(line: string): string[] {
   return leadingText ? [leadingText, ...rows] : rows;
 }
 
+function repairMultilineMarkdownTables(lines: string[]): string[] {
+  if (!lines.length) return lines;
+
+  const repaired: string[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    const currentRaw = String(lines[index] || '');
+    const currentTrimmed = currentRaw.trim();
+    const nextRaw = index + 1 < lines.length ? String(lines[index + 1] || '') : '';
+    const nextTrimmed = nextRaw.trim();
+
+    const headerCells = currentTrimmed.includes('|') ? splitPipeCells(currentTrimmed) : [];
+    const separatorCells = nextTrimmed ? splitPipeCells(nextTrimmed) : [];
+    const isTableHeader =
+      headerCells.length >= 2 &&
+      nextTrimmed.includes('|') &&
+      isMarkdownSeparatorLine(nextTrimmed);
+
+    if (!isTableHeader) {
+      repaired.push(currentRaw);
+      index += 1;
+      continue;
+    }
+
+    const colCount = Math.max(headerCells.length, separatorCells.length);
+    repaired.push(formatMarkdownRow(headerCells, colCount));
+    repaired.push(`| ${new Array(colCount).fill('---').join(' | ')} |`);
+    index += 2;
+
+    while (index < lines.length) {
+      const rowRaw = String(lines[index] || '');
+      const rowTrimmed = rowRaw.trim();
+      if (!rowTrimmed) {
+        repaired.push(rowRaw);
+        index += 1;
+        break;
+      }
+      if (!rowTrimmed.includes('|') || isMarkdownSeparatorLine(rowTrimmed)) break;
+
+      const rowCells = splitPipeCells(rowTrimmed);
+      if (rowCells.length < 2) break;
+
+      if (rowCells.length > colCount && rowCells.length % colCount === 0) {
+        for (let offset = 0; offset < rowCells.length; offset += colCount) {
+          repaired.push(formatMarkdownRow(rowCells.slice(offset, offset + colCount), colCount));
+        }
+      } else {
+        repaired.push(formatMarkdownRow(rowCells, colCount));
+      }
+      index += 1;
+    }
+  }
+
+  return repaired;
+}
+
 // Render-only markdown normalization.
 // Keeps content mostly intact while repairing a known provider failure mode where
 // an entire markdown table is collapsed onto one line.
@@ -128,7 +197,7 @@ export function normalizeMarkdownForDisplay(content: string): string {
     const expanded = expandCollapsedMarkdownTableLine(line);
     repaired.push(...expanded);
   }
-  return repaired.join('\n').trim();
+  return repairMultilineMarkdownTables(repaired).join('\n').trim();
 }
 
 function normalizeArtifactContent(type: ArtifactType, content: string): string {

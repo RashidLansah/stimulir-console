@@ -1317,7 +1317,6 @@ class SandboxAgentService:
             "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
         }
 
-        full_text_parts: List[str] = []
         reasoning_started = False
         reasoning_stream_accumulated = ""
         reasoning_norm_seen: set[str] = set()
@@ -1704,8 +1703,6 @@ class SandboxAgentService:
             text_out: List[str] = []
             reasoning_out: List[str] = []
 
-            REASONING_CAPTURE_KEYS = REASONING_TEXT_KEYS | {"text", "delta", "textdelta", "content"}
-
             def push_reasoning(value: Any) -> None:
                 if not isinstance(value, str):
                     return
@@ -1985,7 +1982,6 @@ class SandboxAgentService:
                                                 if normalized_emit and normalized_emit == last_emitted_content_key:
                                                     continue
                                                 last_emitted_content_key = normalized_emit
-                                                full_text_parts.append(emit_delta)
                                                 yield {
                                                     "type": "item.delta",
                                                     "data": {"item_id": "item-1", "delta": emit_delta},
@@ -2018,7 +2014,7 @@ class SandboxAgentService:
                                                 result = env2.get("result") if isinstance(env2.get("result"), dict) else {}
                                                 usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
                                                 total_tokens = usage.get("totalTokens")
-                                                if not full_text_parts and str(total_tokens) == "0":
+                                                if not text_stream_accumulated.strip() and str(total_tokens) == "0":
                                                     yield {
                                                         "type": "error",
                                                         "data": {
@@ -2062,7 +2058,7 @@ class SandboxAgentService:
                 raw_detail=str(exc),
             ) from exc
 
-        final_text = "".join(full_text_parts).strip()
+        final_text = text_stream_accumulated.strip()
         if final_text:
             yield {
                 "type": "item.completed",

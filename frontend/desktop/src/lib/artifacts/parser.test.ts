@@ -87,4 +87,21 @@ describe('artifact parser', () => {
     expect(output).toContain('| --- | --- | --- | --- |');
     expect(output).toContain('| Anthropic, PBC | £90.00 | pending | reconciliation |');
   });
+
+  it('repairs multiline table rows that are missing a leading pipe', () => {
+    const input = [
+      '| Metric | Value |',
+      '|--------|-------|',
+      ' Total transactions | 5 |',
+      ' Gross exposure | £267.11 |',
+      '| Approved | 1 (£18.56) |',
+    ].join('\n');
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('| Metric | Value |');
+    expect(output).toContain('| --- | --- |');
+    expect(output).toContain('| Total transactions | 5 |');
+    expect(output).toContain('| Gross exposure | £267.11 |');
+    expect(output).toContain('| Approved | 1 (£18.56) |');
+  });
 });

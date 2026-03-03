@@ -96,7 +96,7 @@ function dedupeArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
     const hasSemanticTitleValue = hasSemanticTitle(record);
     const dedupeKey = content
       ? hasSemanticTitleValue
-        ? `${record.type}|title:${normalizedTitle}`
+        ? `title:${normalizedTitle}`
         : `${record.type}|${content}`
       : `${record.type}|${record.id}|${sourceMessageId || 'nosource'}`;
     const existing = byBody.get(dedupeKey);

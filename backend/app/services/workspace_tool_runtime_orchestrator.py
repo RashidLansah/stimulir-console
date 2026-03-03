@@ -585,6 +585,7 @@ class WorkspaceToolRuntimeOrchestrator:
             writing_phase_emitted = False
             artifact_phase_emitted = False
             finalizing_phase_emitted = False
+            streamed_text_accumulated = ""
             runtime_tool_action_count = 0
             seen_tool_call_ids: set[str] = set()
             artifact_marker_window = ""
@@ -668,6 +669,10 @@ class WorkspaceToolRuntimeOrchestrator:
                         if event_type == "item.delta":
                             delta = str(data.get("delta") or event.get("delta") or "")
                             if delta:
+                                streamed_text_accumulated, _ = self._merge_stream_chunk(
+                                    streamed_text_accumulated,
+                                    delta,
+                                )
                                 probe = f"{artifact_marker_window}{delta}".lower()
                                 artifact_marker_window = probe[-256:]
                                 if (not artifact_phase_emitted) and ("<antartifact" in probe):
@@ -684,16 +689,33 @@ class WorkspaceToolRuntimeOrchestrator:
                         if event_type == "item.completed":
                             item = data.get("item") if isinstance(data.get("item"), dict) else event.get("item")
                             completed_text = _extract_text_from_item_payload(item)
-                            # sandbox_agent_service already streams incremental item.delta and then
-                            # emits a synthesized item.completed with concatenated full text.
-                            # Avoid duplicating output by only using item.completed when no deltas
-                            # were emitted for this turn.
-                            if completed_text and not content_emitted:
-                                if not writing_phase_emitted and not artifact_phase_emitted:
-                                    writing_phase_emitted = True
-                                    yield self._sse({"type": "phase", "phase": "writing"})
-                                content_emitted = True
-                                yield self._sse({"type": "content", "content": completed_text})
+                            if completed_text:
+                                if not content_emitted:
+                                    if not writing_phase_emitted and not artifact_phase_emitted:
+                                        writing_phase_emitted = True
+                                        yield self._sse({"type": "phase", "phase": "writing"})
+                                    content_emitted = True
+                                    streamed_text_accumulated = completed_text
+                                    yield self._sse({"type": "content", "content": completed_text})
+                                else:
+                                    normalized_completed = self._normalize_stream_text(completed_text)
+                                    normalized_streamed = self._normalize_stream_text(streamed_text_accumulated)
+                                    should_emit_snapshot = False
+                                    if completed_text != streamed_text_accumulated:
+                                        if normalized_completed and normalized_streamed:
+                                            if normalized_completed == normalized_streamed:
+                                                should_emit_snapshot = (
+                                                    self._stream_structure_score(completed_text)
+                                                    > self._stream_structure_score(streamed_text_accumulated)
+                                                )
+                                            else:
+                                                should_emit_snapshot = True
+                                        else:
+                                            should_emit_snapshot = True
+
+                                    if should_emit_snapshot:
+                                        streamed_text_accumulated = completed_text
+                                        yield self._sse({"type": "content", "content": completed_text})
                             continue
 
                         if event_type in {"artifact_start", "artifact_delta", "artifact_complete", "artifact_error"}:

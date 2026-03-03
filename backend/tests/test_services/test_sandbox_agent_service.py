@@ -778,6 +778,78 @@ async def test_acp_stream_preserves_markdown_newlines_when_trimming_reasoning_pr
 
 
 @pytest.mark.asyncio
+async def test_acp_stream_completed_snapshot_keeps_richer_markdown_structure(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"| Task | Amount | | --- | --- | | Apple | £49.99 |"}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"| Task | Amount |\\n| --- | --- |\\n| Apple | £49.99 |"}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    completed_events = [event for event in events if event.get("type") == "item.completed"]
+    assert len(completed_events) == 1
+    final_text = (
+        ((completed_events[0].get("data") or {}).get("item") or {})
+        .get("content", [{}])[0]
+        .get("text", "")
+    )
+    assert "| Task | Amount |\n| --- | --- |\n| Apple | £49.99 |" in final_text
+
+
+@pytest.mark.asyncio
 async def test_acp_stream_preserves_quoted_prefix_as_content_when_not_explicit_reasoning(monkeypatch):
     service = SandboxAgentService()
     monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")

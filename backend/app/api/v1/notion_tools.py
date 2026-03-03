@@ -127,6 +127,8 @@ class PublishArtifactIn(BaseModel):
     artifact_title: str = Field(default="Generated artifact", min_length=1, max_length=2000)
     artifact_type: str = Field(default="text/markdown", max_length=120)
     artifact_content: str = Field(default="", max_length=120000)
+    artifact_rendered_html: Optional[str] = Field(default=None, max_length=300000)
+    artifact_rendered_text: Optional[str] = Field(default=None, max_length=120000)
 
 
 class PublishArtifactOut(BaseModel):
@@ -512,7 +514,26 @@ def _blocks_from_markdown(markdown: str) -> List[Dict[str, Any]]:
     return blocks
 
 
-def _artifact_content_to_markdown(artifact_type: str, artifact_content: str) -> str:
+def _artifact_content_to_markdown(
+    artifact_type: str,
+    artifact_content: str,
+    artifact_rendered_html: Optional[str] = None,
+    artifact_rendered_text: Optional[str] = None,
+) -> str:
+    rendered_text = (artifact_rendered_text or "").strip()
+    if rendered_text:
+        return rendered_text[:12000]
+
+    rendered_html = (artifact_rendered_html or "").strip()
+    if rendered_html:
+        text = re.sub(r"<\s*br\s*/?>", "\n", rendered_html, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html.unescape(text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = re.sub(r"[ \t]+", " ", text).strip()
+        if text:
+            return text[:12000]
+
     content = (artifact_content or "").strip()
     if not content:
         return ""
@@ -694,7 +715,12 @@ async def publish_artifact(
 
     client = NotionMCPClient(integration_token=token)
     page_title = (payload.artifact_title or "Generated artifact").strip()[:2000] or "Generated artifact"
-    body_markdown = _artifact_content_to_markdown(payload.artifact_type, payload.artifact_content)
+    body_markdown = _artifact_content_to_markdown(
+        payload.artifact_type,
+        payload.artifact_content,
+        artifact_rendered_html=payload.artifact_rendered_html,
+        artifact_rendered_text=payload.artifact_rendered_text,
+    )
     children = _blocks_from_markdown(body_markdown)
 
     try:

@@ -23,7 +23,12 @@ import { Group, Panel, Separator } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
 import { ChatMessage } from '@/components/agent-chat/ChatMessage';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArtifactContent, ArtifactPane, ArtifactFullscreen } from '@/components/context-studio/ArtifactPane';
+import {
+  ArtifactContent,
+  ArtifactPane,
+  ArtifactFullscreen,
+  type ArtifactRenderSnapshot,
+} from '@/components/context-studio/ArtifactPane';
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
@@ -1326,7 +1331,11 @@ export function ContextStudio({
   );
 
   const handleArtifactPublishAction = useCallback(
-    async (artifact: ArtifactRecord, actionId: string): Promise<boolean> => {
+    async (
+      artifact: ArtifactRecord,
+      actionId: string,
+      renderSnapshot?: ArtifactRenderSnapshot
+    ): Promise<boolean> => {
       try {
         if (actionId === 'context') {
           if (!onPinArtifactToContext) return false;
@@ -1438,6 +1447,8 @@ export function ContextStudio({
             artifact_title: artifact.title,
             artifact_type: artifact.type,
             artifact_content: artifact.content,
+            artifact_rendered_html: renderSnapshot?.html,
+            artifact_rendered_text: renderSnapshot?.text,
           } as const;
 
           const capabilities = await notionToolsApi.capabilities(publishBusinessProfileId).catch(() => null);
@@ -1511,6 +1522,8 @@ export function ContextStudio({
               artifact_title: artifact.title,
               artifact_type: artifact.type,
               artifact_content: artifact.content,
+              artifact_rendered_html: renderSnapshot?.html,
+              artifact_rendered_text: renderSnapshot?.text,
             });
           } catch (err: any) {
             const detail = String(err?.response?.data?.detail || err?.message || '').trim();

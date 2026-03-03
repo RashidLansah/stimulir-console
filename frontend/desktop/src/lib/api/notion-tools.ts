@@ -103,6 +103,8 @@ export interface PublishNotionArtifactRequest {
   artifact_title: string;
   artifact_type: string;
   artifact_content: string;
+  artifact_rendered_html?: string;
+  artifact_rendered_text?: string;
 }
 
 export interface PublishNotionArtifactResponse {

@@ -113,6 +113,39 @@ describe('context-studio-store artifact dedupe', () => {
     expect(records[0].content).toBe('# version b');
   });
 
+  it('dedupes same semantic title even when stream/final artifact types differ', () => {
+    const store = useContextStudioStore.getState();
+    store.upsertArtifact(
+      'scope',
+      makeArtifact({
+        id: 'scope:artifact-stream',
+        title: 'February 2026 Close-Readiness Summary',
+        type: 'text/markdown',
+        content: '# markdown body',
+        status: 'complete',
+        sourceMessageId: 'assistant-1',
+        updatedAt: '2026-03-03T00:00:01.000Z',
+      })
+    );
+    store.upsertArtifact(
+      'scope',
+      makeArtifact({
+        id: 'scope:artifact-final',
+        title: 'February 2026 Close-Readiness Summary',
+        type: 'text/html',
+        content: '<h1>html body</h1>',
+        status: 'complete',
+        sourceMessageId: 'assistant-2',
+        updatedAt: '2026-03-03T00:00:02.000Z',
+      })
+    );
+
+    const records = useContextStudioStore.getState().getArtifactsForScope('scope');
+    expect(records).toHaveLength(1);
+    expect(records[0].id).toBe('scope:artifact-final');
+    expect(records[0].type).toBe('text/html');
+  });
+
   it('drops generic titled artifacts when a semantic titled artifact exists', () => {
     const store = useContextStudioStore.getState();
     store.upsertArtifact(

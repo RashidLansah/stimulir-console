@@ -153,6 +153,26 @@ def test_parse_artifacts_repairs_short_separator_rows():
     assert "| P3 | Apple (LinkedIn Premium) - GBP 49.99 | pending | reconciliation | GBP 49.99 |" in body
 
 
+def test_parse_artifacts_repairs_multiline_rows_missing_leading_pipe():
+    content = (
+        '<antArtifact identifier="m-close" title="Month Close" type="text/markdown">'
+        "| Metric | Value |\n"
+        "|--------|-------|\n"
+        " Total transactions | 5 |\n"
+        " Gross exposure | £267.11 |\n"
+        "| Approved | 1 (£18.56) |\n"
+        "</antArtifact>"
+    )
+    artifacts = _parse_artifacts_from_text(content)
+    assert len(artifacts) == 1
+    body = artifacts[0]["content"]
+    assert "| Metric | Value |" in body
+    assert "| --- | --- |" in body
+    assert "| Total transactions | 5 |" in body
+    assert "| Gross exposure | £267.11 |" in body
+    assert "| Approved | 1 (£18.56) |" in body
+
+
 def test_preferred_artifact_type_uses_html_for_chart_requests():
     preferred = _preferred_artifact_type({}, "Analyze all attached tasks and provide a stacked priority chart dashboard")
     assert preferred == "text/html"

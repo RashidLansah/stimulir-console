@@ -483,6 +483,67 @@ async def test_stream_chat_turn_does_not_duplicate_completed_text_after_deltas(m
 
 
 @pytest.mark.asyncio
+async def test_stream_chat_turn_emits_richer_completed_snapshot_when_formatting_improves(monkeypatch):
+    orchestrator = WorkspaceToolRuntimeOrchestrator()
+
+    async def fake_iter_prompt_events(**kwargs) -> AsyncGenerator[dict, None]:
+        yield {"type": "item.delta", "data": {"delta": "| Task | Amount | | --- | --- | | Apple | £49.99 |"}}
+        yield {
+            "type": "item.completed",
+            "data": {
+                "item": {
+                    "item_id": "item-1",
+                    "content": [{"type": "text", "text": "| Task | Amount |\n| --- | --- |\n| Apple | £49.99 |"}],
+                }
+            },
+        }
+        yield {"type": "turn.ended", "data": {}}
+
+    async def fake_iter_events_with_idle_timeout(*, source, idle_timeout_seconds):
+        async for event in source:
+            yield event
+
+    monkeypatch.setattr(
+        "app.services.workspace_tool_runtime_orchestrator.sandbox_agent_service.iter_prompt_events",
+        fake_iter_prompt_events,
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_iter_events_with_idle_timeout",
+        fake_iter_events_with_idle_timeout,
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_ensure_sandbox_session",
+        AsyncMock(return_value="sandbox-session-4b"),
+    )
+
+    db = AsyncMock()
+    current_user = {"id": str(uuid4())}
+    context = {
+        "business_profile_id": str(uuid4()),
+        "sandbox_enabled": True,
+        "sandbox_mode": "force",
+    }
+    messages = [{"role": "user", "content": "hi"}]
+
+    payloads: list[dict] = []
+    async for line in orchestrator.stream_chat_turn(
+        domain="finance",
+        context=context,
+        messages=messages,
+        system_prompt=None,
+        db=db,
+        current_user=current_user,
+    ):
+        payloads.append(_parse_sse_line(line))
+
+    content_payloads = [p for p in payloads if p.get("type") == "content"]
+    assert len(content_payloads) == 2
+    assert content_payloads[-1].get("content") == "| Task | Amount |\n| --- | --- |\n| Apple | £49.99 |"
+
+
+@pytest.mark.asyncio
 async def test_stream_chat_turn_emits_error_when_turn_ends_without_content(monkeypatch):
     orchestrator = WorkspaceToolRuntimeOrchestrator()
 

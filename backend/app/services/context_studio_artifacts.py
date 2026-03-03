@@ -132,6 +132,82 @@ def _split_pipe_cells(value: str) -> List[str]:
     return cells
 
 
+def _is_markdown_separator_line(value: str) -> bool:
+    cells = _split_pipe_cells(value)
+    if len(cells) < 2:
+        return False
+    for cell in cells:
+        token = re.sub(r"\s+", "", cell)
+        if not re.fullmatch(r":?-{2,}:?", token or ""):
+            return False
+    return True
+
+
+def _format_markdown_row(cells: List[str], *, col_count: int) -> str:
+    normalized = list(cells[:col_count])
+    if len(normalized) < col_count:
+        normalized.extend([""] * (col_count - len(normalized)))
+    return "| " + " | ".join(normalized) + " |"
+
+
+def _repair_multiline_markdown_tables(lines: List[str]) -> List[str]:
+    if not lines:
+        return []
+
+    repaired: List[str] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        current = str(lines[idx] or "")
+        current_trimmed = current.strip()
+        next_line = str(lines[idx + 1] or "") if idx + 1 < total else ""
+        next_trimmed = next_line.strip()
+
+        header_cells = _split_pipe_cells(current_trimmed) if "|" in current_trimmed else []
+        separator_cells = _split_pipe_cells(next_trimmed) if next_trimmed else []
+        is_table_header = (
+            len(header_cells) >= 2
+            and next_trimmed
+            and "|" in next_trimmed
+            and _is_markdown_separator_line(next_trimmed)
+        )
+
+        if not is_table_header:
+            repaired.append(current)
+            idx += 1
+            continue
+
+        col_count = max(len(header_cells), len(separator_cells))
+        repaired.append(_format_markdown_row(header_cells, col_count=col_count))
+        repaired.append("| " + " | ".join(["---"] * col_count) + " |")
+        idx += 2
+
+        while idx < total:
+            row = str(lines[idx] or "")
+            row_trimmed = row.strip()
+            if not row_trimmed:
+                repaired.append(row)
+                idx += 1
+                break
+            if "|" not in row_trimmed or _is_markdown_separator_line(row_trimmed):
+                break
+
+            row_cells = _split_pipe_cells(row_trimmed)
+            if len(row_cells) < 2:
+                break
+
+            if len(row_cells) > col_count and len(row_cells) % col_count == 0:
+                for offset in range(0, len(row_cells), col_count):
+                    chunk = row_cells[offset : offset + col_count]
+                    repaired.append(_format_markdown_row(chunk, col_count=col_count))
+            else:
+                repaired.append(_format_markdown_row(row_cells, col_count=col_count))
+            idx += 1
+
+    return repaired
+
+
 def _expand_collapsed_markdown_table_line(line: str) -> List[str]:
     raw = str(line or "")
     if raw.count("|") < 8:
@@ -197,7 +273,8 @@ def normalize_markdown_artifact_content(content: str) -> str:
         if len(repaired) >= 3:
             repaired_lines.extend(repaired)
         else:
-            repaired_lines.append(line)
+            repaired_lines.extend(repaired if repaired else [line])
+    repaired_lines = _repair_multiline_markdown_tables(repaired_lines)
     return "\n".join(repaired_lines).strip()
 
 

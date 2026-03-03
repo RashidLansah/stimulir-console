@@ -37,6 +37,11 @@
     - Ranked P1/P2/P3 stack: table with rank badge, task name/vendor, status, type, amount.
       P1 = failed/blocking, P2 = needs_context/at-risk, P3 = pending/review.
       Keep markdown table rows on separate lines (no collapsed inline rows).
+      Markdown table format is strict:
+      - Put a blank line before and after every table.
+      - Every table row MUST start with `|` and end with `|`.
+      - Separator row MUST be `| --- | --- | ... |` (one cell separator per column).
+      - Never emit pseudo separators like `I` or inline dashed fragments.
     - Confidence signals and assumptions section.
     - Next actions: numbered, most urgent first, each ≤15 words.
 

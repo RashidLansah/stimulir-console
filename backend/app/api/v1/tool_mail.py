@@ -40,6 +40,8 @@ class ArtifactEmailSendIn(BaseModel):
     artifact_title: str = Field(default="Generated artifact", min_length=1, max_length=2000)
     artifact_type: str = Field(default="text/markdown", max_length=120)
     artifact_content: str = Field(default="", max_length=120000)
+    artifact_rendered_html: Optional[str] = Field(default=None, max_length=300000)
+    artifact_rendered_text: Optional[str] = Field(default=None, max_length=120000)
 
 
 class ArtifactEmailSendOut(BaseModel):
@@ -74,7 +76,26 @@ def _mailcli_error_detail(exc: httpx.HTTPStatusError) -> str:
     return str(exc)
 
 
-def _artifact_to_text(artifact_type: str, artifact_content: str) -> str:
+def _artifact_to_text(
+    artifact_type: str,
+    artifact_content: str,
+    artifact_rendered_html: Optional[str] = None,
+    artifact_rendered_text: Optional[str] = None,
+) -> str:
+    rendered_text = (artifact_rendered_text or "").strip()
+    if rendered_text:
+        return rendered_text[:8000]
+
+    rendered_html = (artifact_rendered_html or "").strip()
+    if rendered_html:
+        text = re.sub(r"<\s*br\s*/?>", "\n", rendered_html, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html.unescape(text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = re.sub(r"[ \t]+", " ", text).strip()
+        if text:
+            return text[:8000]
+
     content = (artifact_content or "").strip()
     if not content:
         return ""
@@ -85,7 +106,21 @@ def _artifact_to_text(artifact_type: str, artifact_content: str) -> str:
     return content[:8000]
 
 
-def _artifact_to_html(artifact_type: str, artifact_content: str) -> str:
+def _artifact_to_html(
+    artifact_type: str,
+    artifact_content: str,
+    artifact_rendered_html: Optional[str] = None,
+    artifact_rendered_text: Optional[str] = None,
+) -> str:
+    rendered_html = (artifact_rendered_html or "").strip()
+    if rendered_html:
+        return rendered_html[:50000]
+
+    rendered_text = (artifact_rendered_text or "").strip()
+    if rendered_text:
+        escaped = html.escape(rendered_text[:50000])
+        return f"<pre style=\"white-space:pre-wrap;font-family:system-ui,sans-serif;\">{escaped}</pre>"
+
     content = (artifact_content or "").strip()
     normalized = (artifact_type or "").strip().lower()
     if normalized == "text/html" and content:
@@ -261,8 +296,18 @@ async def send_artifact_email(
 
     subject = (payload.subject or "").strip()[:240] or "Stimulir artifact"
     artifact_title = (payload.artifact_title or "Generated artifact").strip()[:2000] or "Generated artifact"
-    text_body = _artifact_to_text(payload.artifact_type, payload.artifact_content)
-    html_body = _artifact_to_html(payload.artifact_type, payload.artifact_content)
+    text_body = _artifact_to_text(
+        payload.artifact_type,
+        payload.artifact_content,
+        artifact_rendered_html=payload.artifact_rendered_html,
+        artifact_rendered_text=payload.artifact_rendered_text,
+    )
+    html_body = _artifact_to_html(
+        payload.artifact_type,
+        payload.artifact_content,
+        artifact_rendered_html=payload.artifact_rendered_html,
+        artifact_rendered_text=payload.artifact_rendered_text,
+    )
 
     wrapped_html = (
         "<!doctype html><html><body style=\"margin:0;padding:24px;background:#f7f4ef;"

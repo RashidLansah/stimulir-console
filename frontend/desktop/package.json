@@ -57,6 +57,8 @@
     "dompurify": "^3.3.1",
     "electron-updater": "^6.3.9",
     "framer-motion": "^12.23.26",
+    "html-docx-js-typescript": "^0.1.5",
+    "html2pdf.js": "^0.14.0",
     "lucide-react": "^0.562.0",
     "mermaid": "^11.12.2",
     "react": "^19.2.0",

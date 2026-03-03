@@ -199,6 +199,29 @@ describe('ArtifactPane', () => {
         expect(onPublish).toHaveBeenCalledTimes(1);
       });
     });
+
+    it('passes rendered snapshot to publish action callbacks', async () => {
+      const onPublishAction = vi.fn().mockResolvedValue(true);
+      render(
+        <ArtifactPane
+          artifact={makeArtifact({ content: '# Snapshot Title\n\nExport body text.' })}
+          {...defaultProps}
+          publishActions={[{ id: 'email', label: 'Send via Email' }]}
+          onPublishAction={onPublishAction}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Publish artifact' }));
+      fireEvent.click(screen.getByText('Send via Email'));
+
+      await waitFor(() => {
+        expect(onPublishAction).toHaveBeenCalledTimes(1);
+      });
+
+      const [, , renderSnapshot] = onPublishAction.mock.calls[0];
+      expect(renderSnapshot?.html).toContain('Snapshot Title');
+      expect(renderSnapshot?.text).toContain('Export body text.');
+    });
   });
 });
 
