@@ -59,6 +59,18 @@ export function Login() {
   const from = useMemo(() => resolvePostAuthPath(location.state), [location.state]);
 
   useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const signupParam = (params.get('signup') || '').trim().toLowerCase();
+    const modeParam = (params.get('mode') || '').trim().toLowerCase();
+    const shouldOpenSignup = signupParam === '1' || signupParam === 'true' || modeParam === 'signup';
+    if (shouldOpenSignup) {
+      setIsSignUp(true);
+      setIsMagicLink(false);
+      setMagicLinkSent(false);
+    }
+  }, [location.search]);
+
+  useEffect(() => {
     if (!loading && user) {
       clearReturnTo();
       navigate(from, { replace: true });

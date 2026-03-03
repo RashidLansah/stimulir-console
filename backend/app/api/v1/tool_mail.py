@@ -369,17 +369,35 @@ async def oauth_disconnect(
 @router.get("/oauth/callback/gmail")
 async def gmail_callback(request: Request):
     callback_url = str(request.url)
-    await _mailcli_post("/internal/oauth/gmail/exchange", json_body={"callback_url": callback_url})
-    q = urllib.parse.urlencode({"oauth": "success", "provider": "gmail"})
-    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}?{q}", status_code=302)
+    try:
+        await _mailcli_post("/internal/oauth/gmail/exchange", json_body={"callback_url": callback_url})
+        q = urllib.parse.urlencode({"provider": "gmail", "status": "success"})
+    except Exception as exc:
+        q = urllib.parse.urlencode(
+            {
+                "provider": "gmail",
+                "status": "error",
+                "error": str(exc),
+            }
+        )
+    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}/integrations/callback?{q}", status_code=302)
 
 
 @router.get("/oauth/callback/outlook")
 async def outlook_callback(request: Request):
     callback_url = str(request.url)
-    await _mailcli_post("/internal/oauth/outlook/exchange", json_body={"callback_url": callback_url})
-    q = urllib.parse.urlencode({"oauth": "success", "provider": "outlook"})
-    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}?{q}", status_code=302)
+    try:
+        await _mailcli_post("/internal/oauth/outlook/exchange", json_body={"callback_url": callback_url})
+        q = urllib.parse.urlencode({"provider": "outlook", "status": "success"})
+    except Exception as exc:
+        q = urllib.parse.urlencode(
+            {
+                "provider": "outlook",
+                "status": "error",
+                "error": str(exc),
+            }
+        )
+    return RedirectResponse(f"{settings.CONSOLE_PUBLIC_ORIGIN}/integrations/callback?{q}", status_code=302)
 
 
 async def _create_tasks_for_attachments(

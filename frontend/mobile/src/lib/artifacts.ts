@@ -5,6 +5,24 @@ export type ParsedArtifact = {
   content: string;
 };
 
+function normalizeMarkdownArtifactContent(content: string): string {
+  const source = String(content || '').replace(/\r\n/g, '\n').trim();
+  if (!source) return '';
+  const expanded = source.split('\n').flatMap((line) => {
+    const pipeCount = (line.match(/\|/g) || []).length;
+    if (pipeCount < 8 || !/\|\s+\|/.test(line)) return [line];
+    return line.replace(/\|\s+\|/g, '|\n|').split('\n');
+  });
+  return expanded.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function normalizeArtifactContent(type: string, content: string): string {
+  if (String(type || '').trim().toLowerCase() === 'text/markdown') {
+    return normalizeMarkdownArtifactContent(content);
+  }
+  return String(content || '').trim();
+}
+
 // Minimal parser for Stimulir/ANT-style artifacts in assistant output.
 // Matches: <antArtifact identifier="..." type="..." title="..."> ... </antArtifact>
 export function parseArtifactsFromText(text: string): {
@@ -36,7 +54,7 @@ export function parseArtifactsFromText(text: string): {
       identifier,
       title,
       type,
-      content: String(content).trim(),
+      content: normalizeArtifactContent(type, content),
     });
   }
 

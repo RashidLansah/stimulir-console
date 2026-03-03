@@ -8,7 +8,9 @@ import { cn } from '@/lib/utils';
 import { Provider, ConnectResponse } from '@/lib/types/integration';
 import {
   isFreshOAuthEvent,
+  markOAuthEventHandled,
   OAUTH_EVENT_KEY,
+  readLastHandledOAuthEventId,
   readOAuthEvent,
   readLatestOAuthEvent,
   type OAuthEventPayload,
@@ -161,6 +163,7 @@ export function ConnectIntegrationModal({
 
   const processOAuthEvent = useCallback(async (payload: OAuthEventPayload | null) => {
     if (!payload || !isFreshOAuthEvent(payload)) return;
+    if (payload.event_id && readLastHandledOAuthEventId() === payload.event_id) return;
 
     const eventId = payload.event_id || `${payload.type}:${payload.connection_id || ''}:${payload.provider || ''}:${payload.error || ''}`;
     if (processedEventIdsRef.current.has(eventId)) return;
@@ -171,6 +174,7 @@ export function ConnectIntegrationModal({
 
     const profileId = String(payload.business_profile_id || '').trim();
     if (profileId && profileId !== businessProfileId) return;
+    markOAuthEventHandled(payload.event_id);
 
     const providerKey = String(payload.provider || selectedProvider?.key || '').trim();
     const connId = String(payload.connection_id || connectionId || '').trim();

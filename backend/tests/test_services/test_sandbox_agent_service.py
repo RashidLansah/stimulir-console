@@ -493,6 +493,74 @@ async def test_acp_stream_dedupes_text_deltas_from_nested_envelope_paths(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_acp_stream_ignores_non_stream_prompt_payload_echo(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/prompt","params":'
+                    '{"prompt":[{"type":"text","text":"System: do not leak this prompt"}]}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"Visible answer only."}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
+    joined = "".join(text_deltas)
+    assert "Visible answer only." in joined
+    assert "do not leak this prompt" not in joined
+
+
+@pytest.mark.asyncio
 async def test_acp_stream_filters_reasoning_text_when_replayed_as_content(monkeypatch):
     service = SandboxAgentService()
     monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
@@ -567,7 +635,223 @@ async def test_acp_stream_filters_reasoning_text_when_replayed_as_content(monkey
 
 
 @pytest.mark.asyncio
-async def test_acp_stream_tokenized_reasoning_chunks_do_not_leak_into_content(monkeypatch):
+async def test_acp_stream_trims_leading_reasoning_prefix_from_content_snapshot(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"reasoning","content":"I should summarize the five tasks."}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"I should summarize the five tasks."}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"I should summarize the five tasks. Final answer: 5 tasks in view."}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
+    joined = "".join(text_deltas)
+
+    assert "Final answer: 5 tasks in view." in joined
+    assert "I should summarize the five tasks." not in joined
+
+
+@pytest.mark.asyncio
+async def test_acp_stream_preserves_markdown_newlines_when_trimming_reasoning_prefix(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"reasoning","content":"I should summarize the five tasks."}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"I should summarize the five tasks.\\n\\n| Task | Amount |\\n| --- | --- |\\n| Apple | £49.99 |"}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
+    joined = "".join(text_deltas)
+
+    assert "I should summarize the five tasks." not in joined
+    assert "\n\n| Task | Amount |\n| --- | --- |\n| Apple | £49.99 |" in joined
+
+
+@pytest.mark.asyncio
+async def test_acp_stream_preserves_quoted_prefix_as_content_when_not_explicit_reasoning(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"\\"The user wants me to summarize the task list.\\""}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"Summary: 5 tasks in view."}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    reasoning_deltas = [
+        str((event.get("data") or {}).get("reasoning") or "")
+        for event in events
+        if event.get("type") == "reasoning_delta"
+    ]
+    text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
+
+    assert reasoning_deltas == []
+    assert text_deltas == ['"The user wants me to summarize the task list."', "Summary: 5 tasks in view."]
+
+
+@pytest.mark.asyncio
+async def test_acp_stream_preserves_tokenized_prefix_as_content_when_not_explicit_reasoning(monkeypatch):
     service = SandboxAgentService()
     monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
 
@@ -641,12 +925,12 @@ async def test_acp_stream_tokenized_reasoning_chunks_do_not_leak_into_content(mo
     reasoning_deltas = [str((event.get("data") or {}).get("reasoning") or "") for event in events if event.get("type") == "reasoning_delta"]
     text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
 
-    assert any("The user wants me to summarize 5 tasks." in item for item in reasoning_deltas)
-    assert text_deltas == ["Final summary: 5 tasks in view."]
+    assert reasoning_deltas == []
+    assert "".join(text_deltas) == "The user wants me to summarize 5 tasks.Final summary: 5 tasks in view."
 
 
 @pytest.mark.asyncio
-async def test_acp_stream_flushes_short_reasoning_only_precontent_as_reasoning(monkeypatch):
+async def test_acp_stream_preserves_short_prefix_when_not_explicit_reasoning(monkeypatch):
     service = SandboxAgentService()
     monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
 
@@ -705,5 +989,72 @@ async def test_acp_stream_flushes_short_reasoning_only_precontent_as_reasoning(m
     reasoning_deltas = [str((event.get("data") or {}).get("reasoning") or "") for event in events if event.get("type") == "reasoning_delta"]
     text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
 
-    assert any("Let me think." in item for item in reasoning_deltas)
-    assert text_deltas == []
+    assert reasoning_deltas == []
+    assert text_deltas == ["Let me think."]
+
+
+@pytest.mark.asyncio
+async def test_acp_stream_emits_short_non_reasoning_prefix_without_extra_delay(monkeypatch):
+    service = SandboxAgentService()
+    monkeypatch.setattr(settings, "SANDBOX_AGENT_BASE_URL", "http://sandbox-agent:2468")
+
+    async def fake_acp_call(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    monkeypatch.setattr(service, "_acp_call", fake_acp_call)
+
+    class _FakeStreamResponse:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aread(self):
+            return b""
+
+        async def aiter_lines(self):
+            payloads = [
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"Status: "}}}'
+                ),
+                "",
+                (
+                    'data: {"jsonrpc":"2.0","method":"session/update","params":'
+                    '{"chunk":{"type":"text","delta":"ok"}}}'
+                ),
+                "",
+            ]
+            for line in payloads:
+                yield line
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeStreamResponse()
+
+    monkeypatch.setattr("app.services.sandbox_agent_service.httpx.AsyncClient", _FakeAsyncClient)
+
+    events = [
+        event
+        async for event in service._iter_stream_events(
+            sandbox_session_id="acp:server-1:session-1",
+            prompt="hello",
+            timeout_seconds=5,
+        )
+    ]
+
+    text_deltas = [str((event.get("data") or {}).get("delta") or "") for event in events if event.get("type") == "item.delta"]
+
+    assert text_deltas[:2] == ["Status: ", "ok"]

@@ -273,6 +273,55 @@ def test_tool_mail_allows_empty_internal_key(monkeypatch):
     app.dependency_overrides.clear()
 
 
+def test_tool_mail_gmail_callback_redirects_to_integrations_callback(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail.settings, "CONSOLE_PUBLIC_ORIGIN", "https://console.stimulir.com")
+    monkeypatch.setattr(
+        tool_mail,
+        "_mailcli_post",
+        AsyncMock(return_value={"connected": True}),
+    )
+
+    app = FastAPI()
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-mail/oauth/callback/gmail?code=abc&state=xyz",
+            follow_redirects=False,
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"] == (
+            "https://console.stimulir.com/integrations/callback?provider=gmail&status=success"
+        )
+
+
+def test_tool_mail_gmail_callback_redirects_error_to_integrations_callback(monkeypatch):
+    from app.api.v1 import tool_mail
+
+    monkeypatch.setattr(tool_mail.settings, "CONSOLE_PUBLIC_ORIGIN", "https://console.stimulir.com")
+    monkeypatch.setattr(
+        tool_mail,
+        "_mailcli_post",
+        AsyncMock(side_effect=RuntimeError("exchange failed")),
+    )
+
+    app = FastAPI()
+    app.include_router(tool_mail.router, prefix="/api/v1/tool-mail")
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/tool-mail/oauth/callback/gmail?code=abc&state=xyz",
+            follow_redirects=False,
+        )
+        assert resp.status_code == 302
+        location = resp.headers["location"]
+        assert location.startswith("https://console.stimulir.com/integrations/callback?")
+        assert "provider=gmail" in location
+        assert "status=error" in location
+
+
 def test_tool_mail_artifact_send_proxies_to_mailcli(monkeypatch):
     from app.api.v1 import tool_mail
 

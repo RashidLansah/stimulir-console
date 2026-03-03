@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseArtifactsFromText, stripArtifactMarkupFromText, toArtifactType } from './parser';
+import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText, toArtifactType } from './parser';
 
 describe('artifact parser', () => {
   it('extracts antArtifact blocks', () => {
@@ -24,6 +24,16 @@ describe('artifact parser', () => {
     expect(parsed[0].identifier).toBe('jan-report');
   });
 
+  it('preserves markdown artifact content exactly (aside from outer trim/newline normalization)', () => {
+    const text =
+      '<antArtifact identifier="a1" title="T" type="text/markdown">' +
+      '| H1 | H2 | | --- | --- | | A | B |\r\n' +
+      '</antArtifact>';
+    const parsed = parseArtifactsFromText(text);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].content).toBe('| H1 | H2 | | --- | --- | | A | B |');
+  });
+
   it('normalizes unknown types to markdown', () => {
     expect(toArtifactType('application/unknown')).toBe('text/markdown');
     expect(toArtifactType('application/vnd.ant.react')).toBe('application/vnd.ant.react');
@@ -44,5 +54,37 @@ describe('artifact parser', () => {
     for (const prefix of prefixes) {
       expect(stripArtifactMarkupFromText(`Working...\n${prefix}`)).toBe('Working...');
     }
+  });
+
+  it('repairs collapsed markdown table lines for display', () => {
+    const input =
+      '| Task | Amount | Status | Type | ------|------|------|------|Apple | £49.99 | pending | reconciliation |Supabase | £18.56 | needs_context | bookkeeping |';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('| Task | Amount | Status | Type |');
+    expect(output).toContain('| --- | --- | --- | --- |');
+    expect(output).toContain('| Apple | £49.99 | pending | reconciliation |');
+    expect(output).toContain('| Supabase | £18.56 | needs_context | bookkeeping |');
+  });
+
+  it('normalizes pseudo "I" table separators into markdown table pipes', () => {
+    const input =
+      'I Rank I Task I Status I Amount I ------- I ------- I ------- I ------- I P2 I Supabase I needs_context I £18.56 I P3 I Apple I pending I £49.99 I';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('| Rank | Task | Status | Amount |');
+    expect(output).toContain('| --- | --- | --- | --- |');
+    expect(output).toContain('| P2 | Supabase | needs_context | £18.56 |');
+    expect(output).toContain('| P3 | Apple | pending | £49.99 |');
+  });
+
+  it('repairs malformed leading "I" plus collapsed pipe rows', () => {
+    const input =
+      'I Task | Amount | Status | Type | ------|--------|------| Apple (LinkedIn Premium) | £49.99 | pending | reconciliation | Supabase | £18.56 | needs_context | bookkeeping | Anthropic, PBC | £90.00 | pending | reconciliation |';
+    const output = normalizeMarkdownForDisplay(input);
+
+    expect(output).toContain('| Task | Amount | Status | Type |');
+    expect(output).toContain('| --- | --- | --- | --- |');
+    expect(output).toContain('| Anthropic, PBC | £90.00 | pending | reconciliation |');
   });
 });

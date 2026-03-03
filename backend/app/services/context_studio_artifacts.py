@@ -123,6 +123,84 @@ def clean_artifact_body(content: str) -> str:
     return cleaned.strip()
 
 
+def _split_pipe_cells(value: str) -> List[str]:
+    cells = [part.strip() for part in str(value or "").split("|")]
+    while cells and cells[0] == "":
+        cells.pop(0)
+    while cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def _expand_collapsed_markdown_table_line(line: str) -> List[str]:
+    raw = str(line or "")
+    if raw.count("|") < 8:
+        return [line]
+
+    separator_match = re.search(r"\|\s*[-: ]{2,}(?:\|\s*[-: ]{2,}\s*)+\|?", raw)
+    if not separator_match:
+        return [line]
+
+    separator_start = separator_match.start()
+    separator_end = separator_match.end()
+    prefix = raw[:separator_start].strip()
+    suffix = raw[separator_end:].strip()
+
+    separator_cells = [cell for cell in _split_pipe_cells(separator_match.group(0)) if re.search(r"[-:]", cell)]
+    separator_count = len(separator_cells)
+
+    leading_text = ""
+    if prefix and not prefix.startswith("|"):
+        first_pipe = prefix.find("|")
+        if first_pipe < 0:
+            return [line]
+        leading_text = prefix[:first_pipe].strip()
+        prefix = prefix[first_pipe:].strip()
+
+    header_cells = _split_pipe_cells(prefix)
+    col_count = max(len(header_cells), separator_count)
+    if len(header_cells) < col_count:
+        return [line]
+    if col_count < 2:
+        return [line]
+
+    rows = [
+        "| " + " | ".join(header_cells[:col_count]) + " |",
+        "| " + " | ".join(["---"] * col_count) + " |",
+    ]
+
+    if suffix:
+        body_cells = _split_pipe_cells(suffix)
+        if len(body_cells) % col_count != 0 and any(cell == "" for cell in body_cells):
+            body_cells = [cell for cell in body_cells if cell != ""]
+        for idx in range(0, len(body_cells), col_count):
+            chunk = body_cells[idx : idx + col_count]
+            if not chunk:
+                break
+            if len(chunk) < col_count:
+                chunk = chunk + [""] * (col_count - len(chunk))
+            rows.append("| " + " | ".join(chunk) + " |")
+
+    return ([leading_text] if leading_text else []) + rows
+
+
+def normalize_markdown_artifact_content(content: str) -> str:
+    # Preserve model-authored markdown as-is, but repair one specific failure mode:
+    # a full markdown table collapsed onto a single line (header + separator + rows).
+    normalized = str(content or "").replace("\r\n", "\n").strip()
+    if not normalized:
+        return ""
+
+    repaired_lines: List[str] = []
+    for line in normalized.split("\n"):
+        repaired = _expand_collapsed_markdown_table_line(line)
+        if len(repaired) >= 3:
+            repaired_lines.extend(repaired)
+        else:
+            repaired_lines.append(line)
+    return "\n".join(repaired_lines).strip()
+
+
 def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated artifact") -> Dict[str, Any]:
     title = (raw.get("title") or fallback_title).strip()
     identifier = (raw.get("identifier") or raw.get("id") or slugify(title)).strip()
@@ -130,13 +208,17 @@ def normalize_artifact(raw: Dict[str, Any], fallback_title: str = "Generated art
     if artifact_type not in SUPPORTED_ARTIFACT_TYPES:
         artifact_type = "text/markdown"
 
+    content = clean_artifact_body(str(raw.get("content") or ""))
+    if artifact_type == "text/markdown":
+        content = normalize_markdown_artifact_content(content)
+
     return {
         "id": raw.get("id") or identifier,
         "identifier": identifier,
         "title": title,
         "type": artifact_type,
         # Never leak full UUIDs into user-visible artifacts.
-        "content": redact_uuids(clean_artifact_body(str(raw.get("content") or ""))),
+        "content": redact_uuids(content),
     }
 
 

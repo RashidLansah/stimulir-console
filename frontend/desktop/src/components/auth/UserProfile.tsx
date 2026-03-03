@@ -3,10 +3,10 @@ import { useAuth } from '@/lib/auth/auth-context';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   LogOut,
-  User as UserIcon,
   Settings,
   ChevronDown,
-  ShieldAlert
+  ShieldAlert,
+  CreditCard,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -107,7 +107,7 @@ export function UserProfile() {
                   </span>
                 )}
               </div>
-              <p className="text-xs text-muted-foreground mt-0.5">Free Plan</p>
+              <p className="text-xs text-muted-foreground mt-0.5">Plan & Credits</p>
             </div>
 
             <div className="p-1">
@@ -128,12 +128,11 @@ export function UserProfile() {
                 Business Settings
               </button>
               <button
-                onClick={() => { setIsOpen(false); /* TODO: Navigate to user profile */ }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-sm text-muted-foreground hover:bg-secondary rounded-lg transition-colors cursor-not-allowed opacity-50"
-                disabled
+                onClick={() => { setIsOpen(false); navigate('/profiles?tab=billing'); }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-sm text-foreground hover:bg-secondary rounded-lg transition-colors"
               >
-                <UserIcon className="w-4 h-4" />
-                Profile (Coming Soon)
+                <CreditCard className="w-4 h-4 text-muted-foreground" />
+                Billing & Credits
               </button>
             </div>
 

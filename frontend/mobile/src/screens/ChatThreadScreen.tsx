@@ -180,6 +180,14 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
   if (next.startsWith(accumulated)) return next;
   if (accumulated.endsWith(next)) return accumulated;
 
+  if (next.length >= accumulated.length) {
+    const fullMatchIdx = next.lastIndexOf(accumulated);
+    if (fullMatchIdx >= 0) {
+      const suffix = next.slice(fullMatchIdx + accumulated.length);
+      return suffix ? accumulated + suffix : accumulated;
+    }
+  }
+
   const maxOverlap = Math.min(accumulated.length, next.length);
   for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
     if (accumulated.slice(-overlap) === next.slice(0, overlap)) {
@@ -259,7 +267,9 @@ function formatPhaseLabel(raw: string): string {
   const phase = String(raw || '').trim().toLowerCase();
   if (!phase) return 'Processing';
   if (phase === 'starting') return 'Starting';
+  if (phase === 'preparing_runtime') return 'Preparing Sandbox';
   if (phase === 'analyzing') return 'Retrieving Data';
+  if (phase === 'reasoning') return 'Reasoning';
   if (phase === 'writing') return 'Writing Response';
   if (phase === 'tooling') return 'Using Tool';
   if (phase === 'validating_artifact') return 'Generating Artifact';
@@ -664,8 +674,6 @@ export function ChatThreadScreen() {
       role: 'assistant',
       content: '',
       createdAt: now,
-      activity: 'Starting',
-      activityStartedAt: now,
     };
 
     setMessages((cur) => {
@@ -722,7 +730,7 @@ export function ChatThreadScreen() {
       let reasoning = '';
       let reasoningStartedAt = '';
       let reasoningDurationMs: number | undefined;
-      let activity = 'Starting';
+      let activity = '';
       let activityStartedAt = new Date().toISOString();
       const streamTools = new Map<string, UiToolCall>();
       const streamArtifacts = new Map<string, ParsedArtifact>();
@@ -761,132 +769,114 @@ export function ChatThreadScreen() {
           task_ids: effectiveTaskIds.length > 0 ? effectiveTaskIds : undefined,
           tools_intended: effectiveToolsIntended,
           toolsIntended: effectiveToolsIntended,
-          sandbox_enabled: routeDomain === 'engineering' ? false : undefined,
-          sandbox_mode: routeDomain === 'engineering' ? 'off' : undefined,
         },
       };
 
-      if (routeDomain === 'engineering') {
-        const response = await simpleChat(requestPayload);
-        if (!response?.success) {
-          const message = String(response?.error || 'Chat failed');
-          const code = String((response as any)?.error_code || '').trim();
-          const traceId = String((response as any)?.trace_id || '').trim();
-          const lines = [message];
-          if (code) lines.push(`code: ${code}`);
-          if (traceId) lines.push(`trace: ${traceId}`);
-          throw new Error(lines.join('\n'));
-        }
-        streamed = String(response?.content || '');
-        if (streamed.trim()) assistantHasSubstantiveOutput = true;
-        activity = '';
-        syncAssistant();
-      } else {
-        await simpleChatStream({
-          request: requestPayload,
-          onChunk: (chunk) => {
-            const chunkText = String(chunk || '');
-            if (chunkText.trim()) assistantHasSubstantiveOutput = true;
+      await simpleChatStream({
+        request: requestPayload,
+        onChunk: (chunk) => {
+          const chunkText = String(chunk || '');
+          if (chunkText.trim()) assistantHasSubstantiveOutput = true;
 
-            streamed = appendStreamChunk(streamed, chunkText);
+          streamed = appendStreamChunk(streamed, chunkText);
+          syncAssistant();
+        },
+        onEvent: (event) => {
+          const type = String(event?.type || '').trim().toLowerCase();
+          if (!type) return;
+
+          if (type === 'reasoning_start') {
+            if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
+            if (!activity) activity = 'Reasoning';
+            reasoningDurationMs = undefined;
             syncAssistant();
-          },
-          onEvent: (event) => {
-            const type = String(event?.type || '').trim().toLowerCase();
-            if (!type) return;
-
-            if (type === 'reasoning_start') {
-              if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
-              reasoningDurationMs = undefined;
-              syncAssistant();
-              return;
+            return;
+          }
+          if (type === 'reasoning_delta') {
+            const delta = String(event?.reasoning || event?.data?.reasoning || '');
+            if (delta) {
+              reasoning = appendStreamChunk(reasoning, delta);
+              if (delta.trim()) assistantHasSubstantiveOutput = true;
             }
-            if (type === 'reasoning_delta') {
-              const delta = String(event?.reasoning || event?.data?.reasoning || '');
-              if (delta) {
-                reasoning = appendStreamChunk(reasoning, delta);
-                if (delta.trim()) assistantHasSubstantiveOutput = true;
-              }
-              if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
-              syncAssistant();
-              return;
-            }
-            if (type === 'reasoning_done') {
-              if (reasoningStartedAt) {
-                const startedAtMs = Date.parse(reasoningStartedAt);
-                if (Number.isFinite(startedAtMs)) {
-                  reasoningDurationMs = Math.max(0, Date.now() - startedAtMs);
-                }
-              }
-              syncAssistant();
-              return;
-            }
-            if (type === 'phase') {
-              activity = formatPhaseLabel(String(event?.phase || event?.data?.phase || '')) || 'Processing';
-              activityStartedAt = new Date().toISOString();
-              syncAssistant();
-              return;
-            }
-            if (type.startsWith('tool_')) {
-              const toolId = toolCallIdFromEvent(event);
-              const status: UiToolCall['status'] = type.includes('error')
-                ? 'error'
-                : type.includes('complete') || type.includes('result')
-                  ? 'completed'
-                  : 'running';
-              const existing = streamTools.get(toolId);
-              streamTools.set(toolId, {
-                id: toolId,
-                name: toolNameFromEvent(event),
-                status,
-                detail: toolDetailFromEvent(event) || existing?.detail,
-              });
-              activity = `Using ${toolNameFromEvent(event)}`;
-              activityStartedAt = new Date().toISOString();
-              syncAssistant();
-              return;
-            }
-            if (type.startsWith('artifact_')) {
-              assistantHasSubstantiveOutput = true;
-              const updatedIdentifier = upsertStreamArtifact(streamArtifacts, event, activeStreamArtifactIdentifier);
-              if (updatedIdentifier) activeStreamArtifactIdentifier = updatedIdentifier;
-              activity = type === 'artifact_complete' ? 'Finalizing' : 'Generating Artifact';
-              activityStartedAt = new Date().toISOString();
-              syncAssistant();
-              return;
-            }
-            if (type === 'agent_input_request') {
-              const note = String(event?.message || event?.content || 'Agent requested additional input.');
-              if (note.trim()) {
-                streamed = streamed ? `${streamed}\n\n${note}` : note;
-                assistantHasSubstantiveOutput = true;
-              }
-              activity = 'Waiting For Input';
-              activityStartedAt = new Date().toISOString();
-              syncAssistant();
-              return;
-            }
-            if (type === 'agent_input_resolved') {
-              activity = 'Resuming';
-              activityStartedAt = new Date().toISOString();
-              syncAssistant();
-            }
-          },
-          onDone: () => {
-            if (!reasoningDurationMs && reasoningStartedAt) {
+            if (!reasoningStartedAt) reasoningStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type === 'reasoning_done') {
+            if (reasoningStartedAt) {
               const startedAtMs = Date.parse(reasoningStartedAt);
               if (Number.isFinite(startedAtMs)) {
                 reasoningDurationMs = Math.max(0, Date.now() - startedAtMs);
               }
             }
-            activity = '';
             syncAssistant();
-          },
-          onError: (e) => {
-            throw new Error(e);
-          },
-        });
-      }
+            return;
+          }
+          if (type === 'phase') {
+            activity = formatPhaseLabel(String(event?.phase || event?.data?.phase || '')) || 'Processing';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type.startsWith('tool_')) {
+            const toolId = toolCallIdFromEvent(event);
+            const status: UiToolCall['status'] = type.includes('error')
+              ? 'error'
+              : type.includes('complete') || type.includes('result')
+                ? 'completed'
+                : 'running';
+            const existing = streamTools.get(toolId);
+            streamTools.set(toolId, {
+              id: toolId,
+              name: toolNameFromEvent(event),
+              status,
+              detail: toolDetailFromEvent(event) || existing?.detail,
+            });
+            activity = `Using ${toolNameFromEvent(event)}`;
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type.startsWith('artifact_')) {
+            assistantHasSubstantiveOutput = true;
+            const updatedIdentifier = upsertStreamArtifact(streamArtifacts, event, activeStreamArtifactIdentifier);
+            if (updatedIdentifier) activeStreamArtifactIdentifier = updatedIdentifier;
+            activity = type === 'artifact_complete' ? 'Finalizing' : 'Generating Artifact';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type === 'agent_input_request') {
+            const note = String(event?.message || event?.content || 'Agent requested additional input.');
+            if (note.trim()) {
+              streamed = streamed ? `${streamed}\n\n${note}` : note;
+              assistantHasSubstantiveOutput = true;
+            }
+            activity = 'Waiting For Input';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+            return;
+          }
+          if (type === 'agent_input_resolved') {
+            activity = 'Resuming';
+            activityStartedAt = new Date().toISOString();
+            syncAssistant();
+          }
+        },
+        onDone: () => {
+          if (!reasoningDurationMs && reasoningStartedAt) {
+            const startedAtMs = Date.parse(reasoningStartedAt);
+            if (Number.isFinite(startedAtMs)) {
+              reasoningDurationMs = Math.max(0, Date.now() - startedAtMs);
+            }
+          }
+          activity = '';
+          syncAssistant();
+        },
+        onError: (e) => {
+          throw new Error(e);
+        },
+      });
 
       requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
     } catch (err: any) {

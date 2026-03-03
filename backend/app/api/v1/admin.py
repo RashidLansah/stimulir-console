@@ -486,6 +486,7 @@ class BusinessIntegrationSummary(BaseModel):
 class BusinessSummary(BaseModel):
     id: uuid.UUID
     name: str
+    owner_user_id: Optional[uuid.UUID] = None
     owner_email: Optional[str]
     member_count: int
     task_count: int
@@ -1488,17 +1489,20 @@ async def list_all_businesses(
     feature_platform = await _get_platform_ai_settings_map(db, "feature")
 
     owners_result = await db.execute(
-        select(ProfileMember.profile_id, User.email)
+        select(ProfileMember.profile_id, User.id, User.email)
         .join(User, ProfileMember.user_id == User.id)
         .where(
             ProfileMember.profile_id.in_(profile_ids),
             ProfileMember.role == UserRole.OWNER.value
         )
     )
-    owners_by_profile = {}
-    for profile_id, email in owners_result.all():
-        if profile_id not in owners_by_profile:
-            owners_by_profile[profile_id] = email
+    owner_ids_by_profile: dict[uuid.UUID, uuid.UUID] = {}
+    owners_by_profile: dict[uuid.UUID, str] = {}
+    for profile_id, owner_user_id, email in owners_result.all():
+        if profile_id in owners_by_profile:
+            continue
+        owner_ids_by_profile[profile_id] = owner_user_id
+        owners_by_profile[profile_id] = email
 
     integrations_result = await db.execute(
         select(NangoConnection)
@@ -1528,6 +1532,7 @@ async def list_all_businesses(
         summaries.append({
             "id": p.id,
             "name": p.name,
+            "owner_user_id": owner_ids_by_profile.get(p.id),
             "owner_email": owners_by_profile.get(p.id),
             "member_count": member_counts.get(p.id, 0),
             "task_count": task_counts.get(p.id, 0),
@@ -1564,6 +1569,7 @@ async def list_all_businesses(
         })
 
     return summaries
+
 
 @router.post("/impersonate/{user_id}")
 async def impersonate_user(

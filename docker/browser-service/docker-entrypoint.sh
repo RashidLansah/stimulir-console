@@ -62,7 +62,7 @@ fi
 # Optionally host tool APIs inside execution-engine to avoid extra sidecar containers.
 if [ "${EXECUTION_ENGINE_ENABLE_EMBEDDED_TOOLS:-true}" = "true" ]; then
     mkdir -p /tmp/embedded-tools
-    export MAILCLI_DATABASE_URL="${MAILCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}"
+    export MAILCLI_DATABASE_URL="${MAILCLI_DATABASE_URL:-${DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/mailcli.db}}"
     export ACCOUNTINGCLI_DATABASE_URL="${ACCOUNTINGCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/accountingcli.db}"
     export DOCCLI_DATABASE_URL="${DOCCLI_DATABASE_URL:-sqlite+aiosqlite:////tmp/embedded-tools/doccli.db}"
 

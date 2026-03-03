@@ -14,12 +14,15 @@ from typing import List, Optional, Any
 from datetime import datetime
 from uuid import UUID
 import math
+import logging
 
 from app.services import durable_sessions as ds
 from app.services.continuation import build_continuation_context
 from app.services.audit_mode import infer_task_audit_domain, resolve_audit_mode_for_new_task
+from app.services.autumn import AutumnError, autumn_service
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def task_to_dict(task: Task) -> dict:
@@ -155,6 +158,18 @@ def _normalize_optional_string(value: Optional[str]) -> Optional[str]:
         return None
     return trimmed
 
+
+def _raise_autumn_http_error(exc: AutumnError) -> None:
+    detail: dict[str, Any] = {"message": exc.message}
+    if exc.details is not None:
+        detail["provider_error"] = exc.details
+    raise HTTPException(status_code=exc.status_code, detail=detail)
+
+
+def _check_allowed(check_data: dict[str, Any]) -> bool:
+    allowed = check_data.get("allowed")
+    return isinstance(allowed, bool) and allowed
+
 @router.get("/", response_model=List[TaskOut])
 async def read_tasks(
     skip: int = 0,
@@ -230,6 +245,23 @@ async def create_task(
     payload = task.model_dump()
     business_profile_id = payload.get("business_profile_id")
     if business_profile_id:
+        customer_id = str(business_profile_id)
+        try:
+            check_data = await autumn_service.check_feature(
+                {
+                    "customer_id": customer_id,
+                    "feature_id": "tasks_per_agent",
+                    "required_balance": 1,
+                }
+            )
+        except AutumnError as exc:
+            _raise_autumn_http_error(exc)
+
+        if not _check_allowed(check_data):
+            message = str(check_data.get("message") or "Task limit reached for this billing plan")
+            raise HTTPException(status_code=403, detail=message)
+
+    if business_profile_id:
         domain = infer_task_audit_domain(payload.get("task_type"), payload.get("extracted_data"))
         payload["audit_mode_preference"] = await resolve_audit_mode_for_new_task(
             db,
@@ -240,6 +272,24 @@ async def create_task(
     db.add(db_task)
     await db.commit()
     await db.refresh(db_task)
+
+    # Track usage only after a successful task creation commit.
+    if business_profile_id:
+        try:
+            await autumn_service.track_feature(
+                {
+                    "customer_id": str(business_profile_id),
+                    "feature_id": "tasks_per_agent",
+                    "value": 1,
+                }
+            )
+        except AutumnError as exc:
+            logger.warning(
+                "Autumn track failed for tasks_per_agent customer_id=%s task_id=%s: %s",
+                business_profile_id,
+                db_task.id,
+                exc.message,
+            )
 
     # WebSocket deprecated - clients poll via worker loop instead
     # if db_task.business_profile_id:

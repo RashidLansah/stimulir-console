@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import mermaid from 'mermaid';
 import { Check, ChevronDown, Copy, Download, Expand, Minimize2, PanelRightClose, Upload } from 'lucide-react';
 import type { ArtifactRecord, ArtifactVersionSnapshot } from '@/lib/types/artifacts';
+import { normalizeArtifactContentForType, normalizeMarkdownForDisplay } from '@/lib/artifacts/parser';
 import { ReactArtifactSandbox } from './ReactArtifactSandbox';
 
 interface ArtifactPaneProps {
@@ -35,6 +36,10 @@ function HtmlArtifactFrame({ content, title }: { content: string; title: string 
 }
 
 export function ArtifactContent({ artifact, showSource = false }: { artifact: ArtifactRecord; showSource?: boolean }) {
+  const normalizedMarkdownContent = useMemo(
+    () => normalizeMarkdownForDisplay(normalizeArtifactContentForType('text/markdown', artifact.content || '')),
+    [artifact.content]
+  );
   const rendersHtmlIframe =
     !showSource &&
     artifact.status !== 'streaming' &&
@@ -102,7 +107,7 @@ export function ArtifactContent({ artifact, showSource = false }: { artifact: Ar
       {artifact.type === 'text/markdown' && (
         <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
           <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-            {artifact.content}
+            {normalizedMarkdownContent}
           </ReactMarkdown>
         </div>
       )}
@@ -111,7 +116,7 @@ export function ArtifactContent({ artifact, showSource = false }: { artifact: Ar
         looksLikeMarkdownInHtml(artifact.content) ? (
           <div className="prose prose-sm max-w-none min-w-0 break-words chat-prose">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-              {artifact.content}
+              {normalizedMarkdownContent}
             </ReactMarkdown>
           </div>
         ) : (
@@ -199,6 +204,10 @@ function slugifyArtifactTitle(title: string): string {
 }
 
 function renderArtifactTextForClipboard(artifact: ArtifactRecord): string {
+  if (artifact.type === 'text/markdown') {
+    return normalizeArtifactContentForType('text/markdown', artifact.content || '');
+  }
+
   if (artifact.type !== 'text/html') {
     return artifact.content || '';
   }
@@ -523,7 +532,7 @@ export function ArtifactPane({
     setCopyStatus('idle');
     setDownloadStatus('idle');
     setPublishStatus('idle');
-  }, [artifact.id, artifact.version]);
+  }, [artifact.id, artifact.status, artifact.version]);
 
   useEffect(() => {
     const onDocumentClick = (event: MouseEvent) => {

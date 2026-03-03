@@ -27,7 +27,7 @@ import { ArtifactContent, ArtifactPane, ArtifactFullscreen } from '@/components/
 import { TaskCardMini } from '@/components/tasks/TaskCardMini';
 import { useAgentChat } from '@/lib/hooks/useAgentChat';
 import { useContextStudioStore } from '@/lib/stores/context-studio-store';
-import { parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
+import { normalizeArtifactContentForType, parseArtifactsFromText, toArtifactType } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload, ArtifactRecord, StudioMode } from '@/lib/types/artifacts';
 import type { ChatAttachment, StreamEvent } from '@/lib/types/agent-chat';
 import type { ContextTaskAttachment } from '@/lib/agent-chat/context-pack';
@@ -47,7 +47,17 @@ import {
 } from '@/lib/api/bank-statements';
 
 function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string {
-  const rawBase = String(parsed.identifier || parsed.id || parsed.title || 'generated-artifact')
+  const rawIdentifier = String(parsed.identifier || parsed.id || '').trim().toLowerCase();
+  const rawTitle = String(parsed.title || '').trim().toLowerCase();
+  const titleIsMeaningful = Boolean(rawTitle) && rawTitle !== 'generated artifact' && rawTitle !== 'artifact';
+  const identifierLooksEphemeral =
+    !rawIdentifier ||
+    rawIdentifier === 'generated-artifact' ||
+    rawIdentifier === 'artifact' ||
+    /^artifact[-_]\d+$/i.test(rawIdentifier) ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawIdentifier);
+
+  const rawBase = (titleIsMeaningful && identifierLooksEphemeral ? rawTitle : rawIdentifier || rawTitle || 'generated-artifact')
     .trim()
     .toLowerCase();
   const safeBase = rawBase
@@ -57,12 +67,18 @@ function makeArtifactId(scopeKey: string, parsed: ParsedArtifactPayload): string
 }
 
 function isGeneratedPlaceholderArtifact(record: ArtifactRecord): boolean {
+  if (record.status === 'streaming') return false;
   const id = String(record.id || '').trim().toLowerCase();
   const title = String(record.title || '').trim().toLowerCase();
   const contentLen = String(record.content || '').trim().length;
   const isGeneratedId = id.endsWith(':generated-artifact') || id === 'generated-artifact';
   const isGeneratedTitle = title === '' || title === 'generated artifact';
   return (isGeneratedId || isGeneratedTitle) && contentLen === 0;
+}
+
+function hasSemanticTitle(record: ArtifactRecord): boolean {
+  const title = String(record.title || '').trim().toLowerCase();
+  return Boolean(title) && title !== 'generated artifact' && title !== 'artifact';
 }
 
 function getDisplayArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
@@ -81,23 +97,49 @@ function getDisplayArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
     // Placeholder artifacts should never be user-visible in the artifact counter/list.
     return false;
   });
+  const hasNamedArtifacts = filtered.some((record) => hasSemanticTitle(record));
+
+  const score = (record: ArtifactRecord): number => {
+    const timestamp = Date.parse(String(record.updatedAt || record.createdAt || 0));
+    const safeTimestamp = Number.isFinite(timestamp) ? timestamp : 0;
+    const versionScore = Number(record.version || 0) * 1_000_000_000;
+    const statusBonus = record.status === 'complete' ? 100_000_000 : record.status === 'error' ? 10_000_000 : 0;
+    return versionScore + statusBonus + safeTimestamp;
+  };
+
+  const bySource = new Map<string, ArtifactRecord>();
+  const withoutSource: ArtifactRecord[] = [];
+  for (const record of filtered) {
+    if (hasNamedArtifacts && !hasSemanticTitle(record)) continue;
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    if (!sourceMessageId) {
+      withoutSource.push(record);
+      continue;
+    }
+    const existing = bySource.get(sourceMessageId);
+    if (!existing || score(record) >= score(existing)) {
+      bySource.set(sourceMessageId, record);
+    }
+  }
 
   const dedupedByBody = new Map<string, ArtifactRecord>();
-  for (const record of filtered) {
+  for (const record of [...bySource.values(), ...withoutSource]) {
     const content = String(record.content || '').trim();
     const sourceMessageId = String(record.sourceMessageId || '').trim();
+    const normalizedTitle = String(record.title || '').trim().toLowerCase();
+    const hasSemanticTitleValue = hasSemanticTitle(record);
     const bodyKey = content
-      ? `${record.type}|${content}`
+      ? hasSemanticTitleValue
+        ? `${record.type}|title:${normalizedTitle}`
+        : `${record.type}|${content}`
       : `${record.type}|${record.id}|${sourceMessageId || 'nosource'}`;
     const existing = dedupedByBody.get(bodyKey);
     if (!existing) {
       dedupedByBody.set(bodyKey, record);
       continue;
     }
-    const existingScore =
-      Number(existing.version || 0) * 1_000_000 + Date.parse(String(existing.updatedAt || existing.createdAt || 0));
-    const nextScore =
-      Number(record.version || 0) * 1_000_000 + Date.parse(String(record.updatedAt || record.createdAt || 0));
+    const existingScore = score(existing);
+    const nextScore = score(record);
     if (nextScore >= existingScore) {
       dedupedByBody.set(bodyKey, record);
     }
@@ -1886,6 +1928,8 @@ export function ContextStudio({
       const nextType = toArtifactType(payload.type);
       const nextTitle = payload.title || payload.identifier || 'Generated artifact';
 
+      const normalizedContent = normalizeArtifactContentForType(payload.type, payload.content || '');
+
       // Idempotency guard: if this exact message already committed the same artifact body,
       // do not create a synthetic new version on replay/re-parse.
       if (
@@ -1896,7 +1940,7 @@ export function ContextStudio({
         existing.sourceMessageId === sourceMessageId &&
         existing.type === nextType &&
         existing.title === nextTitle &&
-        existing.content === payload.content
+        existing.content === normalizedContent
       ) {
         if (options?.autoOpen ?? !isMobilePlatform) {
           openArtifact(existing.id);
@@ -1909,7 +1953,7 @@ export function ContextStudio({
 
       const hasMaterialChange =
         !existing ||
-        existing.content !== payload.content ||
+        existing.content !== normalizedContent ||
         existing.type !== nextType ||
         existing.title !== nextTitle;
 
@@ -1927,7 +1971,7 @@ export function ContextStudio({
         title: nextTitle,
         type: nextType,
         version: nextVersion,
-        content: payload.content,
+        content: normalizedContent,
         status: 'complete',
         createdAt: existing?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -2429,10 +2473,37 @@ export function ContextStudio({
 
   const chatError = localError || error || null;
 
-  const handleInlineOpenArtifact = (payload: ParsedArtifactPayload) => {
-    // User explicitly tapped an artifact card -> open.
-    handleArtifactComplete(payload, undefined, { autoOpen: true });
-  };
+  const handleInlineOpenArtifact = useCallback((payload: ParsedArtifactPayload, sourceMessageId?: string) => {
+    // For streaming cards with no content yet, open/create the live artifact shell
+    // without forcing completion.
+    if (!String(payload.content || '').trim()) {
+      const artifactId = makeArtifactId(scopeKey, payload);
+      const existing = getArtifactsForScope(scopeKey).find((artifact) => artifact.id === artifactId);
+      const artifact: ArtifactRecord = existing || {
+        id: artifactId,
+        taskId: scopeKey,
+        monthKey: scopeKey,
+        title: payload.title || payload.identifier || 'Generated artifact',
+        type: toArtifactType(payload.type),
+        version: 1,
+        content: '',
+        status: 'streaming',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (!existing) {
+        upsertArtifact(scopeKey, artifact);
+      }
+      openArtifact(artifact.id);
+      if (isMobilePlatform) {
+        setMode('chat_only');
+      }
+      return;
+    }
+
+    handleArtifactComplete(payload, sourceMessageId, { autoOpen: true });
+  }, [getArtifactsForScope, handleArtifactComplete, isMobilePlatform, openArtifact, scopeKey, setMode, upsertArtifact]);
 
   const openArtifactMobile = useCallback(
     (artifactId: string) => {
@@ -2486,7 +2557,7 @@ export function ContextStudio({
           isStreaming={isStreaming && index === messages.length - 1 && msg.role === 'assistant'}
           userInitials={userInitials}
           assistantAvatar="logo"
-          onOpenArtifact={handleInlineOpenArtifact}
+          onOpenArtifact={(payload) => handleInlineOpenArtifact(payload, msg.id)}
         />
       ))}
       <div ref={endRef} />

@@ -23,6 +23,7 @@ STRICT_REQUIRED_PROMPT_KEYS = {
     "stimulir_user_calibration_v1",
     "stimulir_persona_router_v1",
     "stimulir_response_contract_v1",
+    "stimulir_stream_formatting_contract_v1",
     "stimulir_interaction_contract_v1",
     "stimulir_clarification_gate_v1",
     "stimulir_tool_policy_v1",

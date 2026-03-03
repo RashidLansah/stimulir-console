@@ -65,6 +65,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/mail"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
+    try(module.secrets_manager.secret_arns["backend/billing"], null),
   ])
   choreo_image_effective = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_auth_public_url  = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
@@ -143,7 +144,8 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
       }
       autoscaling = {
         min_capacity       = 1
@@ -229,47 +231,47 @@ locals {
               HYBRIE_API_KEY = "${try(module.secrets_manager.secret_arns["backend/hybrie"], "")}:HYBRIE_API_KEY::"
             },
             var.execution_engine_enable_tool_sidecars ? {
-              MAILCLI_TOKEN_ENCRYPTION_KEY     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_TOKEN_ENCRYPTION_KEY::"
-              MAILCLI_DATABASE_URL             = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
-              GMAIL_CLIENT_ID                  = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_ID::"
-              GMAIL_CLIENT_SECRET              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_SECRET::"
-              GMAIL_SCOPE                      = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SCOPE::"
-              GMAIL_AUTHORIZATION_URL          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_AUTHORIZATION_URL::"
-              GMAIL_TOKEN_URL                  = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_TOKEN_URL::"
-              GMAIL_BASE_URL                   = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_BASE_URL::"
-              GMAIL_SUBSCRIPTION_TOPIC         = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SUBSCRIPTION_TOPIC::"
-              MICROSOFT_CLIENT_ID              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_ID::"
-              MICROSOFT_CLIENT_SECRET          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_SECRET::"
-              MICROSOFT_SCOPE                  = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_SCOPE::"
-              MICROSOFT_AUTHORIZATION_URL      = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_AUTHORIZATION_URL::"
-              MICROSOFT_TOKEN_URL              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_TOKEN_URL::"
-              MICROSOFT_BASE_URL               = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_BASE_URL::"
-              MICROSOFT_CLIENT_STATE           = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_STATE::"
-              AWS_SES_REGION                   = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_REGION::"
-              AWS_SES_S3_BUCKET_NAME           = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_S3_BUCKET_NAME::"
-              AWS_SES_ACCESS_KEY_ID            = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_ACCESS_KEY_ID::"
-              AWS_SES_SECRET_ACCESS_KEY        = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_SECRET_ACCESS_KEY::"
-              EMAIL_FORWARD_PREFIX             = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_PREFIX::"
-              EMAIL_FORWARD_DOMAIN             = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_DOMAIN::"
-              ACCOUNTINGCLI_INTERNAL_API_KEY   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_INTERNAL_API_KEY::"
+              MAILCLI_TOKEN_ENCRYPTION_KEY       = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MAILCLI_TOKEN_ENCRYPTION_KEY::"
+              MAILCLI_DATABASE_URL               = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:TOOL_DATABASE_URL::"
+              GMAIL_CLIENT_ID                    = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_ID::"
+              GMAIL_CLIENT_SECRET                = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_CLIENT_SECRET::"
+              GMAIL_SCOPE                        = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SCOPE::"
+              GMAIL_AUTHORIZATION_URL            = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_AUTHORIZATION_URL::"
+              GMAIL_TOKEN_URL                    = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_TOKEN_URL::"
+              GMAIL_BASE_URL                     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_BASE_URL::"
+              GMAIL_SUBSCRIPTION_TOPIC           = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:GMAIL_SUBSCRIPTION_TOPIC::"
+              MICROSOFT_CLIENT_ID                = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_ID::"
+              MICROSOFT_CLIENT_SECRET            = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_SECRET::"
+              MICROSOFT_SCOPE                    = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_SCOPE::"
+              MICROSOFT_AUTHORIZATION_URL        = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_AUTHORIZATION_URL::"
+              MICROSOFT_TOKEN_URL                = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_TOKEN_URL::"
+              MICROSOFT_BASE_URL                 = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_BASE_URL::"
+              MICROSOFT_CLIENT_STATE             = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:MICROSOFT_CLIENT_STATE::"
+              AWS_SES_REGION                     = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_REGION::"
+              AWS_SES_S3_BUCKET_NAME             = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_S3_BUCKET_NAME::"
+              AWS_SES_ACCESS_KEY_ID              = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_ACCESS_KEY_ID::"
+              AWS_SES_SECRET_ACCESS_KEY          = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:AWS_SES_SECRET_ACCESS_KEY::"
+              EMAIL_FORWARD_PREFIX               = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_PREFIX::"
+              EMAIL_FORWARD_DOMAIN               = "${try(module.secrets_manager.secret_arns["backend/mail"], "")}:EMAIL_FORWARD_DOMAIN::"
+              ACCOUNTINGCLI_INTERNAL_API_KEY     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_INTERNAL_API_KEY::"
               ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:ACCOUNTINGCLI_TOKEN_ENCRYPTION_KEY::"
-              ACCOUNTINGCLI_DATABASE_URL       = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:DATABASE_URL::"
-              XERO_CLIENT_ID                   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_ID::"
-              XERO_CLIENT_SECRET               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_SECRET::"
-              XERO_SCOPE                       = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_SCOPE::"
-              XERO_AUTHORIZATION_URL           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_AUTHORIZATION_URL::"
-              XERO_TOKEN_URL                   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_TOKEN_URL::"
-              XERO_REVOKE_TOKEN_URL            = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_REVOKE_TOKEN_URL::"
-              XERO_BASE_URL                    = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_BASE_URL::"
-              QUICKBOOKS_CLIENT_ID             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_ID::"
-              QUICKBOOKS_CLIENT_SECRET         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_SECRET::"
-              QUICKBOOKS_SCOPE                 = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_SCOPE::"
-              QUICKBOOKS_AUTHORIZATION_URL     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_AUTHORIZATION_URL::"
-              QUICKBOOKS_TOKEN_URL             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_TOKEN_URL::"
-              QUICKBOOKS_REVOKE_TOKEN_URL      = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_REVOKE_TOKEN_URL::"
-              FREE_AGENT_CLIENT_ID             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_ID::"
-              FREE_AGENT_CLIENT_SECRET         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_SECRET::"
-              FREE_AGENT_REVOKE_TOKEN_URL      = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_REVOKE_TOKEN_URL::"
+              ACCOUNTINGCLI_DATABASE_URL         = "${try(module.secrets_manager.secret_arns["backend/supabase"], "")}:TOOL_DATABASE_URL::"
+              XERO_CLIENT_ID                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_ID::"
+              XERO_CLIENT_SECRET                 = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_CLIENT_SECRET::"
+              XERO_SCOPE                         = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_SCOPE::"
+              XERO_AUTHORIZATION_URL             = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_AUTHORIZATION_URL::"
+              XERO_TOKEN_URL                     = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_TOKEN_URL::"
+              XERO_REVOKE_TOKEN_URL              = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_REVOKE_TOKEN_URL::"
+              XERO_BASE_URL                      = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:XERO_BASE_URL::"
+              QUICKBOOKS_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_ID::"
+              QUICKBOOKS_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_CLIENT_SECRET::"
+              QUICKBOOKS_SCOPE                   = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_SCOPE::"
+              QUICKBOOKS_AUTHORIZATION_URL       = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_AUTHORIZATION_URL::"
+              QUICKBOOKS_TOKEN_URL               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_TOKEN_URL::"
+              QUICKBOOKS_REVOKE_TOKEN_URL        = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:QUICKBOOKS_REVOKE_TOKEN_URL::"
+              FREE_AGENT_CLIENT_ID               = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_ID::"
+              FREE_AGENT_CLIENT_SECRET           = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_CLIENT_SECRET::"
+              FREE_AGENT_REVOKE_TOKEN_URL        = "${try(module.secrets_manager.secret_arns["backend/accounting"], "")}:FREE_AGENT_REVOKE_TOKEN_URL::"
             } : {}
           )
           port_mappings = concat(
@@ -866,11 +868,15 @@ module "secrets_manager" {
     "backend/notification",
     "backend/mail",
     "backend/accounting",
+    "backend/billing",
     "backend/doccli",
     "frontend/public",
     "apple/signing",
   ]
   secret_values = {
+    "backend/supabase" = {
+      TOOL_DATABASE_URL = "REPLACE_ME"
+    }
     "backend/growth" = {
       EXA_API_KEY = "REPLACE_ME"
     }
@@ -916,6 +922,9 @@ module "secrets_manager" {
       FREE_AGENT_CLIENT_ID               = "REPLACE_ME"
       FREE_AGENT_CLIENT_SECRET           = "REPLACE_ME"
       FREE_AGENT_REVOKE_TOKEN_URL        = "https://api.sandbox.freeagent.com/v2/revoke_token"
+    }
+    "backend/billing" = {
+      AUTUMN_SECRET_KEY = "REPLACE_ME"
     }
     "backend/doccli" = {
       DOCCLI_INTERNAL_API_KEY = "REPLACE_ME"

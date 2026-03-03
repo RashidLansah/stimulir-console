@@ -118,6 +118,41 @@ def test_parse_artifacts_handles_ant_artifact_content_wrapper():
     assert "antArtifactContent" not in artifacts[0]["content"]
 
 
+def test_parse_artifacts_repairs_collapsed_markdown_table_rows():
+    content = (
+        '<antArtifact identifier="m-close" title="Month Close" type="text/markdown">'
+        '| Priority | Task | Status | Amount |- ----- | ---- | ------ | ------ |'
+        '| P1 | Anthropic duplicate #1 | pending | £90.00 |'
+        '| P2 | Supabase | needs_context | £18.56 |'
+        "</antArtifact>"
+    )
+    artifacts = _parse_artifacts_from_text(content)
+    assert len(artifacts) == 1
+    body = artifacts[0]["content"]
+    assert "| Priority | Task | Status | Amount |" in body
+    assert "| --- | --- | --- | --- |" in body
+    assert "| P1 | Anthropic duplicate #1 | pending | £90.00 |" in body
+    assert "| P2 | Supabase | needs_context | £18.56 |" in body
+
+
+def test_parse_artifacts_repairs_short_separator_rows():
+    content = (
+        '<antArtifact identifier="m-close" title="Month Close" type="text/markdown">'
+        "Task Stack\n"
+        "| Priority | Task | Status | Type | Amount | -----------|-----|------|-----|"
+        "| P2 | Supabase - GBP 18.56 | needs_context | bookkeeping | GBP 18.56 |"
+        "| P3 | Apple (LinkedIn Premium) - GBP 49.99 | pending | reconciliation | GBP 49.99 |"
+        "</antArtifact>"
+    )
+    artifacts = _parse_artifacts_from_text(content)
+    assert len(artifacts) == 1
+    body = artifacts[0]["content"]
+    assert "| Priority | Task | Status | Type | Amount |" in body
+    assert "| --- | --- | --- | --- | --- |" in body
+    assert "| P2 | Supabase - GBP 18.56 | needs_context | bookkeeping | GBP 18.56 |" in body
+    assert "| P3 | Apple (LinkedIn Premium) - GBP 49.99 | pending | reconciliation | GBP 49.99 |" in body
+
+
 def test_preferred_artifact_type_uses_html_for_chart_requests():
     preferred = _preferred_artifact_type({}, "Analyze all attached tasks and provide a stacked priority chart dashboard")
     assert preferred == "text/html"

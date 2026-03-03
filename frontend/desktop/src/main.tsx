@@ -24,7 +24,6 @@ import { readLastRoute, resolveLaunchPath } from './lib/navigation/continuity'
 import './index.css'
 import { AppDialogProvider } from './components/ui/app-dialog'
 import { ResponsiveOpsRoute } from './pages/mobile/ResponsiveOpsRoute'
-import { MobileOpsShell } from './pages/mobile/MobileOpsShell'
 
 function LegacyContextRedirect() {
   const { taskId = '' } = useParams();
@@ -62,7 +61,7 @@ function IndexRouteRedirect() {
 
 function MobileOpsRoute({ opsDomain }: { opsDomain: 'finance' | 'engineering' | 'growth' }) {
   // In "app mode" we always render the mobile shell, even on wide screens.
-  return <MobileOpsShell opsDomain={opsDomain} basePath={`/mobile/${opsDomain}`} />;
+  return <ResponsiveOpsRoute opsDomain={opsDomain} shellMode="mobile" routeRoot="mobile" />;
 }
 
 const routes = [
@@ -180,6 +179,10 @@ const routes = [
       {
         path: "profiles",
         element: <RequireAuth><BusinessProfiles /></RequireAuth>,
+      },
+      {
+        path: "billing",
+        element: <Navigate to="/profiles?tab=billing" replace />,
       },
       {
         path: "admin/signup-requests",

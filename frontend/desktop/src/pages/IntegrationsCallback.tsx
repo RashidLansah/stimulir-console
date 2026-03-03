@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { publishOAuthEvent } from '@/lib/integrations/oauth-events';
-import { sanitizeInternalPath } from '@/lib/navigation/continuity';
+import { resolveBackToAppPath, sanitizeInternalPath } from '@/lib/navigation/continuity';
 
 type CallbackStatus = 'loading' | 'success' | 'error';
 
@@ -34,10 +34,30 @@ export function IntegrationsCallback() {
       const returnTo = params.get('return_to') || undefined;
       const pendingId = params.get('pending_id') || undefined;
       const safeReturnTo = sanitizeInternalPath(returnTo);
+      const fallbackReturnTo = safeReturnTo || resolveBackToAppPath();
+      const attemptCloseWindow = () => {
+        try {
+          window.close();
+        } catch {
+          // ignore
+        }
+        // Some browsers require a second close attempt from same browsing context.
+        window.setTimeout(() => {
+          try {
+            window.open('', '_self');
+            window.close();
+          } catch {
+            // ignore
+          }
+        }, 80);
+      };
       const navigateBackToReturn = () => {
-        if (!safeReturnTo) return;
         setTimeout(() => {
-          window.location.replace(safeReturnTo);
+          attemptCloseWindow();
+          // If this is not a script-closable popup, route back into the app.
+          window.setTimeout(() => {
+            window.location.replace(fallbackReturnTo);
+          }, 200);
         }, 1200);
       };
 
@@ -54,25 +74,23 @@ export function IntegrationsCallback() {
             pending_id: pendingId,
           };
           if (window.opener) {
-            if (connectionId) {
-              publishOAuthEvent({
+            publishOAuthEvent({
+              type: 'OAUTH_SUCCESS',
+              connection_id: connectionId || undefined,
+              ...payloadBase,
+            });
+            window.opener.postMessage(
+              {
                 type: 'OAUTH_SUCCESS',
-                connection_id: connectionId,
-                ...payloadBase,
-              });
-              window.opener.postMessage(
-                {
-                  type: 'OAUTH_SUCCESS',
-                  connectionId,
-                  provider,
-                  source,
-                  businessProfileId,
-                  returnTo,
-                  pendingId,
-                },
-                window.location.origin
-              );
-            }
+                connectionId: connectionId || undefined,
+                provider,
+                source,
+                businessProfileId,
+                returnTo,
+                pendingId,
+              },
+              window.location.origin
+            );
             publishOAuthEvent({
               type: 'MCP_OAUTH_SUCCESS',
               ...payloadBase,
@@ -89,15 +107,13 @@ export function IntegrationsCallback() {
               },
               window.location.origin
             );
-            setTimeout(() => window.close(), 1500);
+            setTimeout(() => attemptCloseWindow(), 1500);
           } else {
-            if (connectionId) {
-              publishOAuthEvent({
-                type: 'OAUTH_SUCCESS',
-                connection_id: connectionId,
-                ...payloadBase,
-              });
-            }
+            publishOAuthEvent({
+              type: 'OAUTH_SUCCESS',
+              connection_id: connectionId || undefined,
+              ...payloadBase,
+            });
             publishOAuthEvent({
               type: 'MCP_OAUTH_SUCCESS',
               ...payloadBase,
@@ -281,7 +297,13 @@ export function IntegrationsCallback() {
         {/* Actions */}
         {status === 'error' && (
           <button
-            onClick={() => window.close()}
+            onClick={() => {
+              try {
+                window.close();
+              } catch {
+                // ignore
+              }
+            }}
             className="px-6 py-2 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg font-medium hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors"
           >
             Close Window

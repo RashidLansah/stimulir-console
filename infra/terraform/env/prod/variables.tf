@@ -175,7 +175,7 @@ variable "execution_engine_desired_count" {
 
 variable "execution_engine_enable_tool_sidecars" {
   type    = bool
-  default = false
+  default = true
 }
 
 

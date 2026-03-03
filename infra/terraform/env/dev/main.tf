@@ -63,6 +63,7 @@ locals {
     try(module.secrets_manager.secret_arns["backend/notification"], null),
     try(module.secrets_manager.secret_arns["backend/mail"], null),
     try(module.secrets_manager.secret_arns["backend/accounting"], null),
+    try(module.secrets_manager.secret_arns["backend/billing"], null),
   ])
   choreo_image_effective = trimspace(var.choreo_image) != "" ? trimspace(var.choreo_image) : "${try(module.ecr.repository_urls["stimulir-choreo"], "")}:${var.image_tag}"
   agent_auth_public_url  = var.enable_custom_domains ? "https://${local.api_domain}:8893" : "http://${module.alb.alb_dns_name}:8893"
@@ -134,7 +135,8 @@ locals {
         APP_ROLE = "api"
       })
       secrets = {
-        EXA_API_KEY = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        EXA_API_KEY       = "${try(module.secrets_manager.secret_arns["backend/growth"], "")}:EXA_API_KEY::"
+        AUTUMN_SECRET_KEY = "${try(module.secrets_manager.secret_arns["backend/billing"], "")}:AUTUMN_SECRET_KEY::"
       }
     }
     "stimulir-worker-research" = {
@@ -849,6 +851,7 @@ module "secrets_manager" {
     "backend/notification",
     "backend/mail",
     "backend/accounting",
+    "backend/billing",
     "backend/doccli",
     "frontend/public",
     "apple/signing",
@@ -899,6 +902,9 @@ module "secrets_manager" {
       FREE_AGENT_CLIENT_ID               = "REPLACE_ME"
       FREE_AGENT_CLIENT_SECRET           = "REPLACE_ME"
       FREE_AGENT_REVOKE_TOKEN_URL        = "https://api.sandbox.freeagent.com/v2/revoke_token"
+    }
+    "backend/billing" = {
+      AUTUMN_SECRET_KEY = "REPLACE_ME"
     }
     "backend/doccli" = {
       DOCCLI_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"

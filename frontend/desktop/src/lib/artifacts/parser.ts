@@ -16,6 +16,132 @@ function normalizeType(type?: string): ArtifactType {
   return DEFAULT_TYPE;
 }
 
+function normalizeMarkdownArtifactContent(content: string): string {
+  if (!content) return '';
+  // Keep markdown payloads as-authored by the model. Aggressive table "repair"
+  // heuristics were mutating valid content and breaking artifact formatting.
+  return String(content || '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+function splitPipeCells(value: string): string[] {
+  const cells = String(value || '')
+    .split('|')
+    .map((part) => part.trim());
+  while (cells.length && cells[0] === '') cells.shift();
+  while (cells.length && cells[cells.length - 1] === '') cells.pop();
+  return cells;
+}
+
+function coercePseudoPipeSeparators(line: string): string {
+  let raw = String(line || '');
+  if (!raw.trim()) return raw;
+
+  const pseudoSeparatorCount = (raw.match(/\sI\s/g) || []).length;
+  const hasPipe = raw.includes('|');
+  if (pseudoSeparatorCount < 3) return raw;
+
+  // Some providers emit uppercase "I" as a visual table separator.
+  // Normalize that pattern into markdown pipes so ReactMarkdown can parse tables.
+  if (!hasPipe) {
+    raw = raw.replace(/^\s*I\s+/, '| ');
+  }
+  raw = raw.replace(/\s+I\s+/g, ' | ');
+  raw = raw.replace(/\s+I\s*$/g, ' |');
+  if (!/\|\s*$/.test(raw.trim()) && raw.includes('|')) {
+    raw = `${raw.trim()} |`;
+  }
+  return raw;
+}
+
+function expandCollapsedMarkdownTableLine(line: string): string[] {
+  const original = String(line || '');
+  const raw = coercePseudoPipeSeparators(original);
+  const fallback = raw === original ? [line] : [raw];
+  if ((raw.match(/\|/g) || []).length < 8) return fallback;
+
+  const separatorMatch = raw.match(/\|\s*[-: ]{2,}(?:\|\s*[-: ]{2,}\s*)+\|?/);
+  if (!separatorMatch || separatorMatch.index === undefined) return fallback;
+
+  const separatorStart = separatorMatch.index;
+  const separatorEnd = separatorStart + separatorMatch[0].length;
+  let prefix = raw.slice(0, separatorStart).trim();
+  const suffix = raw.slice(separatorEnd).trim();
+
+  const separatorCells = splitPipeCells(separatorMatch[0]).filter((cell) => /[-:]/.test(cell));
+  const separatorCount = separatorCells.length;
+
+  let leadingText = '';
+  if (prefix && !prefix.startsWith('|')) {
+    const firstPipe = prefix.indexOf('|');
+    if (firstPipe < 0) return fallback;
+    leadingText = prefix.slice(0, firstPipe).trim();
+    prefix = prefix.slice(firstPipe).trim();
+  }
+
+  const headerCells = splitPipeCells(prefix);
+  // Recover missing leading pipe cases:
+  // "Task | Amount | Status | Type | ------|..."
+  const couldBeHeaderCell =
+    !!leadingText &&
+    !/[.:;!?]/.test(leadingText) &&
+    leadingText.split(/\s+/).filter(Boolean).length <= 4;
+  if (couldBeHeaderCell) {
+    leadingText = leadingText.replace(/^I\s+/i, '').trim();
+    headerCells.unshift(leadingText);
+    leadingText = '';
+  }
+  const colCount = Math.max(headerCells.length, separatorCount);
+  if (headerCells.length < colCount || colCount < 2) return fallback;
+
+  const rows: string[] = [
+    `| ${headerCells.slice(0, colCount).join(' | ')} |`,
+    `| ${new Array(colCount).fill('---').join(' | ')} |`,
+  ];
+
+  if (suffix) {
+    let bodyCells = splitPipeCells(suffix);
+    if (bodyCells.length % colCount !== 0 && bodyCells.some((cell) => cell === '')) {
+      bodyCells = bodyCells.filter((cell) => cell !== '');
+    }
+    for (let idx = 0; idx < bodyCells.length; idx += colCount) {
+      const chunk = bodyCells.slice(idx, idx + colCount);
+      if (!chunk.length) break;
+      while (chunk.length < colCount) chunk.push('');
+      rows.push(`| ${chunk.join(' | ')} |`);
+    }
+  }
+
+  return leadingText ? [leadingText, ...rows] : rows;
+}
+
+// Render-only markdown normalization.
+// Keeps content mostly intact while repairing a known provider failure mode where
+// an entire markdown table is collapsed onto one line.
+export function normalizeMarkdownForDisplay(content: string): string {
+  const normalized = String(content || '').replace(/\r\n/g, '\n');
+  if (!normalized.trim()) return '';
+  const lines = normalized.split('\n');
+  const repaired: string[] = [];
+  for (const line of lines) {
+    const expanded = expandCollapsedMarkdownTableLine(line);
+    repaired.push(...expanded);
+  }
+  return repaired.join('\n').trim();
+}
+
+function normalizeArtifactContent(type: ArtifactType, content: string): string {
+  if (type === 'text/markdown') {
+    return normalizeMarkdownArtifactContent(content);
+  }
+  return String(content || '').trim();
+}
+
+export function normalizeArtifactContentForType(type: ArtifactType | string | undefined, content: string): string {
+  return normalizeArtifactContent(normalizeType(type), content);
+}
+
 // Parses Claude-style artifact tags in assistant output.
 // Example:
 // <antArtifact identifier="jan-report" title="Jan Report" type="text/markdown"> ... </antArtifact>
@@ -26,16 +152,18 @@ export function parseArtifactsFromText(text: string): ParsedArtifactPayload[] {
 
   while ((match = pattern.exec(text)) !== null) {
     const attrs = match[1] || '';
-    const content = (match[2] || '').trim();
+    const rawContent = match[2] || '';
     const id = /\bidentifier="([^"]+)"/i.exec(attrs)?.[1] || /\bid="([^"]+)"/i.exec(attrs)?.[1];
     const title = /\btitle="([^"]+)"/i.exec(attrs)?.[1] || 'Generated artifact';
     const rawType = /\btype="([^"]+)"/i.exec(attrs)?.[1];
+    const artifactType = normalizeType(rawType);
+    const content = normalizeArtifactContentForType(artifactType, rawContent);
 
     results.push({
       id,
       identifier: id,
       title,
-      type: normalizeType(rawType),
+      type: artifactType,
       content,
     });
   }

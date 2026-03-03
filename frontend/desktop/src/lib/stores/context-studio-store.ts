@@ -19,7 +19,7 @@ interface ContextStudioStore {
   getOpenArtifactForScope: (scopeKey: string) => ArtifactRecord | null;
 }
 
-const STORAGE_KEY = 'stimulir_context_studio_state_v2';
+const STORAGE_KEY = 'stimulir_context_studio_state_v3';
 const MAX_ARTIFACT_HISTORY_PER_ITEM = 8;
 const EMPTY_ARTIFACTS: ArtifactRecord[] = [];
 const CANONICAL_ARTIFACT_CACHE = new WeakMap<ArtifactRecord[], ArtifactRecord[]>();
@@ -35,13 +35,25 @@ function artifactTimestamp(record: ArtifactRecord): number {
   return Number.isFinite(created) ? created : 0;
 }
 
+function artifactScore(record: ArtifactRecord): number {
+  const versionScore = Number(record.version || 0) * 1_000_000_000;
+  const statusBonus = record.status === 'complete' ? 100_000_000 : record.status === 'error' ? 10_000_000 : 0;
+  return versionScore + statusBonus + artifactTimestamp(record);
+}
+
 function isGeneratedPlaceholder(record: ArtifactRecord): boolean {
+  if (record.status === 'streaming') return false;
   const id = String(record.id || '').trim().toLowerCase();
   const title = String(record.title || '').trim().toLowerCase();
   const contentLen = String(record.content || '').trim().length;
   const placeholderId = id.endsWith(':generated-artifact') || id === 'generated-artifact';
   const placeholderTitle = !title || title === 'generated artifact';
   return (placeholderId || placeholderTitle) && contentLen === 0;
+}
+
+function hasSemanticTitle(record: ArtifactRecord): boolean {
+  const title = String(record.title || '').trim().toLowerCase();
+  return Boolean(title) && title !== 'generated artifact' && title !== 'artifact';
 }
 
 function dedupeArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
@@ -59,21 +71,41 @@ function dedupeArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
     return false;
   });
   if (!filtered.length) return EMPTY_ARTIFACTS;
+  const hasNamedArtifacts = filtered.some((record) => hasSemanticTitle(record));
+
+  const bySource = new Map<string, ArtifactRecord>();
+  const withoutSource: ArtifactRecord[] = [];
+  for (const record of filtered) {
+    if (hasNamedArtifacts && !hasSemanticTitle(record)) continue;
+    const sourceMessageId = String(record.sourceMessageId || '').trim();
+    if (!sourceMessageId) {
+      withoutSource.push(record);
+      continue;
+    }
+    const existing = bySource.get(sourceMessageId);
+    if (!existing || artifactScore(record) >= artifactScore(existing)) {
+      bySource.set(sourceMessageId, record);
+    }
+  }
 
   const byBody = new Map<string, ArtifactRecord>();
-  for (const record of filtered) {
+  for (const record of [...bySource.values(), ...withoutSource]) {
     const content = String(record.content || '').trim();
     const sourceMessageId = String(record.sourceMessageId || '').trim();
+    const normalizedTitle = String(record.title || '').trim().toLowerCase();
+    const hasSemanticTitleValue = hasSemanticTitle(record);
     const dedupeKey = content
-      ? `${record.type}|${content}`
+      ? hasSemanticTitleValue
+        ? `${record.type}|title:${normalizedTitle}`
+        : `${record.type}|${content}`
       : `${record.type}|${record.id}|${sourceMessageId || 'nosource'}`;
     const existing = byBody.get(dedupeKey);
     if (!existing) {
       byBody.set(dedupeKey, record);
       continue;
     }
-    const existingScore = Number(existing.version || 0) * 1_000_000 + artifactTimestamp(existing);
-    const candidateScore = Number(record.version || 0) * 1_000_000 + artifactTimestamp(record);
+    const existingScore = artifactScore(existing);
+    const candidateScore = artifactScore(record);
     if (candidateScore >= existingScore) byBody.set(dedupeKey, record);
   }
 

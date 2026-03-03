@@ -32,6 +32,8 @@ import { getToolsIntendedForOpsDomain, type IntendedToolTag, type OpsDomain } fr
 import {
   OAUTH_EVENT_KEY,
   isFreshOAuthEvent,
+  markOAuthEventHandled,
+  readLastHandledOAuthEventId,
   readOAuthEvent,
   readLatestOAuthEvent,
   type OAuthEventPayload,
@@ -187,6 +189,7 @@ export function BusinessProfileEditor({
   // MCP integrations (business-scoped, secure tokens stored server-side)
   const [mcpIntegrations, setMcpIntegrations] = useState<Record<McpProvider, McpConfig> | null>(null);
   const [loadingMcpIntegrations, setLoadingMcpIntegrations] = useState(false);
+  const [connectingMcpProvider, setConnectingMcpProvider] = useState<McpProvider | null>(null);
   const [loadingAuditSettings, setLoadingAuditSettings] = useState(false);
   const [auditSettings, setAuditSettings] = useState<AuditSettingsPayload>({
     finance_mode: 'timeline',
@@ -194,9 +197,61 @@ export function BusinessProfileEditor({
   });
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
   const processedOauthEventIdsRef = useRef<Set<string>>(new Set());
+  const mailPopupRef = useRef<Window | null>(null);
+  const mailStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mailStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mcpPopupRef = useRef<Window | null>(null);
+  const mcpStatusPollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mcpStatusPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const accountingFlowKey = profile?.id
     ? `stimulir:profile_editor_accounting_oauth:v1:${profile.id}`
     : null;
+
+  const clearMailOAuthPolling = useCallback(() => {
+    if (mailStatusPollIntervalRef.current) {
+      clearInterval(mailStatusPollIntervalRef.current);
+      mailStatusPollIntervalRef.current = null;
+    }
+    if (mailStatusPollTimeoutRef.current) {
+      clearTimeout(mailStatusPollTimeoutRef.current);
+      mailStatusPollTimeoutRef.current = null;
+    }
+  }, []);
+
+  const closeMailPopup = useCallback(() => {
+    const popup = mailPopupRef.current;
+    if (popup && !popup.closed) {
+      try {
+        popup.close();
+      } catch {
+        // ignore
+      }
+    }
+    mailPopupRef.current = null;
+  }, []);
+
+  const clearMcpOAuthPolling = useCallback(() => {
+    if (mcpStatusPollIntervalRef.current) {
+      clearInterval(mcpStatusPollIntervalRef.current);
+      mcpStatusPollIntervalRef.current = null;
+    }
+    if (mcpStatusPollTimeoutRef.current) {
+      clearTimeout(mcpStatusPollTimeoutRef.current);
+      mcpStatusPollTimeoutRef.current = null;
+    }
+  }, []);
+
+  const closeMcpPopup = useCallback(() => {
+    const popup = mcpPopupRef.current;
+    if (popup && !popup.closed) {
+      try {
+        popup.close();
+      } catch {
+        // ignore
+      }
+    }
+    mcpPopupRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!initialTab) return;
@@ -210,6 +265,15 @@ export function BusinessProfileEditor({
     },
     [onTabChange]
   );
+
+  useEffect(() => {
+    return () => {
+      clearMailOAuthPolling();
+      closeMailPopup();
+      clearMcpOAuthPolling();
+      closeMcpPopup();
+    };
+  }, [clearMailOAuthPolling, closeMailPopup, clearMcpOAuthPolling, closeMcpPopup]);
 
   useEffect(() => {
     if (!accountingFlowKey) return;
@@ -244,9 +308,9 @@ export function BusinessProfileEditor({
   const [newVendor, setNewVendor] = useState({ name: '', category: '' });
 
   // Note: this must be defined before any hook dependency arrays reference it.
-  const fetchMcpIntegrations = useCallback(async () => {
+  const fetchMcpIntegrations = useCallback(async (): Promise<Record<McpProvider, McpConfig> | null> => {
     const profileId = profile?.id;
-    if (!profileId) return;
+    if (!profileId) return null;
     setLoadingMcpIntegrations(true);
     try {
       const res = await apiClient.get(`/api/v1/engineering-integrations/${profileId}`);
@@ -275,8 +339,10 @@ export function BusinessProfileEditor({
         },
       };
       setMcpIntegrations(next);
+      return next;
     } catch (error) {
       console.error('Failed to fetch MCP configs:', error);
+      return null;
     } finally {
       setLoadingMcpIntegrations(false);
     }
@@ -368,23 +434,68 @@ export function BusinessProfileEditor({
 
   const connectMcpOAuth = async (provider: McpProvider) => {
     if (!profile) return;
+    setConnectingMcpProvider(provider);
     try {
       const res = await apiClient.post(`/api/v1/engineering-oauth/${profile.id}/${provider}/start`);
       const auth_url = res.data?.auth_url as string | undefined;
       if (!auth_url) {
         addToast('No auth URL returned', 'error');
+        setConnectingMcpProvider(null);
         return;
       }
-      const oauthWindow = window.open(auth_url, '_blank', 'width=600,height=800');
+      const oauthWindow = window.open(auth_url, '_blank', 'popup=yes,width=600,height=800');
       if (!oauthWindow) {
         addToast('Popup blocked. Please allow popups and retry.', 'error');
+        setConnectingMcpProvider(null);
         return;
       }
+      clearMcpOAuthPolling();
+      mcpPopupRef.current = oauthWindow;
+
+      let settled = false;
+      const isConnectedRow = (row: McpConfig | undefined | null) => {
+        if (!row) return false;
+        if (!row.has_token && !(row.config as any)?.installation_id) return false;
+        return !row.last_error;
+      };
+
+      const settleMcpFlow = async (opts?: { connected?: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearMcpOAuthPolling();
+        if (opts?.connected) {
+          closeMcpPopup();
+          addToast('Connected integration', 'success');
+        }
+        setConnectingMcpProvider((current) => (current === provider ? null : current));
+      };
+
+      const pollMcpStatus = async () => {
+        if (settled) return;
+        const current = await fetchMcpIntegrations();
+        if (isConnectedRow(current?.[provider])) {
+          await settleMcpFlow({ connected: true });
+        }
+      };
+
+      mcpStatusPollIntervalRef.current = setInterval(() => {
+        void pollMcpStatus();
+      }, 2000);
+      mcpStatusPollTimeoutRef.current = setTimeout(() => {
+        if (!settled) {
+          clearMcpOAuthPolling();
+          setConnectingMcpProvider((current) => (current === provider ? null : current));
+          addToast('OAuth status refresh timed out. If OAuth completed, click Verify.', 'warning');
+        }
+      }, 120000);
+
+      void pollMcpStatus();
 
       addToast('Continue OAuth in the popup. We will refresh integration status automatically.', 'info');
     } catch (error: any) {
       const detail = error.response?.data?.detail || 'Failed to start OAuth';
       addToast(String(detail), 'error');
+      setConnectingMcpProvider(null);
     }
   };
 
@@ -420,28 +531,37 @@ export function BusinessProfileEditor({
       const activeIntegration = integrationsRes.data.find((i: Integration) => i.status !== 'disconnected');
       setIntegration(activeIntegration || null);
 
-      try {
-        const [gmailRes, outlookRes] = await Promise.all([
-          apiClient.get('/api/v1/tool-mail/oauth/gmail/status', { params: { business_profile_id: profile.id } }),
-          apiClient.get('/api/v1/tool-mail/oauth/outlook/status', { params: { business_profile_id: profile.id } }),
-        ]);
-        setMailStatuses({
-          gmail: {
-            status: String(gmailRes.data?.status || 'not_connected'),
-            connected_email: gmailRes.data?.connected_email ?? null,
-          },
-          outlook: {
-            status: String(outlookRes.data?.status || 'not_connected'),
-            connected_email: outlookRes.data?.connected_email ?? null,
-          },
-        });
-      } catch (mailError) {
-        console.error('Failed to fetch mail status:', mailError);
-        setMailStatuses({
-          gmail: { status: 'not_connected', connected_email: null },
-          outlook: { status: 'not_connected', connected_email: null },
-        });
+      const [gmailRes, outlookRes] = await Promise.allSettled([
+        apiClient.get('/api/v1/tool-mail/oauth/gmail/status', { params: { business_profile_id: profile.id } }),
+        apiClient.get('/api/v1/tool-mail/oauth/outlook/status', { params: { business_profile_id: profile.id } }),
+      ]);
+
+      const toMailStatus = (result: PromiseSettledResult<any>): MailOAuthStatus => {
+        if (result.status === 'fulfilled') {
+          return {
+            status: String(result.value?.data?.status || 'not_connected'),
+            connected_email: result.value?.data?.connected_email ?? null,
+          };
+        }
+        const code = Number(result.reason?.response?.status || 0);
+        if (code === 403) {
+          // Preview/disabled providers return 403 in some environments.
+          return { status: 'disabled', connected_email: null };
+        }
+        return { status: 'not_connected', connected_email: null };
+      };
+
+      if (gmailRes.status === 'rejected' && Number(gmailRes.reason?.response?.status || 0) !== 403) {
+        console.error('Failed to fetch Gmail status:', gmailRes.reason);
       }
+      if (outlookRes.status === 'rejected' && Number(outlookRes.reason?.response?.status || 0) !== 403) {
+        console.error('Failed to fetch Outlook status:', outlookRes.reason);
+      }
+
+      setMailStatuses({
+        gmail: toMailStatus(gmailRes),
+        outlook: toMailStatus(outlookRes),
+      });
     } catch (error) {
       console.error('Failed to fetch integration data:', error);
     } finally {
@@ -735,18 +855,64 @@ export function BusinessProfileEditor({
       const authUrl = res.data?.authorization_url || res.data?.auth_url;
       if (!authUrl || typeof authUrl !== 'string') {
         addToast(`No auth URL returned for ${MAIL_PROVIDER_META[provider].label}`, 'error');
+        setConnectingMailProvider(null);
         return;
       }
-      const oauthWindow = window.open(authUrl, '_blank', 'width=600,height=800');
+      const oauthWindow = window.open(authUrl, '_blank', 'popup=yes,width=600,height=800');
       if (!oauthWindow) {
         addToast('Popup blocked. Please allow popups and retry.', 'error');
+        setConnectingMailProvider(null);
         return;
       }
+      clearMailOAuthPolling();
+      mailPopupRef.current = oauthWindow;
+
+      let settled = false;
+      const settleMailFlow = async (opts?: { connected?: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearMailOAuthPolling();
+        if (opts?.connected) {
+          closeMailPopup();
+          await fetchIntegrationData();
+          addToast(`${MAIL_PROVIDER_META[provider].label} connected. Status refreshed.`, 'success');
+        }
+        setConnectingMailProvider((current) => (current === provider ? null : current));
+      };
+
+      const pollStatus = async () => {
+        if (settled || !profile) return;
+        try {
+          const statusRes = await apiClient.get(`/api/v1/tool-mail/oauth/${provider}/status`, {
+            params: { business_profile_id: profile.id },
+          });
+          const nextStatus = String(statusRes.data?.status || 'not_connected');
+          if (nextStatus === 'connected') {
+            await settleMailFlow({ connected: true });
+          }
+        } catch (statusError: any) {
+          const code = Number(statusError?.response?.status || 0);
+          if (code !== 403) {
+            console.error(`Failed polling ${provider} status:`, statusError);
+          }
+        }
+      };
+
+      mailStatusPollIntervalRef.current = setInterval(() => {
+        void pollStatus();
+      }, 2000);
+      mailStatusPollTimeoutRef.current = setTimeout(() => {
+        if (!settled) {
+          clearMailOAuthPolling();
+          setConnectingMailProvider((current) => (current === provider ? null : current));
+        }
+      }, 120000);
+
+      void pollStatus();
       addToast(`Continue ${MAIL_PROVIDER_META[provider].label} OAuth in the new window.`, 'info');
     } catch (error: any) {
       const detail = error.response?.data?.detail || `Failed to start ${MAIL_PROVIDER_META[provider].label} OAuth`;
       addToast(String(detail), 'error');
-    } finally {
       setConnectingMailProvider(null);
     }
   };
@@ -782,12 +948,14 @@ export function BusinessProfileEditor({
 
     const processOAuthEvent = async (payload: OAuthEventPayload | null) => {
       if (!payload || !isFreshOAuthEvent(payload)) return;
+      if (payload.event_id && readLastHandledOAuthEventId() === payload.event_id) return;
       if (processedOauthEventIdsRef.current.has(payload.event_id)) return;
       processedOauthEventIdsRef.current.add(payload.event_id);
 
       const source = String(payload.source || '').trim();
       const profileId = String(payload.business_profile_id || '').trim();
       if (profileId && profileId !== profile.id) return;
+      markOAuthEventHandled(payload.event_id);
 
       const parseAccountingFlow = () => {
         if (!accountingFlowKey) return null;
@@ -810,6 +978,8 @@ export function BusinessProfileEditor({
 
       if (payload.type === 'OAUTH_SUCCESS') {
         if (source && source !== 'business_profile_editor') return;
+        clearMailOAuthPolling();
+        closeMailPopup();
         if (providerKey && connId) {
           try {
             await apiClient.post('/api/v1/integrations/callback', null, {
@@ -825,6 +995,7 @@ export function BusinessProfileEditor({
         }
         await fetchIntegrationData();
         setConnecting(false);
+        setConnectingMailProvider(null);
         addToast('Integration connected. Status refreshed.', 'success');
         if (accountingFlowKey) {
           try {
@@ -838,12 +1009,17 @@ export function BusinessProfileEditor({
 
       if (payload.type === 'OAUTH_ERROR') {
         if (source && source !== 'business_profile_editor') return;
+        clearMailOAuthPolling();
+        setConnectingMailProvider(null);
         setConnecting(false);
         addToast(String(payload.error || 'OAuth authorization failed.'), 'error');
         return;
       }
 
       if (payload.type === 'MCP_OAUTH_SUCCESS') {
+        clearMcpOAuthPolling();
+        closeMcpPopup();
+        setConnectingMcpProvider(null);
         if (isOverlord) {
           await fetchMcpIntegrations();
         }
@@ -852,6 +1028,8 @@ export function BusinessProfileEditor({
       }
 
       if (payload.type === 'MCP_OAUTH_ERROR') {
+        clearMcpOAuthPolling();
+        setConnectingMcpProvider(null);
         addToast(String(payload.error || 'OAuth failed'), 'error');
       }
     };
@@ -910,6 +1088,10 @@ export function BusinessProfileEditor({
   }, [
     accountingFlowKey,
     addToast,
+    clearMcpOAuthPolling,
+    clearMailOAuthPolling,
+    closeMcpPopup,
+    closeMailPopup,
     fetchIntegrationData,
     fetchMcpIntegrations,
     isCreating,
@@ -1067,12 +1249,14 @@ export function BusinessProfileEditor({
               )}
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-secondary rounded-lg transition-colors"
-          >
-            <X className="w-5 h-5 text-muted-foreground" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onClose}
+              className="p-2 hover:bg-secondary rounded-lg transition-colors"
+            >
+              <X className="w-5 h-5 text-muted-foreground" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs (scrollable on mobile with peek/fade) */}
@@ -1662,6 +1846,7 @@ export function BusinessProfileEditor({
 
                         const statusLabel = mcpStatusLabel(row);
                         const connected = statusLabel === 'Connected';
+                        const isConnectingMcp = connectingMcpProvider === item.key;
                         const statusDotTone = connected ? 'bg-emerald-500' : statusLabel === 'Error' ? 'bg-red-500' : 'bg-red-500';
 
                         return (
@@ -1730,7 +1915,7 @@ export function BusinessProfileEditor({
                                     <button
                                       type="button"
                                       onClick={syncLinearIssues}
-                                      disabled={syncingLinear || loadingMcpIntegrations}
+                                      disabled={syncingLinear || loadingMcpIntegrations || Boolean(connectingMcpProvider)}
                                       className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                       title="Pull latest issues from Linear into the backlog"
                                     >
@@ -1738,18 +1923,18 @@ export function BusinessProfileEditor({
                                       {syncingLinear ? 'Syncing…' : 'Sync Issues'}
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() => validateMcp(item.key)}
-                                    disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                    <button
+                                      type="button"
+                                      onClick={() => validateMcp(item.key)}
+                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || (!row?.has_token && !(row?.config as any)?.installation_id)}
                                     className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
                                     Verify
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => disconnectMcp(item.key)}
-                                    disabled={loadingMcpIntegrations || (!row?.has_token && !(row?.config as any)?.installation_id)}
+                                    <button
+                                      type="button"
+                                      onClick={() => disconnectMcp(item.key)}
+                                      disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || (!row?.has_token && !(row?.config as any)?.installation_id)}
                                     className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
                                   >
                                     <Link2Off className="w-4 h-4" />
@@ -1760,11 +1945,11 @@ export function BusinessProfileEditor({
                                 <button
                                   type="button"
                                   onClick={() => connectMcpOAuth(item.key)}
-                                  disabled={loadingMcpIntegrations || !profile || isCreating}
+                                  disabled={loadingMcpIntegrations || Boolean(connectingMcpProvider) || !profile || isCreating}
                                   className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   title="Connect via OAuth"
                                 >
-                                  Connect
+                                  {isConnectingMcp ? 'Connecting...' : 'Connect'}
                                 </button>
                               )}
                             </div>

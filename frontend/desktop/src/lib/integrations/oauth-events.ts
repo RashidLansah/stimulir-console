@@ -18,6 +18,7 @@ export interface OAuthEventPayload {
 }
 
 export const OAUTH_EVENT_KEY = 'stimulir:oauth:event:v1';
+export const OAUTH_LAST_HANDLED_EVENT_KEY = 'stimulir:oauth:last_handled_event_id:v1';
 
 function makeId(): string {
   try {
@@ -58,6 +59,25 @@ export function readLatestOAuthEvent(): OAuthEventPayload | null {
     return readOAuthEvent(localStorage.getItem(OAUTH_EVENT_KEY));
   } catch {
     return null;
+  }
+}
+
+export function readLastHandledOAuthEventId(): string | null {
+  try {
+    const value = sessionStorage.getItem(OAUTH_LAST_HANDLED_EVENT_KEY);
+    return value ? String(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function markOAuthEventHandled(eventId: string): void {
+  const next = String(eventId || '').trim();
+  if (!next) return;
+  try {
+    sessionStorage.setItem(OAUTH_LAST_HANDLED_EVENT_KEY, next);
+  } catch {
+    // ignore
   }
 }
 

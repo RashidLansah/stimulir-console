@@ -74,6 +74,51 @@ is_placeholder_value() {
     esac
 }
 
+persist_env_key() {
+    local file_path="$1"
+    local key="$2"
+    local value="$3"
+
+    if [ -z "$file_path" ] || [ -z "$key" ] || [ -z "$value" ]; then
+        return 0
+    fi
+
+    python3 - "$file_path" "$key" "$value" <<'PY'
+from pathlib import Path
+import re
+import shlex
+import sys
+
+file_path = Path(sys.argv[1])
+key = sys.argv[2]
+value = sys.argv[3]
+
+quoted = shlex.quote(value)
+replacement = f"{key}={quoted}"
+
+if file_path.exists():
+    lines = file_path.read_text(encoding="utf-8").splitlines()
+else:
+    lines = []
+
+pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+replaced = False
+next_lines = []
+
+for line in lines:
+    if pattern.match(line):
+        next_lines.append(replacement)
+        replaced = True
+    else:
+        next_lines.append(line)
+
+if not replaced:
+    next_lines.append(replacement)
+
+file_path.write_text("\n".join(next_lines) + "\n", encoding="utf-8")
+PY
+}
+
 verify_oauth_secret_coverage() {
     if ! is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
         return 0
@@ -382,6 +427,10 @@ load_env() {
     export ACCOUNTINGCLI_URL="${ACCOUNTINGCLI_URL:-http://execution-engine:8002}"
     export DOCCLI_URL="${DOCCLI_URL:-http://execution-engine:8003}"
     export AGENT_PING_SERVER_URL="${AGENT_PING_SERVER_URL:-http://execution-engine:8091}"
+    if [ -z "${MAILCLI_DATABASE_URL:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+        export MAILCLI_DATABASE_URL="${DATABASE_URL}"
+        log_info "Defaulting MAILCLI_DATABASE_URL from DATABASE_URL"
+    fi
 
     export ACCOUNTING_XERO_SOURCE="${ACCOUNTING_XERO_SOURCE:-nango}"
     export ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE="${ACCOUNTING_PROVIDER_QUICKBOOKS_SOURCE:-tool}"
@@ -404,8 +453,27 @@ load_env() {
         export VITE_WS_URL="ws://localhost:${BACKEND_PORT}/ws"
     fi
 
+    if is_true "${USE_AWS_SECRETS_MANAGER:-false}" && [ -n "${HYBRIE_API_KEY:-}" ]; then
+        persist_env_key "$PROJECT_ROOT/.env" "HYBRIE_API_KEY" "$HYBRIE_API_KEY"
+        persist_env_key "$PROJECT_ROOT/backend/.env" "HYBRIE_API_KEY" "$HYBRIE_API_KEY"
+        log_info "Persisted hydrated HYBRIE_API_KEY into local env files for restart safety"
+    fi
+
     if [ -z "${HYBRIE_API_KEY:-}" ]; then
+        if is_true "${USE_AWS_SECRETS_MANAGER:-false}"; then
+            log_error "HYBRIE_API_KEY is empty after AWS secret hydration"
+            log_info "Ensure local AWS credentials are available (e.g., aws sts get-caller-identity works)"
+            exit 1
+        fi
         log_warn "HYBRIE_API_KEY is not set in backend/.env"
+    fi
+
+    # In local runs we hydrate secrets on the host before compose starts.
+    # Disable in-container AWS fetch by default to avoid container credential drift/noise.
+    if is_true "${USE_AWS_SECRETS_MANAGER:-false}" && ! is_true "${STIMULIR_KEEP_CONTAINER_AWS_SECRETS:-false}"; then
+        export BACKEND_USE_AWS_SECRETS_MANAGER=false
+        export MAILCLI_USE_AWS_SECRETS_MANAGER=false
+        log_info "Using host-hydrated secrets; disabled in-container AWS Secrets Manager lookups (set STIMULIR_KEEP_CONTAINER_AWS_SECRETS=true to keep runtime fetch)"
     fi
 
     if [ -z "${SANDBOX_AGENT_BASE_URL:-}" ]; then

@@ -27,9 +27,6 @@ import type { ContextPack } from '../agent-chat/context-pack';
 // Local storage keys for chat history
 const CHAT_SESSIONS_KEY = 'stimulir_chat_sessions';
 const CHAT_MESSAGES_KEY = 'stimulir_chat_messages';
-const STREAM_CONNECT_TIMEOUT_MS = 30_000;
-const STREAM_IDLE_TIMEOUT_MS = 180_000;
-const NON_STREAM_TIMEOUT_MS = 300_000;
 
 interface StoredSession {
   id: string;
@@ -146,6 +143,31 @@ function appendStreamChunk(accumulated: string, incoming: string): string {
   if (!accumulated) return next;
   if (next.startsWith(accumulated)) return next;
   if (accumulated.endsWith(next)) return accumulated;
+  const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
+  const normalizedAccumulated = normalize(accumulated);
+  const normalizedNext = normalize(next);
+  if (normalizedNext && normalizedNext === normalizedAccumulated) {
+    // If content is semantically identical but whitespace differs, prefer the richer
+    // (more structured) form so markdown/table newlines are not flattened.
+    const structureScore = (value: string) => {
+      const lineBreaks = (value.match(/\n/g) || []).length;
+      const hardWraps = (value.match(/\|/g) || []).length;
+      const multiSpaceRuns = (value.match(/\s{2,}/g) || []).length;
+      return lineBreaks * 8 + hardWraps * 2 + multiSpaceRuns;
+    };
+    return structureScore(next) >= structureScore(accumulated) ? next : accumulated;
+  }
+
+  // Some providers emit "full text so far" snapshots intermittently.
+  // If we can find the full accumulated string inside the incoming chunk,
+  // append only the non-overlapping suffix.
+  if (next.length >= accumulated.length) {
+    const fullMatchIdx = next.lastIndexOf(accumulated);
+    if (fullMatchIdx >= 0) {
+      const suffix = next.slice(fullMatchIdx + accumulated.length);
+      return suffix ? accumulated + suffix : accumulated;
+    }
+  }
 
   const maxOverlap = Math.min(accumulated.length, next.length);
   for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
@@ -203,7 +225,7 @@ function buildArtifactBlock(eventArtifact: {
   type?: string;
   content?: string;
 }): string {
-  const identifier = eventArtifact.identifier || eventArtifact.id || `artifact-${Date.now()}`;
+  const identifier = eventArtifact.identifier || eventArtifact.id || 'generated-artifact';
   const title = eventArtifact.title || 'Generated artifact';
   const type = eventArtifact.type || 'text/markdown';
   const content = eventArtifact.content || '';
@@ -227,21 +249,6 @@ function composeContentWithArtifact(
   const artifactBlock = buildArtifactBlock(artifact);
   const head = chatContent ? `${chatContent}\n\n${artifactBlock}` : artifactBlock;
   return trailingChatContent ? `${head}\n\n${trailingChatContent}` : head;
-}
-
-function formatStrictFailure(input: any, fallbackMessage: string): string {
-  const message = String(input?.error || input?.message || fallbackMessage || 'Request failed');
-  const code = String(input?.error_code || '').trim();
-  const traceId = String(input?.trace_id || '').trim();
-  const failures = Array.isArray(input?.quality_failures)
-    ? input.quality_failures.map((v: any) => String(v)).filter(Boolean)
-    : [];
-
-  const lines = [message];
-  if (code) lines.push(`code: ${code}`);
-  if (traceId) lines.push(`trace: ${traceId}`);
-  if (failures.length > 0) lines.push(`quality: ${failures.join(', ')}`);
-  return lines.join('\n');
 }
 
 // Generate title from first message (fallback)
@@ -421,7 +428,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
   const notionPickerRef = useRef<NotionPickerState | null>(null);
   const toolContextInjectedRef = useRef<Set<string>>(new Set());
   const abortControllerRef = useRef<AbortController | null>(null);
-  const requestTimedOutRef = useRef(false);
   const pinnedAttachmentsHashRef = useRef<string | null>(null);
   const systemPreambleHashRef = useRef<string | null>(null);
 
@@ -1047,32 +1053,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
       // Create abort controller for cancellation
       abortControllerRef.current = new AbortController();
-      requestTimedOutRef.current = false;
-      const localController = abortControllerRef.current;
-      let timeoutHandle: number | null = null;
-      const clearRequestTimeout = () => {
-        if (timeoutHandle !== null) {
-          window.clearTimeout(timeoutHandle);
-          timeoutHandle = null;
-        }
-      };
-      const armRequestTimeout = (ms: number) => {
-        clearRequestTimeout();
-        timeoutHandle = window.setTimeout(() => {
-          if (abortControllerRef.current !== localController) return;
-          requestTimedOutRef.current = true;
-          try {
-            localController.abort();
-          } catch {
-            // ignore
-          }
-        }, ms);
-      };
-      const markStreamActivity = () => {
-        if (abortControllerRef.current !== localController) return;
-        armRequestTimeout(STREAM_IDLE_TIMEOUT_MS);
-      };
-
       // Create a placeholder assistant message
       const assistantMsgId = `assistant-${Date.now()}`;
       const sessionId = currentSession?.id || 'local';
@@ -1082,9 +1062,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         role: 'assistant',
         content: '',
         status: 'streaming',
-        thinkingStartedAt: new Date().toISOString(),
-        activity: 'Starting',
-        activityStartedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
       };
       setMessages(prev => [...prev, assistantMessage]);
@@ -1095,8 +1072,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       let accumulatedContent = '';
       let accumulatedReasoning = '';
       let currentPhase = '';
-      let currentActivityLabel = 'Starting';
-      let latestStreamErrorCode = '';
+      let currentActivityLabel = '';
       let latestStreamTraceId = '';
       let latestStreamErrorMessage = '';
       let streamingArtifact: {
@@ -1108,6 +1084,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       } | null = null;
       let artifactStreamStarted = false;
       let trailingContentAfterArtifact = '';
+      let awaitingAgentInput = false;
 
       // Check mode and route accordingly
       const isAutoMode = initialMode === 'auto';
@@ -1518,7 +1495,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
       const sandboxWorkspacePath = String(
         sessionMetadata.sandboxWorkspacePath ?? sessionMetadata.sandbox_workspace_path ?? ''
       ).trim();
-      const isEngineeringTransport = transport === 'engineering';
       const financeContext = {
         domain: sessionMetadata.domain || 'finance_ops',
         operation_type: sessionMetadata.operationType || 'month_end_close',
@@ -1537,10 +1513,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
         task_ids: (attachments || [])
           .filter((att) => att.type === 'task')
           .map((att) => att.id),
-        // Engineering chat UX is non-stream/non-sandbox; sandbox execution is triggered
-        // explicitly via approve/swipe dispatch flow.
-        sandbox_enabled: isEngineeringTransport ? false : sandboxEnabled,
-        sandbox_mode: isEngineeringTransport ? 'off' : sandboxMode,
+        sandbox_enabled: sandboxEnabled,
+        sandbox_mode: sandboxMode,
         sandbox_execution_target:
           sandboxExecutionTarget === 'cloud' || sandboxExecutionTarget === 'local_project'
             ? sandboxExecutionTarget
@@ -1631,11 +1605,21 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           setStreamingMessageId(null);
           abortControllerRef.current = null;
         }
-      } else if (useStreaming && !isEngineeringTransport) {
+      } else if (useStreaming) {
         // Use streaming API (no attachments)
         try {
-          // First event should arrive quickly; once streaming starts we switch to idle watchdog.
-          armRequestTimeout(STREAM_CONNECT_TIMEOUT_MS);
+          const streamStartIso = new Date().toISOString();
+          currentActivityLabel = 'Reasoning';
+          setMessages(prev => prev.map(msg =>
+            msg.id === assistantMsgId
+              ? {
+                  ...msg,
+                  activity: currentActivityLabel,
+                  activityStartedAt: streamStartIso,
+                  thinkingStartedAt: msg.thinkingStartedAt || streamStartIso,
+                }
+              : msg
+          ));
           const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
           await simpleApi.chatStream(
             {
@@ -1645,7 +1629,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onChunk - append content as it streams
             (chunk: string) => {
-              markStreamActivity();
               const chunkText = String(chunk || '');
               if (artifactStreamStarted) {
                 trailingContentAfterArtifact = appendStreamChunk(trailingContentAfterArtifact, chunkText);
@@ -1665,9 +1648,36 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onDone - mark message complete and save to storage
             async () => {
-              clearRequestTimeout();
               const completedAtMs = Date.now();
               const completedAt = new Date(completedAtMs).toISOString();
+              const finalRenderedContent = composeContentWithArtifact(
+                accumulatedContent,
+                streamingArtifact,
+                trailingContentAfterArtifact
+              );
+              const hasAssistantContent = Boolean(String(finalRenderedContent || '').trim());
+              if (!hasAssistantContent && !awaitingAgentInput) {
+                const noContentMsg = 'Sandbox turn ended without assistant response content.';
+                setError(noContentMsg);
+                onError?.(noContentMsg);
+                setMessages(prev => prev.map(msg =>
+                  msg.id === assistantMsgId
+                    ? {
+                        ...msg,
+                        content: noContentMsg,
+                        status: 'error' as MessageStatus,
+                        activity: undefined,
+                        activityStartedAt: undefined,
+                        completedAt,
+                      }
+                    : msg
+                ));
+                setIsLoading(false);
+                setIsStreaming(false);
+                setStreamingMessageId(null);
+                abortControllerRef.current = null;
+                return;
+              }
               let completedAssistantMessage: ChatMessage | null = null;
 
               setMessages(prev => {
@@ -1675,7 +1685,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                   if (msg.id !== assistantMsgId) return msg;
                   const updated: ChatMessage = {
                     ...msg,
-                    content: accumulatedContent || msg.content || '',
+                    content: finalRenderedContent || msg.content || '',
                     status: 'complete' as MessageStatus,
                     thinking: msg.thinking || accumulatedReasoning || undefined,
                     thinkingDurationMs:
@@ -1693,7 +1703,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 if (!completedAssistantMessage) {
                   completedAssistantMessage = {
                     ...assistantMessage,
-                    content: accumulatedContent,
+                    content: finalRenderedContent,
                     status: 'complete' as MessageStatus,
                     thinking: accumulatedReasoning || undefined,
                     thinkingDurationMs:
@@ -1713,7 +1723,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 completedAssistantMessage ||
                 ({
                   ...assistantMessage,
-                  content: accumulatedContent,
+                  content: finalRenderedContent,
                   status: 'complete' as MessageStatus,
                   thinking: accumulatedReasoning || undefined,
                   thinkingDurationMs:
@@ -1726,8 +1736,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 } as ChatMessage);
 
               // Add to conversation history
-              if (accumulatedContent) {
-                conversationRef.current.push({ role: 'assistant', content: accumulatedContent });
+              if (finalRenderedContent) {
+                conversationRef.current.push({ role: 'assistant', content: finalRenderedContent });
               }
 
                 // Do not block input re-enable on title/summary generation.
@@ -1739,7 +1749,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     sessionId,
                     allMessagesToSave,
                     content,
-                    accumulatedContent,
+                    finalRenderedContent,
                     isFirstResponse,
                     transport
                   );
@@ -1753,8 +1763,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onError
             (error: string) => {
-              clearRequestTimeout();
-              const code = latestStreamErrorCode.trim().toLowerCase();
               const traceId = latestStreamTraceId.trim();
               const renderedOnError = composeContentWithArtifact(
                 accumulatedContent,
@@ -1762,20 +1770,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 trailingContentAfterArtifact
               );
               const hasContent = Boolean((renderedOnError || '').trim());
-              const isArtifactLaneFailure = code === 'artifact_contract_violation' || code === 'artifact_error';
-              const shouldShowGlobalError = !(hasContent && isArtifactLaneFailure);
-
-              if (shouldShowGlobalError) {
-                setError(error);
-                onError?.(error);
-              }
-
-              const finalStatus: MessageStatus =
-                hasContent && isArtifactLaneFailure ? ('complete' as MessageStatus) : ('error' as MessageStatus);
-              const artifactFailureSuffix =
-                hasContent && isArtifactLaneFailure
-                  ? `\n\nArtifact error: ${latestStreamErrorMessage || error}`
-                  : '';
+              setError(error);
+              onError?.(error);
 
               setMessages(prev => prev.map(msg =>
                 msg.id === assistantMsgId
@@ -1783,9 +1779,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                       ...msg,
                       content:
                         hasContent
-                          ? `${renderedOnError}${artifactFailureSuffix}`
+                          ? `${renderedOnError}\n\nError: ${latestStreamErrorMessage || error}`
                           : (error || 'An error occurred'),
-                      status: finalStatus,
+                      status: 'error' as MessageStatus,
                       activity: undefined,
                       activityStartedAt: undefined,
                       traceId: msg.traceId || traceId || undefined,
@@ -1804,11 +1800,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             },
             // onEvent
             (event: Record<string, any>) => {
-              markStreamActivity();
               const eventType = String(event.type || '').trim();
               const phaseText = String(event.phase || '').trim();
               if (eventType === 'error' || eventType === 'artifact_error') {
-                latestStreamErrorCode = String(event.error_code || '').trim();
                 latestStreamTraceId = String(event.trace_id || '').trim();
                 latestStreamErrorMessage = String(event.error || '').trim();
               }
@@ -1817,7 +1811,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
               const formatPhase = (value: string): string => {
                 if (!value) return '';
                 const normalized = value.trim().toLowerCase();
+                if (normalized === 'preparing_runtime') return 'Preparing Sandbox';
                 if (normalized === 'analyzing') return 'Retrieving Data';
+                if (normalized === 'reasoning') return 'Reasoning';
                 if (normalized === 'tooling') return 'Using Tools';
                 if (normalized === 'writing') return 'Writing Response';
                 if (normalized === 'validating_artifact') return 'Generating Artifact';
@@ -1862,18 +1858,6 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 }));
               };
 
-              // Cloud streaming can emit status/ping events before content.
-              // Use them to make UI feel responsive and avoid "silent hangs".
-              if (event.type === 'status' && event.status === 'starting') {
-                const nowIso = new Date().toISOString();
-                currentActivityLabel = 'Starting';
-                setMessages(prev => prev.map(msg =>
-                  msg.id === assistantMsgId
-                    ? { ...msg, status: 'streaming' as MessageStatus, activity: 'Starting', activityStartedAt: nowIso }
-                    : msg
-                ));
-              }
-
               if (eventType === 'phase') {
                 currentPhase = phaseText || currentPhase;
                 const phaseLabel = formatPhase(currentPhase);
@@ -1895,11 +1879,14 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
 
               if (eventType === 'reasoning_start' && !accumulatedReasoning) {
                 const nowIso = new Date().toISOString();
+                currentActivityLabel = 'Reasoning';
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
                         ...msg,
                         thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                        activity: currentActivityLabel,
+                        activityStartedAt: msg.activityStartedAt || nowIso,
                       }
                     : msg
                 ));
@@ -1912,6 +1899,9 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                 // does not collapse into unreadable text in the ThinkingBlock.
                 if (!accumulatedReasoning && !reasoningDelta.trim()) return;
                 const nowIso = new Date().toISOString();
+                if (currentActivityLabel !== 'Reasoning') {
+                  currentActivityLabel = 'Reasoning';
+                }
                 accumulatedReasoning = appendStreamChunk(accumulatedReasoning, reasoningDelta);
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
@@ -1919,6 +1909,8 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                         ...msg,
                         thinking: accumulatedReasoning,
                         thinkingStartedAt: msg.thinkingStartedAt || nowIso,
+                        activity: currentActivityLabel,
+                        activityStartedAt: msg.activityStartedAt || nowIso,
                       }
                     : msg
                 ));
@@ -2032,6 +2024,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     : msg
                 ));
               } else if (eventType === 'agent_input_request') {
+                awaitingAgentInput = true;
                 const note = String(event.message || event.content || 'Agent requested additional input.');
                 const nowIso = new Date().toISOString();
                 setMessages(prev => prev.map(msg =>
@@ -2045,6 +2038,7 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
                     : msg
                 ));
               } else if (eventType === 'agent_input_resolved') {
+                awaitingAgentInput = false;
                 setMessages(prev => prev.map(msg =>
                   msg.id === assistantMsgId
                     ? {
@@ -2103,22 +2097,10 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
             abortControllerRef.current.signal
           );
         } catch (err: any) {
-          clearRequestTimeout();
           // Handle abort
           if (err.name === 'AbortError') {
-            if (requestTimedOutRef.current) {
-              const timeoutMsg = 'Request timed out due to inactivity. Check backend/provider health and retry.';
-              setError(timeoutMsg);
-              onError?.(timeoutMsg);
-              setMessages(prev => prev.map(msg =>
-                msg.id === assistantMsgId
-                  ? { ...msg, content: timeoutMsg, status: 'error' as MessageStatus }
-                  : msg
-              ));
-            } else {
-              setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
-              conversationRef.current.pop();
-            }
+            setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
+            conversationRef.current.pop();
           }
           setIsLoading(false);
           setIsStreaming(false);
@@ -2126,97 +2108,34 @@ export function useAgentChat(options: UseAgentChatOptions = {}): UseAgentChatRet
           abortControllerRef.current = null;
         }
       } else {
-        // Use non-streaming API (fallback)
-        try {
-          armRequestTimeout(NON_STREAM_TIMEOUT_MS);
-          const simpleApi = transport === 'growth' ? growthSimpleChatApi : simpleChatApi;
-          const response = await simpleApi.chat(
-            {
-              messages: conversationRef.current,
-              mode: initialMode,
-              context: financeContext,
-            },
-            abortControllerRef.current.signal
-          );
-
-          if (response.success && response.content) {
-            // Update assistant message with response
-            setMessages(prev => prev.map(msg =>
-              msg.id === assistantMsgId
-                ? { ...msg, content: response.content!, status: 'complete' as MessageStatus }
-                : msg
-            ));
-            // Add to conversation history
-            conversationRef.current.push({ role: 'assistant', content: response.content });
-          } else {
-            // Error response
-            const errorMsg = formatStrictFailure(response, 'Failed to get response');
-            setError(errorMsg);
-            onError?.(errorMsg);
-            setMessages(prev => prev.map(msg =>
-              msg.id === assistantMsgId
-                ? { ...msg, content: errorMsg, status: 'error' as MessageStatus }
-                : msg
-            ));
-          }
-        } catch (err: any) {
-          clearRequestTimeout();
-          // Check if it was cancelled
-          if (err.name === 'CanceledError' || err.name === 'AbortError') {
-            // Remove the streaming message or mark as cancelled
-            if (requestTimedOutRef.current) {
-              const timeoutMsg = 'Request timed out due to inactivity. Check backend/provider health and retry.';
-              setError(timeoutMsg);
-              onError?.(timeoutMsg);
-              setMessages(prev => prev.map(msg =>
-                msg.id === assistantMsgId
-                  ? { ...msg, content: timeoutMsg, status: 'error' as MessageStatus }
-                  : msg
-              ));
-            } else {
-              setMessages(prev => prev.filter(msg => msg.status !== 'streaming'));
-              // Also remove the user message from conversation history since we cancelled
-              conversationRef.current.pop();
-            }
-          } else {
-            const errorMsg = formatStrictFailure(err?.response?.data || { error: err.message }, 'Failed to send message');
-            setError(errorMsg);
-            onError?.(errorMsg);
-          }
-        } finally {
-          clearRequestTimeout();
-          setIsLoading(false);
-          setIsStreaming(false);
-          setStreamingMessageId(null);
-          abortControllerRef.current = null;
-        }
+        const strictStreamingMsg = 'Streaming transport is required. Enable streaming and retry.';
+        setError(strictStreamingMsg);
+        onError?.(strictStreamingMsg);
+        setMessages(prev => prev.map(msg =>
+          msg.id === assistantMsgId
+            ? { ...msg, content: strictStreamingMsg, status: 'error' as MessageStatus }
+            : msg
+        ));
+        setIsLoading(false);
+        setIsStreaming(false);
+        setStreamingMessageId(null);
+        abortControllerRef.current = null;
       }
       return;
     }
 
-    // Fallback to WebSocket-based API (for future use)
-    try {
-      let currentSession = session;
-      if (!currentSession) {
-        currentSession = await createSession(initialMode);
-      }
-
-      await agentChatApi.messages.send({
-        sessionId: currentSession.id,
-        content,
-        attachments,
-      });
-      // Response will come via WebSocket stream
-    } catch (err: any) {
-      const errorMsg = err.response?.data?.detail || 'Failed to send message';
-      setError(errorMsg);
-      onError?.(errorMsg);
-      setMessages(prev => prev.map(msg =>
-        msg.id === userMessage.id ? { ...msg, status: 'error' as MessageStatus } : msg
-      ));
-    } finally {
-      setIsLoading(false);
-    }
+    const strictStreamingMsg = 'Streaming transport is required. Legacy WebSocket fallback is disabled.';
+    setError(strictStreamingMsg);
+    onError?.(strictStreamingMsg);
+    setMessages(prev => prev.map(msg =>
+      msg.id === assistantMsgId
+        ? { ...msg, content: strictStreamingMsg, status: 'error' as MessageStatus }
+        : msg
+    ));
+    setIsLoading(false);
+    setIsStreaming(false);
+    setStreamingMessageId(null);
+    abortControllerRef.current = null;
   }, [session, createSession, initialMode, onMessage, onError, useSimpleMode]);
 
   // Switch agent mode

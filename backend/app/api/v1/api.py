@@ -3,6 +3,7 @@ from app.api.v1 import (
     admin,
     agent_ping,
     bank_statements,
+    billing,
     browser_context,
     business_profiles,
     business_settings,
@@ -54,6 +55,7 @@ api_router.include_router(engineering_oauth.router, prefix="/engineering-oauth",
 api_router.include_router(notion_tools.router)
 api_router.include_router(internal_media.router, prefix="/internal/media", tags=["internal-media"])
 api_router.include_router(bank_statements.router, prefix="/bank-statements", tags=["bank-statements"])
+api_router.include_router(billing.router, prefix="/billing", tags=["billing"])
 api_router.include_router(tool_mail.router, prefix="/tool-mail", tags=["tool-mail"])
 api_router.include_router(tool_accounting.router, prefix="/tool-accounting", tags=["tool-accounting"])
 api_router.include_router(tool_doc.router, prefix="/tool-doc", tags=["tool-doc"])

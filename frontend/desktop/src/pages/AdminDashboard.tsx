@@ -39,6 +39,7 @@ import {
   KanbanSquare,
   BarChart3,
   Bot,
+  Banknote,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -51,6 +52,7 @@ import { resolveBackToAppPath } from '@/lib/navigation/continuity';
 import { PromptsManager, TracesViewer } from '@/components/admin';
 import { SignupRequests } from '@/pages/admin/SignupRequests';
 import { ConsoleUsers } from '@/pages/admin/ConsoleUsers';
+import { AdminBillingPage } from '@/pages/admin/AdminBilling';
 import {
   GrowthOverview,
   DemandRadar,
@@ -357,7 +359,7 @@ interface WorkerOverview {
 // Cache keys for sessionStorage
 const CACHE_KEY_STATS = 'overlord_stats_cache';
 const CACHE_KEY_BUSINESSES = 'overlord_businesses_cache';
-const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'prompts', 'traces', 'growth'] as const;
+const ADMIN_TABS = ['businesses', 'users', 'ai-workspaces', 'integrations', 'workers', 'billing', 'prompts', 'traces', 'growth'] as const;
 type AdminTab = typeof ADMIN_TABS[number];
 
 export function AdminDashboard() {
@@ -1633,6 +1635,18 @@ export function AdminDashboard() {
               Workers
             </button>
             <button
+              onClick={() => navigate('/admin/billing')}
+              className={cn(
+                'rounded-t-lg px-4 py-2 text-sm font-medium transition-colors',
+                activeTab === 'billing'
+                  ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                  : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground',
+              )}
+            >
+              <Banknote className="w-4 h-4 inline-block mr-2" />
+              Billing
+            </button>
+            <button
               onClick={() => navigate('/admin/prompts')}
               className={cn(
                 "px-4 py-2 text-sm font-medium border-b-2 transition-colors",
@@ -2715,6 +2729,10 @@ export function AdminDashboard() {
               </div>
             )}
           </>
+        )}
+
+        {activeTab === 'billing' && (
+          <AdminBillingPage embedded />
         )}
 
         {activeTab === 'prompts' && (

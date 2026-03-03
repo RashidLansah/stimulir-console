@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import type { ChatMessage as ChatMessageType, ToolCall, ChatAttachment } from '@/lib/types/agent-chat';
 import { ThinkingBlock } from './ThinkingBlock';
-import { parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
+import { normalizeMarkdownForDisplay, parseArtifactsFromText, stripArtifactMarkupFromText } from '@/lib/artifacts/parser';
 import type { ParsedArtifactPayload } from '@/lib/types/artifacts';
 import { StimulirLogo } from '@/components/brand/StimulirLogo';
 
@@ -73,7 +73,7 @@ export function ChatMessage({
     if (!isAssistant) return [];
     const parsed = parseArtifactsFromText(message.content || '');
     const artifactStreamingNow = isStreaming && /artifact/i.test(String(message.activity || ''));
-    return parsed.filter((artifact) => {
+    const visible = parsed.filter((artifact) => {
       const content = String(artifact.content || '').trim();
       const identifier = String(artifact.identifier || artifact.id || '').trim().toLowerCase();
       const title = String(artifact.title || '').trim().toLowerCase();
@@ -83,6 +83,9 @@ export function ChatMessage({
       if (identifier === 'generated-artifact' || title === '' || title === 'generated artifact') return false;
       return false;
     });
+    if (visible.length > 0 || !artifactStreamingNow) return visible;
+    // Fallback card for artifact streams that start before artifact markup is emitted.
+    return [{ identifier: 'generated-artifact', title: 'Generated artifact', type: 'text/markdown', content: '' }];
   }, [isAssistant, isStreaming, message.activity, message.content]);
   const visibleContent = isAssistant ? stripArtifactMarkupFromText(message.content || '') : message.content;
   const isArtifactStreaming = isAssistant && isStreaming && /<antArtifact\b/i.test(message.content || '');
@@ -124,6 +127,18 @@ export function ChatMessage({
     if (normalized.includes('analyz') || normalized.includes('retriev') || normalized.includes('validat')) return Database;
     return Sparkles;
   })();
+  const hasThinkingContent = Boolean(message.thinking && message.thinking.trim().length > 0);
+  const hasThinkingBlock =
+    hasThinkingContent ||
+    Boolean(message.browserSteps && message.browserSteps.length > 0) ||
+    typeof message.thinkingDurationMs === 'number' ||
+    Boolean(message.thinkingStartedAt);
+  const shouldRenderActivityRow =
+    isAssistant &&
+    isStreaming &&
+    activityLabel &&
+    activityIcon &&
+    !(hasThinkingBlock && activityLabel.toLowerCase().includes('reasoning'));
   const handleCopy = () => {
     navigator.clipboard.writeText(message.content);
     setCopied(true);
@@ -225,8 +240,7 @@ export function ChatMessage({
             </div>
           )}
 
-          {/* Keep reasoning card visible while streaming, even before reasoning deltas arrive. */}
-          {(message.thinking || message.browserSteps || typeof message.thinkingDurationMs === 'number' || (isAssistant && isStreaming)) && (
+          {hasThinkingBlock && (
             <ThinkingBlock
               thinking={message.thinking}
               thinkingDurationMs={message.thinkingDurationMs}
@@ -251,7 +265,7 @@ export function ChatMessage({
           </div>
 
           {/* Transient activity tracks live cursor/progress below response body */}
-          {isAssistant && isStreaming && activityLabel && activityIcon && (
+          {shouldRenderActivityRow && (
             <div className="my-2 flex items-center gap-2.5 rounded-xl bg-[hsl(var(--chat-accent-soft,27_40%_94%))] px-3.5 py-2.5 text-[13px] text-[hsl(var(--chat-muted,30_10%_55%))]">
               {React.createElement(activityIcon, {
                 className: 'h-4 w-4 flex-shrink-0 animate-pulse text-[hsl(var(--chat-accent,27_55%_63%))]',
@@ -548,7 +562,7 @@ const MarkdownContent = memo(function MarkdownContent({ content }: { content: st
         },
       }}
     >
-      {text}
+      {normalizeMarkdownForDisplay(text)}
     </ReactMarkdown>
   );
 

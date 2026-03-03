@@ -20,15 +20,22 @@ import { SvgUri } from 'react-native-svg';
 
 import {
   addBusinessProfileMember,
+  billingAttach,
+  billingCancel,
+  billingCheckout,
   connectIntegration,
   createBusinessProfile,
   disconnectMailOAuth,
   disconnectIntegration,
+  fetchBillingCustomer,
+  fetchBillingProducts,
   fetchEngineeringIntegrations,
   fetchAdminIntegrationProviderToggles,
   fetchIntegrationProviders,
   fetchIntegrations,
+  fetchPendingBrowserContextRequests,
   fetchBusinessAuditSettings,
+  markBrowserContextNeedsReauth,
   fetchMailOAuthStatus,
   fetchBusinessProfileMembers,
   fetchBusinessProfileStats,
@@ -37,6 +44,10 @@ import {
   startEngineeringOAuth,
   syncEngineeringLinear,
   startMailOAuth,
+  type BillingCheckoutResult,
+  type BillingCustomerResponse,
+  type BillingOption,
+  type BillingProduct,
   type BusinessProfileMutation,
   type BusinessAuditSettingsMutation,
   updateBusinessProfile,
@@ -61,11 +72,27 @@ import type {
   IntegrationConnection,
   IntegrationProvider,
 } from '../types/api';
+import type { PendingBrowserContextRequest } from '../lib/api';
 
 type Navigation = NativeStackNavigationProp<MoreStackParamList, 'ManageProfiles'>;
 type ScreenRoute = RouteProp<MoreStackParamList, 'ManageProfiles'>;
 type EditorMode = 'create' | 'edit';
 type EditorTab = 'general' | 'team' | 'integrations' | 'vendors' | 'workflows' | 'patterns';
+type ProfileViewTab = 'overview' | 'billing';
+
+const PRO_MONTHLY_PRODUCT_ID = 'pro';
+const PRO_ANNUAL_PRODUCT_ID = 'pro-annual';
+const CASH_ADDON_PRODUCT_ID = 'unlimited';
+const BILLING_PRODUCT_ORDER = ['free', 'pro', 'pro-annual', 'unlimited', 'starter-pack', 'plus-pack', 'power-pack'];
+const BILLING_SCENARIO_TEXT: Record<string, string> = {
+  scheduled: 'Plan Scheduled',
+  active: 'Current Plan',
+  renew: 'Renew',
+  upgrade: 'Upgrade',
+  new: 'Enable',
+  downgrade: 'Downgrade',
+  cancel: 'Cancel Plan',
+};
 
 const INDUSTRY_OPTIONS = [
   'Technology',
@@ -142,12 +169,257 @@ async function openInAppAuthUrl(url: string): Promise<void> {
   });
 }
 
+function sortBillingProducts(products: BillingProduct[]): BillingProduct[] {
+  return [...products].sort((a, b) => {
+    const aIdx = BILLING_PRODUCT_ORDER.indexOf(String(a.id || '').toLowerCase());
+    const bIdx = BILLING_PRODUCT_ORDER.indexOf(String(b.id || '').toLowerCase());
+    const aRank = aIdx >= 0 ? aIdx : Number.MAX_SAFE_INTEGER;
+    const bRank = bIdx >= 0 ? bIdx : Number.MAX_SAFE_INTEGER;
+    if (aRank !== bRank) return aRank - bRank;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+}
+
+function isCreditPack(product: BillingProduct): boolean {
+  return Boolean((product.items || []).some((item) => String(item?.usage_model || '').toLowerCase() === 'prepaid'));
+}
+
+function isRestrictedPlanAddon(product: BillingProduct): boolean {
+  return Boolean(product.is_add_on) && !isCreditPack(product);
+}
+
+function getPricingButtonText(product: BillingProduct): string {
+  const scenario = String(product.scenario || '').toLowerCase();
+  const props = product.properties || {};
+  if (props.has_trial) return 'Start Trial';
+  if (scenario === 'active' && props.updateable) return 'Update';
+  if (scenario === 'new' && props.is_one_off) return 'Purchase';
+  return BILLING_SCENARIO_TEXT[scenario] || 'Enable Plan';
+}
+
+function formatScenarioLabel(scenario?: string | null): string {
+  const value = String(scenario || '').trim();
+  if (!value) return 'New';
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function buildPrepaidOptions(product: BillingProduct): BillingOption[] {
+  const prepaidItem = (product.items || []).find((item) => {
+    return String(item?.usage_model || '').toLowerCase() === 'prepaid' && typeof item?.feature_id === 'string';
+  });
+  if (!prepaidItem || !prepaidItem.feature_id) return [];
+  const quantity = Number(prepaidItem.billing_units || 0);
+  if (!Number.isFinite(quantity) || quantity <= 0) return [];
+  return [{ feature_id: prepaidItem.feature_id, quantity }];
+}
+
+function formatPreviewTotal(total?: number, currency?: string): string | null {
+  if (typeof total !== 'number' || Number.isNaN(total)) return null;
+  const safeCurrency = String(currency || 'USD').trim().toUpperCase() || 'USD';
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency: safeCurrency }).format(total);
+  } catch {
+    return `${safeCurrency} ${total.toFixed(2)}`;
+  }
+}
+
+function getConfirmationTexts(result: BillingCheckoutResult): { title: string; message: string } {
+  const product = result.product;
+  const currentProduct = result.current_product;
+  const scenario = String(product?.scenario || '').toLowerCase();
+  const productName = String(product?.name || 'this plan');
+  const currentProductName = String(currentProduct?.name || 'your current plan');
+  const nextCycleDate = result.next_cycle?.starts_at
+    ? new Date(result.next_cycle.starts_at).toLocaleDateString()
+    : undefined;
+  const isRecurring = !product?.properties?.is_one_off;
+
+  if (scenario === 'new') {
+    return isRecurring
+      ? { title: `Subscribe to ${productName}`, message: `Subscribe to ${productName}. Charged immediately.` }
+      : { title: `Purchase ${productName}`, message: `Purchase ${productName}. Charged immediately.` };
+  }
+
+  const confirmationText: Record<string, { title: string; message: string }> = {
+    scheduled: { title: 'Already Scheduled', message: 'You already have this product scheduled.' },
+    active: { title: 'Already Active', message: 'You are already subscribed to this product.' },
+    renew: { title: 'Renew', message: `Renew your subscription to ${productName}.` },
+    upgrade: {
+      title: `Upgrade to ${productName}`,
+      message: `Upgrade to ${productName}. Your card will be charged immediately.`,
+    },
+    downgrade: {
+      title: `Downgrade to ${productName}`,
+      message: `${currentProductName} will be cancelled. ${productName} begins ${nextCycleDate ?? 'next cycle'}.`,
+    },
+    cancel: {
+      title: 'Cancel',
+      message: `Your subscription to ${currentProductName} will end ${nextCycleDate ?? 'at the end of cycle'}.`,
+    },
+  };
+
+  return confirmationText[scenario] || {
+    title: 'Change Subscription',
+    message: 'You are about to change your subscription.',
+  };
+}
+
+function formatUsageBalance(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '∞';
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '—';
+    const lowered = trimmed.toLowerCase();
+    if (lowered === 'inf' || lowered === 'infinity' || lowered === 'unlimited' || lowered === '∞') return '∞';
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) return new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(numeric);
+    return trimmed;
+  }
+  return '—';
+}
+
+function getFeatureBalance(customer: Record<string, unknown> | null, featureId: string): string {
+  if (!customer) return '—';
+  const features = customer.features;
+  if (!features || typeof features !== 'object' || Array.isArray(features)) return '—';
+  const feature = (features as Record<string, unknown>)[featureId];
+  if (feature === null || feature === undefined) return '—';
+
+  if (typeof feature === 'object' && !Array.isArray(feature)) {
+    const featureObj = feature as Record<string, unknown>;
+    if (featureObj.unlimited === true) return '∞';
+    const candidate =
+      featureObj.balance ??
+      featureObj.remaining ??
+      featureObj.value ??
+      featureObj.included_usage ??
+      null;
+    return formatUsageBalance(candidate);
+  }
+  return formatUsageBalance(feature);
+}
+
+function getPrepaidPackUnits(product: BillingProduct): number | null {
+  const prepaidItem = (product.items || []).find((item) => String(item?.usage_model || '').toLowerCase() === 'prepaid');
+  const units = Number(prepaidItem?.billing_units || 0);
+  if (!Number.isFinite(units) || units <= 0) return null;
+  return units;
+}
+
+function getPrepaidPackPriceLabel(product: BillingProduct): string | null {
+  const prepaidItem = (product.items || []).find((item) => String(item?.usage_model || '').toLowerCase() === 'prepaid');
+  if (!prepaidItem) return null;
+
+  if (prepaidItem.display && typeof prepaidItem.display === 'object' && !Array.isArray(prepaidItem.display)) {
+    const primaryText = (prepaidItem.display as Record<string, unknown>).primary_text;
+    if (typeof primaryText === 'string' && primaryText.trim()) {
+      const normalized = primaryText.trim();
+      const perIdx = normalized.toLowerCase().indexOf(' per ');
+      return (perIdx > 0 ? normalized.slice(0, perIdx) : normalized).trim();
+    }
+  }
+
+  const directAmount = Number(prepaidItem.price || 0);
+  if (Number.isFinite(directAmount) && directAmount > 0) {
+    return `£${directAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  }
+
+  const tierAmountRaw = Array.isArray(prepaidItem.tiers) ? prepaidItem.tiers[0]?.amount : null;
+  const tierAmount = Number(tierAmountRaw || 0);
+  if (Number.isFinite(tierAmount) && tierAmount > 0) {
+    return `£${tierAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  }
+  return null;
+}
+
+function getRecurringPriceLabel(product: BillingProduct | null): string | null {
+  if (!product) return null;
+  const priceItem = (product.items || []).find((item) => {
+    const amount = Number(item?.price);
+    return Number.isFinite(amount) && amount > 0;
+  });
+  if (!priceItem) return null;
+  const amount = Number(priceItem.price);
+  const interval = String(priceItem.interval || '').toLowerCase();
+  const cycle = interval === 'year' ? 'year' : interval === 'month' ? 'month' : interval;
+  if (!cycle) return `£${amount.toLocaleString()}`;
+  return `£${amount.toLocaleString()} / ${cycle}`;
+}
+
+type ActiveCustomerProduct = {
+  id: string;
+  name: string;
+  status: string;
+  isAddOn: boolean;
+  quantity?: number | null;
+};
+
+function getActiveCustomerProducts(customer: Record<string, unknown> | null): ActiveCustomerProduct[] {
+  if (!customer) return [];
+  const products = customer.products;
+  if (!Array.isArray(products)) return [];
+  const activeStatuses = new Set(['active', 'scheduled']);
+
+  return products
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const quantityRaw = Number(item.quantity);
+      return {
+        id: String(item.id || '').trim(),
+        name: String(item.name || item.id || 'Unknown').trim(),
+        status: String(item.status || '').toLowerCase(),
+        isAddOn: Boolean(item.is_add_on),
+        quantity: Number.isFinite(quantityRaw) ? quantityRaw : null,
+      };
+    })
+    .filter((item) => item.id && activeStatuses.has(item.status));
+}
+
+function getDisplayProductName(product: BillingProduct | ActiveCustomerProduct): string {
+  const id = String(product.id || '').trim().toLowerCase();
+  if (id === CASH_ADDON_PRODUCT_ID) return 'Cash';
+  if (id === PRO_ANNUAL_PRODUCT_ID) return 'Pro (Annual)';
+  return String(product.name || product.id || 'Unknown').trim();
+}
+
+function isCurrentPlanScenario(scenario?: string | null): boolean {
+  const value = String(scenario || '').toLowerCase();
+  return value === 'active' || value === 'scheduled';
+}
+
+function confirmNative(title: string, message: string, confirmText = 'Confirm', cancelText = 'Cancel'): Promise<boolean> {
+  return new Promise((resolve) => {
+    Alert.alert(title, message, [
+      { text: cancelText, style: 'cancel', onPress: () => resolve(false) },
+      { text: confirmText, onPress: () => resolve(true) },
+    ]);
+  });
+}
+
+function extractApiErrorMessage(error: unknown, fallback: string): string {
+  const message = String((error as any)?.message || '').trim();
+  if (!message) return fallback;
+  try {
+    const parsed = JSON.parse(message);
+    if (typeof parsed?.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim();
+    if (typeof parsed?.detail?.message === 'string' && parsed.detail.message.trim()) return parsed.detail.message.trim();
+  } catch {
+    // fall through
+  }
+  return message || fallback;
+}
+
 export function ManageProfilesScreen() {
   const navigation = useNavigation<Navigation>();
   const route = useRoute<ScreenRoute>();
   const { profiles, selectedProfileId, setSelectedProfileId, refreshProfiles } = useProfiles();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [profileViewTab, setProfileViewTab] = useState<ProfileViewTab>('overview');
   const [editorMode, setEditorMode] = useState<EditorMode | null>(null);
   const [editingProfile, setEditingProfile] = useState<BusinessProfile | null>(null);
 
@@ -316,19 +588,59 @@ export function ManageProfilesScreen() {
         </View>
 
         {selectedProfile ? (
-          <View style={styles.placeholderCard}>
-            <View style={styles.selectedProfileHeader}>
-              <View style={styles.placeholderIconWrap}>
-                <Icon name="building-2" size={22} color={colors.primary} strokeWidth={1.6} />
+          <View style={styles.selectedProfileShell}>
+            <View style={styles.selectedProfileSummaryCard}>
+              <View style={styles.selectedProfileSummaryTopRow}>
+                <View style={styles.selectedProfileHeader}>
+                  <View style={styles.placeholderIconWrap}>
+                    <Icon name="building-2" size={22} color={colors.primary} strokeWidth={1.6} />
+                  </View>
+                  <View style={styles.selectedProfileHeaderText}>
+                    <Text style={styles.selectedProfileName}>{selectedProfile.name}</Text>
+                    <Text style={styles.selectedProfileIndustry}>{selectedProfile.industry || 'Profile'}</Text>
+                  </View>
+                </View>
+                <TouchableOpacity
+                  style={styles.editProfileBtn}
+                  onPress={() => {
+                    setEditingProfile(selectedProfile);
+                    setEditorMode('edit');
+                  }}
+                >
+                  <Text style={styles.editProfileBtnText}>Edit Profile</Text>
+                </TouchableOpacity>
               </View>
-              <View style={styles.selectedProfileHeaderText}>
-                <Text style={styles.selectedProfileName}>{selectedProfile.name}</Text>
-                <Text style={styles.selectedProfileIndustry}>{selectedProfile.industry || 'Profile'}</Text>
+              <View style={styles.profileTabRow}>
+                <TouchableOpacity
+                  style={[styles.profileTabBtn, profileViewTab === 'overview' && styles.profileTabBtnActive]}
+                  onPress={() => setProfileViewTab('overview')}
+                >
+                  <Text style={[styles.profileTabText, profileViewTab === 'overview' && styles.profileTabTextActive]}>
+                    Overview
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.profileTabBtn, profileViewTab === 'billing' && styles.profileTabBtnActive]}
+                  onPress={() => setProfileViewTab('billing')}
+                >
+                  <Text style={[styles.profileTabText, profileViewTab === 'billing' && styles.profileTabTextActive]}>
+                    Billing
+                  </Text>
+                </TouchableOpacity>
               </View>
             </View>
-            <Text style={styles.placeholderSub}>
-              Tap the settings icon on this profile card to open edit tabs for team, integrations, vendors, workflows, and patterns.
-            </Text>
+
+            {profileViewTab === 'billing' ? (
+              <BusinessProfileBillingPanel profile={selectedProfile} />
+            ) : (
+              <BusinessProfileOverviewPanel
+                profile={selectedProfile}
+                onEditProfile={() => {
+                  setEditingProfile(selectedProfile);
+                  setEditorMode('edit');
+                }}
+              />
+            )}
           </View>
         ) : (
           <View style={styles.placeholderCard}>
@@ -357,6 +669,703 @@ export function ManageProfilesScreen() {
         }}
       />
     </SafeAreaView>
+  );
+}
+
+function BusinessProfileBillingPanel({ profile }: { profile: BusinessProfile }) {
+  const businessProfileId = String(profile.id || '').trim();
+  const [loading, setLoading] = useState(true);
+  const [products, setProducts] = useState<BillingProduct[]>([]);
+  const [customerSnapshot, setCustomerSnapshot] = useState<BillingCustomerResponse | null>(null);
+  const [actingProductId, setActingProductId] = useState<string | null>(null);
+  const [proBillingCycle, setProBillingCycle] = useState<'monthly' | 'annual'>('monthly');
+
+  const loadBillingData = async (showLoading = true) => {
+    if (!businessProfileId) {
+      setProducts([]);
+      setCustomerSnapshot(null);
+      setLoading(false);
+      return;
+    }
+    if (showLoading) setLoading(true);
+
+    const [productsResult, customerResult] = await Promise.allSettled([
+      fetchBillingProducts({ businessProfileId }),
+      fetchBillingCustomer({ businessProfileId }),
+    ]);
+
+    if (productsResult.status === 'fulfilled') {
+      setProducts(sortBillingProducts(productsResult.value));
+    } else {
+      setProducts([]);
+      Alert.alert(
+        'Billing Error',
+        extractApiErrorMessage(productsResult.reason, 'Failed to load billing plans.'),
+      );
+    }
+
+    if (customerResult.status === 'fulfilled') {
+      setCustomerSnapshot(customerResult.value);
+    } else {
+      setCustomerSnapshot(null);
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    const run = async () => {
+      if (!mounted) return;
+      await loadBillingData(true);
+    };
+    void run();
+    return () => {
+      mounted = false;
+    };
+  }, [businessProfileId]);
+
+  const activeCustomerProducts = useMemo(
+    () => getActiveCustomerProducts(customerSnapshot?.customer || null),
+    [customerSnapshot?.customer],
+  );
+  const activeCustomerProductIds = useMemo(
+    () => new Set(activeCustomerProducts.map((product) => product.id)),
+    [activeCustomerProducts],
+  );
+  const subscriptionProducts = useMemo(
+    () => products.filter((product) => !isCreditPack(product) && !isRestrictedPlanAddon(product)),
+    [products],
+  );
+  const creditPackProducts = useMemo(
+    () => products.filter((product) => isCreditPack(product)),
+    [products],
+  );
+  const coreSubscriptionProducts = useMemo(
+    () => subscriptionProducts.filter((product) => !product.is_add_on),
+    [subscriptionProducts],
+  );
+  const freeProduct = useMemo(
+    () => coreSubscriptionProducts.find((product) => product.id === 'free') || null,
+    [coreSubscriptionProducts],
+  );
+  const proMonthlyProduct = useMemo(
+    () => coreSubscriptionProducts.find((product) => product.id === PRO_MONTHLY_PRODUCT_ID) || null,
+    [coreSubscriptionProducts],
+  );
+  const proAnnualProduct = useMemo(
+    () => coreSubscriptionProducts.find((product) => product.id === PRO_ANNUAL_PRODUCT_ID) || null,
+    [coreSubscriptionProducts],
+  );
+  const selectedProProduct = useMemo(() => {
+    if (proBillingCycle === 'annual') return proAnnualProduct || proMonthlyProduct;
+    return proMonthlyProduct || proAnnualProduct;
+  }, [proBillingCycle, proAnnualProduct, proMonthlyProduct]);
+  const otherCoreProducts = useMemo(
+    () =>
+      coreSubscriptionProducts.filter((product) => {
+        return !['free', PRO_MONTHLY_PRODUCT_ID, PRO_ANNUAL_PRODUCT_ID].includes(product.id);
+      }),
+    [coreSubscriptionProducts],
+  );
+  const currentPlanProducts = useMemo(() => {
+    const fromCustomer = activeCustomerProducts.filter((product) => !product.isAddOn);
+    if (fromCustomer.length > 0) return fromCustomer;
+    return coreSubscriptionProducts
+      .filter((product) => isCurrentPlanScenario(product.scenario))
+      .map((product) => ({
+        id: product.id,
+        name: product.name,
+        status: String(product.scenario || ''),
+        isAddOn: Boolean(product.is_add_on),
+        quantity: null,
+      }));
+  }, [activeCustomerProducts, coreSubscriptionProducts]);
+  const activeAddOnProducts = useMemo(
+    () => activeCustomerProducts.filter((product) => product.isAddOn && product.id === CASH_ADDON_PRODUCT_ID),
+    [activeCustomerProducts],
+  );
+  const hasCashAddOn = useMemo(
+    () => activeCustomerProducts.some((product) => product.id === CASH_ADDON_PRODUCT_ID),
+    [activeCustomerProducts],
+  );
+
+  useEffect(() => {
+    if (activeCustomerProductIds.has(PRO_ANNUAL_PRODUCT_ID)) {
+      setProBillingCycle('annual');
+      return;
+    }
+    if (activeCustomerProductIds.has(PRO_MONTHLY_PRODUCT_ID)) {
+      setProBillingCycle('monthly');
+    }
+  }, [activeCustomerProductIds]);
+
+  const hasProducts = products.length > 0;
+
+  const handleProductAction = async (product: BillingProduct) => {
+    const productId = String(product.id || '').trim();
+    if (!productId || !businessProfileId) return;
+    const options = buildPrepaidOptions(product);
+
+    try {
+      setActingProductId(productId);
+      const scenario = String(product.scenario || '').toLowerCase();
+
+      if (scenario === 'cancel') {
+        const approved = await confirmNative(
+          `Cancel ${product.name}`,
+          `End billing for ${product.name}.`,
+          'Cancel Plan',
+          'Keep Plan',
+        );
+        if (!approved) return;
+        await billingCancel({
+          product_id: productId,
+          business_profile_id: businessProfileId,
+        });
+        Alert.alert('Billing', 'Plan cancellation updated.');
+        await loadBillingData(false);
+        return;
+      }
+
+      const checkoutResult = await billingCheckout({
+        product_id: productId,
+        business_profile_id: businessProfileId,
+        options: options.length > 0 ? options : undefined,
+      });
+
+      if (checkoutResult.url) {
+        await openInAppAuthUrl(checkoutResult.url);
+        await loadBillingData(false);
+        return;
+      }
+
+      const texts = getConfirmationTexts(checkoutResult.data);
+      const amountText = formatPreviewTotal(checkoutResult.data.total, checkoutResult.data.currency);
+      const approved = await confirmNative(
+        texts.title,
+        amountText ? `${texts.message}\n\nTotal: ${amountText}` : texts.message,
+      );
+      if (!approved) return;
+
+      await billingAttach({
+        product_id: productId,
+        business_profile_id: businessProfileId,
+        options: options.length > 0 ? options : undefined,
+      });
+      Alert.alert('Billing', 'Billing updated successfully.');
+      await loadBillingData(false);
+    } catch (error) {
+      Alert.alert('Billing Error', extractApiErrorMessage(error, 'Billing action failed.'));
+    } finally {
+      setActingProductId(null);
+    }
+  };
+
+  const renderProductCard = (
+    product: BillingProduct,
+    opts?: {
+      active?: boolean;
+      showUsageModel?: boolean;
+      footerText?: string | null;
+      children?: React.ReactNode;
+      disabled?: boolean;
+      buttonLabel?: string;
+    },
+  ) => {
+    const isBusy = actingProductId === product.id;
+    const isActiveForCustomer = opts?.active ?? activeCustomerProductIds.has(product.id);
+    const disabled = Boolean(opts?.disabled) || isBusy || isActiveForCustomer;
+    const buttonLabel = opts?.buttonLabel || (isActiveForCustomer ? 'Current Plan' : getPricingButtonText(product));
+    const usageModelText = opts?.showUsageModel ? 'Usage model: prepaid credits pack' : null;
+
+    return (
+      <View key={product.id} style={styles.billingPlanCard}>
+        <View style={styles.billingPlanCardHeader}>
+          <Text style={styles.billingPlanTitle}>{getDisplayProductName(product)}</Text>
+          <View style={styles.billingBadge}>
+            <Text style={styles.billingBadgeText}>{isActiveForCustomer ? 'Active' : formatScenarioLabel(product.scenario)}</Text>
+          </View>
+        </View>
+        {usageModelText ? <Text style={styles.billingMetaText}>{usageModelText}</Text> : null}
+        {opts?.footerText ? <Text style={styles.billingMetaText}>{opts.footerText}</Text> : null}
+        {opts?.children}
+        <TouchableOpacity
+          style={[
+            styles.billingActionBtn,
+            disabled ? styles.billingActionBtnDisabled : styles.billingActionBtnPrimary,
+          ]}
+          disabled={disabled}
+          onPress={() => void handleProductAction(product)}
+        >
+          <Text style={disabled ? styles.billingActionBtnTextDisabled : styles.billingActionBtnTextPrimary}>
+            {isBusy ? 'Working…' : buttonLabel}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    );
+  };
+
+  return (
+    <View style={styles.billingPanelWrap}>
+      <View style={styles.billingSummaryCard}>
+        <View>
+          <Text style={styles.billingSummaryTitle}>Business Billing</Text>
+          <Text style={styles.billingSummarySub}>{profile.name}</Text>
+        </View>
+        <View style={styles.currentPlanPills}>
+          {currentPlanProducts.length > 0 ? (
+            currentPlanProducts.map((plan) => (
+              <View key={`current-plan-${plan.id}`} style={styles.currentPlanPill}>
+                <Text style={styles.currentPlanPillText}>Plan: {getDisplayProductName(plan)}</Text>
+              </View>
+            ))
+          ) : (
+            <View style={styles.currentPlanPill}>
+              <Text style={styles.currentPlanPillText}>Plan: —</Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      <View style={styles.usageCard}>
+        <Text style={styles.sectionTitle}>Usage &amp; Balances</Text>
+        <View style={styles.usageGrid}>
+          <View style={styles.usageTile}>
+            <Text style={styles.usageTileLabel}>Credits Remaining</Text>
+            <Text style={styles.usageTileValue}>{getFeatureBalance(customerSnapshot?.customer || null, 'credits')}</Text>
+          </View>
+          <View style={styles.usageTile}>
+            <Text style={styles.usageTileLabel}>Tasks Per Agent Remaining</Text>
+            <Text style={styles.usageTileValue}>
+              {hasCashAddOn ? '∞' : getFeatureBalance(customerSnapshot?.customer || null, 'tasks_per_agent')}
+            </Text>
+          </View>
+        </View>
+        {activeAddOnProducts.length > 0 ? (
+          <View style={styles.activeAddonRow}>
+            <Text style={styles.usageTileLabel}>Active Add-on Impact</Text>
+            <View style={styles.addonImpactPill}>
+              <Text style={styles.addonImpactPillText}>Cash - Unlimited tasks per agent</Text>
+            </View>
+          </View>
+        ) : null}
+      </View>
+
+      {loading ? (
+        <View style={styles.billingLoadingCard}>
+          <Text style={styles.billingLoadingText}>Loading billing plans…</Text>
+        </View>
+      ) : !hasProducts ? (
+        <View style={styles.billingLoadingCard}>
+          <Text style={styles.billingEmptyText}>
+            No Stimulir plans returned. Ensure billing plans are configured for this environment.
+          </Text>
+        </View>
+      ) : (
+        <>
+          <View style={styles.billingSectionCard}>
+            <View style={styles.billingSectionHeader}>
+              <Text style={styles.sectionTitle}>Subscription Plans</Text>
+              <Text style={styles.billingSectionHint}>Choose one core plan for this business.</Text>
+            </View>
+            <View style={styles.billingPlanStack}>
+              {freeProduct ? renderProductCard(freeProduct) : null}
+
+              {selectedProProduct ? (
+                renderProductCard(selectedProProduct, {
+                  active:
+                    activeCustomerProductIds.has(PRO_MONTHLY_PRODUCT_ID) ||
+                    activeCustomerProductIds.has(PRO_ANNUAL_PRODUCT_ID),
+                  children:
+                    proMonthlyProduct && proAnnualProduct ? (
+                      <View style={styles.billingCycleWrap}>
+                        <Text style={styles.billingCycleLabel}>Billing Cycle</Text>
+                        <View style={styles.billingCycleToggle}>
+                          <TouchableOpacity
+                            style={[
+                              styles.billingCycleBtn,
+                              proBillingCycle === 'monthly' && styles.billingCycleBtnActive,
+                            ]}
+                            onPress={() => setProBillingCycle('monthly')}
+                          >
+                            <Text
+                              style={[
+                                styles.billingCycleBtnText,
+                                proBillingCycle === 'monthly' && styles.billingCycleBtnTextActive,
+                              ]}
+                            >
+                              Monthly
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={[
+                              styles.billingCycleBtn,
+                              proBillingCycle === 'annual' && styles.billingCycleBtnActive,
+                            ]}
+                            onPress={() => setProBillingCycle('annual')}
+                          >
+                            <Text
+                              style={[
+                                styles.billingCycleBtnText,
+                                proBillingCycle === 'annual' && styles.billingCycleBtnTextActive,
+                              ]}
+                            >
+                              Annual
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                        <Text style={styles.billingMetaText}>
+                          {proBillingCycle === 'annual'
+                            ? getRecurringPriceLabel(proAnnualProduct) || 'Annual cycle'
+                            : getRecurringPriceLabel(proMonthlyProduct) || 'Monthly cycle'}
+                        </Text>
+                      </View>
+                    ) : (
+                      <Text style={styles.billingMetaText}>{getRecurringPriceLabel(selectedProProduct)}</Text>
+                    ),
+                })
+              ) : null}
+
+              {otherCoreProducts.map((product) => renderProductCard(product))}
+            </View>
+          </View>
+
+          {creditPackProducts.length > 0 ? (
+            <View style={styles.billingSectionCard}>
+              <View style={styles.billingSectionHeader}>
+                <Text style={styles.sectionTitle}>Credit Packs</Text>
+                <Text style={styles.billingSectionHint}>One-off prepaid top-ups.</Text>
+              </View>
+              <View style={styles.billingPlanStack}>
+                {creditPackProducts.map((product) => {
+                  const packUnits = getPrepaidPackUnits(product);
+                  const packPrice = getPrepaidPackPriceLabel(product);
+                  const footerBits = [
+                    packPrice ? `One-off price: ${packPrice}` : null,
+                    packUnits ? `${packUnits.toLocaleString()} credits` : null,
+                  ].filter(Boolean);
+                  const footerText = footerBits.join('\n');
+                  return renderProductCard(product, {
+                    showUsageModel: true,
+                    footerText: footerText || null,
+                  });
+                })}
+              </View>
+            </View>
+          ) : null}
+        </>
+      )}
+    </View>
+  );
+}
+
+function BusinessProfileOverviewPanel({
+  profile,
+  onEditProfile,
+}: {
+  profile: BusinessProfile;
+  onEditProfile: () => void;
+}) {
+  const profileId = String(profile.id || '').trim();
+  const [statsLoading, setStatsLoading] = useState(true);
+  const [stats, setStats] = useState<BusinessProfileStats | null>(null);
+  const [contextLoading, setContextLoading] = useState(true);
+  const [contextRequests, setContextRequests] = useState<PendingBrowserContextRequest[]>([]);
+
+  const loadOverviewData = async () => {
+    if (!profileId) {
+      setStats(null);
+      setContextRequests([]);
+      setStatsLoading(false);
+      setContextLoading(false);
+      return;
+    }
+
+    setStatsLoading(true);
+    setContextLoading(true);
+
+    const [statsResult, contextResult] = await Promise.allSettled([
+      fetchBusinessProfileStats(profileId),
+      fetchPendingBrowserContextRequests({ businessProfileId: profileId }),
+    ]);
+
+    if (statsResult.status === 'fulfilled') {
+      setStats(statsResult.value);
+    } else {
+      setStats(null);
+    }
+    setStatsLoading(false);
+
+    if (contextResult.status === 'fulfilled') {
+      setContextRequests(contextResult.value);
+    } else {
+      setContextRequests([]);
+    }
+    setContextLoading(false);
+  };
+
+  useEffect(() => {
+    void loadOverviewData();
+  }, [profileId]);
+
+  const totalTasks = stats?.total_tasks ?? Number(profile.task_count || 0);
+  const approvedTasks = stats?.approved_tasks ?? Number(profile.approved_count || 0);
+  const rejectedTasks = stats?.rejected_tasks ?? Number(profile.rejected_count || 0);
+  const pendingTasks = stats?.pending_tasks ?? Math.max(totalTasks - approvedTasks - rejectedTasks, 0);
+  const needsContextTasks = stats?.needs_context_tasks ?? 0;
+  const avgConfidence = stats ? `${Number(stats.avg_confidence || 0).toFixed(2)}%` : '—';
+  const verificationRate = stats ? `${Math.round(Number(stats.verification_rate || 0) * 100)}%` : '—';
+
+  const safeTotal = Math.max(totalTasks, 0);
+  const segments =
+    safeTotal > 0
+      ? [
+          { key: 'pending', value: pendingTasks, color: '#eab308' },
+          { key: 'approved', value: approvedTasks, color: '#22c55e' },
+          { key: 'rejected', value: rejectedTasks, color: '#ef4444' },
+          { key: 'needs_context', value: needsContextTasks, color: '#3b82f6' },
+        ].map((segment) => ({
+          ...segment,
+          flex: Math.max(segment.value, 0.0001),
+        }))
+      : [];
+
+  const topVendors = stats?.top_vendors || [];
+  const topCategories = stats?.top_categories || [];
+
+  const handleRefreshContext = async () => {
+    if (!profileId) return;
+    setContextLoading(true);
+    try {
+      const rows = await fetchPendingBrowserContextRequests({ businessProfileId: profileId });
+      setContextRequests(rows);
+    } catch {
+      setContextRequests([]);
+      Alert.alert('Browser Context', 'Failed to refresh browser context.');
+    } finally {
+      setContextLoading(false);
+    }
+  };
+
+  const handleMarkReauth = async (requestId: string) => {
+    try {
+      await markBrowserContextNeedsReauth(requestId);
+      Alert.alert('Browser Context', 'Marked request for re-authentication.');
+      await handleRefreshContext();
+    } catch (error) {
+      Alert.alert('Browser Context', extractApiErrorMessage(error, 'Failed to mark request for re-authentication.'));
+    }
+  };
+
+  if (statsLoading) {
+    return (
+      <View style={styles.overviewCard}>
+        <Text style={styles.billingLoadingText}>Loading profile overview…</Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.overviewWrap}>
+      <View style={styles.overviewStatsGrid}>
+        <OverviewStatTile
+          label="Total Tasks"
+          value={String(totalTasks)}
+          icon="clipboard"
+          tintBg="#dbeafe"
+          tintColor="#2563eb"
+        />
+        <OverviewStatTile
+          label="Approved"
+          value={String(approvedTasks)}
+          icon="trending-up"
+          tintBg="#dcfce7"
+          tintColor="#16a34a"
+        />
+        <OverviewStatTile
+          label="Avg Confidence"
+          value={avgConfidence}
+          icon="clock"
+          tintBg="#f3e8ff"
+          tintColor="#9333ea"
+        />
+        <OverviewStatTile
+          label="Verification Rate"
+          value={verificationRate}
+          icon="zap"
+          tintBg="#ffedd5"
+          tintColor="#ea580c"
+        />
+      </View>
+
+      <View style={styles.overviewSectionCard}>
+        <Text style={styles.overviewSectionTitle}>Top Vendors</Text>
+        {topVendors.length > 0 ? (
+          <View style={styles.overviewListStack}>
+            {topVendors.map((vendor) => (
+              <View key={vendor.name} style={styles.overviewListRow}>
+                <Text style={styles.overviewListName}>{vendor.name}</Text>
+                <Text style={styles.overviewListCount}>{vendor.count} tasks</Text>
+              </View>
+            ))}
+          </View>
+        ) : (
+          <Text style={styles.overviewEmptyText}>No vendors yet</Text>
+        )}
+      </View>
+
+      <View style={styles.overviewSectionCard}>
+        <Text style={styles.overviewSectionTitle}>Top Categories</Text>
+        {topCategories.length > 0 ? (
+          <View style={styles.overviewListStack}>
+            {topCategories.map((category) => (
+              <View key={category.name} style={styles.overviewListRow}>
+                <Text style={styles.overviewListName}>{category.name}</Text>
+                <Text style={styles.overviewListCount}>{category.count} tasks</Text>
+              </View>
+            ))}
+          </View>
+        ) : (
+          <Text style={styles.overviewEmptyText}>No categories yet</Text>
+        )}
+      </View>
+
+      <View style={styles.overviewSectionCard}>
+        <Text style={styles.overviewSectionTitle}>Task Distribution</Text>
+        <View style={styles.distributionBar}>
+          {segments.length > 0 ? (
+            segments.map((segment, index) => (
+              <View
+                key={segment.key}
+                style={[
+                  styles.distributionSegment,
+                  { flex: segment.flex, backgroundColor: segment.color },
+                  index === 0 && styles.distributionSegmentLeft,
+                  index === segments.length - 1 && styles.distributionSegmentRight,
+                ]}
+              />
+            ))
+          ) : (
+            <View style={styles.distributionEmpty} />
+          )}
+        </View>
+        <View style={styles.distributionLegend}>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: '#eab308' }]} />
+            <Text style={styles.legendText}>Pending</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: '#22c55e' }]} />
+            <Text style={styles.legendText}>Approved</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: '#ef4444' }]} />
+            <Text style={styles.legendText}>Rejected</Text>
+          </View>
+          <View style={styles.legendItem}>
+            <View style={[styles.legendDot, { backgroundColor: '#3b82f6' }]} />
+            <Text style={styles.legendText}>Needs Context</Text>
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.overviewSectionCard}>
+        <View style={styles.overviewSectionHeaderRow}>
+          <Text style={styles.overviewSectionTitle}>Accounting Integration</Text>
+          <TouchableOpacity onPress={onEditProfile}>
+            <Text style={styles.overviewSectionAction}>Manage →</Text>
+          </TouchableOpacity>
+        </View>
+
+        {profile.integration ? (
+          <View style={[styles.integrationRow, integrationStyleForStatus(profile.integration.status)]}>
+            <View style={styles.integrationLeft}>
+              <Text style={styles.integrationProvider} numberOfLines={1}>
+                {profile.integration.tenant_name || titleCase(profile.integration.provider)}
+              </Text>
+              <Text style={styles.integrationState}>
+                {profile.integration.status === 'active'
+                  ? 'Connected'
+                  : titleCase(profile.integration.status)}
+              </Text>
+            </View>
+            {profile.integration.status === 'active' ? (
+              <Icon name="check" size={14} color={colors.success} />
+            ) : (
+              <Icon name="clock" size={14} color={colors.mutedForeground} />
+            )}
+          </View>
+        ) : (
+          <View style={styles.overviewEmptyStateRow}>
+            <Icon name="link-off" size={16} color={colors.mutedForeground} />
+            <Text style={styles.overviewEmptyText}>No integration connected</Text>
+          </View>
+        )}
+      </View>
+
+      <View style={styles.overviewSectionCard}>
+        <View style={styles.overviewSectionHeaderRow}>
+          <Text style={styles.overviewSectionTitle}>Browser Context</Text>
+          <TouchableOpacity onPress={() => void handleRefreshContext()}>
+            <Text style={styles.overviewSectionAction}>Refresh →</Text>
+          </TouchableOpacity>
+        </View>
+        {contextLoading ? (
+          <Text style={styles.overviewEmptyText}>Loading browser context…</Text>
+        ) : contextRequests.length > 0 ? (
+          <View style={styles.browserContextStack}>
+            {contextRequests.map((req) => (
+              <View key={req.id} style={styles.browserContextRow}>
+                <View style={styles.browserContextTextWrap}>
+                  <Text style={styles.browserContextTitle}>
+                    {req.needs_reauth ? 'Needs reauth' : 'Pending context'}
+                  </Text>
+                  <Text style={styles.browserContextMeta}>Domains: {(req.domains || []).join(', ') || '—'}</Text>
+                  <Text style={styles.browserContextMeta}>
+                    Expires: {req.expires_at ? new Date(req.expires_at).toLocaleString() : '—'}
+                  </Text>
+                  {req.reauth_message ? (
+                    <Text style={styles.browserContextWarn}>{req.reauth_message}</Text>
+                  ) : null}
+                </View>
+                <TouchableOpacity
+                  style={styles.browserContextActionBtn}
+                  onPress={() => void handleMarkReauth(req.id)}
+                >
+                  <Text style={styles.browserContextActionText}>Mark reauth</Text>
+                </TouchableOpacity>
+              </View>
+            ))}
+          </View>
+        ) : (
+          <Text style={styles.overviewEmptyText}>No active context requests.</Text>
+        )}
+      </View>
+    </View>
+  );
+}
+
+function OverviewStatTile({
+  label,
+  value,
+  icon,
+  tintBg,
+  tintColor,
+}: {
+  label: string;
+  value: string;
+  icon: 'clipboard' | 'trending-up' | 'clock' | 'zap';
+  tintBg: string;
+  tintColor: string;
+}) {
+  return (
+    <View style={styles.overviewStatTile}>
+      <View style={[styles.overviewStatIconWrap, { backgroundColor: tintBg }]}>
+        <Icon name={icon} size={16} color={tintColor} />
+      </View>
+      <Text style={styles.overviewStatValue}>{value}</Text>
+      <Text style={styles.overviewStatLabel}>{label}</Text>
+    </View>
   );
 }
 
@@ -2376,6 +3385,532 @@ const styles = StyleSheet.create({
   selectedProfileHeaderText: { flex: 1 },
   selectedProfileName: { ...typography.bodyStrong, color: colors.foreground, fontSize: 15, lineHeight: 21 },
   selectedProfileIndustry: { ...typography.caption, color: colors.mutedForeground, marginTop: 1 },
+  overviewWrap: {
+    gap: spacing.sm,
+  },
+  overviewCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 120,
+  },
+  overviewStatsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  overviewStatTile: {
+    width: '48%',
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  overviewStatIconWrap: {
+    width: 28,
+    height: 28,
+    borderRadius: radii.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  overviewStatValue: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 30,
+    lineHeight: 34,
+    fontWeight: '700',
+  },
+  overviewStatLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  overviewSectionCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  overviewSectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  overviewSectionTitle: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    fontSize: 13,
+    lineHeight: 16,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  overviewSectionAction: {
+    ...typography.caption,
+    color: colors.primary,
+    fontWeight: '700',
+  },
+  overviewListStack: {
+    gap: spacing.xs,
+  },
+  overviewListRow: {
+    minHeight: 36,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  overviewListName: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 14,
+    lineHeight: 18,
+    flex: 1,
+  },
+  overviewListCount: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  overviewEmptyText: {
+    ...typography.body,
+    color: colors.mutedForeground,
+  },
+  overviewEmptyStateRow: {
+    minHeight: 44,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  distributionBar: {
+    minHeight: 10,
+    borderRadius: radii.pill,
+    backgroundColor: colors.cardSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: 'hidden',
+    flexDirection: 'row',
+    width: '100%',
+  },
+  distributionSegment: {
+    minHeight: 10,
+  },
+  distributionSegmentLeft: {
+    borderTopLeftRadius: radii.pill,
+    borderBottomLeftRadius: radii.pill,
+  },
+  distributionSegmentRight: {
+    borderTopRightRadius: radii.pill,
+    borderBottomRightRadius: radii.pill,
+  },
+  distributionEmpty: {
+    flex: 1,
+    minHeight: 10,
+    backgroundColor: colors.cardSoft,
+  },
+  distributionLegend: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  legendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: radii.pill,
+  },
+  legendText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  browserContextStack: {
+    gap: spacing.xs,
+  },
+  browserContextRow: {
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    padding: spacing.sm,
+    gap: spacing.sm,
+  },
+  browserContextTextWrap: {
+    gap: spacing.xs,
+  },
+  browserContextTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  browserContextMeta: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  browserContextWarn: {
+    ...typography.caption,
+    color: colors.warning,
+    fontWeight: '600',
+  },
+  browserContextActionBtn: {
+    alignSelf: 'flex-start',
+    minHeight: 30,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  browserContextActionText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  selectedProfileShell: {
+    gap: spacing.sm,
+  },
+  selectedProfileSummaryCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  selectedProfileSummaryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  editProfileBtn: {
+    minHeight: 34,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  editProfileBtnText: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 13,
+  },
+  profileTabRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  profileTabBtn: {
+    minHeight: 30,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileTabBtnActive: {
+    borderColor: colors.warning,
+    backgroundColor: colors.warningSoft,
+  },
+  profileTabText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '600',
+  },
+  profileTabTextActive: {
+    color: colors.foreground,
+    fontWeight: '700',
+  },
+  billingPanelWrap: {
+    gap: spacing.sm,
+  },
+  billingSummaryCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  billingSummaryTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 18,
+    lineHeight: 24,
+  },
+  billingSummarySub: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    marginTop: 1,
+  },
+  currentPlanPills: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  currentPlanPill: {
+    minHeight: 24,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  currentPlanPillText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontWeight: '700',
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  usageCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  sectionTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 15,
+    lineHeight: 20,
+  },
+  usageGrid: {
+    gap: spacing.sm,
+  },
+  usageTile: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  usageTileLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '600',
+    fontSize: 11,
+    textTransform: 'uppercase',
+  },
+  usageTileValue: {
+    ...typography.h3,
+    color: colors.foreground,
+    fontSize: 30,
+    lineHeight: 34,
+    fontWeight: '700',
+  },
+  activeAddonRow: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.cardSoft,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: spacing.xs,
+  },
+  addonImpactPill: {
+    alignSelf: 'flex-start',
+    minHeight: 24,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    justifyContent: 'center',
+  },
+  addonImpactPillText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  billingLoadingCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xl,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  billingLoadingText: {
+    ...typography.body,
+    color: colors.mutedForeground,
+  },
+  billingEmptyText: {
+    ...typography.body,
+    color: colors.mutedForeground,
+    textAlign: 'center',
+  },
+  billingSectionCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  billingSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  billingSectionHint: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    textAlign: 'right',
+    maxWidth: 170,
+    fontWeight: '500',
+  },
+  billingPlanStack: {
+    gap: spacing.sm,
+  },
+  billingPlanCard: {
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  billingPlanCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  billingPlanTitle: {
+    ...typography.bodyStrong,
+    color: colors.foreground,
+    fontSize: 18,
+    lineHeight: 24,
+  },
+  billingBadge: {
+    minHeight: 24,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.card,
+    paddingHorizontal: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  billingBadgeText: {
+    ...typography.caption,
+    color: colors.foreground,
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+  billingMetaText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '500',
+  },
+  billingCycleWrap: {
+    gap: spacing.xs,
+  },
+  billingCycleLabel: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    fontSize: 10,
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
+  },
+  billingCycleToggle: {
+    minHeight: 34,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.secondarySoft,
+    padding: 2,
+    flexDirection: 'row',
+    gap: 2,
+  },
+  billingCycleBtn: {
+    flex: 1,
+    borderRadius: radii.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 28,
+  },
+  billingCycleBtnActive: {
+    backgroundColor: colors.card,
+  },
+  billingCycleBtnText: {
+    ...typography.caption,
+    color: colors.mutedForeground,
+    fontWeight: '700',
+    fontSize: 11,
+  },
+  billingCycleBtnTextActive: {
+    color: colors.foreground,
+  },
+  billingActionBtn: {
+    minHeight: 42,
+    borderRadius: radii.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  billingActionBtnPrimary: {
+    backgroundColor: colors.primary,
+  },
+  billingActionBtnDisabled: {
+    backgroundColor: colors.cardSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  billingActionBtnTextPrimary: {
+    ...typography.bodyStrong,
+    color: colors.primaryForeground,
+  },
+  billingActionBtnTextDisabled: {
+    ...typography.bodyStrong,
+    color: colors.mutedForeground,
+  },
 
   modalBackdrop: {
     flex: 1,

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
 
 let capturedRequests: any[] = [];
 let streamMode: 'immediate' | 'manual' = 'immediate';
@@ -142,6 +142,41 @@ describe('useAgentChat pinned attachments', () => {
     expect(result.current.messages.some((m) => m.role === 'assistant')).toBe(true);
   });
 
+  it('sets initial streaming activity immediately before first stream event', async () => {
+    streamMode = 'manual';
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.sendMessage('hello');
+    });
+
+    await waitFor(() => {
+      expect(pendingComplete).not.toBeNull();
+    });
+
+    const inFlightAssistant = result.current.messages.find(
+      (m) => m.role === 'assistant' && m.status === 'streaming'
+    );
+    expect(inFlightAssistant).toBeTruthy();
+    expect(inFlightAssistant?.activity).toBe('Reasoning');
+    expect(inFlightAssistant?.activityStartedAt).toBeTruthy();
+    expect(inFlightAssistant?.thinkingStartedAt).toBeTruthy();
+
+    await act(async () => {
+      await pendingComplete?.();
+    });
+    await act(async () => {
+      await sendPromise;
+    });
+  });
+
   it('accumulates reasoning stream events onto assistant thinking text', async () => {
     streamEvents = [
       { type: 'phase', phase: 'analyzing' },
@@ -202,9 +237,33 @@ describe('useAgentChat pinned attachments', () => {
     const assistant = result.current.messages.find((m) => m.role === 'assistant');
     expect(assistant).toBeTruthy();
     expect(assistant?.content).toContain('Stance: clear to close');
-    expect(assistant?.content).toContain('Artifact error:');
-    expect(assistant?.status).toBe('complete');
+    expect(assistant?.content).toContain('Error: Artifact generation failed');
+    expect(assistant?.status).toBe('error');
     expect(assistant?.traceId).toBe('trace-123');
-    expect(result.current.error).toBeNull();
+    expect(result.current.error).toContain('Artifact generation failed');
+  });
+
+  it('keeps newline-rich chunk when provider sends equivalent whitespace variants', async () => {
+    streamEvents = [
+      { type: 'content', content: '| Metric | Value | | --- | --- |' },
+      { type: 'content', content: '| Metric | Value |\n| --- | --- |' },
+      { type: 'content', content: '\n| Total Exposure | £267.11 |' },
+    ];
+
+    const { result } = renderHook(() =>
+      useAgentChat({
+        mode: 'chat',
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.sendMessage('summarise as table');
+    });
+
+    const assistant = result.current.messages.find((m) => m.role === 'assistant');
+    expect(assistant).toBeTruthy();
+    expect(assistant?.content).toContain('| Metric | Value |\n| --- | --- |');
+    expect(assistant?.content).toContain('| Total Exposure | £267.11 |');
   });
 });

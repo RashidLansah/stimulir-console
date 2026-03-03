@@ -130,6 +130,22 @@ describe('ChatMessage', () => {
       expect(Boolean(thinking.compareDocumentPosition(prose as Node) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
       expect(Boolean((prose as Node).compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     });
+
+    it('does not duplicate reasoning row when thinking block is already active', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({
+            status: 'streaming',
+            content: '',
+            thinkingStartedAt: new Date().toISOString(),
+            activity: 'Reasoning',
+          })}
+          isStreaming
+        />
+      );
+      expect(screen.getByTestId('thinking-block')).toBeTruthy();
+      expect(screen.queryByText('Reasoning...')).toBeNull();
+    });
   });
 
   describe('error state', () => {
@@ -227,6 +243,16 @@ describe('ChatMessage', () => {
       const prose = container.querySelector('.chat-prose');
       expect(prose).toBeTruthy();
     });
+
+    it('repairs collapsed table rows before rendering markdown', () => {
+      const content =
+        '| Task | Amount | Status | Type | ------|------|------|------|Apple | £49.99 | pending | reconciliation |Supabase | £18.56 | needs_context | bookkeeping |';
+      const { container } = render(<ChatMessage message={makeMessage({ content })} />);
+      const table = container.querySelector('table');
+      expect(table).toBeTruthy();
+      expect(screen.getByText('Apple')).toBeTruthy();
+      expect(screen.getByText('Supabase')).toBeTruthy();
+    });
   });
 
   describe('artifact cards', () => {
@@ -273,6 +299,17 @@ describe('ChatMessage', () => {
       render(
         <ChatMessage
           message={makeMessage({ content, status: 'streaming', activity: 'Generating Artifact' })}
+          isStreaming
+          onOpenArtifact={vi.fn()}
+        />
+      );
+      expect(screen.getByText('Generated artifact')).toBeTruthy();
+    });
+
+    it('renders streaming fallback artifact card even before artifact markup arrives', () => {
+      render(
+        <ChatMessage
+          message={makeMessage({ content: 'Working on it…', status: 'streaming', activity: 'Generating Artifact' })}
           isStreaming
           onOpenArtifact={vi.fn()}
         />

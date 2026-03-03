@@ -172,6 +172,99 @@ export type BusinessAuditSettingsMutation = {
   growth_mode: AuditMode;
 };
 
+export type BillingScenario =
+  | 'scheduled'
+  | 'active'
+  | 'new'
+  | 'renew'
+  | 'upgrade'
+  | 'downgrade'
+  | 'cancel';
+
+export interface BillingProductProperties {
+  is_one_off?: boolean;
+  updateable?: boolean;
+  has_trial?: boolean;
+  [key: string]: unknown;
+}
+
+export interface BillingProductItem {
+  feature_id?: string | null;
+  usage_model?: string | null;
+  billing_units?: number | null;
+  included_usage?: number | string | null;
+  interval?: string | null;
+  price?: number | null;
+  tiers?: Array<{ amount?: number | string | null; [key: string]: unknown }>;
+  display?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface BillingProduct {
+  id: string;
+  name: string;
+  scenario?: BillingScenario;
+  properties?: BillingProductProperties;
+  items?: BillingProductItem[];
+  is_add_on?: boolean;
+  [key: string]: unknown;
+}
+
+export interface BillingOption {
+  feature_id: string;
+  quantity: number;
+}
+
+export interface BillingCheckoutResult {
+  url?: string | null;
+  scenario?: BillingScenario;
+  product?: BillingProduct;
+  current_product?: BillingProduct;
+  lines?: Record<string, unknown>[];
+  total?: number;
+  currency?: string;
+  next_cycle?: {
+    starts_at?: string;
+    [key: string]: unknown;
+  } | null;
+  [key: string]: unknown;
+}
+
+export interface BillingProductsResponse {
+  products: BillingProduct[];
+}
+
+export interface BillingCustomerResponse {
+  customer_id: string;
+  customer: Record<string, unknown>;
+}
+
+export interface BillingActionResponse {
+  url: string | null;
+  data: BillingCheckoutResult;
+}
+
+export interface BillingCheckoutRequest {
+  product_id: string;
+  product_ids?: string[];
+  success_url?: string;
+  options?: BillingOption[];
+  business_profile_id?: string;
+}
+
+export interface BillingAttachRequest {
+  product_id: string;
+  product_ids?: string[];
+  options?: BillingOption[];
+  business_profile_id?: string;
+}
+
+export interface BillingCancelRequest {
+  product_id: string;
+  cancel_immediately?: boolean;
+  business_profile_id?: string;
+}
+
 function normalizeAuditMode(value: unknown): AuditMode {
   return String(value || '').toLowerCase() === 'retro_video' ? 'retro_video' : 'timeline';
 }
@@ -628,6 +721,19 @@ export type BrowserContextTakeoverCompleteResponse = {
   resumed: boolean;
 };
 
+export type PendingBrowserContextRequest = {
+  id: string;
+  task_id: string;
+  business_profile_id: string;
+  domains: string[];
+  storage_types: string[];
+  status: string;
+  public_key?: string | null;
+  expires_at?: string | null;
+  needs_reauth?: boolean;
+  reauth_message?: string | null;
+};
+
 export async function startBrowserContextTakeover(
   requestId: string
 ): Promise<BrowserContextTakeoverStartResponse> {
@@ -650,6 +756,26 @@ export async function completeBrowserContextTakeover(
     body: JSON.stringify({
       context_metadata: contextMetadata,
     }),
+  });
+}
+
+export async function fetchPendingBrowserContextRequests(params: {
+  businessProfileId: string;
+}): Promise<PendingBrowserContextRequest[]> {
+  const qs = new URLSearchParams({
+    business_profile_id: params.businessProfileId,
+  });
+  const payload = (await authFetch(`/api/v1/browser-context/pending?${qs.toString()}`)) as {
+    requests?: PendingBrowserContextRequest[];
+  };
+  return Array.isArray(payload?.requests) ? payload.requests : [];
+}
+
+export async function markBrowserContextNeedsReauth(requestId: string): Promise<{ status: string; request_id: string }> {
+  const id = String(requestId || '').trim();
+  if (!id) throw new Error('Missing browser context request id');
+  return authFetch(`/api/v1/browser-context/${encodeURIComponent(id)}/mark-needs-reauth`, {
+    method: 'POST',
   });
 }
 
@@ -895,6 +1021,50 @@ export async function fetchBusinessProfiles(): Promise<BusinessProfile[]> {
   return authFetch('/api/v1/business-profiles/?limit=100');
 }
 
+export async function fetchBillingProducts(params?: {
+  businessProfileId?: string;
+}): Promise<BillingProduct[]> {
+  const qs = new URLSearchParams();
+  if (params?.businessProfileId) {
+    qs.set('business_profile_id', params.businessProfileId);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const payload = (await authFetch(`/api/v1/billing/products${suffix}`)) as BillingProductsResponse;
+  return Array.isArray(payload?.products) ? payload.products : [];
+}
+
+export async function fetchBillingCustomer(params?: {
+  businessProfileId?: string;
+}): Promise<BillingCustomerResponse> {
+  const qs = new URLSearchParams();
+  if (params?.businessProfileId) {
+    qs.set('business_profile_id', params.businessProfileId);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return authFetch(`/api/v1/billing/customer${suffix}`);
+}
+
+export async function billingCheckout(request: BillingCheckoutRequest): Promise<BillingActionResponse> {
+  return authFetch('/api/v1/billing/checkout', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
+export async function billingAttach(request: BillingAttachRequest): Promise<BillingActionResponse> {
+  return authFetch('/api/v1/billing/attach', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
+export async function billingCancel(request: BillingCancelRequest): Promise<BillingActionResponse> {
+  return authFetch('/api/v1/billing/cancel', {
+    method: 'POST',
+    body: JSON.stringify(request),
+  });
+}
+
 export async function fetchBusinessProfileStats(profileId: string): Promise<BusinessProfileStats> {
   return authFetch(`/api/v1/business-profiles/${encodeURIComponent(profileId)}/stats`);
 }
@@ -1042,14 +1212,35 @@ export async function simpleChatStream(params: {
     : '/api/v1/finance-chat';
   const url = `${API_URL}${base}/chat/stream`;
 
-  const dispatchDataLine = (dataStr: string): 'continue' | 'done' | 'error' => {
+  type SseDispatchResult = 'continue' | 'done' | 'error';
+  interface SseParseState {
+    lineBuffer: string;
+    eventName: string;
+    dataLines: string[];
+  }
+
+  const createSseParseState = (): SseParseState => ({
+    lineBuffer: '',
+    eventName: '',
+    dataLines: [],
+  });
+
+  const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
     if (dataStr.trim() === '[DONE]') {
       params.onDone();
       return 'done';
     }
 
     try {
-      const data = JSON.parse(dataStr.trim());
+      const decoded = JSON.parse(dataStr.trim());
+      const parsed =
+        decoded && typeof decoded === 'object' && !Array.isArray(decoded)
+          ? (decoded as Record<string, any>)
+          : {};
+      const data =
+        eventName && !String(parsed?.type || '').trim()
+          ? { ...parsed, type: eventName }
+          : parsed;
       const eventType = String(data?.type || '').trim().toLowerCase();
 
       if ((eventType === 'content' || eventType === 'text_delta' || eventType === 'text-delta') && (data.content ?? data.text)) {
@@ -1085,45 +1276,58 @@ export async function simpleChatStream(params: {
     }
   };
 
-  const consumeSseChunk = (
-    chunk: string,
-    buffer: string
-  ): { buffer: string; terminal: 'none' | 'done' | 'error' } => {
-    let nextBuffer = `${buffer}${chunk}`;
-    const lines = nextBuffer.split('\n');
-    nextBuffer = lines.pop() || '';
+  const consumeSseChunk = (chunk: string, state: SseParseState): SseDispatchResult => {
+    state.lineBuffer += chunk;
+    let cursor = 0;
 
-    for (const line of lines) {
-      const trimmedLine = line.trimStart();
-      if (!trimmedLine.startsWith('data:')) continue;
-      const dataStr = trimmedLine.slice(5).trimStart();
-      const state = dispatchDataLine(dataStr);
-      if (state === 'done') return { buffer: '', terminal: 'done' };
-      if (state === 'error') return { buffer: nextBuffer, terminal: 'error' };
-    }
-
-    return { buffer: nextBuffer, terminal: 'none' };
-  };
-
-  const fallbackToNonStreaming = async (fallbackReason: string) => {
-    try {
-      const response = await simpleChat(params.request);
-      if (response.success && typeof response.content === 'string') {
-        params.onChunk(String(response.content));
-        params.onDone();
-        return;
+    const flushFrame = (): SseDispatchResult => {
+      if (!state.dataLines.length) {
+        state.eventName = '';
+        return 'continue';
       }
-      params.onError(formatStrictErrorPayload(response as Record<string, any>, fallbackReason));
-    } catch (err: any) {
-      const error = new Error(
-        err?.message
-          ? `Non-stream fallback failed: ${String(err.message)}`
-          : 'Non-stream fallback failed'
-      );
-      (error as any).code = 'NON_STREAM_FALLBACK_FAILED';
-      throw error;
+      const payload = state.dataLines.join('\n');
+      const frameEventName = state.eventName || undefined;
+      state.dataLines = [];
+      state.eventName = '';
+      return dispatchDataLine(payload, frameEventName);
+    };
+
+    while (true) {
+      const newlineIndex = state.lineBuffer.indexOf('\n', cursor);
+      if (newlineIndex < 0) break;
+      let line = state.lineBuffer.slice(cursor, newlineIndex);
+      cursor = newlineIndex + 1;
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+
+      if (line === '') {
+        const result = flushFrame();
+        if (result !== 'continue') {
+          state.lineBuffer = state.lineBuffer.slice(cursor);
+          return result;
+        }
+        continue;
+      }
+      if (line.startsWith(':')) continue;
+
+      const colonIdx = line.indexOf(':');
+      const field = colonIdx >= 0 ? line.slice(0, colonIdx) : line;
+      let value = colonIdx >= 0 ? line.slice(colonIdx + 1) : '';
+      if (value.startsWith(' ')) value = value.slice(1);
+
+      if (field === 'event') {
+        state.eventName = value;
+        continue;
+      }
+      if (field === 'data') {
+        state.dataLines.push(value);
+      }
     }
+
+    state.lineBuffer = state.lineBuffer.slice(cursor);
+    return 'continue';
   };
+
+  const flushSseState = (state: SseParseState): SseDispatchResult => consumeSseChunk('\n\n', state);
 
   try {
     const token = await getAccessToken();
@@ -1147,58 +1351,39 @@ export async function simpleChatStream(params: {
     const reader = (response as any).body?.getReader?.();
     if (reader) {
       const decoder = new TextDecoder();
-      let buffer = '';
+      const sseState = createSseParseState();
 
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) {
+            const terminal = flushSseState(sseState);
+            if (terminal === 'done' || terminal === 'error') return;
             params.onDone();
             break;
           }
-          const parsed = consumeSseChunk(decoder.decode(value, { stream: true }), buffer);
-          buffer = parsed.buffer;
-          if (parsed.terminal === 'done' || parsed.terminal === 'error') return;
+          const terminal = consumeSseChunk(decoder.decode(value, { stream: true }), sseState);
+          if (terminal === 'done' || terminal === 'error') return;
         }
       } catch (err: any) {
         if (err?.name === 'AbortError') throw err;
-        const readError = String(err?.message || '').toLowerCase();
-        const shouldFallback =
-          /no response body reader/.test(readError) ||
-          /body stream already read/.test(readError) ||
-          /failed to read response body/.test(readError) ||
-          /network request failed/.test(readError) ||
-          /stream/.test(readError);
-        if (shouldFallback) {
-          try {
-            await fallbackToNonStreaming('Streaming temporarily unavailable. Retrying in non-stream mode.');
-            return;
-          } catch (fallbackErr: any) {
-            params.onError(
-              fallbackErr?.message ||
-                err?.message ||
-                'Streaming read failed'
-            );
-            return;
-          }
-        }
         params.onError(err?.message || 'Streaming read failed');
       }
       return;
     }
 
     if (typeof XMLHttpRequest === 'undefined') {
-      await fallbackToNonStreaming('Streaming temporarily unavailable. Retrying in non-stream mode.');
+      params.onError('Streaming unavailable on this platform (no fetch reader and no XMLHttpRequest support).');
       return;
     }
 
     await new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       let finished = false;
-      let buffer = '';
       let lastOffset = 0;
       let sawStreamBytes = false;
       let abortHandler: (() => void) | null = null;
+      const sseState = createSseParseState();
 
       const finalize = (cb: () => void, withReject?: unknown) => {
         if (finished) return;
@@ -1224,11 +1409,10 @@ export async function simpleChatStream(params: {
         const chunk = responseText.slice(lastOffset);
         sawStreamBytes = true;
         lastOffset = responseText.length;
-        const parsed = consumeSseChunk(chunk, buffer);
-        buffer = parsed.buffer;
-        if (parsed.terminal === 'done') {
+        const terminal = consumeSseChunk(chunk, sseState);
+        if (terminal === 'done') {
           finalize(() => undefined);
-        } else if (parsed.terminal === 'error') {
+        } else if (terminal === 'error') {
           finalize(() => undefined);
         }
       };
@@ -1247,9 +1431,12 @@ export async function simpleChatStream(params: {
         }
         if (xhr.readyState === XMLHttpRequest.DONE && !finished) {
           if (!sawStreamBytes) {
-            const noStreamErr = new Error('No stream payload received from server');
-            (noStreamErr as any).code = 'NO_STREAM_PAYLOAD';
-            finalize(() => undefined, noStreamErr);
+            finalize(() => params.onError('No stream payload received from server.'));
+            return;
+          }
+          const terminal = flushSseState(sseState);
+          if (terminal === 'done' || terminal === 'error') {
+            finalize(() => undefined);
             return;
           }
           finalize(() => params.onDone());
@@ -1291,26 +1478,6 @@ export async function simpleChatStream(params: {
     });
   } catch (err: any) {
     if (err?.name === 'AbortError') throw err;
-    const code = String(err?.code || '').trim();
-    if (
-      code === 'NO_STREAM_PAYLOAD' ||
-      code === 'STREAM_XHR_ERROR' ||
-      code === 'STREAM_XHR_TIMEOUT' ||
-      /no response body reader/i.test(String(err?.message || '')) ||
-      /streaming unavailable/i.test(String(err?.message || ''))
-    ) {
-      try {
-        await fallbackToNonStreaming('Streaming temporarily unavailable. Retrying in non-stream mode.');
-        return;
-      } catch (fallbackErr: any) {
-        params.onError(
-          fallbackErr?.message ||
-            err?.message ||
-            'Streaming request failed'
-        );
-        return;
-      }
-    }
     params.onError(err?.message || 'Streaming request failed');
   }
 }

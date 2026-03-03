@@ -1,0 +1,337 @@
+import apiClient from './client';
+
+export type BillingScenario =
+  | 'scheduled'
+  | 'active'
+  | 'new'
+  | 'renew'
+  | 'upgrade'
+  | 'downgrade'
+  | 'cancel';
+
+export interface BillingProductProperties {
+  is_one_off?: boolean;
+  updateable?: boolean;
+  has_trial?: boolean;
+  [key: string]: unknown;
+}
+
+export interface BillingProductItem {
+  feature_id?: string | null;
+  usage_model?: string | null;
+  billing_units?: number | null;
+  included_usage?: number | string | null;
+  interval?: string | null;
+  [key: string]: unknown;
+}
+
+export interface BillingProduct {
+  id: string;
+  name: string;
+  scenario?: BillingScenario;
+  properties?: BillingProductProperties;
+  items?: BillingProductItem[];
+  [key: string]: unknown;
+}
+
+export interface BillingOption {
+  feature_id: string;
+  quantity: number;
+}
+
+export interface BillingCheckoutLine {
+  [key: string]: unknown;
+}
+
+export interface BillingCheckoutResult {
+  url?: string | null;
+  scenario?: BillingScenario;
+  product?: BillingProduct;
+  current_product?: BillingProduct;
+  lines?: BillingCheckoutLine[];
+  total?: number;
+  currency?: string;
+  next_cycle?: {
+    starts_at?: string;
+    [key: string]: unknown;
+  } | null;
+  [key: string]: unknown;
+}
+
+export interface BillingProductsResponse {
+  products: BillingProduct[];
+}
+
+export interface BillingCustomerResponse {
+  customer_id: string;
+  customer: Record<string, unknown>;
+}
+
+export interface BillingActionResponse {
+  url: string | null;
+  data: BillingCheckoutResult;
+}
+
+export interface BillingCheckoutRequest {
+  product_id: string;
+  product_ids?: string[];
+  success_url?: string;
+  options?: BillingOption[];
+  business_profile_id?: string;
+}
+
+export interface BillingAttachRequest {
+  product_id: string;
+  product_ids?: string[];
+  options?: BillingOption[];
+  business_profile_id?: string;
+}
+
+export interface BillingCancelRequest {
+  product_id: string;
+  cancel_immediately?: boolean;
+  business_profile_id?: string;
+}
+
+export interface BillingAdminCustomerSnapshot {
+  customer_id: string;
+  has_customer?: boolean;
+  customer: Record<string, unknown>;
+  products: BillingProduct[];
+}
+
+export interface BillingAdminCustomerEvents {
+  customer_id: string;
+  feature_ids: string[];
+  events: Record<string, unknown>[];
+  total?: number | null;
+  limit: number;
+  offset: number;
+}
+
+export interface BillingUsageMetric {
+  value: number | string | null;
+  unlimited: boolean;
+  used?: number | null;
+  limit?: number | string | null;
+  remaining?: number | string | null;
+}
+
+export interface BillingAdminUsageTelemetryEntry {
+  scope: string;
+  subject_id: string;
+  customer_id: string;
+  name?: string | null;
+  email?: string | null;
+  role?: string | null;
+  has_customer: boolean;
+  active_products: string[];
+  features: Record<string, BillingUsageMetric>;
+  event_count: number;
+  event_total?: number | null;
+}
+
+export interface BillingAdminUsageTelemetry {
+  business_profile_id: string;
+  business_name: string;
+  feature_ids: string[];
+  business: BillingAdminUsageTelemetryEntry;
+  members: BillingAdminUsageTelemetryEntry[];
+}
+
+export interface BillingAdminPortalResponse {
+  customer_id: string;
+  url: string;
+}
+
+export interface BillingAdminCreateCustomerRequest {
+  name?: string;
+  email?: string;
+  fingerprint?: string;
+}
+
+export interface BillingAdminCreateCustomerResponse extends BillingAdminCustomerSnapshot {
+  created: boolean;
+}
+
+export const billingApi = {
+  listProducts: async (params?: { business_profile_id?: string }): Promise<BillingProduct[]> => {
+    const res = await apiClient.get('/api/v1/billing/products', { params });
+    const payload = res.data as BillingProductsResponse;
+    return Array.isArray(payload.products) ? payload.products : [];
+  },
+
+  getCustomer: async (params?: { business_profile_id?: string }): Promise<BillingCustomerResponse> => {
+    const res = await apiClient.get('/api/v1/billing/customer', { params });
+    return res.data as BillingCustomerResponse;
+  },
+
+  checkout: async (request: BillingCheckoutRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post('/api/v1/billing/checkout', request);
+    return res.data as BillingActionResponse;
+  },
+
+  attach: async (request: BillingAttachRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post('/api/v1/billing/attach', request);
+    return res.data as BillingActionResponse;
+  },
+
+  cancel: async (request: BillingCancelRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post('/api/v1/billing/cancel', request);
+    return res.data as BillingActionResponse;
+  },
+
+  adminGetCustomerSnapshot: async (customerId: string): Promise<BillingAdminCustomerSnapshot> => {
+    const res = await apiClient.get(`/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}`);
+    return res.data as BillingAdminCustomerSnapshot;
+  },
+
+  adminGetCustomerEvents: async (
+    customerId: string,
+    params?: { feature_id?: string[]; limit?: number; offset?: number },
+  ): Promise<BillingAdminCustomerEvents> => {
+    const res = await apiClient.get(`/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/events`, {
+      params,
+    });
+    return res.data as BillingAdminCustomerEvents;
+  },
+
+  adminGetBusinessUsageTelemetry: async (
+    businessProfileId: string,
+    params?: { feature_id?: string[]; events_limit?: number },
+  ): Promise<BillingAdminUsageTelemetry> => {
+    const res = await apiClient.get(
+      `/api/v1/billing/admin/business/${encodeURIComponent(businessProfileId)}/usage`,
+      { params },
+    );
+    return res.data as BillingAdminUsageTelemetry;
+  },
+
+  adminOpenCustomerPortal: async (
+    customerId: string,
+    payload?: { return_url?: string },
+  ): Promise<BillingAdminPortalResponse> => {
+    const res = await apiClient.post(
+      `/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/portal`,
+      payload || {},
+    );
+    return res.data as BillingAdminPortalResponse;
+  },
+
+  adminCreateCustomer: async (
+    customerId: string,
+    payload?: BillingAdminCreateCustomerRequest,
+  ): Promise<BillingAdminCreateCustomerResponse> => {
+    const res = await apiClient.post(
+      `/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/create`,
+      payload || {},
+    );
+    return res.data as BillingAdminCreateCustomerResponse;
+  },
+
+  adminCheckout: async (customerId: string, request: BillingCheckoutRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post(
+      `/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/checkout`,
+      request,
+    );
+    return res.data as BillingActionResponse;
+  },
+
+  adminAttach: async (customerId: string, request: BillingAttachRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post(
+      `/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/attach`,
+      request,
+    );
+    return res.data as BillingActionResponse;
+  },
+
+  adminCancel: async (customerId: string, request: BillingCancelRequest): Promise<BillingActionResponse> => {
+    const res = await apiClient.post(
+      `/api/v1/billing/admin/customer/${encodeURIComponent(customerId)}/cancel`,
+      request,
+    );
+    return res.data as BillingActionResponse;
+  },
+};
+
+const SCENARIO_TEXT: Record<string, string> = {
+  scheduled: 'Plan Scheduled',
+  active: 'Current Plan',
+  renew: 'Renew',
+  upgrade: 'Upgrade',
+  new: 'Enable',
+  downgrade: 'Downgrade',
+  cancel: 'Cancel Plan',
+};
+
+export const getPricingButtonText = (product: BillingProduct): string => {
+  const { scenario, properties } = product;
+  const { is_one_off, updateable, has_trial } = properties ?? {};
+
+  if (has_trial) return 'Start Trial';
+  if (scenario === 'active' && updateable) return 'Update';
+  if (scenario === 'new' && is_one_off) return 'Purchase';
+
+  return SCENARIO_TEXT[scenario ?? ''] ?? 'Enable Plan';
+};
+
+export const getConfirmationTexts = (
+  result: BillingCheckoutResult,
+): { title: string; message: string } => {
+  const product = result.product;
+  const currentProduct = result.current_product;
+  const scenario = product?.scenario;
+  const productName = product?.name || 'this plan';
+  const currentProductName = currentProduct?.name || 'your current plan';
+  const nextCycleDate = result.next_cycle?.starts_at
+    ? new Date(result.next_cycle.starts_at).toLocaleDateString()
+    : undefined;
+
+  const isRecurring = !product?.properties?.is_one_off;
+
+  if (scenario === 'new') {
+    return isRecurring
+      ? {
+          title: `Subscribe to ${productName}`,
+          message: `Subscribe to ${productName}. Charged immediately.`,
+        }
+      : {
+          title: `Purchase ${productName}`,
+          message: `Purchase ${productName}. Charged immediately.`,
+        };
+  }
+
+  const confirmationText: Record<string, { title: string; message: string }> = {
+    scheduled: {
+      title: 'Already Scheduled',
+      message: 'You already have this product scheduled.',
+    },
+    active: {
+      title: 'Already Active',
+      message: 'You are already subscribed to this product.',
+    },
+    renew: {
+      title: 'Renew',
+      message: `Renew your subscription to ${productName}.`,
+    },
+    upgrade: {
+      title: `Upgrade to ${productName}`,
+      message: `Upgrade to ${productName}. Your card will be charged immediately.`,
+    },
+    downgrade: {
+      title: `Downgrade to ${productName}`,
+      message: `${currentProductName} will be cancelled. ${productName} begins ${nextCycleDate ?? 'next cycle'}.`,
+    },
+    cancel: {
+      title: 'Cancel',
+      message: `Your subscription to ${currentProductName} will end ${nextCycleDate ?? 'at the end of cycle'}.`,
+    },
+  };
+
+  return (
+    confirmationText[scenario ?? ''] ?? {
+      title: 'Change Subscription',
+      message: 'You are about to change your subscription.',
+    }
+  );
+};

@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/hooks/useIsMobile';
 import { MobileBottomTabs } from '@/pages/mobile/components/MobileBottomTabs';
 import { useBusinessAiAccess } from '@/lib/hooks/useBusinessAiAccess';
+import { BillingPlansPanel } from '@/pages/Billing';
 import {
   Plus,
   Building2,
@@ -23,7 +24,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { PROVIDER_ICONS } from '@/lib/types/integration';
 
 interface ProfileStats {
@@ -49,6 +50,7 @@ interface BrowserContextRequestItem {
 }
 
 type EditorTab = 'general' | 'vendors' | 'workflows' | 'patterns' | 'team' | 'integrations';
+type ProfileViewTab = 'overview' | 'billing';
 
 export function BusinessProfiles() {
   const [profiles, setProfiles] = useState<BusinessProfile[]>([]);
@@ -61,11 +63,13 @@ export function BusinessProfiles() {
   const [isCreating, setIsCreating] = useState(false);
   const [editorTab, setEditorTab] = useState<EditorTab>('general');
   const [searchQuery, setSearchQuery] = useState('');
+  const [profileViewTab, setProfileViewTab] = useState<ProfileViewTab>('overview');
 
   const { addToast } = useToast();
   const isMobile = useIsMobile();
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const editorStateKey = 'stimulir:business_profiles_editor:v1';
   const [editorRestoreDone, setEditorRestoreDone] = useState(false);
   const { availableWorkspaceDomains, defaultWorkspace } = useBusinessAiAccess();
@@ -120,6 +124,16 @@ export function BusinessProfiles() {
   useEffect(() => {
     fetchProfiles();
   }, []);
+
+  useEffect(() => {
+    const requestedTab = searchParams.get('tab') === 'billing' ? 'billing' : 'overview';
+    setProfileViewTab(requestedTab);
+  }, [searchParams]);
+
+  useEffect(() => {
+    if (selectedProfile || profiles.length === 0) return;
+    void handleProfileSelect(profiles[0]);
+  }, [profiles, selectedProfile]);
 
   useEffect(() => {
     if (editorRestoreDone || profiles.length === 0) return;
@@ -283,6 +297,17 @@ export function BusinessProfiles() {
     navigate(resolveBasePath(), { replace: true });
   };
 
+  const setBusinessViewTab = (nextTab: ProfileViewTab) => {
+    setProfileViewTab(nextTab);
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextTab === 'billing') {
+      nextParams.set('tab', 'billing');
+    } else {
+      nextParams.delete('tab');
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-screen bg-background">
@@ -342,6 +367,12 @@ export function BusinessProfiles() {
             <div className="flex items-center gap-3">
               <BusinessSwitcher />
               <div className="h-6 w-px bg-border" />
+              <button
+                onClick={() => setBusinessViewTab('billing')}
+                className="flex items-center gap-2 px-4 py-2 border border-border text-foreground rounded-xl hover:bg-secondary transition-colors"
+              >
+                Billing
+              </button>
               <button
                 onClick={() => { setEditorTab('general'); setIsCreating(true); setIsEditorOpen(true); }}
                 className="flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition-colors"
@@ -410,7 +441,7 @@ export function BusinessProfiles() {
 
           {/* Right: Stats Panel */}
           <div className="flex-1">
-            {selectedProfile && selectedStats ? (
+            {selectedProfile ? (
               <motion.div
                 initial={{ opacity: 0, x: 20 }}
                 animate={{ opacity: 1, x: 0 }}
@@ -423,207 +454,248 @@ export function BusinessProfiles() {
                       <p className="text-sm text-muted-foreground truncate">{selectedProfile.industry}</p>
                     )}
                   </div>
+                  <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+                    <button
+                      onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
+                      className="w-full sm:w-auto px-4 py-2 border border-border rounded-xl hover:bg-secondary transition-colors font-semibold"
+                    >
+                      Edit Profile
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mb-5 flex items-center gap-2">
                   <button
-                    onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
-                    className="w-full sm:w-auto px-4 py-2 border border-border rounded-xl hover:bg-secondary transition-colors font-semibold"
+                    onClick={() => setBusinessViewTab('overview')}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
+                      profileViewTab === 'overview'
+                        ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                        : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
+                    )}
                   >
-                    Edit Profile
+                    Overview
+                  </button>
+                  <button
+                    onClick={() => setBusinessViewTab('billing')}
+                    className={cn(
+                      'rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
+                      profileViewTab === 'billing'
+                        ? 'bg-accent text-foreground ring-1 ring-primary/25'
+                        : 'text-muted-foreground hover:bg-secondary/60 hover:text-foreground',
+                    )}
+                  >
+                    Billing
                   </button>
                 </div>
 
-                {/* Stats Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-5 sm:mb-6">
-                  <StatCard
-                    label="Total Tasks"
-                    value={selectedStats.total_tasks}
-                    icon={<Activity className="w-5 h-5" />}
-                    color="blue"
+                {profileViewTab === 'billing' ? (
+                  <BillingPlansPanel
+                    embedded
+                    businessProfileId={selectedProfile.id}
+                    businessProfileName={selectedProfile.name}
                   />
-                  <StatCard
-                    label="Approved"
-                    value={selectedStats.approved_tasks}
-                    icon={<TrendingUp className="w-5 h-5" />}
-                    color="green"
-                  />
-                  <StatCard
-                    label="Avg Confidence"
-                    value={`${selectedStats.avg_confidence}%`}
-                    icon={<PieChart className="w-5 h-5" />}
-                    color="purple"
-                  />
-                  <StatCard
-                    label="Verification Rate"
-                    value={`${Math.round(selectedStats.verification_rate * 100)}%`}
-                    icon={<Activity className="w-5 h-5" />}
-                    color="orange"
-                  />
-                </div>
+                ) : !selectedStats ? (
+                  <div className="rounded-xl border border-border bg-secondary/20 p-4 text-sm text-muted-foreground">
+                    Loading profile metrics…
+                  </div>
+                ) : (
+                  <>
+                    {/* Stats Grid */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mb-5 sm:mb-6">
+                      <StatCard
+                        label="Total Tasks"
+                        value={selectedStats.total_tasks}
+                        icon={<Activity className="w-5 h-5" />}
+                        color="blue"
+                      />
+                      <StatCard
+                        label="Approved"
+                        value={selectedStats.approved_tasks}
+                        icon={<TrendingUp className="w-5 h-5" />}
+                        color="green"
+                      />
+                      <StatCard
+                        label="Avg Confidence"
+                        value={`${selectedStats.avg_confidence}%`}
+                        icon={<PieChart className="w-5 h-5" />}
+                        color="purple"
+                      />
+                      <StatCard
+                        label="Verification Rate"
+                        value={`${Math.round(selectedStats.verification_rate * 100)}%`}
+                        icon={<Activity className="w-5 h-5" />}
+                        color="orange"
+                      />
+                    </div>
 
-                {/* Top Vendors & Categories */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
-                  <div>
-                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                      Top Vendors
-                    </h3>
-                    {selectedStats.top_vendors.length > 0 ? (
-                      <div className="space-y-2">
-                        {selectedStats.top_vendors.map((vendor, i) => (
-                          <div key={vendor.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
-                            <span className="text-sm font-medium truncate">{vendor.name}</span>
-                            <span className="text-xs text-muted-foreground">{vendor.count} tasks</span>
+                    {/* Top Vendors & Categories */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
+                      <div>
+                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                          Top Vendors
+                        </h3>
+                        {selectedStats.top_vendors.length > 0 ? (
+                          <div className="space-y-2">
+                            {selectedStats.top_vendors.map((vendor) => (
+                              <div key={vendor.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
+                                <span className="text-sm font-medium truncate">{vendor.name}</span>
+                                <span className="text-xs text-muted-foreground">{vendor.count} tasks</span>
+                              </div>
+                            ))}
                           </div>
-                        ))}
+                        ) : (
+                          <p className="text-sm text-muted-foreground">No vendors yet</p>
+                        )}
                       </div>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">No vendors yet</p>
-                    )}
-                  </div>
 
-                  <div>
-                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                      Top Categories
-                    </h3>
-                    {selectedStats.top_categories.length > 0 ? (
-                      <div className="space-y-2">
-                        {selectedStats.top_categories.map((cat, i) => (
-                          <div key={cat.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
-                            <span className="text-sm font-medium truncate">{cat.name}</span>
-                            <span className="text-xs text-muted-foreground">{cat.count} tasks</span>
+                      <div>
+                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                          Top Categories
+                        </h3>
+                        {selectedStats.top_categories.length > 0 ? (
+                          <div className="space-y-2">
+                            {selectedStats.top_categories.map((cat) => (
+                              <div key={cat.name} className="flex items-center justify-between gap-3 px-3 py-2 bg-secondary/50 rounded-lg">
+                                <span className="text-sm font-medium truncate">{cat.name}</span>
+                                <span className="text-xs text-muted-foreground">{cat.count} tasks</span>
+                              </div>
+                            ))}
                           </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">No categories yet</p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Task Distribution */}
-                <div className="mt-6 pt-6 border-t border-border">
-                  <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
-                    Task Distribution
-                  </h3>
-                  <div className="flex items-center gap-2">
-                    {selectedStats.total_tasks > 0 && (
-                      <>
-                        <div
-                          className="h-3 bg-yellow-500 rounded-l-full"
-                          style={{ width: `${(selectedStats.pending_tasks / selectedStats.total_tasks) * 100}%` }}
-                          title={`Pending: ${selectedStats.pending_tasks}`}
-                        />
-                        <div
-                          className="h-3 bg-green-500"
-                          style={{ width: `${(selectedStats.approved_tasks / selectedStats.total_tasks) * 100}%` }}
-                          title={`Approved: ${selectedStats.approved_tasks}`}
-                        />
-                        <div
-                          className="h-3 bg-red-500"
-                          style={{ width: `${(selectedStats.rejected_tasks / selectedStats.total_tasks) * 100}%` }}
-                          title={`Rejected: ${selectedStats.rejected_tasks}`}
-                        />
-                        <div
-                          className="h-3 bg-blue-500 rounded-r-full"
-                          style={{ width: `${(selectedStats.needs_context_tasks / selectedStats.total_tasks) * 100}%` }}
-                          title={`Needs Context: ${selectedStats.needs_context_tasks}`}
-                        />
-                      </>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground">
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-yellow-500 rounded-full" /> Pending</span>
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-green-500 rounded-full" /> Approved</span>
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-red-500 rounded-full" /> Rejected</span>
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-blue-500 rounded-full" /> Needs Context</span>
-                  </div>
-                </div>
-
-                {/* Accounting Integration Quick View */}
-                <div className="mt-6 pt-6 border-t border-border">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
-                      Accounting Integration
-                    </h3>
-                    <button
-                      onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
-                      className="text-xs text-primary hover:underline"
-                    >
-                      Manage →
-                    </button>
-                  </div>
-
-                  {selectedProfile.integration ? (
-                    <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
-                      {PROVIDER_ICONS[selectedProfile.integration.provider] ? (
-                        <img
-                          src={PROVIDER_ICONS[selectedProfile.integration.provider]}
-                          alt={selectedProfile.integration.provider}
-                          className="w-8 h-8 rounded"
-                        />
-                      ) : (
-                        <Link2 className="w-6 h-6 text-green-600" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium truncate capitalize">
-                          {selectedProfile.integration.tenant_name || selectedProfile.integration.provider}
-                        </p>
-                        <p className="text-xs text-green-600 flex items-center gap-1">
-                          <CheckCircle2 className="w-3 h-3" /> Connected
-                        </p>
+                        ) : (
+                          <p className="text-sm text-muted-foreground">No categories yet</p>
+                        )}
                       </div>
                     </div>
-                  ) : (
-                    <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg border border-dashed border-border">
-                      <Link2Off className="w-6 h-6 text-muted-foreground/50" />
-                      <p className="text-sm text-muted-foreground">No integration connected</p>
+
+                    {/* Task Distribution */}
+                    <div className="mt-6 pt-6 border-t border-border">
+                      <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
+                        Task Distribution
+                      </h3>
+                      <div className="flex items-center gap-2">
+                        {selectedStats.total_tasks > 0 && (
+                          <>
+                            <div
+                              className="h-3 bg-yellow-500 rounded-l-full"
+                              style={{ width: `${(selectedStats.pending_tasks / selectedStats.total_tasks) * 100}%` }}
+                              title={`Pending: ${selectedStats.pending_tasks}`}
+                            />
+                            <div
+                              className="h-3 bg-green-500"
+                              style={{ width: `${(selectedStats.approved_tasks / selectedStats.total_tasks) * 100}%` }}
+                              title={`Approved: ${selectedStats.approved_tasks}`}
+                            />
+                            <div
+                              className="h-3 bg-red-500"
+                              style={{ width: `${(selectedStats.rejected_tasks / selectedStats.total_tasks) * 100}%` }}
+                              title={`Rejected: ${selectedStats.rejected_tasks}`}
+                            />
+                            <div
+                              className="h-3 bg-blue-500 rounded-r-full"
+                              style={{ width: `${(selectedStats.needs_context_tasks / selectedStats.total_tasks) * 100}%` }}
+                              title={`Needs Context: ${selectedStats.needs_context_tasks}`}
+                            />
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground">
+                        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-yellow-500 rounded-full" /> Pending</span>
+                        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-green-500 rounded-full" /> Approved</span>
+                        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-red-500 rounded-full" /> Rejected</span>
+                        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-blue-500 rounded-full" /> Needs Context</span>
+                      </div>
                     </div>
-                  )}
-                </div>
 
-                {/* Browser Context */}
-                <div className="mt-6 pt-6 border-t border-border">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
-                      Browser Context
-                    </h3>
-                    <button
-                      onClick={() => selectedProfile && fetchBrowserContextRequests(selectedProfile.id)}
-                      className="text-xs text-primary hover:underline"
-                    >
-                      Refresh →
-                    </button>
-                  </div>
+                    {/* Accounting Integration Quick View */}
+                    <div className="mt-6 pt-6 border-t border-border">
+                      <div className="flex items-center justify-between mb-3">
+                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                          Accounting Integration
+                        </h3>
+                        <button
+                          onClick={() => { setEditorTab('general'); setIsCreating(false); setIsEditorOpen(true); }}
+                          className="text-xs text-primary hover:underline"
+                        >
+                          Manage →
+                        </button>
+                      </div>
 
-                  {contextLoading ? (
-                    <p className="text-sm text-muted-foreground">Loading browser context…</p>
-                  ) : contextRequests.length > 0 ? (
-                    <div className="space-y-3">
-                      {contextRequests.map((req) => (
-                        <div key={req.id} className="p-3 border border-border rounded-lg bg-secondary/30">
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <p className="text-sm font-medium">{req.needs_reauth ? 'Needs reauth' : 'Pending context'}</p>
-                              <p className="text-xs text-muted-foreground">Domains: {req.domains.join(', ')}</p>
-                            </div>
-                            <button
-                              onClick={() => handleMarkReauth(req.id)}
-                              className="px-3 py-1.5 text-xs border border-border rounded-lg hover:bg-secondary transition-colors"
-                            >
-                              Mark reauth
-                            </button>
-                          </div>
-                          <div className="text-xs text-muted-foreground mt-2">
-                            Expires: {new Date(req.expires_at).toLocaleString()}
-                          </div>
-                          {req.reauth_message && (
-                            <div className="text-xs text-amber-600 mt-1">{req.reauth_message}</div>
+                      {selectedProfile.integration ? (
+                        <div className="flex items-center gap-3 p-3 bg-green-50 dark:bg-green-950/30 rounded-lg border border-green-200 dark:border-green-800">
+                          {PROVIDER_ICONS[selectedProfile.integration.provider] ? (
+                            <img
+                              src={PROVIDER_ICONS[selectedProfile.integration.provider]}
+                              alt={selectedProfile.integration.provider}
+                              className="w-8 h-8 rounded"
+                            />
+                          ) : (
+                            <Link2 className="w-6 h-6 text-green-600" />
                           )}
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-medium truncate capitalize">
+                              {selectedProfile.integration.tenant_name || selectedProfile.integration.provider}
+                            </p>
+                            <p className="text-xs text-green-600 flex items-center gap-1">
+                              <CheckCircle2 className="w-3 h-3" /> Connected
+                            </p>
+                          </div>
                         </div>
-                      ))}
+                      ) : (
+                        <div className="flex items-center gap-3 p-3 bg-secondary/30 rounded-lg border border-dashed border-border">
+                          <Link2Off className="w-6 h-6 text-muted-foreground/50" />
+                          <p className="text-sm text-muted-foreground">No integration connected</p>
+                        </div>
+                      )}
                     </div>
-                  ) : (
-                    <p className="text-sm text-muted-foreground">No active context requests.</p>
-                  )}
-                </div>
+
+                    {/* Browser Context */}
+                    <div className="mt-6 pt-6 border-t border-border">
+                      <div className="flex items-center justify-between mb-3">
+                        <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">
+                          Browser Context
+                        </h3>
+                        <button
+                          onClick={() => selectedProfile && fetchBrowserContextRequests(selectedProfile.id)}
+                          className="text-xs text-primary hover:underline"
+                        >
+                          Refresh →
+                        </button>
+                      </div>
+
+                      {contextLoading ? (
+                        <p className="text-sm text-muted-foreground">Loading browser context…</p>
+                      ) : contextRequests.length > 0 ? (
+                        <div className="space-y-3">
+                          {contextRequests.map((req) => (
+                            <div key={req.id} className="p-3 border border-border rounded-lg bg-secondary/30">
+                              <div className="flex items-center justify-between">
+                                <div>
+                                  <p className="text-sm font-medium">{req.needs_reauth ? 'Needs reauth' : 'Pending context'}</p>
+                                  <p className="text-xs text-muted-foreground">Domains: {req.domains.join(', ')}</p>
+                                </div>
+                                <button
+                                  onClick={() => handleMarkReauth(req.id)}
+                                  className="px-3 py-1.5 text-xs border border-border rounded-lg hover:bg-secondary transition-colors"
+                                >
+                                  Mark reauth
+                                </button>
+                              </div>
+                              <div className="text-xs text-muted-foreground mt-2">
+                                Expires: {new Date(req.expires_at).toLocaleString()}
+                              </div>
+                              {req.reauth_message && (
+                                <div className="text-xs text-amber-600 mt-1">{req.reauth_message}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">No active context requests.</p>
+                      )}
+                    </div>
+                  </>
+                )}
               </motion.div>
             ) : (
               <div className="bg-card border border-border rounded-xl p-12 text-center">

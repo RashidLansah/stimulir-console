@@ -204,5 +204,10 @@ jobs:
 
       - name: Roll ECS services to immutable image tag
         run: |
+          set -euo pipefail
           terraform -chdir="infra/terraform/env/${TARGET_ENV}" init -reconfigure
-          terraform -chdir="infra/terraform/env/${TARGET_ENV}" apply -auto-approve -var "image_tag=${IMAGE_TAG}"
+          EXTRA_ARGS=()
+          if [ "${TARGET_ENV}" = "prod" ]; then
+            EXTRA_ARGS+=(-var "execution_engine_enable_tool_sidecars=true")
+          fi
+          terraform -chdir="infra/terraform/env/${TARGET_ENV}" apply -auto-approve -var "image_tag=${IMAGE_TAG}" "${EXTRA_ARGS[@]}"

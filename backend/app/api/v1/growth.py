@@ -35,6 +35,11 @@ from app.services.response_quality_gate import (
 )
 from app.services.llm_runtime import redact_reasoning_text
 from app.services.workspace_tool_runtime_orchestrator import workspace_tool_runtime_orchestrator
+from app.services.credit_meter import (
+    guard_cloud_query_credits,
+    prepare_cloud_query_charge,
+    track_cloud_query_credits,
+)
 from app.models.growth import (
     GrowthProject,
     GrowthTopic,
@@ -6790,6 +6795,28 @@ async def chat_completion(
     """
     logger.info(f"Chat request received: mode={request.mode}, messages={len(request.messages)}")
     trace_id = f"growth-chat-{uuid.uuid4().hex[:16]}"
+    charge = prepare_cloud_query_charge(
+        context=request.context,
+        current_user=current_user,
+        model=None,
+    )
+    billing_error = await guard_cloud_query_credits(
+        charge=charge,
+        on_check_error=lambda exc: _build_growth_chat_error(
+            error=f"Billing check failed: {exc.message}",
+            error_code="billing_check_failed",
+            model=None,
+            trace_id=trace_id,
+        ),
+        on_limit_reached=lambda reason: _build_growth_chat_error(
+            error=reason,
+            error_code="billing_limit_reached",
+            model=None,
+            trace_id=trace_id,
+        ),
+    )
+    if billing_error:
+        return billing_error
 
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]
@@ -6910,6 +6937,11 @@ async def chat_completion(
             final_content = chat_part
             if artifact:
                 final_content = f"{chat_part}\n\n{_serialize_artifact_block(artifact)}".strip()
+
+            await track_cloud_query_credits(
+                charge=charge,
+                route_label="growth_chat",
+            )
 
             return ChatResponse(
                 success=True,
@@ -7042,49 +7074,6 @@ async def chat_completion_stream(
         context=request.context,
     )
     if lane_decision.use_sandbox:
-        async def _llm_fallback_stream():
-            llm_fallback = get_growth_llm()
-            if not llm_fallback.is_configured():
-                error_msg = "LLM unavailable: HYBRIE provider is not configured."
-                yield f"data: {json.dumps(_build_growth_sse_error(error=error_msg, error_code='llm_unavailable', model='unavailable', trace_id=trace_id))}\n\n"
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                return
-
-            model_name = getattr(llm_fallback, "model", None) or "unknown"
-            yield f"data: {json.dumps({'type': 'status', 'status': 'starting', 'lane': 'llm'})}\n\n"
-            yield f"data: {json.dumps({'type': 'phase', 'phase': 'analyzing', 'lane': 'llm'})}\n\n"
-            yield f"data: {json.dumps({'type': 'phase', 'phase': 'writing'})}\n\n"
-            reasoning_started = False
-            async for chunk in llm_fallback.generate_stream(
-                prompt=prompt,
-                system_prompt=chat_system_prompt,
-                temperature=0.5,
-                max_tokens=MAX_OUTPUT_TOKENS,
-            ):
-                if str(chunk.get("type") or "") == "content":
-                    if str(chunk.get("content_kind") or "").strip().lower() == "reasoning":
-                        delta = redact_reasoning_text(str(chunk.get("content") or ""))
-                        if delta:
-                            if not reasoning_started:
-                                reasoning_started = True
-                                yield f"data: {json.dumps({'type': 'reasoning_start'})}\n\n"
-                            yield f"data: {json.dumps({'type': 'reasoning_delta', 'reasoning': delta})}\n\n"
-                        continue
-                    content = str(chunk.get("content") or "")
-                    if content:
-                        yield f"data: {json.dumps({'type': 'content', 'content': content})}\n\n"
-                    continue
-                if str(chunk.get("type") or "") == "error":
-                    reason = str(chunk.get("error") or "LLM fallback failed")
-                    yield f"data: {json.dumps(_build_growth_sse_error(error=reason, error_code='llm_generation_failed', model=model_name, trace_id=trace_id))}\n\n"
-                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                    return
-
-            if reasoning_started:
-                yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
-            yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
         return StreamingResponse(
             workspace_tool_runtime_orchestrator.stream_chat_turn(
                 domain="growth",
@@ -7093,395 +7082,16 @@ async def chat_completion_stream(
                 system_prompt=chat_system_prompt,
                 db=db,
                 current_user=current_user,
-                llm_fallback_factory=_llm_fallback_stream if lane_decision.mode == "auto" else None,
             ),
             media_type="text/event-stream",
             headers=sse_headers,
         )
+    async def _sandbox_required_stream():
+        yield f"data: {json.dumps({'type': 'error', 'error': 'Sandbox lane is required for growth chat. Enable sandbox and retry.', 'error_code': 'sandbox_required'})}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        yield "data: [DONE]\n\n"
 
-    async def generate_stream():
-        """Generator that yields SSE events with keepalive and timeouts."""
-        import asyncio
-        import time
-
-        keepalive_seconds = STREAM_KEEPALIVE_SECONDS
-        first_activity_timeout_seconds = STREAM_FIRST_ACTIVITY_TIMEOUT_SECONDS
-        total_timeout_seconds = STREAM_TOTAL_TIMEOUT_SECONDS
-        started_at = time.monotonic()
-        saw_provider_activity = False
-
-        # First byte immediately.
-        yield f"data: {json.dumps({'type': 'status', 'status': 'starting'})}\n\n"
-        yield f"data: {json.dumps({'type': 'phase', 'phase': 'analyzing'})}\n\n"
-
-        queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
-        accumulated = ""
-        streamed_visible = ""
-        reasoning_started = False
-        reasoning_done_emitted = False
-        writing_phase_emitted = False
-        artifact_stream_meta: Optional[Dict[str, Any]] = None
-        artifact_stream_preview = ""
-        require_artifact = initial_require_artifact
-        preferred_type = initial_preferred_type
-        stream_model = getattr(llm, "model", None) or "unknown"
-        terminated_early = False
-
-        async def _producer():
-            try:
-                async for chunk in llm.generate_stream(
-                    prompt=prompt,
-                    system_prompt=chat_system_prompt,
-                    temperature=0.5,
-                    max_tokens=MAX_OUTPUT_TOKENS,
-                ):
-                    await queue.put(chunk)
-            finally:
-                await queue.put(None)
-
-        producer_task = asyncio.create_task(_producer())
-
-        async def _cancel(
-            reason: str,
-            *,
-            error_code: str,
-            quality_failures: Optional[List[QualityFailureCode]] = None,
-        ):
-            if not producer_task.done():
-                producer_task.cancel()
-                try:
-                    await producer_task
-                except Exception:
-                    pass
-            yield f"data: {json.dumps(_build_growth_sse_error(error=reason, error_code=error_code, model=stream_model, trace_id=trace_id, quality_failures=quality_failures))}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        try:
-            while True:
-                now = time.monotonic()
-                if now - started_at > total_timeout_seconds:
-                    terminated_early = True
-                    async for line in _cancel("Request timed out (server). Please retry.", error_code="stream_timeout"):
-                        yield line
-                    return
-
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
-                except asyncio.TimeoutError:
-                    yield f"data: {json.dumps({'type': 'ping'})}\n\n"
-                    if not saw_provider_activity and (time.monotonic() - started_at) > first_activity_timeout_seconds:
-                        terminated_early = True
-                        async for line in _cancel("No response from AI service (timeout). Please retry.", error_code="stream_timeout"):
-                            yield line
-                        return
-                    continue
-
-                if item is None:
-                    break
-
-                chunk = item
-                chunk_type = chunk.get("type")
-
-                if chunk_type == "content" and chunk.get("content"):
-                    saw_provider_activity = True
-                    if chunk.get("content_kind") == "reasoning":
-                        reasoning_delta = redact_reasoning_text(str(chunk.get("content") or ""))
-                        if reasoning_delta:
-                            if not reasoning_started:
-                                reasoning_started = True
-                                yield f"data: {json.dumps({'type': 'reasoning_start'})}\n\n"
-                            yield f"data: {json.dumps({'type': 'reasoning_delta', 'reasoning': reasoning_delta})}\n\n"
-                        continue
-
-                    accumulated += chunk.get("content")
-
-                    visible = strip_artifact_markup_for_stream(accumulated)
-                    if require_artifact:
-                        visible = truncate_visible_at_first_angle_bracket(visible)
-                        visible = strip_meta_lines(visible)
-                        if looks_like_html_style_fragment(visible):
-                            visible = ""
-
-                    if visible.startswith(streamed_visible):
-                        delta = visible[len(streamed_visible) :]
-                    else:
-                        delta = ""
-                    streamed_visible = visible
-
-                    if delta:
-                        if reasoning_started and not reasoning_done_emitted:
-                            reasoning_done_emitted = True
-                            yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
-                        if not writing_phase_emitted:
-                            writing_phase_emitted = True
-                            yield f"data: {json.dumps({'type': 'phase', 'phase': 'writing'})}\n\n"
-                        yield f"data: {json.dumps({'type': 'content', 'content': delta})}\n\n"
-
-                    continue
-
-                if chunk_type == "error":
-                    reason = chunk.get("error") or "Streaming error"
-                    terminated_early = True
-                    async for line in _cancel(reason, error_code="llm_generation_failed"):
-                        yield line
-                    return
-        except Exception as e:
-            logger.exception(f"Streaming error: {e}")
-            yield f"data: {json.dumps(_build_growth_sse_error(error=str(e), error_code='internal_error', model=stream_model, trace_id=trace_id))}\n\n"
-        finally:
-            if not producer_task.done():
-                producer_task.cancel()
-                try:
-                    await producer_task
-                except Exception:
-                    pass
-            if terminated_early:
-                return
-            if accumulated.strip():
-                if reasoning_started and not reasoning_done_emitted:
-                    reasoning_done_emitted = True
-                    yield f"data: {json.dumps({'type': 'reasoning_done'})}\n\n"
-                chat_part = strip_artifact_markup_for_stream(accumulated).strip()
-                if require_artifact:
-                    chat_part = truncate_visible_at_first_angle_bracket(chat_part).strip()
-                    chat_part = strip_meta_lines(chat_part)
-                    if looks_like_html_style_fragment(chat_part):
-                        chat_part = ""
-                artifact: Optional[Dict[str, Any]] = None
-
-                if require_artifact:
-                    # Ensure chat lane remains visible before artifact lane starts.
-                    if chat_part and not streamed_visible.strip():
-                        streamed_visible = chat_part
-                        yield f"data: {json.dumps({'type': 'content', 'content': chat_part})}\n\n"
-                    elif chat_part and chat_part.startswith(streamed_visible):
-                        tail_delta = chat_part[len(streamed_visible) :]
-                        if tail_delta:
-                            streamed_visible = chat_part
-                            yield f"data: {json.dumps({'type': 'content', 'content': tail_delta})}\n\n"
-                    elif chat_part and chat_part.strip() != streamed_visible.strip():
-                        rewritten_delta = chat_part if not streamed_visible.strip() else f"\n\n{chat_part}"
-                        streamed_visible = f"{streamed_visible}{rewritten_delta}" if streamed_visible else rewritten_delta
-                        yield f"data: {json.dumps({'type': 'content', 'content': rewritten_delta})}\n\n"
-
-                    yield f"data: {json.dumps({'type': 'phase', 'phase': 'tooling'})}\n\n"
-                    yield f"data: {json.dumps({'type': 'phase', 'phase': 'validating_artifact'})}\n\n"
-                    artifact_stream_meta = {
-                        "identifier": "generated-artifact",
-                        "title": "Generated artifact",
-                        "type": preferred_type,
-                    }
-                    yield f"data: {json.dumps({'type': 'artifact_start', 'artifact': artifact_stream_meta})}\n\n"
-
-                    artifact_prompt = (
-                        f"{prompt or last_user_message}\n\n"
-                        "<chat_response>\n"
-                        f"{chat_part}\n"
-                        "</chat_response>\n"
-                        "Generate the final reusable artifact only."
-                    )
-                    artifact_stream_payload = ""
-                    artifact_stream_preview = ""
-                    artifact_stream_visible = ""
-                    artifact_stream_had_content = False
-                    artifact_no_streamable = False
-                    try:
-                        async for artifact_chunk in llm.generate_stream(
-                            prompt=artifact_prompt,
-                            system_prompt=artifact_system_prompt or chat_system_prompt,
-                            temperature=0.5,
-                            max_tokens=MAX_OUTPUT_TOKENS,
-                        ):
-                            chunk_type = artifact_chunk.get("type")
-                            if chunk_type == "content" and artifact_chunk.get("content"):
-                                artifact_stream_had_content = True
-                                if artifact_chunk.get("content_kind") == "reasoning":
-                                    artifact_reasoning = redact_reasoning_text(
-                                        str(artifact_chunk.get("content") or "")
-                                    )
-                                    if artifact_reasoning:
-                                        yield (
-                                            "data: "
-                                            + json.dumps(
-                                                {
-                                                    "type": "reasoning_delta",
-                                                    "reasoning": artifact_reasoning,
-                                                }
-                                            )
-                                            + "\n\n"
-                                        )
-                                    continue
-
-                                artifact_stream_payload += str(artifact_chunk.get("content") or "")
-                                preview_candidates = extract_artifacts_from_text(artifact_stream_payload)
-                                preview_artifact = (
-                                    preview_candidates[0]
-                                    if preview_candidates
-                                    else _extract_unclosed_artifact_from_text(artifact_stream_payload)
-                                )
-                                if not preview_artifact:
-                                    raw_visible = strip_artifact_markup_for_stream(artifact_stream_payload)
-                                    if raw_visible.startswith(artifact_stream_visible):
-                                        artifact_delta = raw_visible[len(artifact_stream_visible) :]
-                                    else:
-                                        artifact_delta = raw_visible
-                                    if artifact_delta:
-                                        artifact_stream_visible = raw_visible
-                                        yield (
-                                            "data: "
-                                            + json.dumps(
-                                                {
-                                                    "type": "artifact_delta",
-                                                    "artifact": {
-                                                        **(artifact_stream_meta or {}),
-                                                        "content": artifact_delta,
-                                                    },
-                                                }
-                                            )
-                                            + "\n\n"
-                                        )
-                                    continue
-
-                                preview_meta = {
-                                    "id": preview_artifact.get("id"),
-                                    "identifier": preview_artifact.get("identifier")
-                                    or preview_artifact.get("id")
-                                    or (artifact_stream_meta or {}).get("identifier")
-                                    or "generated-artifact",
-                                    "title": preview_artifact.get("title")
-                                    or (artifact_stream_meta or {}).get("title")
-                                    or "Generated artifact",
-                                    "type": preview_artifact.get("type")
-                                    or (artifact_stream_meta or {}).get("type")
-                                    or preferred_type,
-                                }
-                                artifact_stream_meta = preview_meta
-                                preview_content = str(preview_artifact.get("content") or "")
-                                if not preview_content:
-                                    continue
-                                if preview_content.startswith(artifact_stream_preview):
-                                    artifact_delta = preview_content[len(artifact_stream_preview) :]
-                                else:
-                                    artifact_delta = preview_content
-                                if artifact_delta:
-                                    artifact_stream_preview = preview_content
-                                    artifact_stream_visible = preview_content
-                                    yield (
-                                        "data: "
-                                        + json.dumps(
-                                            {
-                                                "type": "artifact_delta",
-                                                "artifact": {
-                                                    **(artifact_stream_meta or {}),
-                                                    "content": artifact_delta,
-                                                },
-                                            }
-                                        )
-                                        + "\n\n"
-                                    )
-                                continue
-
-                            if chunk_type == "error":
-                                reason = str(artifact_chunk.get("error") or "Artifact streaming error")
-                                if reason == "No streamable content received from provider":
-                                    artifact_no_streamable = True
-                                    continue
-                                yield f"data: {json.dumps(_build_growth_sse_error(error=reason, error_code='llm_generation_failed', model=stream_model, trace_id=trace_id))}\n\n"
-                                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                                return
-                    except Exception as artifact_exc:
-                        yield f"data: {json.dumps(_build_growth_sse_error(error=str(artifact_exc), error_code='llm_generation_failed', model=stream_model, trace_id=trace_id))}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                        return
-
-                    if not artifact_stream_payload.strip() and not artifact_stream_had_content:
-                        error_msg = (
-                            "Artifact generation failed: no streamable content."
-                            + (" Provider emitted reasoning-only stream." if artifact_no_streamable else "")
-                        )
-                        yield f"data: {json.dumps(_build_growth_sse_error(error=error_msg, error_code='llm_generation_failed', model=stream_model, trace_id=trace_id))}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                        return
-
-                    raw_artifacts = extract_artifacts_from_text(artifact_stream_payload)
-                    parsed_candidate = raw_artifacts[0] if raw_artifacts else None
-                    parsed_body = str((parsed_candidate or {}).get("content") or "").strip()
-                    raw_visible_body = strip_artifact_markup_for_stream(artifact_stream_payload).strip()
-                    artifact_body = parsed_body or raw_visible_body
-                    if not artifact_body:
-                        yield f"data: {json.dumps(_build_growth_sse_error(error='Artifact generation failed: model output did not contain valid artifact content.', error_code='artifact_contract_violation', model=stream_model, trace_id=trace_id))}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                        return
-
-                    candidate = {
-                        "id": (parsed_candidate or {}).get("id"),
-                        "identifier": (parsed_candidate or {}).get("identifier")
-                        or (artifact_stream_meta or {}).get("identifier")
-                        or "generated-artifact",
-                        "title": (parsed_candidate or {}).get("title")
-                        or (artifact_stream_meta or {}).get("title")
-                        or "Generated artifact",
-                        "type": preferred_type,
-                        "content": artifact_body,
-                    }
-                    ok, reason = artifact_is_valid(candidate.get("type") or "", candidate.get("content") or "")
-                    if not ok:
-                        yield f"data: {json.dumps(_build_growth_sse_error(error=f'Artifact generation failed: invalid artifact payload ({reason}).', error_code='artifact_contract_violation', model=stream_model, trace_id=trace_id))}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                        return
-                    artifact = candidate
-                else:
-                    raw_artifacts = extract_artifacts_from_text(accumulated)
-                    candidate = raw_artifacts[0] if raw_artifacts else None
-                    if candidate and not artifact_allowed:
-                        payload = _build_growth_sse_error(
-                            error="Artifact contract violation: artifact returned when artifact output is not allowed.",
-                            error_code="artifact_contract_violation",
-                            model=stream_model,
-                            trace_id=trace_id,
-                        )
-                        yield f"data: {json.dumps(payload)}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                        return
-
-                try:
-                    enforce_quality(
-                        chat_text=chat_part,
-                        artifact=artifact,
-                        artifact_required=require_artifact,
-                        artifact_allowed=artifact_allowed,
-                        enforce_required_signals=not _growth_trivial_chat(last_user_message),
-                    )
-                except QualityGateError as quality_error:
-                    payload = _build_growth_sse_error(
-                        error="Response failed strict quality gate.",
-                        error_code="quality_gate_failed",
-                        model=stream_model,
-                        trace_id=trace_id,
-                        quality_failures=quality_error.failures,
-                    )
-                    yield f"data: {json.dumps(payload)}\n\n"
-                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                    return
-
-                if artifact:
-                    yield f"data: {json.dumps({'type': 'artifact_complete', 'artifact': artifact})}\n\n"
-
-            else:
-                error_msg = "LLM returned no streamable content."
-                yield f"data: {json.dumps(_build_growth_sse_error(error=error_msg, error_code='llm_generation_failed', model=stream_model, trace_id=trace_id))}\n\n"
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                return
-
-            # Always terminate with a canonical done marker so clients can finalize UI state.
-            yield f"data: {json.dumps({'type': 'phase', 'phase': 'finalizing'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-    return StreamingResponse(
-        generate_stream(),
-        media_type="text/event-stream",
-        headers=sse_headers,
-    )
+    return StreamingResponse(_sandbox_required_stream(), media_type="text/event-stream", headers=sse_headers)
 
 
 # =============================================================================
@@ -7684,6 +7294,18 @@ async def action_aware_chat(
     """
 
     logger.info(f"Action chat request: mode={request.mode}, attachments={len(request.attachments or [])}")
+    charge = prepare_cloud_query_charge(
+        context=request.context,
+        current_user=current_user,
+        model=None,
+    )
+    billing_error = await guard_cloud_query_credits(
+        charge=charge,
+        on_check_error=lambda exc: ActionChatResponse(success=False, error=f"Billing check failed: {exc.message}"),
+        on_limit_reached=lambda reason: ActionChatResponse(success=False, error=reason),
+    )
+    if billing_error:
+        return billing_error
 
     # Get the last user message
     user_messages = [m for m in request.messages if m.role == "user"]
@@ -7730,6 +7352,11 @@ async def action_aware_chat(
                 content=display_content if display_content else None,
                 proposed_actions=[proposed_action] if proposed_action else None,
                 model=result.get("model"),
+            )
+
+            await track_cloud_query_credits(
+                charge=charge,
+                route_label="growth_action_chat",
             )
 
             logger.info(f"Action chat response: has_content={bool(display_content)}, has_actions={bool(proposed_action)}")

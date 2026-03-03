@@ -68,167 +68,86 @@ function formatStrictErrorPayload(payload: Record<string, any>): string {
   return lines.join('\n');
 }
 
-type SimpleSseHandlers = {
-  onChunk: (content: string) => void;
-  onDone: () => void;
-  onError: (error: string) => void;
-  onEvent?: (event: Record<string, any>) => void;
-};
+type SseDispatchResult = 'continue' | 'done' | 'error';
 
-function dispatchSimpleSseDataLine(dataStr: string, handlers: SimpleSseHandlers): 'continue' | 'done' | 'error' {
-  if (dataStr.trim() === '[DONE]') {
-    handlers.onDone();
-    return 'done';
-  }
-
-  try {
-    const data = JSON.parse(dataStr.trim());
-    const eventType = String(data?.type || '').trim().toLowerCase();
-
-    if ((eventType === 'content' || eventType === 'text_delta' || eventType === 'text-delta') && (data.content ?? data.text)) {
-      if (String(data.content_kind || '').trim().toLowerCase() === 'reasoning') {
-        handlers.onEvent?.({ type: 'reasoning_delta', reasoning: data.content ?? data.text });
-        return 'continue';
-      }
-      handlers.onChunk(String(data.content ?? data.text));
-      return 'continue';
-    }
-
-    if (eventType === 'reasoning_delta' || eventType === 'reasoning-delta') {
-      const reasoning = String(data.reasoning ?? data.content ?? data.text ?? '');
-      if (reasoning) handlers.onEvent?.({ type: 'reasoning_delta', reasoning });
-      return 'continue';
-    }
-
-    if (eventType === 'done') {
-      handlers.onDone();
-      return 'done';
-    }
-
-    if (eventType === 'error') {
-      handlers.onEvent?.(data);
-      handlers.onError(formatStrictErrorPayload(data));
-      return 'error';
-    }
-
-    handlers.onEvent?.(data);
-    return 'continue';
-  } catch {
-    return 'continue';
-  }
+interface SseParseState {
+  lineBuffer: string;
+  eventName: string;
+  dataLines: string[];
 }
 
-function consumeSimpleSseChunk(
+function createSseParseState(): SseParseState {
+  return {
+    lineBuffer: '',
+    eventName: '',
+    dataLines: [],
+  };
+}
+
+function consumeSseChunk(
   chunk: string,
-  buffer: string,
-  handlers: SimpleSseHandlers,
-): { buffer: string; terminal: 'none' | 'done' | 'error' } {
-  let nextBuffer = `${buffer}${chunk}`;
-  const lines = nextBuffer.split('\n');
-  nextBuffer = lines.pop() || '';
+  state: SseParseState,
+  dispatchData: (dataStr: string, eventName?: string) => SseDispatchResult
+): SseDispatchResult {
+  state.lineBuffer += chunk;
+  let cursor = 0;
 
-  for (const line of lines) {
-    const trimmedLine = line.trimStart();
-    if (!trimmedLine.startsWith('data:')) continue;
-    const dataStr = trimmedLine.slice(5).trimStart();
-    const state = dispatchSimpleSseDataLine(dataStr, handlers);
-    if (state === 'done') return { buffer: '', terminal: 'done' };
-    if (state === 'error') return { buffer: nextBuffer, terminal: 'error' };
-  }
+  const flushFrame = (): SseDispatchResult => {
+    if (!state.dataLines.length) {
+      state.eventName = '';
+      return 'continue';
+    }
+    const payload = state.dataLines.join('\n');
+    const eventName = state.eventName || undefined;
+    state.dataLines = [];
+    state.eventName = '';
+    return dispatchData(payload, eventName);
+  };
 
-  return { buffer: nextBuffer, terminal: 'none' };
-}
+  while (true) {
+    const newlineIndex = state.lineBuffer.indexOf('\n', cursor);
+    if (newlineIndex < 0) break;
+    let line = state.lineBuffer.slice(cursor, newlineIndex);
+    cursor = newlineIndex + 1;
+    if (line.endsWith('\r')) line = line.slice(0, -1);
 
-async function streamSimpleSseViaXhr(params: {
-  url: string;
-  request: SimpleChatRequest;
-  token?: string;
-  signal?: AbortSignal;
-} & SimpleSseHandlers): Promise<void> {
-  const { url, request, token, signal, onChunk, onDone, onError, onEvent } = params;
-  const handlers: SimpleSseHandlers = { onChunk, onDone, onError, onEvent };
-
-  await new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    let finished = false;
-    let buffer = '';
-    let lastOffset = 0;
-    let abortHandler: (() => void) | null = null;
-
-    const finalize = (cb: () => void, withReject?: unknown) => {
-      if (finished) return;
-      finished = true;
-      if (signal && abortHandler) {
-        signal.removeEventListener('abort', abortHandler);
+    if (line === '') {
+      const result = flushFrame();
+      if (result !== 'continue') {
+        state.lineBuffer = state.lineBuffer.slice(cursor);
+        return result;
       }
-      try {
-        cb();
-        if (withReject) {
-          reject(withReject);
-        } else {
-          resolve();
-        }
-      } catch (callbackErr) {
-        reject(callbackErr);
-      }
-    };
-
-    const processNewText = () => {
-      const responseText = String(xhr.responseText || '');
-      if (responseText.length <= lastOffset) return;
-      const chunk = responseText.slice(lastOffset);
-      lastOffset = responseText.length;
-      const parsed = consumeSimpleSseChunk(chunk, buffer, handlers);
-      buffer = parsed.buffer;
-      if (parsed.terminal === 'done' || parsed.terminal === 'error') {
-        finalize(() => undefined);
-      }
-    };
-
-    xhr.onreadystatechange = () => {
-      if (finished) return;
-      if (xhr.readyState === XMLHttpRequest.HEADERS_RECEIVED) {
-        if (xhr.status < 200 || xhr.status >= 300) {
-          const errorBody = String(xhr.responseText || '').trim();
-          finalize(() => onError(`HTTP ${xhr.status}: ${errorBody || xhr.statusText || 'Streaming request failed'}`));
-          return;
-        }
-      }
-      if (xhr.readyState === XMLHttpRequest.LOADING || xhr.readyState === XMLHttpRequest.DONE) {
-        processNewText();
-      }
-      if (xhr.readyState === XMLHttpRequest.DONE && !finished) {
-        finalize(() => onDone());
-      }
-    };
-
-    xhr.onerror = () => {
-      finalize(() => onError('Streaming request failed'));
-    };
-    xhr.ontimeout = () => {
-      finalize(() => onError('Streaming request timed out'));
-    };
-    xhr.onabort = () => {
-      const abortError = new Error('Aborted');
-      (abortError as any).name = 'AbortError';
-      finalize(() => undefined, abortError);
-    };
-
-    abortHandler = () => xhr.abort();
-    if (signal) {
-      if (signal.aborted) {
-        xhr.abort();
-        return;
-      }
-      signal.addEventListener('abort', abortHandler);
+      continue;
     }
 
-    xhr.open('POST', url, true);
-    xhr.setRequestHeader('Content-Type', 'application/json');
-    xhr.setRequestHeader('Accept', 'text/event-stream');
-    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.send(JSON.stringify(request));
-  });
+    if (line.startsWith(':')) {
+      continue;
+    }
+
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx >= 0 ? line.slice(0, colonIdx) : line;
+    let value = colonIdx >= 0 ? line.slice(colonIdx + 1) : '';
+    if (value.startsWith(' ')) value = value.slice(1);
+
+    if (field === 'event') {
+      state.eventName = value;
+      continue;
+    }
+    if (field === 'data') {
+      state.dataLines.push(value);
+      continue;
+    }
+  }
+
+  state.lineBuffer = state.lineBuffer.slice(cursor);
+  return 'continue';
+}
+
+function flushSseState(
+  state: SseParseState,
+  dispatchData: (dataStr: string, eventName?: string) => SseDispatchResult
+): SseDispatchResult {
+  return consumeSseChunk('\n\n', state, dispatchData);
 }
 
 export const simpleChatApi = {
@@ -289,72 +208,67 @@ export const simpleChatApi = {
 
       const reader = response.body?.getReader();
       if (!reader) {
-        await streamSimpleSseViaXhr({
-          url,
-          request,
-          token: token || undefined,
-          signal,
-          onChunk,
-          onDone,
-          onError,
-          onEvent,
-        });
+        onError('Streaming unavailable: response body reader not available on this platform.');
         return;
       }
 
       const decoder = new TextDecoder();
-      let buffer = '';
+      const sseState = createSseParseState();
+
+      const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
+        if (dataStr.trim() === '[DONE]') {
+          onDone();
+          return 'done';
+        }
+
+        try {
+          const parsed = JSON.parse(dataStr.trim());
+          const data =
+            eventName && (!parsed || typeof parsed !== 'object' || !String((parsed as Record<string, any>).type || '').trim())
+              ? { ...(parsed as Record<string, any>), type: eventName }
+              : parsed;
+
+          if (data.type === 'content' && data.content) {
+            if (data.content_kind === 'reasoning') {
+              onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
+              return 'continue';
+            }
+            onChunk(data.content);
+            return 'continue';
+          }
+          if (data.type === 'done') {
+            onDone();
+            return 'done';
+          }
+          if (data.type === 'error') {
+            onEvent?.(data);
+            onError(formatStrictErrorPayload(data));
+            return 'error';
+          }
+
+          onEvent?.(data);
+          return 'continue';
+        } catch {
+          return 'continue';
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
 
         if (done) {
+          const terminal = flushSseState(sseState, dispatchDataLine);
+          if (terminal === 'done' || terminal === 'error') return;
           onDone();
           break;
         }
 
-        buffer += decoder.decode(value, { stream: true });
-
-        // Process complete SSE messages
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || ''; // Keep incomplete line in buffer
-
-        for (const line of lines) {
-          const trimmedLine = line.trimStart();
-          if (trimmedLine.startsWith('data:')) {
-            const dataStr = trimmedLine.slice(5).trimStart(); // Remove "data:" prefix (space optional)
-
-            if (dataStr.trim() === '[DONE]') {
-              onDone();
-              return;
-            }
-
-            try {
-              // Some SSE servers use CRLF line endings; trim to avoid JSON.parse failures.
-              const data = JSON.parse(dataStr.trim());
-
-              if (data.type === 'content' && data.content) {
-                if (data.content_kind === 'reasoning') {
-                  onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
-                  continue;
-                }
-                onChunk(data.content);
-              } else if (data.type === 'done') {
-                onDone();
-                return;
-              } else if (data.type === 'error') {
-                onEvent?.(data);
-                onError(formatStrictErrorPayload(data));
-                return;
-              } else {
-                onEvent?.(data);
-              }
-            } catch (e) {
-              // Skip malformed JSON
-              console.warn('Failed to parse SSE data:', dataStr);
-            }
-          }
-        }
+        const terminal = consumeSseChunk(
+          decoder.decode(value, { stream: true }),
+          sseState,
+          dispatchDataLine
+        );
+        if (terminal === 'done' || terminal === 'error') return;
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
@@ -417,67 +331,65 @@ export const growthSimpleChatApi = {
 
       const reader = response.body?.getReader();
       if (!reader) {
-        await streamSimpleSseViaXhr({
-          url,
-          request,
-          token: token || undefined,
-          signal,
-          onChunk,
-          onDone,
-          onError,
-          onEvent,
-        });
+        onError('Streaming unavailable: response body reader not available on this platform.');
         return;
       }
 
       const decoder = new TextDecoder();
-      let buffer = '';
+      const sseState = createSseParseState();
+
+      const dispatchDataLine = (dataStr: string, eventName?: string): SseDispatchResult => {
+        if (dataStr.trim() === '[DONE]') {
+          onDone();
+          return 'done';
+        }
+
+        try {
+          const parsed = JSON.parse(dataStr.trim());
+          const data =
+            eventName && (!parsed || typeof parsed !== 'object' || !String((parsed as Record<string, any>).type || '').trim())
+              ? { ...(parsed as Record<string, any>), type: eventName }
+              : parsed;
+          if (data.type === 'content' && data.content) {
+            if (data.content_kind === 'reasoning') {
+              onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
+              return 'continue';
+            }
+            onChunk(data.content);
+            return 'continue';
+          }
+          if (data.type === 'done') {
+            onDone();
+            return 'done';
+          }
+          if (data.type === 'error') {
+            onEvent?.(data);
+            onError(formatStrictErrorPayload(data));
+            return 'error';
+          }
+          onEvent?.(data);
+          return 'continue';
+        } catch {
+          return 'continue';
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
 
         if (done) {
+          const terminal = flushSseState(sseState, dispatchDataLine);
+          if (terminal === 'done' || terminal === 'error') return;
           onDone();
           break;
         }
 
-        buffer += decoder.decode(value, { stream: true });
-
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmedLine = line.trimStart();
-          if (!trimmedLine.startsWith('data:')) continue;
-          const dataStr = trimmedLine.slice(5).trimStart();
-
-          if (dataStr.trim() === '[DONE]') {
-            onDone();
-            return;
-          }
-
-          try {
-            const data = JSON.parse(dataStr.trim());
-            if (data.type === 'content' && data.content) {
-              if (data.content_kind === 'reasoning') {
-                onEvent?.({ type: 'reasoning_delta', reasoning: data.content });
-                continue;
-              }
-              onChunk(data.content);
-            } else if (data.type === 'done') {
-              onDone();
-              return;
-            } else if (data.type === 'error') {
-              onEvent?.(data);
-              onError(formatStrictErrorPayload(data));
-              return;
-            } else {
-              onEvent?.(data);
-            }
-          } catch {
-            // Skip malformed JSON
-          }
-        }
+        const terminal = consumeSseChunk(
+          decoder.decode(value, { stream: true }),
+          sseState,
+          dispatchDataLine
+        );
+        if (terminal === 'done' || terminal === 'error') return;
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {

@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     NANGO_BASE_URL: str = "https://api.nango.dev"
     NANGO_WEBHOOK_SECRET: str = ""
 
+    # Autumn Billing
+    AUTUMN_SECRET_KEY: str = ""
+    AUTUMN_BASE_URL: str = "https://api.useautumn.com/v1"
+    AUTUMN_TIMEOUT_SECONDS: int = 30
+
     # ============================================
     # Tool-Services (internal microservices)
     # ============================================
@@ -396,8 +401,8 @@ class Settings(BaseSettings):
     SANDBOX_AGENT_DEFAULT_PERMISSION_MODE: str = "bypass"
     SANDBOX_AGENT_DEFAULT_AGENT_MODE: str = "build"
     SANDBOX_AGENT_TIMEOUT_SECONDS: int = 90
-    # Per-event idle guard for chat streaming; prevents long UI hangs when upstream stops emitting.
-    SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 35
+    # Per-event idle guard for chat streaming. Set > 0 to enable, 0 to disable.
+    SANDBOX_CHAT_STREAM_IDLE_TIMEOUT_SECONDS: int = 0
 
     # GitHub App (EngineeringOps write access)
     GITHUB_APP_ID: str = ""

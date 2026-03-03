@@ -23,6 +23,7 @@ PROMPT_BLOCK_KEYS = {
     "user_calibration": "stimulir_user_calibration_v1",
     "persona_router": "stimulir_persona_router_v1",
     "response_contract": "stimulir_response_contract_v1",
+    "stream_formatting_contract": "stimulir_stream_formatting_contract_v1",
     "interaction_contract": "stimulir_interaction_contract_v1",
     "clarification_gate": "stimulir_clarification_gate_v1",
     "tool_policy": "stimulir_tool_policy_v1",
@@ -34,6 +35,7 @@ REQUIRED_BLOCK_ORDER = [
     "persona_core",
     "persona_router",
     "response_contract",
+    "stream_formatting_contract",
     "interaction_contract",
     "clarification_gate",
     "tool_policy",
@@ -44,6 +46,7 @@ RENDER_BLOCK_ORDER = [
     "user_calibration",
     "persona_router",
     "response_contract",
+    "stream_formatting_contract",
     "interaction_contract",
     "clarification_gate",
     "tool_policy",
@@ -77,7 +80,6 @@ TOOL_INTENT_SCHEMA = (
     "- Keep `tool_tags` as hints only; runtime validation decides execution.\n"
     "</tool_intent_schema>"
 )
-
 
 class PromptAssembly:
     """Assembles a multi-layer system prompt from modular YAML blocks."""
