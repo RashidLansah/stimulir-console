@@ -70,12 +70,12 @@ variable "hybrie_image" {
 
 variable "accountingcli_api_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.2"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.3"
 }
 
 variable "accountingcli_worker_image" {
   type    = string
-  default = "ghcr.io/tosi-n/accountingcli:v0.1.2-worker"
+  default = "ghcr.io/tosi-n/accountingcli:v0.1.3-worker"
 }
 
 variable "doccli_api_image" {
