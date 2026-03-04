@@ -413,7 +413,10 @@ async def oauth_status(
 
     out = await _mailcli_get(
         f"/internal/oauth/{provider}/status",
-        params={"business_profile_id": business_profile_id},
+        params={
+            "business_profile_id": business_profile_id,
+            "user_id": str(current_user["id"]),
+        },
     )
     return {
         "status": str(out.get("status") or "not_connected"),

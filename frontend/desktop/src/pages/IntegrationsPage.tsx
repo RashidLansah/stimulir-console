@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import apiClient from '@/lib/api/client';
-import { useAuth } from '@/lib/auth/auth-context';
 import { useBusiness } from '@/lib/business-context';
 import { useToast } from '@/components/ui/toaster';
 import { useAppDialog } from '@/components/ui/app-dialog';
@@ -46,7 +45,6 @@ export function IntegrationsPage() {
   const [showConnectModal, setShowConnectModal] = useState(false);
   const [restoredSelectionId, setRestoredSelectionId] = useState<string | null>(null);
 
-  const { user } = useAuth();
   const { activeProfile } = useBusiness();
   const { addToast } = useToast();
   const { confirm } = useAppDialog();
@@ -64,7 +62,7 @@ export function IntegrationsPage() {
       const [providersRes, integrationsRes] = await Promise.all([
         apiClient.get('/api/v1/integrations/providers'),
         apiClient.get('/api/v1/integrations', {
-          params: { business_profile_id: activeProfile.id }
+          params: { business_profile_id: activeProfile.id, scope: 'mine' }
         })
       ]);
 
@@ -227,14 +225,6 @@ export function IntegrationsPage() {
     return `${diffDays}d ago`;
   };
 
-  // BUSINESS RULE: A business can only have ONE active integration at a time
-  const hasActiveIntegration = integrations.some(
-    i => i.status === 'active' || i.status === 'expired' || i.status === 'error'
-  );
-  const activeIntegration = integrations.find(
-    i => i.status !== 'disconnected'
-  );
-
   if (!activeProfile) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -257,26 +247,22 @@ export function IntegrationsPage() {
                 <ArrowLeft className="w-5 h-5 text-slate-600 dark:text-slate-400" />
               </Link>
               <div>
-                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Integrations</h1>
+                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">My Integrations</h1>
                 <p className="text-sm text-slate-600 dark:text-slate-400">
-                  Connect your accounting software to sync transactions
+                  Manage your user-scoped accounting connections
                 </p>
               </div>
             </div>
 
             <button
               onClick={() => setShowConnectModal(true)}
-              disabled={hasActiveIntegration}
-              title={hasActiveIntegration ? `Already connected to ${activeIntegration?.provider}. Disconnect first to change providers.` : undefined}
               className={cn(
                 "flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-opacity",
-                hasActiveIntegration
-                  ? "bg-slate-200 dark:bg-slate-700 text-slate-500 dark:text-slate-400 cursor-not-allowed"
-                  : "bg-primary text-primary-foreground hover:opacity-90"
+                "bg-primary text-primary-foreground hover:opacity-90"
               )}
             >
               <Plus className="w-4 h-4" />
-              {hasActiveIntegration ? 'Integration Active' : 'Connect Integration'}
+              Connect Integration
             </button>
           </div>
         </div>
@@ -292,7 +278,7 @@ export function IntegrationsPage() {
             {/* Integrations List */}
             <div className="lg:col-span-2 space-y-4">
               <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-                Connected Accounts
+                My Connected Accounts
               </h2>
 
               {integrations.length === 0 ? (
@@ -396,11 +382,6 @@ export function IntegrationsPage() {
                   <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
                     Available Integrations
                   </h2>
-                  {hasActiveIntegration && (
-                    <span className="text-xs text-slate-500 bg-slate-100 dark:bg-slate-700 px-2 py-1 rounded">
-                      Only one integration per business
-                    </span>
-                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -408,14 +389,13 @@ export function IntegrationsPage() {
                     const isConnected = integrations.some(
                       i => i.provider === provider.key && i.status !== 'disconnected'
                     );
-                    const isBlocked = hasActiveIntegration && !isConnected;
 
                     return (
                       <div
                         key={provider.key}
                         className={cn(
                           "bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 p-4",
-                          (!provider.available || isBlocked) && "opacity-50"
+                          !provider.available && "opacity-50"
                         )}
                       >
                         <div className="flex items-center gap-3 mb-3">
@@ -433,14 +413,12 @@ export function IntegrationsPage() {
                                 ? 'Coming Soon'
                                 : isConnected
                                   ? 'Connected'
-                                  : isBlocked
-                                    ? 'Unavailable'
-                                    : 'Available'}
+                                  : 'Available'}
                             </p>
                           </div>
                         </div>
 
-                        {provider.available && !isConnected && !isBlocked && (
+                        {provider.available && !isConnected && (
                           <button
                             onClick={() => setShowConnectModal(true)}
                             className="w-full px-3 py-2 text-sm bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors"

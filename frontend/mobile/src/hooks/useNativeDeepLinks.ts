@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { Linking } from 'react-native';
 import type { NavigationContainerRefWithCurrent } from '@react-navigation/native';
+import * as WebBrowser from 'expo-web-browser';
 
 import type { RootStackParamList } from '../navigation/types';
 import { parseDeepLink } from '../navigation/domain-routing';
 
 type SetOpsDomain = (next: 'finance' | 'engineering' | 'growth') => Promise<void>;
+
+function isLikelyFileUrl(urlValue: string): boolean {
+  const value = String(urlValue || '').trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    const path = String(parsed.pathname || '').toLowerCase();
+    if (path.includes('/storage/v1/object/')) return true;
+    return /\.(pdf|png|jpe?g|webp|heic|csv|json|zip|txt)$/i.test(path);
+  } catch {
+    return false;
+  }
+}
 
 export function useNativeDeepLinks(params: {
   navigationRef: NavigationContainerRefWithCurrent<RootStackParamList>;
@@ -90,6 +104,10 @@ export function useNativeDeepLinks(params: {
         return;
       }
       if (parsed.kind === 'webapp') {
+        if (isLikelyFileUrl(parsed.url)) {
+          await WebBrowser.openBrowserAsync(parsed.url, { showTitle: true });
+          return;
+        }
         navigationRef.navigate('WebApp', { url: parsed.url });
       }
     },

@@ -268,11 +268,22 @@ def _infer_managed_auth_provider(
     metadata: Optional[dict] = None,
 ) -> str:
     meta = metadata or {}
+    task_type = str(getattr(task, "task_type", "") or "").strip().lower()
     explicit = str(meta.get("managed_auth_provider") or "").strip().lower()
+    if explicit in _SUPPORTED_MANAGED_AUTH_PROVIDERS:
+        # Research worker (bank_transaction) should use Gmail managed-auth flow.
+        # Ignore stale persisted "xero" values from older runs.
+        if not (task_type == TaskType.BANK_TRANSACTION.value and explicit == "xero"):
+            return explicit
+
+    # Research tasks are Gmail-first by design.
+    # Do this early to avoid xero/accounting hints hijacking auth provider.
+    if task_type == TaskType.BANK_TRANSACTION.value:
+        return "google"
+
     if explicit in _SUPPORTED_MANAGED_AUTH_PROVIDERS:
         return explicit
 
-    task_type = str(getattr(task, "task_type", "") or "").strip().lower()
     if task_type in {TaskType.BOOKKEEPING.value, TaskType.RECONCILIATION.value}:
         return "xero"
 
@@ -772,7 +783,23 @@ async def start_takeover(
                         probe = await client.get(
                             f"{service_url.rstrip('/')}/sessions/{existing_agent_auth_session_id}/status"
                         )
-                        can_reuse_existing = probe.status_code == 200
+                        if probe.status_code == 200:
+                            try:
+                                probe_payload = probe.json()
+                            except Exception:
+                                probe_payload = {}
+                            existing_provider = str((probe_payload or {}).get("provider") or "").strip().lower()
+                            can_reuse_existing = existing_provider == provider
+                            if not can_reuse_existing:
+                                logger.info(
+                                    "takeover/start request_id=%s provider mismatch on existing managed-auth session "
+                                    "(existing=%s inferred=%s); creating a fresh session",
+                                    request_id,
+                                    existing_provider or "unknown",
+                                    provider,
+                                )
+                        else:
+                            can_reuse_existing = False
                 except Exception:
                     can_reuse_existing = False
             else:

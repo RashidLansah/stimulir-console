@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Task } from './TaskCard';
 import { cn } from '@/lib/utils';
 import { ManagedAuthPopover } from './ManagedAuthPopover';
@@ -27,6 +28,7 @@ import {
   Video,
   AlertCircle,
   Layers,
+  Maximize2,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '@/lib/auth/auth-context';
@@ -36,6 +38,7 @@ import { ExecutionTimeline } from './ExecutionTimeline';
 import { InsightsPanel } from '../growth/InsightsPanel';
 import { completeBrowserContextTakeover, startBrowserContextTakeover } from '@/lib/api/browser-context';
 import { createDocumentAccessUrl, type DocumentAccessUrlResponse } from '@/lib/api/documents';
+import { getBankStatementJob } from '@/lib/api/bank-statements';
 
 const formatExtractedValue = (value: any) => {
   if (value === null || value === undefined) return '';
@@ -50,14 +53,53 @@ const formatExtractedValue = (value: any) => {
   }
 };
 
-function collectEvidenceDocumentIds(extracted: Record<string, any>): string[] {
-  const ids: string[] = [];
+type AttachmentRef =
+  | { kind: 'document_id'; value: string }
+  | { kind: 'url'; value: string };
+
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_HEX_RE = /^[0-9a-f]{32}$/i;
+
+function isLikelyFileUrl(urlValue: string): boolean {
+  const value = String(urlValue || '').trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    const path = String(parsed.pathname || '').toLowerCase();
+    if (path.includes('/storage/v1/object/')) return true;
+    return /\.(pdf|png|jpe?g|webp|heic|csv|json|zip|txt)$/i.test(path);
+  } catch {
+    return false;
+  }
+}
+
+function toAttachmentRef(value: unknown): AttachmentRef | null {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    return isLikelyFileUrl(raw) ? { kind: 'url', value: raw } : null;
+  }
+  if (UUID_LIKE_RE.test(raw) || UUID_HEX_RE.test(raw)) return { kind: 'document_id', value: raw };
+  return null;
+}
+
+function collectAttachmentRefs(extracted: Record<string, any>): AttachmentRef[] {
+  const refs: AttachmentRef[] = [];
+  const seen = new Set<string>();
   const pushIfPresent = (value: unknown) => {
-    const id = String(value || '').trim();
-    if (id) ids.push(id);
+    const ref = toAttachmentRef(value);
+    if (!ref) return;
+    const key = `${ref.kind}:${ref.value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push(ref);
   };
 
   for (const key of ['input_document_id', 'output_csv_document_id', 'output_json_document_id']) {
+    pushIfPresent(extracted?.[key]);
+  }
+
+  for (const key of ['attachment_url', 'input_file_url', 'output_csv_url', 'output_json_url', 'document_url', 'file_url', 'url']) {
     pushIfPresent(extracted?.[key]);
   }
 
@@ -72,11 +114,88 @@ function collectEvidenceDocumentIds(extracted: Record<string, any>): string[] {
       const maybeDoc = value as Record<string, unknown>;
       pushIfPresent(maybeDoc.document_id);
       pushIfPresent(maybeDoc.doc_id);
-      pushIfPresent(maybeDoc.id);
+      pushIfPresent(maybeDoc.url);
+      pushIfPresent(maybeDoc.attachment_url);
+      pushIfPresent(maybeDoc.file_url);
+      pushIfPresent(maybeDoc.document_url);
     }
   }
 
-  return Array.from(new Set(ids));
+  return refs;
+}
+
+function extractStorageKeyFromUrl(urlValue: string): string {
+  const value = String(urlValue || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    const path = decodeURIComponent(parsed.pathname || '');
+    const markers = [
+      '/storage/v1/object/public/',
+      '/storage/v1/object/sign/',
+      '/storage/v1/object/authenticated/',
+    ];
+    for (const marker of markers) {
+      if (!path.includes(marker)) continue;
+      const suffix = path.split(marker, 1)[1];
+      const bucketSlash = suffix.indexOf('/');
+      if (bucketSlash === -1) return '';
+      return suffix.slice(bucketSlash + 1);
+    }
+    const leaf = (path.split('/').pop() || '').trim();
+    return leaf;
+  } catch {
+    return '';
+  }
+}
+
+function inferContentTypeFromStorageKey(storageKey: string): string {
+  const key = String(storageKey || '').toLowerCase();
+  if (key.endsWith('.pdf')) return 'application/pdf';
+  if (key.endsWith('.png')) return 'image/png';
+  if (key.endsWith('.jpg') || key.endsWith('.jpeg')) return 'image/jpeg';
+  if (key.endsWith('.webp')) return 'image/webp';
+  if (key.endsWith('.heic')) return 'image/heic';
+  return 'application/octet-stream';
+}
+
+function directUrlToAttachmentDoc(url: string, index: number): DocumentAccessUrlResponse {
+  const storageKey = extractStorageKeyFromUrl(url);
+  const fallbackLeaf = (() => {
+    try {
+      const parsed = new URL(url);
+      return decodeURIComponent((parsed.pathname.split('/').pop() || '').trim());
+    } catch {
+      return '';
+    }
+  })();
+  const effectiveKey = storageKey || fallbackLeaf || `document-${index + 1}`;
+  const suffix = Math.abs(
+    Array.from(url).reduce((acc, ch) => ((acc * 31) ^ ch.charCodeAt(0)) >>> 0, 0)
+  ).toString(36);
+  return {
+    document_id: `direct-url-${suffix}`,
+    access_url: url,
+    expires_at: '',
+    bucket: '',
+    storage_key: effectiveKey,
+    document_kind: 'document',
+    content_type: inferContentTypeFromStorageKey(effectiveKey),
+    size_bytes: 0,
+    source: 'direct_url',
+  };
+}
+
+function dedupeAttachments(items: DocumentAccessUrlResponse[]): DocumentAccessUrlResponse[] {
+  const out: DocumentAccessUrlResponse[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = `${String(item.access_url || '').trim()}|${String(item.document_id || '').trim()}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 function attachmentDisplayName(doc: DocumentAccessUrlResponse): string {
@@ -521,6 +640,8 @@ export function TaskDetailPanel({
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<DocumentAccessUrlResponse[]>([]);
+  const [pdfPreviewUrls, setPdfPreviewUrls] = useState<Record<string, string>>({});
+  const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const [growthPostExpanded, setGrowthPostExpanded] = useState(false);
 
   useEffect(() => {
@@ -531,6 +652,9 @@ export function TaskDetailPanel({
 
   useEffect(() => {
     setGrowthPostExpanded(false);
+  }, [task?.id]);
+  useEffect(() => {
+    setExpandedAttachmentId(null);
   }, [task?.id]);
 
   useEffect(() => {
@@ -554,8 +678,9 @@ export function TaskDetailPanel({
     : null;
   const confidenceColor = getConfidenceColor(confidenceValue);
   const extracted = (task?.extractedData || {}) as Record<string, any>;
-  const attachmentDocIds = collectEvidenceDocumentIds(extracted);
-  const attachmentSignature = attachmentDocIds.join('|');
+  const attachmentRefs = collectAttachmentRefs(extracted);
+  const attachmentSignature = attachmentRefs.map((ref) => `${ref.kind}:${ref.value}`).join('|');
+  const doccliJobId = String(extracted?.doccli_job_id || '').trim();
   const detailsWorkspace = task ? getTaskDetailsWorkspace(task) : 'finance';
   const isGrowthTask =
     detailsWorkspace === 'growth-lead' ||
@@ -617,7 +742,7 @@ export function TaskDetailPanel({
 
   useEffect(() => {
     let cancelled = false;
-    const docIds = attachmentSignature ? attachmentSignature.split('|').filter(Boolean) : [];
+    const refs = attachmentRefs;
 
     const run = async () => {
       if (!task) {
@@ -626,7 +751,7 @@ export function TaskDetailPanel({
         setAttachmentsLoading(false);
         return;
       }
-      if (docIds.length === 0) {
+      if (refs.length === 0 && !doccliJobId) {
         setAttachments([]);
         setAttachmentsError(null);
         setAttachmentsLoading(false);
@@ -636,20 +761,39 @@ export function TaskDetailPanel({
       setAttachmentsLoading(true);
       setAttachmentsError(null);
       try {
-        const resolved = await Promise.all(
-          docIds.map(async (documentId) => {
-            try {
-              return await createDocumentAccessUrl(documentId);
-            } catch {
-              return null;
-            }
-          })
-        );
+        const resolved = refs.length > 0
+          ? await Promise.all(
+              refs.map(async (ref, index) => {
+                if (ref.kind === 'url') {
+                  return directUrlToAttachmentDoc(ref.value, index);
+                }
+                try {
+                  return await createDocumentAccessUrl(ref.value, { download: false });
+                } catch {
+                  return null;
+                }
+              })
+            )
+          : [];
         if (cancelled) return;
 
-        const available = resolved.filter(
+        let available = resolved.filter(
           (item): item is DocumentAccessUrlResponse => Boolean(item && item.access_url)
         );
+
+        if (available.length === 0 && doccliJobId) {
+          try {
+            const job = await getBankStatementJob(doccliJobId);
+            const fallbackUrls = [job?.output_csv_url, job?.output_json_url]
+              .map((value) => String(value || '').trim())
+              .filter((value) => isLikelyFileUrl(value));
+            available = fallbackUrls.map((url, index) => directUrlToAttachmentDoc(url, index));
+          } catch {
+            // Ignore fallback errors and keep default warning.
+          }
+        }
+
+        available = dedupeAttachments(available);
         setAttachments(available);
         if (available.length === 0) {
           setAttachmentsError('Attachment references were found, but no accessible files could be loaded.');
@@ -667,7 +811,62 @@ export function TaskDetailPanel({
     return () => {
       cancelled = true;
     };
-  }, [attachmentSignature, task?.id]);
+  }, [attachmentSignature, doccliJobId, task?.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let nextUrls: string[] = [];
+
+    const run = async () => {
+      const pdfDocs = attachments.filter((doc) => isPdfAttachment(doc) && String(doc.access_url || '').trim().length > 0);
+      if (pdfDocs.length === 0) {
+        setPdfPreviewUrls((prev) => {
+          Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
+          return {};
+        });
+        return;
+      }
+
+      const resolved = await Promise.all(
+        pdfDocs.map(async (doc) => {
+          try {
+            const response = await fetch(doc.access_url);
+            if (!response.ok) return null;
+            const buffer = await response.arrayBuffer();
+            const blob = new Blob([buffer], { type: 'application/pdf' });
+            const objectUrl = URL.createObjectURL(blob);
+            nextUrls.push(objectUrl);
+            return [doc.document_id, objectUrl] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      if (cancelled) {
+        nextUrls.forEach((url) => URL.revokeObjectURL(url));
+        nextUrls = [];
+        return;
+      }
+
+      setPdfPreviewUrls((prev) => {
+        Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
+        const next: Record<string, string> = {};
+        for (const item of resolved) {
+          if (!item) continue;
+          next[item[0]] = item[1];
+        }
+        return next;
+      });
+      nextUrls = [];
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      nextUrls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [attachments]);
 
   // Fetch execution details when task changes
   useEffect(() => {
@@ -896,6 +1095,28 @@ export function TaskDetailPanel({
       setTakeoverLoading(false);
     }
   };
+
+  const expandedAttachment = expandedAttachmentId
+    ? (attachments.find((item) => item.document_id === expandedAttachmentId) || null)
+    : null;
+  const expandedAttachmentIsPdf = expandedAttachment ? isPdfAttachment(expandedAttachment) : false;
+  const expandedAttachmentIsImage = expandedAttachment ? isImageAttachment(expandedAttachment) : false;
+  const expandedAttachmentUrl = expandedAttachment
+    ? (expandedAttachmentIsPdf
+      ? String(pdfPreviewUrls[expandedAttachment.document_id] || '')
+      : String(expandedAttachment.access_url || ''))
+    : '';
+  useEffect(() => {
+    if (!expandedAttachmentId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setExpandedAttachmentId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [expandedAttachmentId]);
 
   return (
     <AnimatePresence>
@@ -1848,7 +2069,7 @@ export function TaskDetailPanel({
             })()}
 
             {/* Attachments */}
-            {!isEngineeringTask && attachmentDocIds.length > 0 && (
+            {!isEngineeringTask && (attachmentRefs.length > 0 || !!doccliJobId) && (
               <div>
                 <h4 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-3">
                   Attachments
@@ -1872,6 +2093,8 @@ export function TaskDetailPanel({
                     attachments.map((doc) => {
                       const image = isImageAttachment(doc);
                       const pdf = isPdfAttachment(doc);
+                      const pdfPreviewUrl = pdf ? String(pdfPreviewUrls[doc.document_id] || '') : '';
+                      const openHref = pdf ? pdfPreviewUrl : doc.access_url;
                       return (
                         <div
                           key={doc.document_id}
@@ -1893,15 +2116,33 @@ export function TaskDetailPanel({
                                 </p>
                               </div>
                             </div>
-                            <a
-                              href={doc.access_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70"
-                            >
-                              <Link2 className="h-3 w-3" />
-                              Open
-                            </a>
+                            <div className="flex items-center gap-1">
+                              {(image || pdf) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedAttachmentId(doc.document_id)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70"
+                                >
+                                  <Maximize2 className="h-3 w-3" />
+                                  Expand
+                                </button>
+                              )}
+                              <a
+                                href={openHref || '#'}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(event) => {
+                                  if (!openHref) event.preventDefault();
+                                }}
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70",
+                                  !openHref && "pointer-events-none opacity-50"
+                                )}
+                              >
+                                <Link2 className="h-3 w-3" />
+                                Open
+                              </a>
+                            </div>
                           </div>
 
                           {image && (
@@ -1916,20 +2157,26 @@ export function TaskDetailPanel({
                           )}
 
                           {!image && pdf && (
-                            <object
-                              data={doc.access_url}
-                              type="application/pdf"
-                              className="w-full h-64 rounded-md border border-border bg-secondary/20"
-                            >
-                              <a
-                                href={doc.access_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-sm text-primary underline"
+                            pdfPreviewUrl ? (
+                              <object
+                                data={pdfPreviewUrl}
+                                type="application/pdf"
+                                className="w-full h-64 rounded-md border border-border bg-secondary/20"
                               >
-                                Open PDF
-                              </a>
-                            </object>
+                                <a
+                                  href={pdfPreviewUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-sm text-primary underline"
+                                >
+                                  Open PDF
+                                </a>
+                              </object>
+                            ) : (
+                              <div className="w-full h-64 rounded-md border border-border bg-secondary/20 flex items-center justify-center text-xs text-muted-foreground">
+                                Preparing preview...
+                              </div>
+                            )
                           )}
                         </div>
                       );
@@ -2363,6 +2610,92 @@ export function TaskDetailPanel({
                   </button>
                 </div>
               </div>
+            )}
+
+            {expandedAttachment && createPortal(
+              <div className="fixed inset-0 z-[1188] grid place-items-center p-2 sm:p-4" role="dialog" aria-modal="true">
+                <button
+                  type="button"
+                  aria-label="Close attachment preview"
+                  className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+                  onClick={() => setExpandedAttachmentId(null)}
+                />
+                <div className="relative z-10 flex h-[calc(100dvh-1rem)] w-full max-w-[72rem] flex-col overflow-hidden rounded-xl border border-border bg-card shadow-lg sm:h-[min(90dvh,52rem)] sm:rounded-2xl">
+                  <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2 sm:px-4 sm:py-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-foreground">
+                        {attachmentDisplayName(expandedAttachment)}
+                      </p>
+                      <p className="truncate text-xs text-muted-foreground">
+                        {expandedAttachment.content_type || expandedAttachment.document_kind || 'document'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <a
+                        href={expandedAttachmentUrl || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(event) => {
+                          if (!expandedAttachmentUrl) event.preventDefault();
+                        }}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs font-medium text-foreground hover:bg-secondary/70",
+                          !expandedAttachmentUrl && "pointer-events-none opacity-50"
+                        )}
+                      >
+                        <Link2 className="h-3 w-3" />
+                        Open
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedAttachmentId(null)}
+                        className="inline-flex items-center rounded-md border border-border bg-secondary/40 p-1.5 text-foreground hover:bg-secondary/70"
+                        aria-label="Close preview"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 bg-secondary/10">
+                    {expandedAttachmentIsImage ? (
+                      <img
+                        src={expandedAttachmentUrl}
+                        alt={attachmentDisplayName(expandedAttachment)}
+                        className="h-full w-full object-contain"
+                      />
+                    ) : expandedAttachmentIsPdf ? (
+                      expandedAttachmentUrl ? (
+                        <object
+                          data={expandedAttachmentUrl}
+                          type="application/pdf"
+                          className="h-full w-full"
+                        >
+                          <a
+                            href={expandedAttachmentUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-sm text-primary underline"
+                          >
+                            Open PDF
+                          </a>
+                        </object>
+                      ) : (
+                        <div className="h-full w-full flex items-center justify-center text-sm text-muted-foreground">
+                          Preparing preview...
+                        </div>
+                      )
+                    ) : (
+                      <iframe
+                        src={expandedAttachmentUrl}
+                        className="h-full w-full"
+                        title={attachmentDisplayName(expandedAttachment)}
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>,
+              document.body
             )}
           </div>
 

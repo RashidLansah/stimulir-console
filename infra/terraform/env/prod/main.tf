@@ -13,6 +13,14 @@ data "aws_availability_zones" "available" {
 
 data "aws_caller_identity" "current" {}
 
+data "aws_secretsmanager_secret" "backend_supabase" {
+  name = "stimulir-${var.environment}/backend/supabase"
+}
+
+data "aws_secretsmanager_secret_version" "backend_supabase_current" {
+  secret_id = data.aws_secretsmanager_secret.backend_supabase.id
+}
+
 locals {
   name_prefix = "stimulir-${var.environment}"
   tags = {
@@ -20,6 +28,21 @@ locals {
     environment = var.environment
     managed_by  = "terraform"
   }
+
+  # Keep the bootstrap secret-version resource aligned to the currently active
+  # production payload so Terraform state imports/refreshes do not accidentally
+  # publish a REPLACE_ME-only object into prod.
+  supabase_secret_bootstrap_value = try(
+    jsondecode(nonsensitive(data.aws_secretsmanager_secret_version.backend_supabase_current.secret_string)),
+    {
+      DATABASE_URL              = "REPLACE_ME"
+      SUPABASE_URL              = "REPLACE_ME"
+      SUPABASE_ANON_KEY         = "REPLACE_ME"
+      SUPABASE_SERVICE_ROLE_KEY = "REPLACE_ME"
+      SECRET_KEY                = "REPLACE_ME"
+      TOOL_DATABASE_URL         = "REPLACE_ME"
+    }
+  )
 
   app_domain                      = "console.${var.root_domain}"
   api_domain                      = "api.${var.root_domain}"
@@ -874,9 +897,7 @@ module "secrets_manager" {
     "apple/signing",
   ]
   secret_values = {
-    "backend/supabase" = {
-      TOOL_DATABASE_URL = "REPLACE_ME"
-    }
+    "backend/supabase" = local.supabase_secret_bootstrap_value
     "backend/growth" = {
       EXA_API_KEY = "REPLACE_ME"
     }

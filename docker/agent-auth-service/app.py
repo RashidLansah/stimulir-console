@@ -111,6 +111,19 @@ def _provider_entry_url(provider: str) -> str:
     return "https://go.xero.com/"
 
 
+def _provider_login_url(provider: str) -> str:
+    if provider == "google":
+        # Open the canonical Gmail sign-in entrypoint.
+        return "https://accounts.google.com/signin/v2/identifier?service=mail&continue=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F#identifier"
+    return "https://login.xero.com/identity/user/login"
+
+
+def _provider_label(provider: str) -> str:
+    if provider == "google":
+        return "Google"
+    return "Xero"
+
+
 @dataclass
 class AuthSession:
     session_id: str
@@ -356,6 +369,33 @@ async def _xero_extract_mfa_hint(sess: AuthSession) -> Optional[str]:
         return "Check your authenticator app"
     if "push notification" in lower or "approve sign-in" in lower:
         return "Approve the sign-in request on your device"
+    return None
+
+
+async def _google_extract_mfa_hint(sess: AuthSession) -> Optional[str]:
+    """Best-effort extraction of Google challenge instructions."""
+    try:
+        text = await sess.page.inner_text("body")
+    except Exception:
+        return None
+    if not text:
+        return None
+    lower = text.lower()
+
+    m = _MASKED_EMAIL_RE.search(lower)
+    if m:
+        return f"Check your email: {m.group(1)}***{m.group(2)}"
+
+    p = _MASKED_PHONE_RE.search(lower)
+    if p:
+        return f"Check your phone (ending in {p.group(1)})"
+
+    if "google prompt" in lower or "tap yes on your phone" in lower:
+        return "Approve the Google prompt on your phone"
+    if "authenticator" in lower:
+        return "Check your authenticator app"
+    if "backup code" in lower:
+        return "Use a Google backup code"
     return None
 
 
@@ -784,13 +824,15 @@ def _render_takeover_page(session_id: str) -> str:
 </html>"""
 
 
-def _render_takeover_page_v2(session_id: str) -> str:
+def _render_takeover_page_v2(session_id: str, provider: str = "xero") -> str:
     """Render the takeover UI.
 
     Keep this implementation free of Python f-string interpolation to avoid
     accidental `{...}` evaluation from embedded JS/CSS, which can cause runtime
     500s that present as "Internal Server Error" in the embedded iframe.
     """
+    normalized_provider = "google" if str(provider).strip().lower() == "google" else "xero"
+    provider_label = _provider_label(normalized_provider)
     session_id_json = json.dumps(session_id)
     port_str = str(NOVNC_PUBLIC_PORT)
 
@@ -900,7 +942,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
         <div class="card">
           <div class="hd">
             <div style="font-weight:700;">Assisted fill</div>
-            <div class="muted">Provider: Xero</div>
+            <div class="muted">Provider: __PROVIDER_LABEL__</div>
           </div>
           <div class="bd">
             <div class="tagrow">
@@ -911,7 +953,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
             <div style="margin-top: 6px;" class="status" id="status"></div>
 
             <div id="successBox" class="success-box hide">
-              <div class="success-title">Signed in to Xero</div>
+              <div class="success-title">Signed in to __PROVIDER_LABEL__</div>
               <div class="success-sub">Session is authenticated. Click <strong>Snapshot session</strong> above to save cookies and return to automation.</div>
             </div>
 
@@ -927,7 +969,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
               <div class="row">
                 <button class="btn primary" id="btnAssistLogin">Sign in</button>
                 <button class="btn" id="btnKeyboard">Keyboard test</button>
-                <button class="btn" id="btnBack">Back to Xero</button>
+                <button class="btn" id="btnBack">Back to __PROVIDER_LABEL__</button>
               </div>
 
               <div id="mfaBox" class="hide" style="margin-top: 12px;">
@@ -1057,17 +1099,17 @@ def _render_takeover_page_v2(session_id: str) -> str:
         }
       }
 
-      async function backToXero() {
+      async function backToProvider() {
         try {
-          const resp = await fetch(`/sessions/${sessionId}/debug/open-xero-login`, { method: 'POST' });
+          const resp = await fetch(`/sessions/${sessionId}/debug/open-provider-login`, { method: 'POST' });
           if (!resp.ok) {
-            statusEl.textContent = `Back to Xero failed (${resp.status})`;
+            statusEl.textContent = `Back to __PROVIDER_LABEL__ failed (${resp.status})`;
             return;
           }
           ensureRemoteOpen();
-          statusEl.textContent = 'Opened Xero login in remote browser.';
+          statusEl.textContent = 'Opened __PROVIDER_LABEL__ login in remote browser.';
         } catch (e) {
-          statusEl.textContent = 'Back to Xero failed: ' + String(e);
+          statusEl.textContent = 'Back to __PROVIDER_LABEL__ failed: ' + String(e);
         }
       }
 
@@ -1109,7 +1151,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
               ensureRemoteOpen();
             } else if (reason === 'invalid_credentials') {
               mfaBox.classList.add('hide');
-              statusEl.textContent = 'Xero rejected credentials. Try remote browser + clipboard.';
+              statusEl.textContent = '__PROVIDER_LABEL__ rejected credentials. Try remote browser + clipboard.';
               ensureRemoteOpen();
             } else {
               mfaBox.classList.add('hide');
@@ -1221,7 +1263,7 @@ def _render_takeover_page_v2(session_id: str) -> str:
       document.getElementById('btnRefresh').addEventListener('click', refreshStatus);
       document.getElementById('btnDone').addEventListener('click', complete);
       document.getElementById('btnKeyboard').addEventListener('click', keyboardTest);
-      document.getElementById('btnBack').addEventListener('click', backToXero);
+      document.getElementById('btnBack').addEventListener('click', backToProvider);
       document.getElementById('btnAssistLogin').addEventListener('click', assistedLogin);
       document.getElementById('btnAssistMfa').addEventListener('click', assistedMfa);
       document.getElementById('btnMfaRefresh').addEventListener('click', refreshStatus);
@@ -1234,7 +1276,11 @@ def _render_takeover_page_v2(session_id: str) -> str:
   </body>
 </html>"""
 
-    return html.replace("__SESSION_ID_JSON__", session_id_json).replace("__NOVNC_PORT__", port_str)
+    return (
+        html.replace("__SESSION_ID_JSON__", session_id_json)
+        .replace("__NOVNC_PORT__", port_str)
+        .replace("__PROVIDER_LABEL__", provider_label)
+    )
 
 
 def _render_takeover_page_google(session_id: str) -> str:
@@ -1427,9 +1473,7 @@ async def session_view(session_id: str) -> str:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
-    if sess.provider == "google":
-        return _render_takeover_page_google(session_id)
-    return _render_takeover_page_v2(session_id)
+    return _render_takeover_page_v2(session_id, sess.provider)
 
 
 class AssistedLoginRequest(BaseModel):
@@ -1446,7 +1490,7 @@ class AssistedLoginResponse(BaseModel):
 
 @app.post("/sessions/{session_id}/assisted-login", response_model=AssistedLoginResponse)
 async def assisted_login(session_id: str, req: AssistedLoginRequest) -> AssistedLoginResponse:
-    """Fill Xero login form via Playwright (no remote typing required).
+    """Fill provider login form via Playwright (no remote typing required).
 
     Session-only policy still holds: credentials are never stored in this service.
     """
@@ -1454,60 +1498,174 @@ async def assisted_login(session_id: str, req: AssistedLoginRequest) -> Assisted
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
-    if sess.provider != "xero":
-        raise HTTPException(status_code=400, detail="assisted-login is only supported for xero sessions")
 
-    # Force to login page for deterministic selectors.
-    try:
-        await sess.page.goto("https://login.xero.com/identity/user/login", wait_until="domcontentloaded")
-    except TypeError:
-        await sess.page.goto("https://login.xero.com/identity/user/login")
-
-    email_loc = sess.page.locator("input[type='email'], input[name*='email' i], input#email").first
-    pass_loc = sess.page.locator("input[type='password'], input[name*='password' i]").first
-
-    try:
-        await email_loc.wait_for(state="visible", timeout=10_000)
-        await email_loc.fill(req.email)
-    except Exception:
+    if sess.provider == "xero":
+        # Force to login page for deterministic selectors.
+        login_url = _provider_login_url("xero")
         try:
-            await sess.page.get_by_label(re.compile("email", re.I)).fill(req.email)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"unable to locate email input: {exc}")
+            await sess.page.goto(login_url, wait_until="domcontentloaded")
+        except TypeError:
+            await sess.page.goto(login_url)
 
-    try:
-        await pass_loc.wait_for(state="visible", timeout=10_000)
-        await pass_loc.fill(req.password)
-    except Exception:
+        email_loc = sess.page.locator("input[type='email'], input[name*='email' i], input#email").first
+        pass_loc = sess.page.locator("input[type='password'], input[name*='password' i]").first
+
         try:
-            await sess.page.get_by_label(re.compile("password", re.I)).fill(req.password)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"unable to locate password input: {exc}")
+            await email_loc.wait_for(state="visible", timeout=10_000)
+            await email_loc.fill(req.email)
+        except Exception:
+            try:
+                await sess.page.get_by_label(re.compile("email", re.I)).fill(req.email)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"unable to locate email input: {exc}")
 
-    # Submit.
-    try:
-        await sess.page.get_by_role("button", name=re.compile(r"(log in|sign in)", re.I)).first.click()
-    except Exception:
         try:
-            await sess.page.locator("button[type='submit']").first.click()
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"unable to submit login form: {exc}")
+            await pass_loc.wait_for(state="visible", timeout=10_000)
+            await pass_loc.fill(req.password)
+        except Exception:
+            try:
+                await sess.page.get_by_label(re.compile("password", re.I)).fill(req.password)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"unable to locate password input: {exc}")
 
-    # Let navigation settle.
-    try:
-        await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
-    except Exception:
-        pass
-    await asyncio.sleep(1.0)
+        # Submit.
+        try:
+            await sess.page.get_by_role("button", name=re.compile(r"(log in|sign in)", re.I)).first.click()
+        except Exception:
+            try:
+                await sess.page.locator("button[type='submit']").first.click()
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"unable to submit login form: {exc}")
 
-    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
-    mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
-    return AssistedLoginResponse(
-        authenticated=authenticated,
-        final_url=final_url,
-        blocked_reason=blocked,
-        mfa_hint=mfa_hint,
-    )
+        # Let navigation settle.
+        try:
+            await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+        final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+        mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+        return AssistedLoginResponse(
+            authenticated=authenticated,
+            final_url=final_url,
+            blocked_reason=blocked,
+            mfa_hint=mfa_hint,
+        )
+
+    if sess.provider == "google":
+        login_url = _provider_login_url("google")
+        try:
+            await sess.page.goto(login_url, wait_until="domcontentloaded")
+        except TypeError:
+            await sess.page.goto(login_url)
+
+        await asyncio.sleep(0.5)
+
+        # Account chooser can hide the email input. Prefer a deterministic "use another account" click.
+        try:
+            await sess.page.get_by_text(re.compile("use another account", re.I)).first.click(timeout=3_000)
+        except Exception:
+            pass
+
+        pass_loc = sess.page.locator("input[type='password'], input[name='Passwd'], input[name*='password' i]").first
+        password_ready = False
+        try:
+            await pass_loc.wait_for(state="visible", timeout=2_000)
+            password_ready = True
+        except Exception:
+            password_ready = False
+
+        if not password_ready:
+            email_loc = sess.page.locator("input[type='email'], input[name='identifier'], input#identifierId").first
+            try:
+                await email_loc.wait_for(state="visible", timeout=12_000)
+                await email_loc.fill(req.email)
+            except Exception:
+                try:
+                    await sess.page.get_by_label(re.compile("email", re.I)).fill(req.email)
+                except Exception as exc:
+                    raise HTTPException(status_code=500, detail=f"unable to locate google email input: {exc}")
+
+            submitted_identifier = False
+            for selector in ["#identifierNext button", "#identifierNext div[role='button']"]:
+                try:
+                    await sess.page.locator(selector).first.click(timeout=5_000)
+                    submitted_identifier = True
+                    break
+                except Exception:
+                    continue
+            if not submitted_identifier:
+                try:
+                    await sess.page.get_by_role("button", name=re.compile(r"(next|continue)", re.I)).first.click(timeout=5_000)
+                    submitted_identifier = True
+                except Exception:
+                    submitted_identifier = False
+            if not submitted_identifier:
+                try:
+                    await sess.page.keyboard.press("Enter")
+                    submitted_identifier = True
+                except Exception:
+                    pass
+            if not submitted_identifier:
+                raise HTTPException(status_code=500, detail="unable to submit google identifier step")
+
+            try:
+                await pass_loc.wait_for(state="visible", timeout=18_000)
+                password_ready = True
+            except Exception:
+                password_ready = False
+
+        if not password_ready:
+            raise HTTPException(status_code=500, detail="google password input not available yet")
+
+        try:
+            await pass_loc.fill(req.password)
+        except Exception:
+            try:
+                await sess.page.get_by_label(re.compile("password", re.I)).fill(req.password)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"unable to fill google password input: {exc}")
+
+        submitted_password = False
+        for selector in ["#passwordNext button", "#passwordNext div[role='button']"]:
+            try:
+                await sess.page.locator(selector).first.click(timeout=5_000)
+                submitted_password = True
+                break
+            except Exception:
+                continue
+        if not submitted_password:
+            try:
+                await sess.page.get_by_role("button", name=re.compile(r"(next|sign in|continue)", re.I)).first.click(timeout=5_000)
+                submitted_password = True
+            except Exception:
+                submitted_password = False
+        if not submitted_password:
+            try:
+                await sess.page.keyboard.press("Enter")
+                submitted_password = True
+            except Exception:
+                pass
+        if not submitted_password:
+            raise HTTPException(status_code=500, detail="unable to submit google password step")
+
+        try:
+            await sess.page.wait_for_load_state("domcontentloaded", timeout=18_000)
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+        final_url, page_html, blocked, authenticated = await _google_auth_snapshot(sess)
+        mfa_hint = await _google_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+        return AssistedLoginResponse(
+            authenticated=authenticated,
+            final_url=final_url,
+            blocked_reason=blocked,
+            mfa_hint=mfa_hint,
+        )
+
+    raise HTTPException(status_code=400, detail="assisted-login is only supported for xero/google sessions")
 
 
 class AssistedMfaRequest(BaseModel):
@@ -1524,46 +1682,99 @@ async def assisted_mfa(session_id: str, req: AssistedMfaRequest) -> AssistedLogi
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
-    if sess.provider != "xero":
-        raise HTTPException(status_code=400, detail="assisted-mfa is only supported for xero sessions")
-
-    code_loc = sess.page.locator(
-        "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
-    ).first
-    try:
-        await code_loc.wait_for(state="visible", timeout=10_000)
-        await code_loc.fill(req.code)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"unable to locate MFA code input: {exc}")
-
-    submitted = False
-    for pattern in [r"(verify|continue|confirm|submit)", r"(next)"]:
+    if sess.provider == "xero":
+        code_loc = sess.page.locator(
+            "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
+        ).first
         try:
-            await sess.page.get_by_role("button", name=re.compile(pattern, re.I)).first.click(timeout=5_000)
-            submitted = True
-            break
-        except Exception:
-            continue
-    if not submitted:
+            await code_loc.wait_for(state="visible", timeout=10_000)
+            await code_loc.fill(req.code)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate MFA code input: {exc}")
+
+        submitted = False
+        for pattern in [r"(verify|continue|confirm|submit)", r"(next)"]:
+            try:
+                await sess.page.get_by_role("button", name=re.compile(pattern, re.I)).first.click(timeout=5_000)
+                submitted = True
+                break
+            except Exception:
+                continue
+        if not submitted:
+            try:
+                await sess.page.locator("button[type='submit']").first.click(timeout=5_000)
+            except Exception:
+                pass
+
         try:
-            await sess.page.locator("button[type='submit']").first.click(timeout=5_000)
+            await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
         except Exception:
             pass
+        await asyncio.sleep(1.0)
 
-    try:
-        await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
-    except Exception:
-        pass
-    await asyncio.sleep(1.0)
+        final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
+        mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+        return AssistedLoginResponse(
+            authenticated=authenticated,
+            final_url=final_url,
+            blocked_reason=blocked,
+            mfa_hint=mfa_hint,
+        )
 
-    final_url, page_html, blocked, authenticated = await _xero_auth_snapshot(sess)
-    mfa_hint = await _xero_extract_mfa_hint(sess) if blocked == "mfa_required" else None
-    return AssistedLoginResponse(
-        authenticated=authenticated,
-        final_url=final_url,
-        blocked_reason=blocked,
-        mfa_hint=mfa_hint,
-    )
+    if sess.provider == "google":
+        code_loc = sess.page.locator(
+            "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[type='tel'], input[name*='code' i], input[id*='code' i]"
+        ).first
+        try:
+            await code_loc.wait_for(state="visible", timeout=10_000)
+            await code_loc.fill(req.code)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unable to locate Google MFA code input: {exc}")
+
+        submitted = False
+        for selector in [
+            "#totpNext button",
+            "#totpNext div[role='button']",
+            "#idvPreregisteredPhoneNext button",
+            "#idvPreregisteredPhoneNext div[role='button']",
+        ]:
+            try:
+                await sess.page.locator(selector).first.click(timeout=5_000)
+                submitted = True
+                break
+            except Exception:
+                continue
+        if not submitted:
+            for pattern in [r"(verify|continue|confirm|submit|next|done)"]:
+                try:
+                    await sess.page.get_by_role("button", name=re.compile(pattern, re.I)).first.click(timeout=5_000)
+                    submitted = True
+                    break
+                except Exception:
+                    continue
+        if not submitted:
+            try:
+                await sess.page.keyboard.press("Enter")
+                submitted = True
+            except Exception:
+                pass
+
+        try:
+            await sess.page.wait_for_load_state("domcontentloaded", timeout=15_000)
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+        final_url, page_html, blocked, authenticated = await _google_auth_snapshot(sess)
+        mfa_hint = await _google_extract_mfa_hint(sess) if blocked == "mfa_required" else None
+        return AssistedLoginResponse(
+            authenticated=authenticated,
+            final_url=final_url,
+            blocked_reason=blocked,
+            mfa_hint=mfa_hint,
+        )
+
+    raise HTTPException(status_code=400, detail="assisted-mfa is only supported for xero/google sessions")
 
 
 @app.post("/sessions/{session_id}/debug/keyboard-test")
@@ -1577,6 +1788,8 @@ async def keyboard_test(session_id: str) -> dict:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
+    provider_label = _provider_label(sess.provider)
+    provider_login_url = _provider_login_url(sess.provider)
 
     html = """
 <!doctype html>
@@ -1598,7 +1811,7 @@ async def keyboard_test(session_id: str) -> dict:
       <h2>Keyboard Test</h2>
       <p class="muted">
         Type your password here (temporarily) to verify the remote keyboard mapping matches what you expect.
-        If characters differ, Xero will say "incorrect password" even if you typed the right one locally.
+        If characters differ, __PROVIDER_LABEL__ may reject your credentials even when they are correct.
       </p>
       <textarea autofocus placeholder="Type here..."></textarea>
       <p class="muted" style="margin-top: 10px;">
@@ -1606,12 +1819,13 @@ async def keyboard_test(session_id: str) -> dict:
         verify those specifically.
       </p>
       <p class="muted">
-        When done, go back to <code>https://login.xero.com/identity/user/login</code> and try again.
+        When done, go back to <code>__PROVIDER_LOGIN_URL__</code> and try again.
       </p>
     </div>
   </body>
 </html>
 """.strip()
+    html = html.replace("__PROVIDER_LABEL__", provider_label).replace("__PROVIDER_LOGIN_URL__", provider_login_url)
 
     data_url = "data:text/html;charset=utf-8," + html.replace("#", "%23").replace("\n", "%0A")
     try:
@@ -1625,9 +1839,9 @@ async def keyboard_test(session_id: str) -> dict:
     return {"ok": True}
 
 
-@app.post("/sessions/{session_id}/debug/open-xero-login")
-async def open_xero_login(session_id: str) -> dict:
-    """Return the remote browser to Xero's login page.
+@app.post("/sessions/{session_id}/debug/open-provider-login")
+async def open_provider_login(session_id: str) -> dict:
+    """Return the remote browser to the provider's login page.
 
     Useful after keyboard test navigation without requiring the user to type URLs via VNC.
     """
@@ -1635,16 +1849,21 @@ async def open_xero_login(session_id: str) -> dict:
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     await _ensure_not_expired(sess)
-    if sess.provider != "xero":
-        raise HTTPException(status_code=400, detail="open-xero-login is only supported for xero sessions")
 
+    login_url = _provider_login_url(sess.provider)
     try:
-        await sess.page.goto("https://login.xero.com/identity/user/login", wait_until="domcontentloaded")
+        await sess.page.goto(login_url, wait_until="domcontentloaded")
     except TypeError:
-        await sess.page.goto("https://login.xero.com/identity/user/login")
+        await sess.page.goto(login_url)
     await asyncio.sleep(0.5)
 
-    return {"ok": True}
+    return {"ok": True, "provider": sess.provider, "login_url": login_url}
+
+
+@app.post("/sessions/{session_id}/debug/open-xero-login")
+async def open_xero_login(session_id: str) -> dict:
+    """Backwards-compatible alias for legacy callers."""
+    return await open_provider_login(session_id)
 
 
 @app.on_event("shutdown")

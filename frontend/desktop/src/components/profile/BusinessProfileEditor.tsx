@@ -174,7 +174,7 @@ export function BusinessProfileEditor({
 
   // Integration state
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [integration, setIntegration] = useState<Integration | null>(null);
+  const [accountingIntegrations, setAccountingIntegrations] = useState<Integration[]>([]);
   const [loadingIntegration, setLoadingIntegration] = useState(false);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
   const [syncing, setSyncing] = useState(false);
@@ -505,7 +505,7 @@ export function BusinessProfileEditor({
     try {
       const [providersRes, integrationsRes, platformProviderRes] = await Promise.all([
         apiClient.get('/api/v1/integrations/providers'),
-        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id } }),
+        apiClient.get('/api/v1/integrations', { params: { business_profile_id: profile.id, scope: 'mine' } }),
         isOverlord
           ? apiClient.get('/api/v1/admin/integrations/providers')
           : Promise.resolve({ data: [] }),
@@ -527,9 +527,7 @@ export function BusinessProfileEditor({
       } else {
         setPlatformProviderToggles({});
       }
-      // Get the active (non-disconnected) integration
-      const activeIntegration = integrationsRes.data.find((i: Integration) => i.status !== 'disconnected');
-      setIntegration(activeIntegration || null);
+      setAccountingIntegrations((integrationsRes.data || []) as Integration[]);
 
       const [gmailRes, outlookRes] = await Promise.allSettled([
         apiClient.get('/api/v1/tool-mail/oauth/gmail/status', { params: { business_profile_id: profile.id } }),
@@ -652,14 +650,15 @@ export function BusinessProfileEditor({
 
         // Fetch the newly created connection
         const checkRes = await apiClient.get('/api/v1/integrations', {
-          params: { business_profile_id: profile.id }
+          params: { business_profile_id: profile.id, scope: 'mine' }
         });
-        const connected = checkRes.data.find(
-          (i: Integration) => i.status === 'active'
+        const nextRows = (checkRes.data || []) as Integration[];
+        const connected = nextRows.find(
+          (i) => i.provider === provider.key && i.status !== 'disconnected'
         );
 
         if (connected) {
-          setIntegration(connected);
+          setAccountingIntegrations(nextRows);
           addToast(`Connected to ${provider.display_name}!`, 'success');
           clearAccountingFlow();
         } else {
@@ -670,11 +669,12 @@ export function BusinessProfileEditor({
         // Connection might still have worked - check integrations
         try {
           const checkRes = await apiClient.get('/api/v1/integrations', {
-            params: { business_profile_id: profile.id }
+            params: { business_profile_id: profile.id, scope: 'mine' }
           });
-          const connected = checkRes.data.find((i: Integration) => i.status === 'active');
+          const nextRows = (checkRes.data || []) as Integration[];
+          const connected = nextRows.find((i) => i.provider === provider.key && i.status !== 'disconnected');
           if (connected) {
-            setIntegration(connected);
+            setAccountingIntegrations(nextRows);
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
           } else {
@@ -713,16 +713,17 @@ export function BusinessProfileEditor({
         if (hasCompleted) return;
         try {
           const checkRes = await apiClient.get('/api/v1/integrations', {
-            params: { business_profile_id: profile.id }
+            params: { business_profile_id: profile.id, scope: 'mine' }
           });
-          const connected = checkRes.data.find(
-            (i: Integration) => i.status === 'active'
+          const nextRows = (checkRes.data || []) as Integration[];
+          const connected = nextRows.find(
+            (i) => i.provider === provider.key && i.status !== 'disconnected'
           );
           if (connected) {
             hasCompleted = true;
             cleanup();
             oauthWindow?.close();
-            setIntegration(connected);
+            setAccountingIntegrations(nextRows);
             addToast(`Connected to ${provider.display_name}!`, 'success');
             clearAccountingFlow();
             setConnecting(false);
@@ -762,8 +763,7 @@ export function BusinessProfileEditor({
     }
   };
 
-  const handleDisconnect = async () => {
-    if (!integration) return;
+  const handleDisconnect = async (targetIntegration: Integration) => {
     const shouldDisconnect = await confirm({
       title: 'Disconnect Integration',
       message: 'Are you sure you want to disconnect? This will stop syncing data.',
@@ -773,47 +773,18 @@ export function BusinessProfileEditor({
     if (!shouldDisconnect) return;
 
     try {
-      await apiClient.delete(`/api/v1/integrations/${integration.id}`);
-      setIntegration(null);
+      await apiClient.delete(`/api/v1/integrations/${targetIntegration.id}`);
+      await fetchIntegrationData();
       addToast('Integration disconnected', 'success');
     } catch (error) {
       addToast('Failed to disconnect', 'error');
     }
   };
 
-  const handleSwitchProvider = async (provider: Provider) => {
-    if (!integration) {
-      await handleConnect(provider);
-      return;
-    }
-    if (integration.provider === provider.key) {
-      return;
-    }
-
-    const currentProvider = providers.find((p) => p.key === integration.provider)?.display_name || integration.provider;
-    const shouldSwitch = await confirm({
-      title: 'Switch Accounting Provider',
-      message: `Disconnect ${currentProvider} and connect ${provider.display_name}?`,
-      confirmText: 'Switch',
-      destructive: true,
-    });
-    if (!shouldSwitch) return;
-
-    try {
-      await apiClient.delete(`/api/v1/integrations/${integration.id}`);
-      setIntegration(null);
-      addToast(`Disconnected ${currentProvider}. Continue connecting ${provider.display_name}.`, 'info');
-      await handleConnect(provider);
-    } catch (error) {
-      addToast('Failed to switch provider', 'error');
-    }
-  };
-
-  const handleSync = async () => {
-    if (!integration) return;
+  const handleSync = async (targetIntegration: Integration) => {
     setSyncing(true);
     try {
-      await apiClient.post(`/api/v1/integrations/${integration.id}/resync`);
+      await apiClient.post(`/api/v1/integrations/${targetIntegration.id}/resync`);
       addToast('Sync triggered', 'success');
       await fetchIntegrationData();
     } catch (error) {
@@ -1199,14 +1170,20 @@ export function BusinessProfileEditor({
     return 'Connected';
   };
 
-  const getAccountingProviderStatus = (provider: Provider) => {
-    const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
-    if (isCurrent) {
-      if (integration.status === 'error') return { label: 'Error', dot: 'bg-red-500' };
-      if (integration.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
+  const getProviderIntegration = useCallback((providerKey: string) => {
+    return (
+      accountingIntegrations.find(
+        (row) => row.provider === providerKey && row.status !== 'disconnected'
+      ) || null
+    );
+  }, [accountingIntegrations]);
+
+  const getAccountingProviderStatus = (providerIntegration: Integration | null) => {
+    if (providerIntegration) {
+      if (providerIntegration.status === 'error') return { label: 'Error', dot: 'bg-red-500' };
+      if (providerIntegration.status === 'expired') return { label: 'Needs Re-auth', dot: 'bg-yellow-500' };
       return { label: 'Connected', dot: 'bg-emerald-500' };
     }
-    if (!provider.available) return { label: 'Disabled', dot: 'bg-zinc-400' };
     return { label: 'Not Connected', dot: 'bg-muted-foreground/50' };
   };
 
@@ -1488,28 +1465,34 @@ export function BusinessProfileEditor({
                   <div className="rounded-xl border border-border bg-secondary/20 p-4">
                     <div className="mb-3 flex items-start justify-between gap-3">
                       <div>
-                        <h3 className="text-sm font-semibold text-foreground">Accounting Integrations</h3>
+                        <h3 className="text-sm font-semibold text-foreground">My Accounting Integrations</h3>
                         <p className="text-xs text-muted-foreground">
-                          One active accounting provider per business. Connect, verify, sync, and switch providers from one surface.
+                          My integrations for this business profile. Each provider is user-scoped.
                         </p>
                       </div>
                     </div>
 
                     <div className="space-y-2">
                       {providers.map((provider) => {
-                        const isCurrent = integration?.provider === provider.key && integration.status !== 'disconnected';
+                        const providerIntegration = getProviderIntegration(provider.key);
+                        const isCurrent = Boolean(providerIntegration);
                         const isPreview = Boolean(provider.is_preview);
                         const superadminOnly = Boolean(provider.superadmin_only);
-                        const status = getAccountingProviderStatus(provider);
-                        const isNango = (provider.source ?? 'nango') === 'nango';
                         const canUseProvider = !superadminOnly || isOverlord;
-                        const canConnect = Boolean(provider.available && canUseProvider && !integration);
-                        const canSwitch = Boolean(provider.available && canUseProvider && integration && !isCurrent);
-                        const canSync = Boolean(isCurrent && integration?.status === 'active');
-                        const connectedAt = isCurrent ? integration?.connected_at : undefined;
-                        const lastSyncAt = isCurrent ? integration?.last_sync_at : undefined;
-                        const tenantName = isCurrent ? integration?.tenant_name : undefined;
-                        const errorMessage = isCurrent ? integration?.error_message : undefined;
+                        const providerEnabled = Boolean(provider.available) && canUseProvider;
+                        const status = providerEnabled
+                          ? getAccountingProviderStatus(providerIntegration)
+                          : {
+                              label: superadminOnly && !isOverlord ? 'Superadmin only' : 'Disabled',
+                              dot: 'bg-zinc-400',
+                            };
+                        const isNango = (provider.source ?? 'nango') === 'nango';
+                        const canConnect = Boolean(providerEnabled && !providerIntegration);
+                        const canSync = Boolean(providerIntegration?.status === 'active');
+                        const connectedAt = providerIntegration?.connected_at;
+                        const lastSyncAt = providerIntegration?.last_sync_at;
+                        const tenantName = providerIntegration?.tenant_name;
+                        const errorMessage = providerIntegration?.error_message;
 
                         return (
                           <div
@@ -1610,7 +1593,7 @@ export function BusinessProfileEditor({
                                 <>
                                   <button
                                     type="button"
-                                    onClick={handleSync}
+                                    onClick={() => void handleSync(providerIntegration!)}
                                     disabled={syncing || !canSync}
                                     className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                   >
@@ -1630,7 +1613,7 @@ export function BusinessProfileEditor({
                                   ) : null}
                                   <button
                                     type="button"
-                                    onClick={handleDisconnect}
+                                    onClick={() => void handleDisconnect(providerIntegration!)}
                                     disabled={connecting}
                                     className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2 bg-secondary text-muted-foreground rounded-lg font-medium hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900/30 dark:hover:text-red-400 transition-all disabled:opacity-50"
                                   >
@@ -1646,15 +1629,6 @@ export function BusinessProfileEditor({
                                   className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
                                 >
                                   {connecting ? 'Connecting...' : 'Connect'}
-                                </button>
-                              ) : canSwitch ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSwitchProvider(provider)}
-                                  disabled={connecting}
-                                  className="w-full sm:w-auto px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50"
-                                >
-                                  {connecting ? 'Switching...' : 'Switch'}
                                 </button>
                               ) : (
                                 <button
@@ -1674,10 +1648,6 @@ export function BusinessProfileEditor({
                         );
                       })}
                     </div>
-
-                    <p className="text-xs text-muted-foreground text-center pt-3">
-                      Only one accounting integration per business is allowed.
-                    </p>
                   </div>
                 )}
 

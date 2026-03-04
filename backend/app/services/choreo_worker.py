@@ -147,6 +147,145 @@ def _get_auth_mode() -> str:
     return mode
 
 
+def _classify_auth_failure_reason(text: Optional[str]) -> Optional[str]:
+    lowered = str(text or "").strip().lower()
+    if not lowered:
+        return None
+
+    if "policy_login_blocked" in lowered:
+        return "policy_login_blocked"
+
+    if any(token in lowered for token in ("captcha", "akamai", "access denied", "waf", "challenge")):
+        return "waf_block"
+
+    if any(token in lowered for token in ("mfa", "2fa", "two-factor", "two factor", "verification code")):
+        return "mfa_required"
+
+    if any(
+        token in lowered
+        for token in (
+            "authentication required",
+            "not authenticated",
+            "unauthenticated",
+            "session expired",
+            "sign in",
+            "signin",
+            "log in",
+            "login required",
+            "login wall",
+            "auth failure",
+            "auth_failure",
+            "invalid credentials",
+            "unauthorized",
+            "forbidden",
+            "reauth",
+            "re-auth",
+            "cookie refresh",
+            "manual takeover",
+        )
+    ):
+        return "login_wall"
+
+    return None
+
+
+def _infer_managed_auth_provider(
+    *,
+    task_type: Optional[str],
+    existing_data: Optional[Dict[str, Any]],
+    blocked_reason: Optional[str],
+    reason: Optional[str],
+    probe_final_url: Optional[str] = None,
+) -> str:
+    data = existing_data if isinstance(existing_data, dict) else {}
+    task_type_lower = str(task_type or "").strip().lower()
+
+    explicit = str(data.get("managed_auth_provider") or "").strip().lower()
+    if explicit in {"xero", "google"}:
+        # Research worker (bank_transaction) should use Gmail managed-auth flow.
+        # Ignore stale persisted "xero" values from older runs.
+        if not (task_type_lower == TaskType.BANK_TRANSACTION.value and explicit == "xero"):
+            return explicit
+
+    # Research tasks are Gmail-first by design.
+    # Do this early to avoid xero_transaction_id/accounting hints hijacking auth provider.
+    if task_type_lower == TaskType.BANK_TRANSACTION.value:
+        return "google"
+
+    if explicit in {"xero", "google"}:
+        return explicit
+
+    signal_chunks = [
+        str(blocked_reason or ""),
+        str(reason or ""),
+        str(probe_final_url or ""),
+        str(data.get("needs_context_reason") or ""),
+        str(data.get("auth_probe_final_url") or ""),
+        str(data.get("reauth_reason") or ""),
+    ]
+    signal_text = " ".join(chunk for chunk in signal_chunks if chunk).lower()
+    if any(token in signal_text for token in ("xero.com", "login.xero.com", "go.xero.com", "xero")):
+        return "xero"
+    if any(
+        token in signal_text
+        for token in ("accounts.google.com", "mail.google.com", "calendar.google.com", "gmail", "google")
+    ):
+        return "google"
+
+    provider_hint = str(data.get("provider") or "").strip().lower()
+    if provider_hint == "xero":
+        return "xero"
+    if provider_hint in {"gmail", "google"}:
+        return "google"
+
+    source_hint = str(data.get("source") or "").strip().lower()
+    if "xero" in source_hint:
+        return "xero"
+    if "gmail" in source_hint or "google" in source_hint:
+        return "google"
+
+    ingestion_meta = data.get("ingestion_result_meta")
+    if isinstance(ingestion_meta, dict):
+        accounting_meta = ingestion_meta.get("accounting")
+        if isinstance(accounting_meta, dict):
+            accounting_provider = str(accounting_meta.get("provider") or "").strip().lower()
+            if accounting_provider == "xero":
+                return "xero"
+        mail_meta = ingestion_meta.get("mail")
+        if isinstance(mail_meta, dict):
+            providers = mail_meta.get("providers")
+            if isinstance(providers, dict) and "gmail" in providers:
+                return "google"
+
+    if task_type_lower in {TaskType.BOOKKEEPING.value, TaskType.RECONCILIATION.value}:
+        return "xero"
+    return "xero"
+
+
+def _default_domains_for_managed_auth(provider: str) -> list[str]:
+    if provider == "xero":
+        return [".xero.com", "login.xero.com", "go.xero.com"]
+    return [".google.com", "mail.google.com", "calendar.google.com", "accounts.google.com"]
+
+
+def _needs_context_reason_for_provider(provider: str, blocked_reason: Optional[str]) -> str:
+    normalized = str(blocked_reason or "").strip().lower()
+    if provider == "xero":
+        if normalized:
+            return (
+                f"Session refresh required to access Xero (blocked: {normalized}). "
+                "Start takeover to refresh your session."
+            )
+        return "Session refresh required to access Xero. Start takeover to refresh your session."
+
+    if normalized:
+        return (
+            "Session refresh required to access Google Gmail/Calendar context "
+            f"(blocked: {normalized}). Start takeover to refresh your session."
+        )
+    return "Session refresh required to access Google Gmail/Calendar context. Start takeover to refresh your session."
+
+
 def _compute_auth_profile_state(
     *,
     probe_authenticated: bool,
@@ -180,6 +319,8 @@ def _classify_research_probe_result(
     probe_blocked_reason: Optional[str],
     probe_final_url: Optional[str],
     probe_message: Optional[str],
+    auth_mode: str,
+    managed_auth_provider: str,
 ) -> tuple[str, bool, Optional[str]]:
     """
     Classify research auth probe result.
@@ -187,6 +328,9 @@ def _classify_research_probe_result(
     Returns:
       (auth_state, requires_handoff, classified_blocked_reason)
     """
+    provider = str(managed_auth_provider or "").strip().lower()
+    mode = str(auth_mode or "").strip().lower()
+
     if probe_authenticated:
         return "authenticated", False, None
 
@@ -216,6 +360,12 @@ def _classify_research_probe_result(
         ):
             return "unauthenticated", True, "login_wall"
         return "unknown", False, None
+
+    # Session-only Gmail policy is fail-closed:
+    # if probe can't prove authenticated, require managed-auth takeover.
+    # This prevents the LLM from attempting interactive Google login flows.
+    if mode == "session_only" and provider == "google":
+        return "unauthenticated", True, "login_wall"
 
     return "unauthenticated", False, None
 
@@ -264,6 +414,129 @@ async def _run_ingestion_step(task_id: str, business_profile_id: Optional[str]) 
             business_profile_id=profile_id,
         )
     return result if isinstance(result, dict) else {"status": "invalid_response", "skip_research": False}
+
+
+def _extract_ingestion_auth_handoff_signal(
+    ingestion_result: Dict[str, Any],
+) -> tuple[bool, Optional[str], Optional[str]]:
+    if not isinstance(ingestion_result, dict):
+        return False, None, None
+
+    if ingestion_result.get("needs_reauth"):
+        reason = str(ingestion_result.get("error") or ingestion_result.get("reason") or "ingestion_auth_required")
+        blocked = _classify_auth_failure_reason(reason) or "login_wall"
+        return True, blocked, reason
+
+    result_meta = ingestion_result.get("result_meta")
+    if not isinstance(result_meta, dict):
+        return False, None, None
+    mail_meta = result_meta.get("mail")
+    if not isinstance(mail_meta, dict):
+        return False, None, None
+    providers = mail_meta.get("providers")
+    if not isinstance(providers, dict):
+        return False, None, None
+
+    gmail_meta = providers.get("gmail")
+    if not isinstance(gmail_meta, dict):
+        return False, None, None
+
+    status = str(gmail_meta.get("status") or "").strip().lower()
+    if status in AUTH_WALL_BLOCK_REASONS:
+        return True, status, f"ingestion_gmail_status:{status}"
+    if status in {"needs_reauth", "reauth_required", "unauthorized", "auth_required", "forbidden", "expired"}:
+        return True, "login_wall", f"ingestion_gmail_status:{status}"
+
+    query_attempts = gmail_meta.get("query_attempts")
+    if not isinstance(query_attempts, list):
+        return False, None, None
+
+    for attempt in query_attempts:
+        if not isinstance(attempt, dict):
+            continue
+        blocked_reason = str(attempt.get("blocked_reason") or "").strip().lower()
+        if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            reason = str(attempt.get("error") or "") or f"ingestion_gmail_status:{blocked_reason}"
+            return True, blocked_reason, reason
+        attempt_status = str(attempt.get("status") or "").strip().lower()
+        if attempt_status in {"needs_reauth", "reauth_required", "unauthorized", "auth_required", "forbidden", "expired"}:
+            reason = str(attempt.get("error") or "") or f"ingestion_gmail_status:{attempt_status}"
+            return True, "login_wall", reason
+        attempt_error = str(attempt.get("error") or "").strip()
+        inferred = _classify_auth_failure_reason(attempt_error)
+        if inferred in AUTH_WALL_BLOCK_REASONS:
+            return True, inferred, attempt_error
+
+    return False, None, None
+
+
+def _extract_research_auth_handoff_signal(
+    research_result: Dict[str, Any],
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """Detect definitive auth-wall failures from browser research result payloads."""
+    if not isinstance(research_result, dict):
+        return False, None, None
+
+    if research_result.get("needs_reauth"):
+        blocked = (
+            str(research_result.get("blocked_reason") or "").strip().lower()
+            if isinstance(research_result.get("blocked_reason"), str)
+            else None
+        )
+        if blocked not in AUTH_WALL_BLOCK_REASONS:
+            blocked = _classify_auth_failure_reason(
+                str(research_result.get("reason") or research_result.get("error") or "")
+            ) or "login_wall"
+        reason = str(
+            research_result.get("error")
+            or research_result.get("reason")
+            or research_result.get("message")
+            or "auth_failure_detected"
+        )
+        return True, blocked, reason
+
+    reason_text = str(
+        research_result.get("error")
+        or research_result.get("reason")
+        or research_result.get("message")
+        or ""
+    ).strip()
+    output_text = str(research_result.get("output") or "").strip()
+    history_steps = research_result.get("history")
+    history_text = ""
+    if isinstance(history_steps, list):
+        history_text = " ".join(
+            str(step.get("description") or "")
+            for step in history_steps
+            if isinstance(step, dict)
+        ).strip()
+
+    joined_signal = " ".join(part for part in (reason_text, output_text, history_text) if part).strip()
+    inferred = _classify_auth_failure_reason(joined_signal)
+    if inferred not in AUTH_WALL_BLOCK_REASONS:
+        return False, None, None
+
+    # For success=True runs, only escalate when the output explicitly indicates failure.
+    if research_result.get("success") is not False:
+        lowered = joined_signal.lower()
+        hard_failure_markers = (
+            "failed - authentication",
+            "authentication blocked",
+            "unable to access gmail",
+            "cannot access gmail",
+            "couldn't sign you in",
+            "could not sign you in",
+            "this browser or app may not be secure",
+            "wrong password",
+            "security challenge",
+            "no invoice search could be performed",
+            "blocked by google",
+        )
+        if not any(marker in lowered for marker in hard_failure_markers):
+            return False, None, None
+
+    reason = reason_text or output_text or history_text or "auth_failure_detected"
+    return True, inferred, reason
 
 
 _trace_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
@@ -532,7 +805,9 @@ async def research_bank_transaction(ctx, step):
         current_step = "load-task"
         async def _load_and_capture():
             nonlocal leased_task_id
-            loaded = await _load_task(task_id, allow_fallback=True)
+            # Keep retries bound to the same task_id. Cross-task fallback can
+            # burn attempts on unrelated tasks when multiple runs are active.
+            loaded = await _load_task(task_id, allow_fallback=not bool(task_id))
             if isinstance(loaded, dict):
                 leased_task_id = loaded.get("id") or leased_task_id
             return loaded
@@ -633,6 +908,44 @@ async def research_bank_transaction(ctx, step):
             "invoice_found": ingestion_invoice_found,
             "source": "ingestion_agent",
         })
+
+        ingestion_requires_handoff, ingestion_blocked_reason, ingestion_handoff_reason = _extract_ingestion_auth_handoff_signal(
+            ingestion_result
+        )
+        if ingestion_requires_handoff:
+            handoff_reason = ingestion_handoff_reason or "ingestion_auth_required"
+            terminalized = await _handle_auth_wall_retry_policy(
+                task_id=task_id,
+                reason=handoff_reason,
+                blocked_reason=ingestion_blocked_reason,
+                attempt_count=task_data.get("attempt_count"),
+                run_id=getattr(ctx, "run_id", None),
+            )
+            await _emit_trace(task_id, ds.DurableSessionEventTypes.CONTEXT_NEEDS_REAUTH, {
+                "reason": handoff_reason,
+                "task_id": task_id,
+                "attempt_count": task_data.get("attempt_count"),
+                "retry_exhausted": terminalized,
+                "source": "ingestion_worker",
+            })
+            if terminalized:
+                logger.warning(
+                    "Task %s: ingestion auth wall terminalized to needs_context (blocked_reason=%s)",
+                    task_id,
+                    ingestion_blocked_reason or "login_wall",
+                )
+                return {
+                    "task_id": task_id,
+                    "outcome": "needs_reauth",
+                    "retry_exhausted": True,
+                    "source": "ingestion_worker",
+                }
+
+            logger.warning(
+                "Task %s: ingestion auth wall detected — raising for choreo retry with refreshed context",
+                task_id,
+            )
+            raise RuntimeError(f"Task {task_id}: ingestion auth failure detected — retry after context refresh")
 
         # If ingestion found + extracted a strong invoice signal, bypass browser research.
         if skip_research:
@@ -1110,18 +1423,45 @@ async def _load_task(task_id: Optional[str], allow_fallback: bool = True) -> Opt
                 )
             )
 
-            # Queue semantics: the event is a wake-up signal, not a strict "process this ID".
-            # This prevents a repeatedly failing task from starving all others.
-            result = await db.execute(
-                base_query
-                .order_by(
-                    Task.attempt_count.asc(),  # Prefer fresh/unattempted tasks
-                    Task.created_at.asc(),     # FIFO among same attempt_count
+            requested_task_uuid: UUID | None = None
+            if task_id:
+                try:
+                    requested_task_uuid = UUID(str(task_id))
+                except Exception:
+                    logger.warning("Invalid requested task_id for lease claim: %s", task_id)
+                    if not allow_fallback:
+                        await db.commit()
+                        return None
+
+            task = None
+            if requested_task_uuid is not None:
+                requested_result = await db.execute(
+                    base_query
+                    .where(Task.id == requested_task_uuid)
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
                 )
-                .with_for_update(skip_locked=True)
-                .limit(1)
-            )
-            task = result.scalar_one_or_none()
+                task = requested_result.scalar_one_or_none()
+                if task is None and not allow_fallback:
+                    # Strict mode keeps retries/task-runs isolated so one
+                    # failing run cannot consume attempts on other tasks.
+                    logger.debug("Requested task %s not eligible for strict lease claim", task_id)
+                    await db.commit()
+                    return None
+
+            if task is None:
+                # Queue fallback mode is only used for generic wake-up runs
+                # where no specific task_id is provided.
+                result = await db.execute(
+                    base_query
+                    .order_by(
+                        Task.attempt_count.asc(),  # Prefer fresh/unattempted tasks
+                        Task.created_at.asc(),     # FIFO among same attempt_count
+                    )
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
+                )
+                task = result.scalar_one_or_none()
 
             if not task:
                 # Task not found or not eligible - this is normal for retries
@@ -1521,6 +1861,7 @@ async def _probe_research_auth_state(
     *,
     task_id: Optional[str],
     storage_state: Dict[str, Any],
+    provider: str,
 ) -> Dict[str, Any]:
     """LLM-free auth probe against research-browser-service /probe-auth."""
     service_url = str(getattr(settings, "RESEARCH_BROWSER_SERVICE_URL", "") or "").strip()
@@ -1533,12 +1874,15 @@ async def _probe_research_auth_state(
         }
 
     timeout_s = float(getattr(settings, "BOOKKEEPER_AUTH_PROBE_TIMEOUT_SECONDS", 8.0) or 8.0)
+    provider_key = str(provider or "google").strip().lower()
+    if provider_key not in {"xero", "google"}:
+        provider_key = "google"
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             resp = await client.post(
                 f"{service_url.rstrip('/')}/probe-auth",
                 json={
-                    "provider": "google",
+                    "provider": provider_key,
                     "task_id": task_id,
                     "storage_state": storage_state,
                 },
@@ -1592,6 +1936,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     from app.services.research_prompts import get_research_prompts_async
 
     task_id = task_data.get("id")
+    task_type = str(task_data.get("task_type") or "").strip().lower()
     extracted_data = task_data.get("extracted_data", {})
     business_profile_id = task_data.get("business_profile_id")
     auth_mode = _get_auth_mode()
@@ -1599,6 +1944,13 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
     takeover_storage_state_used = False
     takeover_origins: list[dict[str, Any]] = []
     context_freshness_seconds: Optional[int] = None
+    managed_auth_provider = _infer_managed_auth_provider(
+        task_type=task_type,
+        existing_data=extracted_data if isinstance(extracted_data, dict) else {},
+        blocked_reason=None,
+        reason=None,
+        probe_final_url=None,
+    )
 
     # Prefer one-shot takeover storage_state when available/fresh.
     takeover_storage_state = extracted_data.get("research_takeover_storage_state") if isinstance(extracted_data, dict) else None
@@ -1699,6 +2051,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
             probe = await _probe_research_auth_state(
                 task_id=str(task_id) if task_id else None,
                 storage_state=storage_state_for_probe,
+                provider=managed_auth_provider,
             )
             auth_probe_at = _now_iso()
             auth_probe_final_url = str(probe.get("final_url") or "").strip() or None
@@ -1720,9 +2073,18 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
                 probe_blocked_reason=auth_probe_blocked_reason,
                 probe_final_url=auth_probe_final_url,
                 probe_message=auth_probe_message,
+                auth_mode=auth_mode,
+                managed_auth_provider=managed_auth_provider,
             )
             if classified_blocked_reason:
                 auth_probe_blocked_reason = classified_blocked_reason
+            managed_auth_provider = _infer_managed_auth_provider(
+                task_type=task_type,
+                existing_data=extracted_data if isinstance(extracted_data, dict) else {},
+                blocked_reason=auth_probe_blocked_reason,
+                reason=auth_probe_message,
+                probe_final_url=auth_probe_final_url,
+            )
 
             if auth_state == "authenticated":
                 await _emit_trace(
@@ -1765,7 +2127,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
         "auth_policy": auth_mode,
         "auth_profile_state": auth_profile_state,
         "research_auth_handoff_source": auth_handoff_source,
-        "managed_auth_provider": "google",
+        "managed_auth_provider": managed_auth_provider,
     }
     if isinstance(context_freshness_seconds, int):
         diagnostics["context_freshness_seconds"] = context_freshness_seconds
@@ -1797,6 +2159,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
         task_data["extracted_data"] = extracted_data
 
     if requires_handoff:
+        provider_label = "Xero" if managed_auth_provider == "xero" else "Google Gmail/Calendar"
         if business_profile_id:
             await _mark_stored_context_needs_refresh(
                 business_profile_id,
@@ -1806,7 +2169,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
             "success": False,
             "needs_reauth": True,
             "reason": "auth_preflight_blocked",
-            "error": "Authentication required for Gmail/Calendar context. Manual takeover is required.",
+            "error": f"Authentication required for {provider_label} context. Manual takeover is required.",
             "blocked_reason": auth_probe_blocked_reason or "login_wall",
             "auth_state": "unauthenticated",
             "context_freshness_seconds": context_freshness_seconds,
@@ -1817,7 +2180,7 @@ async def _execute_browser_research(task_data: Dict[str, Any]) -> Dict[str, Any]
             "auth_profile_state": auth_profile_state,
             "reauth_requested_at": reauth_requested_at,
             "research_auth_handoff_source": auth_handoff_source,
-            "managed_auth_provider": "google",
+            "managed_auth_provider": managed_auth_provider,
         }
 
     # Use pre-fetched prompts from _load_task (saves DB session)
@@ -1893,11 +2256,48 @@ Look for pricing pages or invoices that match {currency} {amount}."""
             if isinstance(context_freshness_seconds, int):
                 result.setdefault("context_freshness_seconds", context_freshness_seconds)
             result.setdefault("research_auth_handoff_source", auth_handoff_source)
-            result.setdefault("managed_auth_provider", "google")
+            result.setdefault("managed_auth_provider", managed_auth_provider)
             if result.get("needs_reauth"):
+                needs_handoff, inferred_blocked_reason, inferred_reason = _extract_research_auth_handoff_signal(result)
+                if needs_handoff:
+                    result["blocked_reason"] = (
+                        inferred_blocked_reason
+                        or str(result.get("blocked_reason") or "").strip().lower()
+                        or auth_probe_blocked_reason
+                        or "login_wall"
+                    )
+                    reason_text = str(inferred_reason or result.get("reason") or "").strip()
+                    if not reason_text or reason_text == "auth_failure_detected":
+                        reason_text = str(result.get("message") or result.get("error") or "auth_failure_detected")
+                    result["reason"] = reason_text[:500]
                 result.setdefault("blocked_reason", auth_probe_blocked_reason or "login_wall")
                 result.setdefault("reauth_handoff_required", True)
                 result.setdefault("reauth_requested_at", reauth_requested_at)
+                resolved_provider = _infer_managed_auth_provider(
+                    task_type=task_type,
+                    existing_data=extracted_data if isinstance(extracted_data, dict) else {},
+                    blocked_reason=str(result.get("blocked_reason") or "").strip().lower() or None,
+                    reason=str(result.get("reason") or result.get("error") or result.get("message") or ""),
+                    probe_final_url=auth_probe_final_url,
+                )
+                result["managed_auth_provider"] = resolved_provider
+            else:
+                needs_handoff, blocked_reason, handoff_reason = _extract_research_auth_handoff_signal(result)
+                if needs_handoff:
+                    result["needs_reauth"] = True
+                    result["blocked_reason"] = blocked_reason or auth_probe_blocked_reason or "login_wall"
+                    result["reason"] = handoff_reason or result.get("reason") or "auth_failure_detected"
+                    result.setdefault(
+                        "message",
+                        "Authentication required for Google Gmail/Calendar context. Manual takeover is required.",
+                    )
+                    result["reauth_handoff_required"] = True
+                    result.setdefault("reauth_requested_at", reauth_requested_at)
+                    logger.warning(
+                        "Task %s: auth wall inferred from browser output (blocked_reason=%s)",
+                        task_id,
+                        result.get("blocked_reason"),
+                    )
         # Check for auth failure in result (detect_auth_failure_in_result sets needs_reauth
         # in _execute_remote, but we also need to mark stored context for refresh here)
         if result and result.get("needs_reauth") and business_profile_id:
@@ -1955,10 +2355,41 @@ Look for pricing pages or invoices that match {currency} {amount}."""
         raise
     except Exception as e:
         error_str = str(e).lower()
-        # Detect auth failures and trigger re-auth flow before re-raising
-        auth_keywords = ['authentication', 'login', 'sign in', '2fa', 'verify', 'captcha', 'session expired']
-        if business_profile_id and any(kw in error_str for kw in auth_keywords):
-            logger.warning(f"Task {task_id}: auth failure detected, requesting cookie refresh")
+        blocked_reason = _classify_auth_failure_reason(error_str)
+        if blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            provider_label = "Xero" if managed_auth_provider == "xero" else "Google Gmail/Calendar"
+            logger.warning(
+                "Task %s: auth failure detected via exception path (provider=%s blocked_reason=%s)",
+                task_id,
+                managed_auth_provider,
+                blocked_reason,
+            )
+            if business_profile_id:
+                await _mark_stored_context_needs_refresh(
+                    business_profile_id,
+                    reason=f"auth_exception:{blocked_reason}:{str(e)[:200]}",
+                )
+            return {
+                "success": False,
+                "needs_reauth": True,
+                "reason": "auth_exception",
+                "error": str(e),
+                "message": f"Authentication required for {provider_label} context. Manual takeover is required.",
+                "blocked_reason": blocked_reason,
+                "auth_state": "unauthenticated",
+                "context_freshness_seconds": context_freshness_seconds,
+                "reauth_handoff_required": True,
+                "auth_policy": auth_mode,
+                "auth_probe_final_url": auth_probe_final_url,
+                "auth_probe_at": auth_probe_at or reauth_requested_at,
+                "auth_profile_state": auth_profile_state if auth_profile_state != "unknown" else "blocked",
+                "reauth_requested_at": reauth_requested_at,
+                "research_auth_handoff_source": auth_handoff_source,
+                "managed_auth_provider": managed_auth_provider,
+            }
+
+        # Non-auth failures should still raise and follow normal retry/failure path.
+        if business_profile_id and "auth" in error_str:
             await _mark_stored_context_needs_refresh(
                 business_profile_id,
                 reason=f"session_expired: {str(e)[:200]}",
@@ -2029,6 +2460,21 @@ async def _validate_and_retry_output(
 
     Returns the original or retried research_result.
     """
+    needs_handoff, blocked_reason, handoff_reason = _extract_research_auth_handoff_signal(
+        research_result if isinstance(research_result, dict) else {}
+    )
+    if needs_handoff and isinstance(research_result, dict):
+        enriched = dict(research_result)
+        enriched["needs_reauth"] = True
+        enriched["blocked_reason"] = blocked_reason or "login_wall"
+        enriched["reason"] = handoff_reason or enriched.get("reason") or "auth_failure_detected"
+        enriched.setdefault(
+            "message",
+            "Authentication required for Google Gmail/Calendar context. Manual takeover is required.",
+        )
+        enriched["reauth_handoff_required"] = True
+        return enriched
+
     raw_output = research_result.get("output") if research_result else None
 
     if _validate_output(raw_output):
@@ -2104,6 +2550,21 @@ async def _validate_and_retry_output(
             attempt_count=(task_data.get("attempt_count", 1)),
             browser_service_url=settings.RESEARCH_BROWSER_SERVICE_URL or None,
         )
+
+        retry_needs_handoff, retry_blocked_reason, retry_handoff_reason = _extract_research_auth_handoff_signal(
+            retry_result if isinstance(retry_result, dict) else {}
+        )
+        if retry_needs_handoff and isinstance(retry_result, dict):
+            retry_result["needs_reauth"] = True
+            retry_result["blocked_reason"] = retry_blocked_reason or "login_wall"
+            retry_result["reason"] = retry_handoff_reason or retry_result.get("reason") or "auth_failure_detected"
+            retry_result.setdefault(
+                "message",
+                "Authentication required for Google Gmail/Calendar context. Manual takeover is required.",
+            )
+            retry_result["reauth_handoff_required"] = True
+            logger.warning("Retry detected auth wall — returning needs_reauth without further validation")
+            return retry_result
 
         retry_output = retry_result.get("output") if retry_result else None
         if _validate_output(retry_output):
@@ -2829,11 +3290,11 @@ async def _handle_auth_wall_retry_policy(
     attempt_count: Optional[int],
     run_id: Optional[Any],
 ) -> bool:
-    """Retry once on auth-wall, then mark task as explicit reauth-needed."""
+    """Retry transient auth issues once, then mark task as explicit reauth-needed."""
     async with get_async_session() as db:
         from sqlalchemy import select, and_
         from app.models.browser_context import BrowserContextRequest, BrowserContextRequestStatus
-        from app.services.browser_context_rules import get_required_domains, get_required_storage_types
+        from app.services.browser_context_rules import get_required_storage_types
         from app.services.crypto import ContextCrypto
         result = await db.execute(select(Task).where(Task.id == UUID(task_id)))
         task = result.scalar_one_or_none()
@@ -2853,17 +3314,27 @@ async def _handle_auth_wall_retry_policy(
         existing_data["reauth_reason"] = reason
         existing_data["reauth_detected_at"] = now.isoformat()
         existing_data["last_reauth_attempt_count"] = attempt_count
+        managed_auth_provider = _infer_managed_auth_provider(
+            task_type=str(task.task_type or "").strip().lower(),
+            existing_data=existing_data,
+            blocked_reason=blocked_reason,
+            reason=reason,
+            probe_final_url=str(existing_data.get("auth_probe_final_url") or "").strip() or None,
+        )
 
-        normalized_blocked_reason = str(blocked_reason or "").strip().lower()
+        inferred_blocked_reason = _classify_auth_failure_reason(reason)
+        normalized_blocked_reason = str(blocked_reason or inferred_blocked_reason or "").strip().lower()
         definitive_auth_wall = normalized_blocked_reason in AUTH_WALL_BLOCK_REASONS
         retry_exhausted = definitive_auth_wall or retry_count >= 2
+        if normalized_blocked_reason in AUTH_WALL_BLOCK_REASONS:
+            existing_data["blocked_reason"] = normalized_blocked_reason
+        existing_data["managed_auth_provider"] = managed_auth_provider
         if retry_exhausted:
             classified_blocked_reason = "login_wall"
             if definitive_auth_wall:
                 classified_blocked_reason = normalized_blocked_reason
-            reason_lower = str(reason or "").lower()
-            if any(token in reason_lower for token in ("captcha", "akamai", "access denied", "waf", "challenge")):
-                classified_blocked_reason = "waf_block"
+            elif inferred_blocked_reason in AUTH_WALL_BLOCK_REASONS:
+                classified_blocked_reason = inferred_blocked_reason  # type: ignore[assignment]
             existing_data["auth_blocked"] = True
             existing_data["reauth_required"] = True
             existing_data["auth_reauth_retry_exhausted"] = True
@@ -2871,12 +3342,12 @@ async def _handle_auth_wall_retry_policy(
             existing_data["auth_state"] = "unauthenticated"
             existing_data["auth_profile_state"] = "blocked"
             existing_data["blocked_reason"] = classified_blocked_reason
-            existing_data["managed_auth_provider"] = "google"
+            existing_data["managed_auth_provider"] = managed_auth_provider
             existing_data["auth_policy"] = _get_auth_mode()
             existing_data["reauth_requested_at"] = _resolve_reauth_requested_at(existing_data)
-            existing_data["needs_context_reason"] = (
-                "Session refresh required to access Google Gmail/Calendar context. "
-                "Start takeover to refresh your session."
+            existing_data["needs_context_reason"] = _needs_context_reason_for_provider(
+                managed_auth_provider,
+                classified_blocked_reason,
             )
             task.status = TaskStatus.NEEDS_CONTEXT.value
             task.lease_id = None
@@ -2914,15 +3385,16 @@ async def _handle_auth_wall_retry_policy(
                 if req:
                     req.status = BrowserContextRequestStatus.NEEDS_REAUTH.value
                     req.expires_at = expires_at
+                    req.domains = _default_domains_for_managed_auth(managed_auth_provider)
                     meta = dict(req.context_metadata or {})
                     meta["blocked_reason"] = classified_blocked_reason
                     meta["reauth_requested_at"] = now.isoformat()
-                    meta["managed_auth_provider"] = "google"
+                    meta["managed_auth_provider"] = managed_auth_provider
                     req.context_metadata = meta
                     browser_context_request_id = req.id
                 else:
                     crypto = ContextCrypto()
-                    domains = get_required_domains(task) or [".google.com", "mail.google.com", "calendar.google.com"]
+                    domains = _default_domains_for_managed_auth(managed_auth_provider)
                     storage_types = get_required_storage_types(task) or ["cookies", "localStorage"]
                     req = BrowserContextRequest(
                         task_id=task.id,
@@ -2937,7 +3409,7 @@ async def _handle_auth_wall_retry_policy(
                             "blocked_reason": classified_blocked_reason,
                             "reauth_requested_at": now.isoformat(),
                             "created_by": CHOREO_WORKER_ID,
-                            "managed_auth_provider": "google",
+                            "managed_auth_provider": managed_auth_provider,
                         },
                     )
                     db.add(req)
@@ -2953,11 +3425,13 @@ async def _handle_auth_wall_retry_policy(
         await db.commit()
 
         logger.warning(
-            "auth_wall_policy task_id=%s attempt_count=%s auth_retry_count=%s retry_exhausted=%s",
+            "auth_wall_policy task_id=%s attempt_count=%s auth_retry_count=%s retry_exhausted=%s blocked_reason=%s provider=%s",
             task_id,
             attempt_count,
             retry_count,
             retry_exhausted,
+            normalized_blocked_reason or None,
+            managed_auth_provider,
         )
         return retry_exhausted
 

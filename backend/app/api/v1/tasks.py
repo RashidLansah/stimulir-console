@@ -6,7 +6,7 @@ from app.core.config import settings
 from app.api import deps, rbac
 # WebSocket deprecated - replaced by lease-based worker loop (polling)
 # from app.api.websocket import broadcast_task_created, broadcast_task_updated, broadcast_task_deleted
-from sqlalchemy import or_
+from sqlalchemy import or_, cast, String
 from app.models.task import Task, TaskStatus, TaskType, SourceStatus
 from app.models.user import ProfileMember
 from pydantic import BaseModel, field_validator
@@ -23,6 +23,52 @@ from app.services.autumn import AutumnError, autumn_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+def _collect_evidence_document_ids(extracted: Any) -> set[str]:
+    """
+    Collect document IDs from task extracted_data fields used by finance ingestion.
+    """
+    if not isinstance(extracted, dict):
+        return set()
+
+    out: set[str] = set()
+
+    def _push(value: Any) -> None:
+        if value is None:
+            return
+        text = str(value).strip()
+        if text:
+            out.add(text)
+
+    for key in ("input_document_id", "output_csv_document_id", "output_json_document_id"):
+        _push(extracted.get(key))
+
+    evidence = extracted.get("evidence_doc_ids")
+    if isinstance(evidence, list):
+        for value in evidence:
+            _push(value)
+
+    for key in ("matched_invoice", "invoice_details"):
+        node = extracted.get(key)
+        if not isinstance(node, dict):
+            continue
+        _push(node.get("document_id"))
+        _push(node.get("doc_id"))
+        _push(node.get("id"))
+        nested = node.get("evidence_doc_ids")
+        if isinstance(nested, list):
+            for value in nested:
+                _push(value)
+
+    return out
+
+
+def _parse_uuid_safe(value: Any) -> UUID | None:
+    try:
+        return UUID(str(value))
+    except Exception:
+        return None
 
 
 def task_to_dict(task: Task) -> dict:
@@ -677,8 +723,11 @@ async def delete_task(
                 tasks_to_delete.append(child)
                 cascade_deleted.append(str(child.id))
 
+    task_ids_to_delete = {task.id for task in tasks_to_delete}
+
     # Clean up session recordings from Supabase for all tasks
     recordings_deleted = 0
+    tool_artifacts_deleted = 0
     for task in tasks_to_delete:
         if task.session_recording_url:
             try:
@@ -692,6 +741,81 @@ async def delete_task(
                 import logging
                 logging.getLogger(__name__).warning(f"Failed to delete recording for task {task.id}: {e}")
 
+        try:
+            from app.services.supabase_storage import RECORDINGS_BUCKET, supabase_storage_service
+            tool_artifacts_deleted += await supabase_storage_service.delete_prefix(
+                bucket=RECORDINGS_BUCKET,
+                prefix=f"tool-artifacts/{task.id}/",
+            )
+        except Exception as e:
+            logger.warning("Failed to delete tool-artifacts prefix for task %s: %s", task.id, e)
+
+    # Clean up finance document blobs + metadata where safe.
+    # Guardrail: keep docs referenced by other active tasks.
+    from app.models.finance_documents import FinanceDocument
+    from app.services.supabase_storage import supabase_storage_service
+
+    docs_deleted = 0
+    docs_unlinked = 0
+    doc_ids_from_tasks: set[UUID] = set()
+    for task in tasks_to_delete:
+        for raw_doc_id in _collect_evidence_document_ids(task.extracted_data):
+            parsed = _parse_uuid_safe(raw_doc_id)
+            if parsed is not None:
+                doc_ids_from_tasks.add(parsed)
+
+    linked_docs_res = await db.execute(
+        select(FinanceDocument).where(FinanceDocument.task_id.in_(task_ids_to_delete))
+    )
+    linked_docs = linked_docs_res.scalars().all()
+    for doc in linked_docs:
+        doc_ids_from_tasks.add(doc.id)
+
+    docs_to_consider: list[FinanceDocument] = list(linked_docs)
+    linked_doc_ids = {doc.id for doc in linked_docs}
+    remaining_doc_ids = [doc_id for doc_id in doc_ids_from_tasks if doc_id not in linked_doc_ids]
+    if remaining_doc_ids:
+        docs_res = await db.execute(
+            select(FinanceDocument).where(FinanceDocument.id.in_(remaining_doc_ids))
+        )
+        docs_to_consider.extend(docs_res.scalars().all())
+
+    for doc in docs_to_consider:
+        doc_id_text = str(doc.id)
+
+        # If this document still appears in any other active task payload, keep it.
+        other_ref_res = await db.execute(
+            select(Task.id)
+            .where(
+                Task.id.notin_(task_ids_to_delete),
+                Task.deleted_at.is_(None),
+                cast(Task.extracted_data, String).contains(doc_id_text),
+            )
+            .limit(1)
+        )
+        referenced_elsewhere = other_ref_res.scalar_one_or_none() is not None
+        if referenced_elsewhere:
+            # Ensure hard-delete won't violate FK.
+            if doc.task_id in task_ids_to_delete:
+                doc.task_id = None
+                docs_unlinked += 1
+            continue
+
+        deleted = await supabase_storage_service.delete_object(bucket=doc.bucket, key=doc.storage_key)
+        if deleted:
+            await db.delete(doc)
+            docs_deleted += 1
+        else:
+            logger.warning(
+                "Failed to delete finance document object for task delete: doc_id=%s bucket=%s key=%s",
+                doc_id_text,
+                doc.bucket,
+                doc.storage_key,
+            )
+            if doc.task_id in task_ids_to_delete:
+                doc.task_id = None
+                docs_unlinked += 1
+
     if hard_delete:
         # Permanently delete all tasks
         for task in tasks_to_delete:
@@ -703,6 +827,9 @@ async def delete_task(
             "message": f"Task permanently deleted{cascade_msg}",
             "task_id": str(task_id),
             "recording_deleted": recordings_deleted > 0,
+            "tool_artifacts_deleted": tool_artifacts_deleted,
+            "documents_deleted": docs_deleted,
+            "documents_unlinked": docs_unlinked,
             "cascade_deleted": cascade_deleted,
             "total_deleted": len(tasks_to_delete)
         }
@@ -723,6 +850,9 @@ async def delete_task(
             "task_id": str(task_id),
             "deleted_at": db_task.deleted_at.isoformat(),
             "recording_deleted": recordings_deleted > 0,
+            "tool_artifacts_deleted": tool_artifacts_deleted,
+            "documents_deleted": docs_deleted,
+            "documents_unlinked": docs_unlinked,
             "cascade_deleted": cascade_deleted,
             "total_deleted": len(tasks_to_delete)
         }

@@ -28,14 +28,21 @@ class EngineeringIntegrationConfig(Base):
     last_error = Column(Text, nullable=True)
 
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    owner_user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
     business_profile = relationship("app.models.task.BusinessProfile")
-    creator = relationship("app.models.user.User")
+    creator = relationship("app.models.user.User", foreign_keys=[created_by])
+    owner_user = relationship("app.models.user.User", foreign_keys=[owner_user_id])
 
     __table_args__ = (
-        UniqueConstraint("business_profile_id", "provider", name="uq_engineering_integration_config_business_provider"),
+        UniqueConstraint(
+            "business_profile_id",
+            "provider",
+            "owner_user_id",
+            name="uq_engineering_integration_config_business_provider_owner",
+        ),
     )
 
 

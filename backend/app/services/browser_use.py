@@ -227,11 +227,26 @@ def detect_auth_failure_in_result(result: dict[str, Any]) -> bool:
     Returns:
         True if auth failure is detected, False otherwise
     """
-    if result.get('success'):
-        return False
+    # Strong indicators that should trigger even when the run reports success=True.
+    # Some providers return "completed" runs with prose explaining auth failure.
+    strong_auth_failure_markers = (
+        "authentication blocked",
+        "failed - authentication",
+        "couldn't sign you in",
+        "could not sign you in",
+        "this browser or app may not be secure",
+        "wrong password",
+        "security challenge",
+        "unable to access gmail",
+        "cannot access gmail",
+        "no invoice search could be performed",
+        "blocked by google",
+    )
 
     # Check the reason field
     reason = str(result.get('reason', '')).lower()
+    if any(marker in reason for marker in strong_auth_failure_markers):
+        return True
     if any(kw in reason for kw in AUTH_FAILURE_KEYWORDS):
         return True
 
@@ -239,15 +254,27 @@ def detect_auth_failure_in_result(result: dict[str, Any]) -> bool:
     output = result.get('output')
     if output:
         output_str = str(output).lower()
-        if any(kw in output_str for kw in AUTH_FAILURE_KEYWORDS):
+        if any(marker in output_str for marker in strong_auth_failure_markers):
             return True
+        if any(kw in output_str for kw in AUTH_FAILURE_KEYWORDS):
+            # For success=True responses, require explicit failure language to avoid
+            # false positives from benign mentions (e.g. email subjects with "sign in").
+            if not result.get('success'):
+                return True
+            if any(term in output_str for term in ("failed", "blocked", "unable to", "cannot", "could not", "couldn't")):
+                return True
 
     # Check history for auth-related steps
     history = result.get('history', [])
     for step in history:
         description = str(step.get('description', '')).lower()
-        if any(kw in description for kw in AUTH_FAILURE_KEYWORDS):
+        if any(marker in description for marker in strong_auth_failure_markers):
             return True
+        if any(kw in description for kw in AUTH_FAILURE_KEYWORDS):
+            if not result.get('success'):
+                return True
+            if any(term in description for term in ("failed", "blocked", "unable to", "cannot", "could not", "couldn't")):
+                return True
 
     return False
 

@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 
 from app.api import deps
 
+TEST_USER_ID = "11111111-1111-1111-1111-111111111111"
+TEST_BP_ID = "22222222-2222-2222-2222-222222222222"
+
 
 class _FakeResponse:
     def __init__(self, payload: Any, status_code: int = 200):
@@ -53,7 +56,7 @@ class _FakeAsyncClient:
 
 
 def _fake_user() -> dict:
-    return {"id": "user-1", "email": "test@example.com", "is_superadmin": False}
+    return {"id": TEST_USER_ID, "email": "test@example.com", "is_superadmin": False}
 
 
 def test_internal_media_upload_requires_internal_key(monkeypatch):
@@ -150,6 +153,8 @@ def test_tool_mail_authorize_url_proxies(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "mail-key")
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url")]
     responses = {
@@ -169,7 +174,7 @@ def test_tool_mail_authorize_url_proxies(monkeypatch):
         resp = client.post(
             "/api/v1/tool-mail/oauth/gmail/authorize-url",
             headers={"Authorization": "Bearer test"},
-            json={"business_profile_id": "bp-1", "referrer_url": "http://x"},
+            json={"business_profile_id": TEST_BP_ID, "referrer_url": "http://x"},
         )
         assert resp.status_code == 200
         assert resp.json()["authorize_url"] == "ok"
@@ -182,6 +187,8 @@ def test_tool_accounting_authorize_url_proxies(monkeypatch):
 
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_URL", "http://accountingcli:8000")
     monkeypatch.setattr(tool_accounting.settings, "ACCOUNTINGCLI_INTERNAL_API_KEY", "acc-key")
+    monkeypatch.setattr(tool_accounting, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_accounting, "_assert_accounting_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://accountingcli:8000/internal/oauth/xero/authorize-url")]
     responses = {
@@ -193,15 +200,19 @@ def test_tool_accounting_authorize_url_proxies(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", _fake_ctor)
 
+    async def _fake_db():
+        yield object()
+
     app = FastAPI()
     app.dependency_overrides[deps.get_current_user] = _fake_user
+    app.dependency_overrides[tool_accounting.get_db] = _fake_db
     app.include_router(tool_accounting.router, prefix="/api/v1/tool-accounting")
 
     with TestClient(app) as client:
         resp = client.post(
             "/api/v1/tool-accounting/oauth/xero/authorize-url",
             headers={"Authorization": "Bearer test"},
-            json={"business_profile_id": "bp-1", "referrer_url": "http://x"},
+            json={"business_profile_id": TEST_BP_ID, "referrer_url": "http://x"},
         )
         assert resp.status_code == 200
         assert resp.json()["authorize_url"] == "ok"
@@ -246,6 +257,8 @@ def test_tool_mail_allows_empty_internal_key(monkeypatch):
 
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_URL", "http://mailcli:8000")
     monkeypatch.setattr(tool_mail.settings, "MAILCLI_INTERNAL_API_KEY", "")
+    monkeypatch.setattr(tool_mail, "check_business_access", AsyncMock(return_value=None))
+    monkeypatch.setattr(tool_mail, "_assert_mail_provider_access", AsyncMock(return_value=None))
 
     expected = [("POST", "http://mailcli:8000/internal/oauth/gmail/authorize-url")]
     responses = {
@@ -265,7 +278,7 @@ def test_tool_mail_allows_empty_internal_key(monkeypatch):
         resp = client.post(
             "/api/v1/tool-mail/oauth/gmail/authorize-url",
             headers={"Authorization": "Bearer test"},
-            json={"business_profile_id": "bp-1"},
+            json={"business_profile_id": TEST_BP_ID},
         )
         assert resp.status_code == 200
         assert resp.json()["authorize_url"] == "ok"
@@ -506,9 +519,16 @@ def test_tool_endpoints_500_when_not_configured(monkeypatch, module_path: str, a
     module = __import__(module_path, fromlist=["router", "settings"])
     # Empty key should force a 500 from _internal_headers.
     monkeypatch.setattr(module.settings, attr, "")
+    if module_path.endswith("tool_accounting"):
+        monkeypatch.setattr(module, "check_business_access", AsyncMock(return_value=None))
+        monkeypatch.setattr(module, "_assert_accounting_provider_access", AsyncMock(return_value=None))
 
     app = FastAPI()
     app.dependency_overrides[deps.get_current_user] = _fake_user
+    if module_path.endswith("tool_accounting"):
+        async def _fake_db():
+            yield object()
+        app.dependency_overrides[module.get_db] = _fake_db
     app.include_router(module.router, prefix="/api/v1/test")
 
     with TestClient(app) as client:
@@ -523,7 +543,7 @@ def test_tool_endpoints_500_when_not_configured(monkeypatch, module_path: str, a
             resp = client.post(
                 "/api/v1/test/oauth/xero/authorize-url" if module_path.endswith("tool_accounting") else "/api/v1/test/oauth/gmail/authorize-url",
                 headers={"Authorization": "Bearer test"},
-                json={"business_profile_id": "bp-1"},
+                json={"business_profile_id": TEST_BP_ID},
             )
 
         assert resp.status_code == 500

@@ -1457,7 +1457,7 @@ function BusinessProfileEditorModal({
   const [auditSettingsDirty, setAuditSettingsDirty] = useState(false);
   const [integrationProviders, setIntegrationProviders] = useState<IntegrationProvider[]>([]);
   const [platformProviderToggles, setPlatformProviderToggles] = useState<Record<string, PlatformProviderToggleState>>({});
-  const [activeIntegration, setActiveIntegration] = useState<IntegrationConnection | null>(null);
+  const [accountingIntegrations, setAccountingIntegrations] = useState<IntegrationConnection[]>([]);
   const [loadingIntegrations, setLoadingIntegrations] = useState(false);
   const [syncingIntegration, setSyncingIntegration] = useState(false);
   const [connectingIntegration, setConnectingIntegration] = useState(false);
@@ -1543,7 +1543,7 @@ function BusinessProfileEditorModal({
     setAuditSettingsDirty(false);
     setIntegrationProviders([]);
     setPlatformProviderToggles({});
-    setActiveIntegration(null);
+    setAccountingIntegrations([]);
     setLoadingIntegrations(false);
     setSyncingIntegration(false);
     setConnectingIntegration(false);
@@ -1613,19 +1613,23 @@ function BusinessProfileEditorModal({
         { key: 'quickbooks', display_name: 'QuickBooks', logo: '', available: false, scopes: [], source: 'nango' },
         { key: 'free_agent', display_name: 'FreeAgent', logo: '', available: false, scopes: [], source: 'nango' },
       ]);
-      setActiveIntegration({
-        id: 'fixture-integration-xero',
-        business_profile_id: profile.id,
-        provider: 'xero',
-        connection_id: 'fixture-xero',
-        status: 'active',
-        tenant_name: 'Xero',
-        connected_at: new Date().toISOString(),
-        last_sync_at: new Date().toISOString(),
-        sync_frequency: 'manual',
-        enabled_syncs: [],
-        source: 'nango',
-      });
+      setAccountingIntegrations([
+        {
+          id: 'fixture-integration-xero',
+          business_profile_id: profile.id,
+          provider: 'xero',
+          connection_id: 'fixture-xero',
+          status: 'active',
+          tenant_name: 'Xero',
+          connected_at: new Date().toISOString(),
+          last_sync_at: new Date().toISOString(),
+          sync_frequency: 'manual',
+          enabled_syncs: [],
+          source: 'nango',
+          owner_user_id: 'fixture-user',
+          ownership_scope: 'user',
+        },
+      ]);
       return;
     }
 
@@ -1633,7 +1637,7 @@ function BusinessProfileEditorModal({
     try {
       const [providers, integrations, platformToggles] = await Promise.all([
         fetchIntegrationProviders(),
-        fetchIntegrations({ businessProfileId: profile.id }),
+        fetchIntegrations({ businessProfileId: profile.id, scope: 'mine' }),
         isOverlord ? fetchAdminIntegrationProviderToggles() : Promise.resolve([]),
       ]);
       setIntegrationProviders(providers || []);
@@ -1652,8 +1656,7 @@ function BusinessProfileEditorModal({
       } else {
         setPlatformProviderToggles({});
       }
-      const next = (integrations || []).find((row) => row.status !== 'disconnected') || null;
-      setActiveIntegration(next);
+      setAccountingIntegrations((integrations || []) as IntegrationConnection[]);
     } catch (error: any) {
       const message = typeof error?.message === 'string' ? error.message : 'Unable to load integrations';
       Alert.alert('Unable to load integrations', message);
@@ -1793,14 +1796,20 @@ function BusinessProfileEditorModal({
     void loadMcpIntegrationData();
   }, [activeTab, isCreating, profile?.id, visible, isOverlord]);
 
-  const getAccountingProviderStatus = (provider: IntegrationProvider) => {
-    const isCurrent = activeIntegration?.provider === provider.key && activeIntegration.status !== 'disconnected';
-    if (isCurrent) {
-      if (activeIntegration.status === 'error') return { label: 'Error', dotColor: colors.reject };
-      if (activeIntegration.status === 'expired') return { label: 'Needs Re-auth', dotColor: colors.warning };
+  const getProviderIntegration = (providerKey: string): IntegrationConnection | null => {
+    return (
+      accountingIntegrations.find(
+        (row) => row.provider === providerKey && row.status !== 'disconnected'
+      ) || null
+    );
+  };
+
+  const getAccountingProviderStatus = (providerIntegration: IntegrationConnection | null) => {
+    if (providerIntegration) {
+      if (providerIntegration.status === 'error') return { label: 'Error', dotColor: colors.reject };
+      if (providerIntegration.status === 'expired') return { label: 'Needs Re-auth', dotColor: colors.warning };
       return { label: 'Connected', dotColor: colors.success };
     }
-    if (!provider.available) return { label: 'Disabled', dotColor: colors.mutedForeground };
     return { label: 'Not Connected', dotColor: colors.mutedForeground };
   };
 
@@ -1808,24 +1817,6 @@ function BusinessProfileEditorModal({
     if (!profile?.id) return;
     if (fixturesEnabled) {
       Alert.alert('Fixture mode', 'Provider OAuth is disabled in fixture mode.');
-      return;
-    }
-
-    if (activeIntegration && activeIntegration.provider !== provider.key) {
-      Alert.alert(
-        'Switch provider',
-        `Disconnect ${titleCase(activeIntegration.provider)} and connect ${provider.display_name}?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Switch',
-            style: 'destructive',
-            onPress: () => {
-              void disconnectAccountingProvider(true).then(() => void connectAccountingProvider(provider));
-            },
-          },
-        ]
-      );
       return;
     }
 
@@ -1941,11 +1932,11 @@ function BusinessProfileEditorModal({
     }
   };
 
-  const syncAccountingProvider = async () => {
-    if (!activeIntegration?.id || fixturesEnabled) return;
+  const syncAccountingProvider = async (targetIntegration: IntegrationConnection) => {
+    if (!targetIntegration?.id || fixturesEnabled) return;
     setSyncingIntegration(true);
     try {
-      await resyncIntegration(activeIntegration.id);
+      await resyncIntegration(targetIntegration.id);
       await loadIntegrationData();
       Alert.alert('Sync started', 'A fresh sync has been queued.');
     } catch (error: any) {
@@ -1956,16 +1947,16 @@ function BusinessProfileEditorModal({
     }
   };
 
-  const disconnectAccountingProvider = async (silent = false) => {
-    if (!activeIntegration?.id) return;
+  const disconnectAccountingProvider = async (targetIntegration: IntegrationConnection, silent = false) => {
+    if (!targetIntegration?.id) return;
     if (fixturesEnabled) {
-      setActiveIntegration(null);
+      setAccountingIntegrations((prev) => prev.filter((row) => row.id !== targetIntegration.id));
       return;
     }
 
     const run = async () => {
       try {
-        await disconnectIntegration(activeIntegration.id);
+        await disconnectIntegration(targetIntegration.id);
         await loadIntegrationData();
         if (!silent) Alert.alert('Disconnected', 'Integration disconnected successfully.');
       } catch (error: any) {
@@ -2364,9 +2355,9 @@ function BusinessProfileEditorModal({
             {activeTab === 'integrations' ? (
               <>
                 <View style={styles.inlineSection}>
-                  <Text style={styles.inlineSectionTitle}>Accounting Integrations</Text>
+                  <Text style={styles.inlineSectionTitle}>My Accounting Integrations</Text>
                   <Text style={styles.tabPlaceholderBody}>
-                    One active accounting provider per business. Connect, verify, sync, and switch providers from one surface.
+                    My integrations for this business profile. Each provider is user-scoped.
                   </Text>
 
                   {loadingIntegrations ? (
@@ -2374,14 +2365,15 @@ function BusinessProfileEditorModal({
                   ) : (
                     <View style={styles.integrationCardsStack}>
                       {integrationProviders.map((provider) => {
-                        const isCurrent =
-                          activeIntegration?.provider === provider.key && activeIntegration.status !== 'disconnected';
+                        const providerIntegration = getProviderIntegration(provider.key);
+                        const isCurrent = Boolean(providerIntegration);
                         const isPreview = Boolean(provider.is_preview);
-                        const status = getAccountingProviderStatus(provider);
+                        const status = provider.available
+                          ? getAccountingProviderStatus(providerIntegration)
+                          : { label: 'Disabled', dotColor: colors.mutedForeground };
                         const isNango = (provider.source || 'nango') === 'nango';
-                        const canConnect = Boolean(provider.available && !activeIntegration);
-                        const canSwitch = Boolean(provider.available && activeIntegration && !isCurrent);
-                        const canSync = Boolean(isCurrent && activeIntegration?.status === 'active');
+                        const canConnect = Boolean(provider.available && !providerIntegration);
+                        const canSync = Boolean(providerIntegration?.status === 'active');
 
                         return (
                           <View
@@ -2410,9 +2402,9 @@ function BusinessProfileEditorModal({
                                 <Text style={styles.integrationProviderBlurb}>
                                   {ACCOUNTING_PROVIDER_META[provider.key]?.blurb || 'Accounting integration'}
                                 </Text>
-                                {isCurrent && activeIntegration?.tenant_name ? (
+                                {providerIntegration?.tenant_name ? (
                                   <Text style={styles.integrationSubtleText} numberOfLines={1}>
-                                    {activeIntegration.tenant_name}
+                                    {providerIntegration.tenant_name}
                                   </Text>
                                 ) : null}
                               </View>
@@ -2424,27 +2416,27 @@ function BusinessProfileEditorModal({
                               <IntegrationChip label={status.label} />
                             </View>
 
-                            {isCurrent && activeIntegration?.connected_at ? (
+                            {providerIntegration?.connected_at ? (
                               <View style={styles.integrationMetaRow}>
                                 <Icon name="clock" size={12} color={colors.mutedForeground} />
                                 <Text style={styles.integrationMetaText}>
-                                  Connected {new Date(activeIntegration.connected_at).toLocaleDateString()}
+                                  Connected {new Date(providerIntegration.connected_at).toLocaleDateString()}
                                 </Text>
                               </View>
                             ) : null}
-                            {isCurrent && activeIntegration?.last_sync_at ? (
+                            {providerIntegration?.last_sync_at ? (
                               <View style={styles.integrationMetaRow}>
                                 <Icon name="refresh-cw" size={12} color={colors.mutedForeground} />
                                 <Text style={styles.integrationMetaText}>
-                                  Last sync {new Date(activeIntegration.last_sync_at).toLocaleDateString()}
+                                  Last sync {new Date(providerIntegration.last_sync_at).toLocaleDateString()}
                                 </Text>
                               </View>
                             ) : null}
-                            {isCurrent && activeIntegration?.error_message ? (
+                            {providerIntegration?.error_message ? (
                               <View style={styles.integrationMetaRow}>
                                 <Icon name="x" size={12} color={colors.reject} />
                                 <Text style={[styles.integrationMetaText, styles.integrationMetaTextDanger]}>
-                                  {activeIntegration.error_message}
+                                  {providerIntegration.error_message}
                                 </Text>
                               </View>
                             ) : null}
@@ -2454,7 +2446,7 @@ function BusinessProfileEditorModal({
                                 <>
                                   <TouchableOpacity
                                     style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
-                                    onPress={() => void syncAccountingProvider()}
+                                    onPress={() => void syncAccountingProvider(providerIntegration!)}
                                     disabled={syncingIntegration || !canSync}
                                   >
                                     <Icon name="refresh-cw" size={13} color={colors.foreground} />
@@ -2473,21 +2465,21 @@ function BusinessProfileEditorModal({
                                   ) : null}
                                   <TouchableOpacity
                                     style={[styles.integrationActionBtn, styles.integrationActionBtnGhost]}
-                                    onPress={() => void disconnectAccountingProvider()}
+                                    onPress={() => void disconnectAccountingProvider(providerIntegration!)}
                                     disabled={connectingIntegration}
                                   >
                                     <Icon name="link-off" size={13} color={colors.mutedForeground} />
                                     <Text style={styles.integrationActionGhostText}>Disconnect</Text>
                                   </TouchableOpacity>
                                 </>
-                              ) : canConnect || canSwitch ? (
+                              ) : canConnect ? (
                                 <TouchableOpacity
                                   style={[styles.integrationActionBtn, styles.integrationActionBtnPrimary]}
                                   onPress={() => void connectAccountingProvider(provider)}
                                   disabled={connectingIntegration}
                                 >
                                   <Text style={styles.integrationActionPrimaryText}>
-                                    {connectingIntegration ? (canSwitch ? 'Switching…' : 'Connecting…') : canSwitch ? 'Switch' : 'Connect'}
+                                    {connectingIntegration ? 'Connecting…' : 'Connect'}
                                   </Text>
                                 </TouchableOpacity>
                               ) : (
@@ -2506,8 +2498,6 @@ function BusinessProfileEditorModal({
                       })}
                     </View>
                   )}
-
-                  <Text style={styles.integrationFootnote}>Only one accounting integration per business is allowed.</Text>
                 </View>
 
                 <View style={styles.inlineSection}>

@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     DOCCLI_URL: str = "http://doccli:8000"
     DOCCLI_INTERNAL_API_KEY: str = ""
 
+    # Finance document access/persistence
+    FINANCE_DOCUMENTS_RETENTION_YEARS: int = 7
+    FINANCE_DOCUMENTS_SIGNED_URL_TTL_SECONDS: int = 900
+
     # Accounting provider routing:
     # - nango: use Nango integration flow
     # - tool: use internal accountingcli flow

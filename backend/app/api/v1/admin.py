@@ -56,6 +56,11 @@ from app.services.signup_onboarding import (
 )
 from app.services.notification_dispatcher import process_outbox_item
 from app.services.tool_endpoint_resolver import resolve_tool_base_url
+from app.services.autumn import AutumnError
+from app.services.autumn_customer_provisioning import (
+    ensure_business_customer,
+    is_autumn_not_configured_error,
+)
 from pydantic import BaseModel, Field
 import logging
 
@@ -1083,6 +1088,28 @@ async def _apply_signup_approval(
             role=UserRole.OWNER.value,
         )
     )
+
+    # Ensure org-scoped Autumn customer exists before finishing approval.
+    try:
+        await ensure_business_customer(
+            business_profile_id=profile.id,
+            business_name=profile_name,
+            owner_email=getattr(user, "email", None),
+        )
+    except AutumnError as exc:
+        if is_autumn_not_configured_error(exc):
+            if str(getattr(settings, "ENVIRONMENT", "development")).strip().lower() == "production":
+                raise HTTPException(status_code=503, detail="Billing is not configured in production")
+            logger.warning(
+                "Skipping Autumn provisioning for approved signup profile %s: %s",
+                profile.id,
+                exc.message,
+            )
+        else:
+            detail: dict[str, object] = {"message": "Failed to provision billing customer for approved signup"}
+            if exc.details is not None:
+                detail["provider_error"] = exc.details
+            raise HTTPException(status_code=502, detail=detail)
 
     user.signup_status = SignupStatus.APPROVED.value
     user.approved_by = actor.id if actor else None

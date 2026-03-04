@@ -9,6 +9,7 @@ from app.api.v1 import (
     business_settings,
     context,
     developer_worker,
+    documents,
     engineering_chat,
     engineering_integrations,
     engineering_oauth,
@@ -56,6 +57,7 @@ api_router.include_router(notion_tools.router)
 api_router.include_router(internal_media.router, prefix="/internal/media", tags=["internal-media"])
 api_router.include_router(bank_statements.router, prefix="/bank-statements", tags=["bank-statements"])
 api_router.include_router(billing.router, prefix="/billing", tags=["billing"])
+api_router.include_router(documents.router, tags=["documents"])
 api_router.include_router(tool_mail.router, prefix="/tool-mail", tags=["tool-mail"])
 api_router.include_router(tool_accounting.router, prefix="/tool-accounting", tags=["tool-accounting"])
 api_router.include_router(tool_doc.router, prefix="/tool-doc", tags=["tool-doc"])

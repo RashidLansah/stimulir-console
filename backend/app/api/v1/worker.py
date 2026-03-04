@@ -2486,7 +2486,7 @@ async def get_execution_detail(
     if not blocked_reason and isinstance(extracted_data, dict):
         blocked_reason = extracted_data.get("blocked_reason")
     blocked_reason = str(blocked_reason or "").strip().lower() or None
-    AUTH_BLOCK_REASONS = {"waf_block", "policy_login_blocked", "login_wall"}
+    AUTH_BLOCK_REASONS = {"waf_block", "policy_login_blocked", "login_wall", "mfa_required", "invalid_credentials"}
 
     auth_state_raw = extracted_data.get("auth_state", "unknown") if isinstance(extracted_data, dict) else "unknown"
     auth_state = str(auth_state_raw).lower()
@@ -2553,6 +2553,10 @@ async def get_execution_detail(
     managed_auth_provider_raw = extracted_data.get("managed_auth_provider") if isinstance(extracted_data, dict) else None
     managed_auth_provider = str(managed_auth_provider_raw or "").strip().lower()
     if managed_auth_provider not in {"xero", "google"}:
+        managed_auth_provider = "unknown"
+    task_type_value = str(task.task_type or "").strip().lower()
+    # Research tasks are Gmail-first by design; ignore stale xero markers.
+    if task_type_value == TaskType.BANK_TRANSACTION.value and managed_auth_provider == "xero":
         managed_auth_provider = "unknown"
     if managed_auth_provider == "unknown":
         probe_url = str(auth_probe_final_url or "").strip().lower()
@@ -2696,7 +2700,6 @@ async def get_execution_detail(
         or browser_context_request_id
     )
     if managed_auth_provider == "unknown" and auth_context_active:
-        task_type_value = str(task.task_type or "").strip().lower()
         if task_type_value in {TaskType.BOOKKEEPING.value, TaskType.RECONCILIATION.value}:
             managed_auth_provider = "xero"
         elif task_type_value == TaskType.BANK_TRANSACTION.value:

@@ -55,9 +55,18 @@ async def create_document_access_url(
         bucket=doc.bucket,
         key=doc.storage_key,
         expires_in_seconds=ttl,
+        download=payload.download,
     )
     if not url:
-        raise HTTPException(status_code=500, detail="Failed to create signed URL")
+        # Fallback for public buckets / legacy docs if sign endpoint fails.
+        fallback_url = supabase_storage_service.build_public_object_url(
+            bucket=doc.bucket,
+            key=doc.storage_key,
+        )
+        if fallback_url:
+            url = fallback_url
+        else:
+            raise HTTPException(status_code=500, detail="Failed to create signed URL")
 
     expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).isoformat()
     return DocumentAccessUrlOut(

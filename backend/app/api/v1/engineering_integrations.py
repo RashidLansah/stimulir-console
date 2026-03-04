@@ -11,10 +11,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api import deps, rbac
+from app.api import deps
+from app.api.v1.business_settings import check_business_access
 from app.core.database import get_db
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.models.task import BusinessProfile
+from app.models.user import User
 from app.services.integration_crypto import decrypt_secret, encrypt_secret, has_configured_key
 from app.services.linear_api import validate_linear_token
 from app.services.linear_ingestion_worker import sync_linear_for_business
@@ -66,17 +68,38 @@ async def _require_business_exists(db: AsyncSession, business_profile_id: UUID) 
     return profile
 
 
+async def _assert_business_access_or_superadmin(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> None:
+    try:
+        await check_business_access(db, business_profile_id, str(current_user.get("id") or ""))
+        return
+    except HTTPException as exc:
+        if exc.status_code not in (status.HTTP_403_FORBIDDEN, status.HTTP_401_UNAUTHORIZED):
+            raise
+        user_id = _current_user_uuid(current_user)
+        result = await db.execute(select(User.is_superadmin).where(User.id == user_id))
+        if bool(result.scalar_one_or_none()):
+            await _require_business_exists(db, business_profile_id)
+            return
+        raise
+
+
 async def _get_or_create_config(
     db: AsyncSession,
     *,
     business_profile_id: UUID,
     provider: str,
+    owner_user_id: UUID,
     created_by: Optional[UUID],
 ) -> EngineeringIntegrationConfig:
     result = await db.execute(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
         )
     )
     row = result.scalar_one_or_none()
@@ -89,6 +112,7 @@ async def _get_or_create_config(
         auth_type="token",
         token_encrypted=None,
         config={},
+        owner_user_id=owner_user_id,
         created_by=created_by,
     )
     db.add(row)
@@ -97,16 +121,27 @@ async def _get_or_create_config(
     return row
 
 
+def _current_user_uuid(current_user: dict) -> UUID:
+    raw = str(current_user.get("id") or "").strip()
+    try:
+        return UUID(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
+
+
 @router.get("/{business_profile_id}", response_model=List[EngineeringIntegrationOut])
 async def list_engineering_integrations(
     business_profile_id: UUID,
     db: AsyncSession = Depends(get_db),
-    _: dict = Depends(deps.get_current_user),
-    __: Any = Depends(rbac.superadmin_only),
+    current_user: dict = Depends(deps.get_current_user),
 ):
-    await _require_business_exists(db, business_profile_id)
+    owner_user_id = _current_user_uuid(current_user)
+    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
     result = await db.execute(
-        select(EngineeringIntegrationConfig).where(EngineeringIntegrationConfig.business_profile_id == business_profile_id)
+        select(EngineeringIntegrationConfig).where(
+            EngineeringIntegrationConfig.business_profile_id == business_profile_id,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
+        )
     )
     rows = result.scalars().all()
 
@@ -151,16 +186,21 @@ async def upsert_engineering_integration(
     payload: EngineeringIntegrationUpsertIn,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
-    __: Any = Depends(rbac.superadmin_only),
 ):
     if provider not in ALLOWED_PROVIDERS:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
     if payload.token is not None and not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
 
-    await _require_business_exists(db, business_profile_id)
-    created_by = UUID(current_user["id"])
-    row = await _get_or_create_config(db, business_profile_id=business_profile_id, provider=provider, created_by=created_by)
+    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
+    created_by = _current_user_uuid(current_user)
+    row = await _get_or_create_config(
+        db,
+        business_profile_id=business_profile_id,
+        provider=provider,
+        owner_user_id=created_by,
+        created_by=created_by,
+    )
 
     if payload.enabled is not None:
         row.enabled = bool(payload.enabled)
@@ -232,17 +272,18 @@ async def validate_engineering_integration(
     business_profile_id: UUID,
     provider: Provider,
     db: AsyncSession = Depends(get_db),
-    _: dict = Depends(deps.get_current_user),
-    __: Any = Depends(rbac.superadmin_only),
+    current_user: dict = Depends(deps.get_current_user),
 ):
     if provider not in ALLOWED_PROVIDERS:
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
-    await _require_business_exists(db, business_profile_id)
+    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
+    owner_user_id = _current_user_uuid(current_user)
     result = await db.execute(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
         )
     )
     row = result.scalar_one_or_none()
@@ -294,7 +335,15 @@ async def validate_engineering_integration(
     # Persist validation outcome
     if not row:
         # Shouldn't happen, but keep behavior consistent.
-        row = EngineeringIntegrationConfig(business_profile_id=business_profile_id, provider=provider, enabled=False, auth_type="token", config={})
+        row = EngineeringIntegrationConfig(
+            business_profile_id=business_profile_id,
+            provider=provider,
+            owner_user_id=owner_user_id,
+            created_by=owner_user_id,
+            enabled=False,
+            auth_type="token",
+            config={},
+        )
         db.add(row)
     row.last_validated_at = now if ok else row.last_validated_at
     row.last_error = None if ok else error
@@ -319,17 +368,19 @@ class LinearSyncOut(BaseModel):
 async def sync_linear_issues(
     business_profile_id: UUID,
     db: AsyncSession = Depends(get_db),
-    _: dict = Depends(deps.get_current_user),
-    __: Any = Depends(rbac.superadmin_only),
+    current_user: dict = Depends(deps.get_current_user),
 ):
     """Manually trigger a Linear issue sync for this business profile."""
     if not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
 
+    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
+    owner_user_id = _current_user_uuid(current_user)
     result = await db.execute(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == "linear_mcp",
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
             EngineeringIntegrationConfig.enabled.is_(True),
             EngineeringIntegrationConfig.token_encrypted.is_not(None),
         )

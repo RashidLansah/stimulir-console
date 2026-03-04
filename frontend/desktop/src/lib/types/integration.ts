@@ -17,6 +17,9 @@ export interface Integration {
   business_profile_id: string;
   provider: string;
   connection_id: string;
+  owner_user_id: string;
+  owner_email?: string | null;
+  ownership_scope?: 'user';
   tenant_id?: string;
   tenant_name?: string;
   status: 'active' | 'expired' | 'error' | 'disconnected';

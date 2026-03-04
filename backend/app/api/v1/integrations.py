@@ -21,7 +21,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 import httpx
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, desc
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +30,7 @@ from uuid import UUID
 
 from app.core.database import get_db
 from app.core.config import settings
-from app.api import deps
+from app.api import deps, rbac
 from app.models.integration import (
     NangoConnection,
     PlatformIntegrationSetting,
@@ -44,7 +44,7 @@ from app.models.integration import (
 )
 from app.models.task import BusinessProfile, Task, SourceStatus, TaskStatus, TaskType
 from app.models.business_settings import BusinessSettings
-from app.models.user import ProfileMember, User
+from app.models.user import ProfileMember, User, UserRole
 from app.services.audit_mode import resolve_audit_mode_for_new_task
 from app.services.nango import nango_service, NangoError
 from app.api.v1.webhooks import create_tasks_from_bank_transactions
@@ -82,6 +82,9 @@ PROVIDER_DEFAULTS: dict[str, dict[str, bool]] = {
     "quickbooks": {"enabled": True, "is_preview": True, "superadmin_only": False},
     "free_agent": {"enabled": True, "is_preview": True, "superadmin_only": False},
 }
+
+OWNERSHIP_SCOPE_USER = "user"
+IntegrationListScope = Literal["mine", "business"]
 
 def _normalize_source(raw: str) -> str:
     value = (raw or "").strip().lower()
@@ -135,7 +138,7 @@ async def _accountingcli_get(path: str, *, params: dict[str, Any] | None = None)
         return resp.json()
 
 
-def _as_connection_out(connection: NangoConnection) -> ConnectionOut:
+def _as_connection_out(connection: NangoConnection, owner_email: Optional[str] = None) -> ConnectionOut:
     return ConnectionOut.model_validate(
         {
             "id": connection.id,
@@ -152,8 +155,52 @@ def _as_connection_out(connection: NangoConnection) -> ConnectionOut:
             "sync_frequency": connection.sync_frequency,
             "enabled_syncs": connection.enabled_syncs or [],
             "source": _connection_source(connection),
+            "owner_user_id": connection.connected_by,
+            "owner_email": owner_email,
+            "ownership_scope": OWNERSHIP_SCOPE_USER,
         }
     )
+
+
+def _user_uuid_from_current_user(current_user: dict) -> UUID:
+    raw = str(current_user.get("id") or "").strip()
+    try:
+        return UUID(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
+
+
+def _integration_end_user_id(business_profile_id: UUID, user_id: UUID) -> str:
+    return f"bp:{business_profile_id}:u:{user_id}"
+
+
+def _extract_nango_end_user_id(connection_payload: Optional[dict[str, Any]]) -> Optional[str]:
+    if not isinstance(connection_payload, dict):
+        return None
+    raw_end_user = connection_payload.get("end_user")
+    if isinstance(raw_end_user, dict):
+        nested = raw_end_user.get("id")
+        if nested:
+            return str(nested)
+
+    for key in ("end_user_id",):
+        if connection_payload.get(key):
+            return str(connection_payload[key])
+
+    raw_data = connection_payload.get("data")
+    if isinstance(raw_data, dict):
+        nested_end_user = raw_data.get("end_user")
+        if isinstance(nested_end_user, dict) and nested_end_user.get("id"):
+            return str(nested_end_user["id"])
+        if raw_data.get("end_user_id"):
+            return str(raw_data["end_user_id"])
+
+    return None
+
+
+def _is_allowed_business_scope_role(role: Optional[str]) -> bool:
+    normalized = str(role or "").strip().lower()
+    return normalized in {UserRole.OWNER.value, UserRole.ACCOUNTANT.value}
 
 
 def _build_bank_tx_summary(provider: str, tx: dict[str, Any]) -> str:
@@ -271,6 +318,9 @@ class ConnectionOut(BaseModel):
     sync_frequency: str
     enabled_syncs: List[str]
     source: str = "nango"
+    owner_user_id: UUID
+    owner_email: Optional[str] = None
+    ownership_scope: Literal["user"] = "user"
 
     class Config:
         from_attributes = True
@@ -319,7 +369,14 @@ async def get_user_business_profile(
     business_profile_id: UUID
 ) -> BusinessProfile:
     """Get business profile and verify user has access."""
-    user_uuid = UUID(user_id)
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authenticated user id",
+        ) from exc
+
     result = await db.execute(
         select(BusinessProfile)
         .join(ProfileMember, ProfileMember.profile_id == BusinessProfile.id)
@@ -347,25 +404,57 @@ async def get_user_business_profile(
         detail="Not authorized for this business profile",
     )
 
-async def get_connection_for_user(
+
+async def get_user_role_for_business(
     db: AsyncSession,
     user_id: str,
-    connection_id: UUID
-) -> NangoConnection:
-    """Get connection and verify user has access."""
-    user_uuid = UUID(user_id)
+    business_profile_id: UUID,
+) -> Optional[str]:
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception:
+        return None
     result = await db.execute(
-        select(NangoConnection)
-        .join(ProfileMember, ProfileMember.profile_id == NangoConnection.business_profile_id)
-        .where(
-            NangoConnection.id == connection_id,
+        select(ProfileMember.role).where(
+            ProfileMember.profile_id == business_profile_id,
             ProfileMember.user_id == user_uuid,
         )
     )
-    connection = result.scalar_one_or_none()
+    role = result.scalar_one_or_none()
+    return str(role) if role is not None else None
 
-    if connection:
-        return connection
+
+async def get_connection_for_user(
+    db: AsyncSession,
+    user_id: str,
+    connection_id: UUID,
+    *,
+    require_owner: bool = True,
+) -> NangoConnection:
+    """Get connection and verify user has access."""
+    try:
+        user_uuid = UUID(str(user_id))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authenticated user id",
+        ) from exc
+
+    conditions = [
+        NangoConnection.id == connection_id,
+        ProfileMember.user_id == user_uuid,
+    ]
+    if require_owner:
+        conditions.append(NangoConnection.connected_by == user_uuid)
+
+    result = await db.execute(
+        select(NangoConnection)
+        .join(ProfileMember, ProfileMember.profile_id == NangoConnection.business_profile_id)
+        .where(*conditions)
+    )
+    row = result.scalar_one_or_none()
+    if row:
+        return row
 
     exists = await db.execute(
         select(NangoConnection.id).where(NangoConnection.id == connection_id)
@@ -509,6 +598,26 @@ async def _business_integration_state(
     return bool(row[0]), provider_overrides.get(provider, _default_platform_enabled(provider))
 
 
+async def _assert_business_provider_access(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    provider: str,
+) -> None:
+    business_enabled, provider_enabled_for_business = await _business_integration_state(
+        db, business_profile_id, provider
+    )
+    if not business_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Integrations are disabled for this business",
+        )
+    if not provider_enabled_for_business:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provider {provider} is disabled for this business",
+        )
+
+
 async def _assert_integration_enabled(
     db: AsyncSession,
     connection: NangoConnection,
@@ -592,6 +701,7 @@ async def list_providers(
 @router.get("", response_model=List[ConnectionOut])
 async def list_integrations(
     business_profile_id: Optional[UUID] = Query(None, description="Filter by business profile"),
+    scope: IntegrationListScope = Query("mine", description="mine|business"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user)
 ):
@@ -600,25 +710,71 @@ async def list_integrations(
 
     Optionally filter by a specific business profile.
     """
-    user_uuid = UUID(current_user["id"])
+    user_uuid = _user_uuid_from_current_user(current_user)
     query = select(NangoConnection)
+    is_superadmin = await _is_user_superadmin(db, str(current_user.get("id") or ""))
 
     if business_profile_id:
-        # Verify user has access
-        await get_user_business_profile(db, current_user["id"], business_profile_id)
+        if scope == "business" and is_superadmin:
+            exists = await db.execute(
+                select(BusinessProfile.id).where(BusinessProfile.id == business_profile_id)
+            )
+            if exists.scalar_one_or_none() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Business profile not found",
+                )
+        else:
+            # Verify user has access
+            await get_user_business_profile(db, current_user["id"], business_profile_id)
+        if scope == "business" and not is_superadmin:
+            role = await get_user_role_for_business(db, current_user["id"], business_profile_id)
+            if not _is_allowed_business_scope_role(role):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="scope=business requires owner or accountant role",
+                )
         query = query.where(NangoConnection.business_profile_id == business_profile_id)
     else:
-        member_profile_ids = (
-            select(ProfileMember.profile_id)
-            .where(ProfileMember.user_id == user_uuid)
-        )
-        query = query.where(NangoConnection.business_profile_id.in_(member_profile_ids))
+        if not (scope == "business" and is_superadmin):
+            member_profile_ids = (
+                select(ProfileMember.profile_id)
+                .where(ProfileMember.user_id == user_uuid)
+            )
+            query = query.where(NangoConnection.business_profile_id.in_(member_profile_ids))
+        if scope == "business" and not is_superadmin:
+            role_eligible_profiles = (
+                select(ProfileMember.profile_id).where(
+                    ProfileMember.user_id == user_uuid,
+                    ProfileMember.role.in_([UserRole.OWNER.value, UserRole.ACCOUNTANT.value]),
+                )
+            )
+            eligible_count = await db.execute(
+                select(ProfileMember.id).where(
+                    ProfileMember.user_id == user_uuid,
+                    ProfileMember.role.in_([UserRole.OWNER.value, UserRole.ACCOUNTANT.value]),
+                )
+            )
+            if eligible_count.first() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="scope=business requires owner or accountant role",
+                )
+            query = query.where(NangoConnection.business_profile_id.in_(role_eligible_profiles))
+
+    if scope == "mine":
+        query = query.where(NangoConnection.connected_by == user_uuid)
 
     query = query.order_by(desc(NangoConnection.created_at))
     result = await db.execute(query)
     connections = result.scalars().all()
+    owner_ids = {c.connected_by for c in connections if c.connected_by}
+    owner_emails: dict[UUID, str] = {}
+    if owner_ids:
+        email_rows = await db.execute(select(User.id, User.email).where(User.id.in_(owner_ids)))
+        owner_emails = {row[0]: row[1] for row in email_rows.all() if row[0]}
 
-    return [_as_connection_out(c) for c in connections]
+    return [_as_connection_out(c, owner_email=owner_emails.get(c.connected_by)) for c in connections]
 
 
 @router.post("/connect", response_model=ConnectResponse, status_code=status.HTTP_200_OK)
@@ -638,29 +794,13 @@ async def initiate_connection(
     await _assert_provider_access(db, request.provider, current_user)
 
     source = _provider_source(request.provider)
+    user_uuid = _user_uuid_from_current_user(current_user)
 
     # Verify user has access to business profile
     await get_user_business_profile(db, current_user["id"], request.business_profile_id)
+    await _assert_business_provider_access(db, request.business_profile_id, request.provider)
 
-    # BUSINESS RULE: A business can only have ONE accounting integration at a time
-    # Check if ANY active accounting integration exists for this business
-    existing = await db.execute(
-        select(NangoConnection).where(
-            NangoConnection.business_profile_id == request.business_profile_id,
-            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
-        )
-    )
-    existing_connection = existing.scalar_one_or_none()
-    if existing_connection:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"This business already has an active {existing_connection.provider} integration. "
-                   f"A business can only have one accounting integration at a time. "
-                   f"Please disconnect the existing integration first."
-        )
-
-    # Use business_profile_id as connection identifier across sources.
-    end_user_id = str(request.business_profile_id)
+    end_user_id = _integration_end_user_id(request.business_profile_id, user_uuid)
 
     if source == "tool_accounting":
         if not _tool_accounting_available():
@@ -671,6 +811,7 @@ async def initiate_connection(
                 json_body={
                     "business_profile_id": str(request.business_profile_id),
                     "user_id": current_user["id"],
+                    "end_user_id": end_user_id,
                     "referrer_url": request.redirect_uri,
                 },
             )
@@ -699,7 +840,12 @@ async def initiate_connection(
         user_id=current_user["id"],
         action="connection_initiated",
         provider=request.provider,
-        details={"redirect_uri": request.redirect_uri, "source": source},
+        details={
+            "redirect_uri": request.redirect_uri,
+            "source": source,
+            "owner_user_id": str(user_uuid),
+            "end_user_id": end_user_id,
+        },
         ip_address=req.client.host if req.client else None,
         user_agent=req.headers.get("user-agent")
     )
@@ -721,41 +867,51 @@ async def handle_oauth_callback(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
-    Handle OAuth callback and finalize connection.
+    Handle OAuth callback and finalize connection for the current user.
 
-    This endpoint is called after the user completes OAuth on the provider side.
-    It verifies the connection with Nango and creates the local database record.
-
-    BUSINESS RULE: A business can only have ONE accounting integration at a time.
+    Connection resolution is user-scoped by expected end_user_id:
+    bp:<business_profile_id>:u:<current_user_id>
     """
-    # Verify user has access to business profile
-    await get_user_business_profile(db, current_user["id"], business_profile_id)
+    user_uuid = _user_uuid_from_current_user(current_user)
 
-    # BUSINESS RULE: Check if any active integration already exists
-    existing = await db.execute(
+    # Verify user has access to business profile and provider gates.
+    await get_user_business_profile(db, current_user["id"], business_profile_id)
+    await _assert_provider_access(db, provider, current_user)
+    await _assert_business_provider_access(db, business_profile_id, provider)
+
+    expected_end_user_id = _integration_end_user_id(business_profile_id, user_uuid)
+    source = _provider_source(provider)
+
+    # Keep compatibility for clients that still pass a Nango connection ID directly.
+    provided_nango_connection_id: Optional[str] = None
+    if connection_id and connection_id != expected_end_user_id:
+        provided_nango_connection_id = connection_id
+
+    existing_active_result = await db.execute(
         select(NangoConnection).where(
             NangoConnection.business_profile_id == business_profile_id,
-            NangoConnection.status != ConnectionStatus.DISCONNECTED.value
+            NangoConnection.provider == provider,
+            NangoConnection.connected_by == user_uuid,
+            NangoConnection.status != ConnectionStatus.DISCONNECTED.value,
         )
     )
-    existing_connection = existing.scalar_one_or_none()
-    if existing_connection:
+    existing_active = existing_active_result.scalar_one_or_none()
+    if existing_active:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"This business already has an active {existing_connection.provider} integration. "
-                   f"Only one accounting integration is allowed per business."
+            detail=f"You already have an active {provider} integration for this business.",
         )
 
-    await _assert_provider_access(db, provider, current_user)
-
-    source = _provider_source(provider)
     if source == "tool_accounting":
         if not _tool_accounting_available():
             raise HTTPException(status_code=503, detail="tool-accounting service is unavailable")
         try:
             oauth_status = await _accountingcli_get(
                 f"/internal/oauth/{provider}/status",
-                params={"business_profile_id": str(business_profile_id)},
+                params={
+                    "business_profile_id": str(business_profile_id),
+                    "user_id": str(user_uuid),
+                },
             )
         except httpx.HTTPError as e:
             raise HTTPException(status_code=502, detail=f"tool-accounting status lookup failed: {e}") from e
@@ -763,10 +919,10 @@ async def handle_oauth_callback(
         if oauth_status.get("status") != "connected":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"No {provider} tool-accounting connection found. Complete OAuth first.",
+                detail=f"No {provider} tool-accounting connection found for this user. Complete OAuth first.",
             )
 
-        found_connection_id = f"tool_accounting:{provider}:{business_profile_id}"
+        found_connection_id = f"tool_accounting:{provider}:{expected_end_user_id}"
         db_connection = NangoConnection(
             business_profile_id=business_profile_id,
             provider=provider,
@@ -775,7 +931,7 @@ async def handle_oauth_callback(
             tenant_name=oauth_status.get("tenant_name"),
             status=ConnectionStatus.ACTIVE.value,
             enabled=True,
-            connected_by=UUID(current_user["id"]),
+            connected_by=user_uuid,
             connected_at=datetime.utcnow(),
             sync_frequency="manual",
             enabled_syncs=["bank-transactions", "invoices"],
@@ -793,6 +949,8 @@ async def handle_oauth_callback(
                 "tenant_id": oauth_status.get("tenant_id"),
                 "tenant_name": oauth_status.get("tenant_name"),
                 "source": "tool_accounting",
+                "owner_user_id": str(user_uuid),
+                "end_user_id": expected_end_user_id,
             },
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
@@ -808,43 +966,39 @@ async def handle_oauth_callback(
         }
 
     try:
-        # Find connection in Nango by end_user_id (business_profile_id)
-        # Since Nango auto-generates connection_id, we search by end_user_id
-        end_user_id = str(business_profile_id)
-
-        logger.info(f"Looking for {provider} connection with end_user_id={end_user_id}")
-
-        # First try to find by end_user_id (the recommended way for Connect Sessions)
-        nango_connection = await nango_service.find_connection_by_end_user(provider, end_user_id)
-
+        nango_connection: Optional[dict[str, Any]] = None
+        if provided_nango_connection_id:
+            nango_connection = await nango_service.get_connection(provider, provided_nango_connection_id)
+            if not nango_connection:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Connection {provided_nango_connection_id} not found in Nango.",
+                )
         if not nango_connection:
-            # Fallback: try with the provided connection_id directly
-            nango_connection = await nango_service.get_connection(provider, connection_id)
-
-        if not nango_connection:
-            # Last resort: list all connections and take the most recent one
-            logger.info(f"Connection not found by end_user_id, searching all {provider} connections...")
-            provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
-            integration_id = provider_config["integration_id"] if provider_config else provider
-
-            all_connections = await nango_service.list_connections(integration_id)
-
-            if all_connections:
-                # Take the most recent connection
-                found_connection_id = all_connections[0].get("connection_id")
-                nango_connection = await nango_service.get_connection(provider, found_connection_id)
-                logger.info(f"Found existing Nango connection: {found_connection_id}")
+            nango_connection = await nango_service.find_connection_by_end_user(provider, expected_end_user_id)
 
         if not nango_connection:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"No {provider} connection found in Nango. OAuth may have failed or connection was deleted."
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No {provider} connection found for this user in Nango. Complete OAuth first.",
             )
 
-        # Get the actual Nango connection_id
-        found_connection_id = nango_connection.get("connection_id", connection_id)
+        resolved_end_user_id = _extract_nango_end_user_id(nango_connection)
+        if resolved_end_user_id != expected_end_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Nango connection does not belong to the authenticated user context.",
+            )
 
-        # Get organization info for tenant details (Xero specific)
+        found_connection_id = str(
+            nango_connection.get("connection_id") or provided_nango_connection_id or ""
+        ).strip()
+        if not found_connection_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Nango connection payload is missing connection_id.",
+            )
+
         tenant_id = None
         tenant_name = None
 
@@ -856,25 +1010,24 @@ async def handle_oauth_callback(
                     tenant_id = org.get("OrganisationID")
                     tenant_name = org.get("Name")
             except NangoError:
-                pass  # Non-fatal, continue without tenant info
+                # Non-fatal.
+                pass
 
-        # Create local connection record
         db_connection = NangoConnection(
             business_profile_id=business_profile_id,
             provider=provider,
-            connection_id=found_connection_id,  # Use the actual Nango connection ID
+            connection_id=found_connection_id,
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
             enabled=True,
-            connected_by=UUID(current_user["id"]),
+            connected_by=user_uuid,
             connected_at=datetime.utcnow(),
             sync_frequency="realtime",
-            enabled_syncs=["bank-transactions"]
+            enabled_syncs=["bank-transactions"],
         )
         db.add(db_connection)
 
-        # Log successful connection
         await log_audit(
             db=db,
             business_profile_id=business_profile_id,
@@ -882,9 +1035,16 @@ async def handle_oauth_callback(
             action="connected",
             provider=provider,
             connection_id=db_connection.id,
-            details={"tenant_id": tenant_id, "tenant_name": tenant_name, "source": "nango"},
+            details={
+                "tenant_id": tenant_id,
+                "tenant_name": tenant_name,
+                "source": "nango",
+                "owner_user_id": str(user_uuid),
+                "end_user_id": expected_end_user_id,
+                "nango_connection_id": found_connection_id,
+            },
             ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent")
+            user_agent=req.headers.get("user-agent"),
         )
 
         await db.commit()
@@ -893,14 +1053,17 @@ async def handle_oauth_callback(
         return {"message": "Connection successful", "connection_id": str(db_connection.id)}
 
     except NangoError as e:
-        # Log failed connection
         await log_audit(
             db=db,
             business_profile_id=business_profile_id,
             user_id=current_user["id"],
             action="connection_failed",
             provider=provider,
-            details={"error": e.message}
+            details={
+                "error": e.message,
+                "owner_user_id": str(user_uuid),
+                "end_user_id": expected_end_user_id,
+            },
         )
         await db.commit()
 
@@ -913,7 +1076,8 @@ async def handle_oauth_callback(
 @router.get("/nango-connections", status_code=status.HTTP_200_OK)
 async def list_nango_connections(
     provider: str = Query(None, description="Filter by provider (xero, quickbooks, free_agent)"),
-    current_user: dict = Depends(deps.get_current_user)
+    current_user: dict = Depends(deps.get_current_user),
+    __: Any = Depends(rbac.superadmin_only),
 ):
     """
     List all connections in Nango account.
@@ -958,13 +1122,7 @@ async def verify_nango_connection(
     current_user: dict = Depends(deps.get_current_user)
 ):
     """
-    Verify if a connection exists in Nango and sync it to our database.
-
-    Use this endpoint when OAuth completed in Nango but our database
-    doesn't have the connection record.
-
-    If nango_connection_id is not provided, it will search for any
-    connection of the specified provider.
+    Verify if a user-scoped connection exists in Nango and sync it locally.
     """
     if _provider_source(provider) != "nango":
         raise HTTPException(
@@ -972,14 +1130,19 @@ async def verify_nango_connection(
             detail=f"Provider {provider} is not routed through Nango",
         )
     await _assert_provider_access(db, provider, current_user)
+    user_uuid = _user_uuid_from_current_user(current_user)
+    expected_end_user_id = _integration_end_user_id(business_profile_id, user_uuid)
 
     # Verify user has access to business profile
     await get_user_business_profile(db, current_user["id"], business_profile_id)
+    await _assert_business_provider_access(db, business_profile_id, provider)
 
-    # Check if we already have an active connection
+    # Check if this user already has an active provider connection in this business.
     existing = await db.execute(
         select(NangoConnection).where(
             NangoConnection.business_profile_id == business_profile_id,
+            NangoConnection.provider == provider,
+            NangoConnection.connected_by == user_uuid,
             NangoConnection.status != ConnectionStatus.DISCONNECTED.value
         )
     )
@@ -988,47 +1151,39 @@ async def verify_nango_connection(
         return {
             "message": "Connection already exists in database",
             "connection_id": str(existing_connection.id),
-            "status": existing_connection.status
+            "status": existing_connection.status,
         }
 
     try:
-        found_connection_id = nango_connection_id
-        nango_connection = None
-        end_user_id = str(business_profile_id)
-
-        if not found_connection_id:
-            # First try to find by end_user_id (the Connect Sessions way)
-            logger.info(f"Searching for {provider} connection with end_user_id={end_user_id}")
-            nango_connection = await nango_service.find_connection_by_end_user(provider, end_user_id)
-
-            if nango_connection:
-                found_connection_id = nango_connection.get("connection_id")
-            else:
-                # Fallback: list all connections and take the most recent one
-                provider_config = nango_service.SUPPORTED_PROVIDERS.get(provider)
-                integration_id = provider_config["integration_id"] if provider_config else provider
-
-                all_connections = await nango_service.list_connections(integration_id)
-
-                if all_connections:
-                    # Take the most recent connection
-                    found_connection_id = all_connections[0].get("connection_id")
-                    logger.info(f"Found existing Nango connection: {found_connection_id}")
-                else:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=f"No {provider} connections found in Nango. "
-                               f"Please complete the OAuth flow first."
-                    )
-
-        # Verify the connection is valid (if not already fetched)
-        if not nango_connection:
+        nango_connection: Optional[dict[str, Any]] = None
+        found_connection_id = (nango_connection_id or "").strip() or None
+        if found_connection_id:
             nango_connection = await nango_service.get_connection(provider, found_connection_id)
+        else:
+            nango_connection = await nango_service.find_connection_by_end_user(provider, expected_end_user_id)
+            if nango_connection:
+                found_connection_id = str(nango_connection.get("connection_id") or "").strip() or None
 
         if not nango_connection:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Connection {found_connection_id} not found in Nango."
+                detail=f"No {provider} connection found for this user in Nango. "
+                       f"Please complete the OAuth flow first."
+            )
+
+        resolved_end_user_id = _extract_nango_end_user_id(nango_connection)
+        if resolved_end_user_id != expected_end_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Nango connection does not belong to the authenticated user context.",
+            )
+
+        if not found_connection_id:
+            found_connection_id = str(nango_connection.get("connection_id") or "").strip() or None
+        if not found_connection_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Nango connection payload is missing connection_id.",
             )
 
         # Get organization info for tenant details
@@ -1049,12 +1204,12 @@ async def verify_nango_connection(
         db_connection = NangoConnection(
             business_profile_id=business_profile_id,
             provider=provider,
-            connection_id=found_connection_id,  # Use the actual Nango connection ID
+            connection_id=found_connection_id,
             tenant_id=tenant_id,
             tenant_name=tenant_name,
             status=ConnectionStatus.ACTIVE.value,
             enabled=True,
-            connected_by=UUID(current_user["id"]),
+            connected_by=user_uuid,
             connected_at=datetime.utcnow(),
             sync_frequency="realtime",
             enabled_syncs=["bank-transactions", "invoices", "contacts"]
@@ -1074,6 +1229,8 @@ async def verify_nango_connection(
                 "tenant_name": tenant_name,
                 "nango_connection_id": found_connection_id,
                 "source": "nango",
+                "owner_user_id": str(user_uuid),
+                "end_user_id": expected_end_user_id,
             },
             ip_address=req.client.host if req and req.client else None,
             user_agent=req.headers.get("user-agent") if req else None
@@ -1107,7 +1264,9 @@ async def get_integration(
     Get details for a specific integration.
     """
     connection = await get_connection_for_user(db, current_user["id"], connection_id)
-    return _as_connection_out(connection)
+    owner_email_result = await db.execute(select(User.email).where(User.id == connection.connected_by))
+    owner_email = owner_email_result.scalar_one_or_none()
+    return _as_connection_out(connection, owner_email=owner_email)
 
 
 @router.delete("/{connection_id}", status_code=status.HTTP_200_OK)
@@ -1122,6 +1281,7 @@ async def disconnect_integration(
 
     This revokes access and removes the connection from both Nango and locally.
     """
+    user_uuid = _user_uuid_from_current_user(current_user)
     connection = await get_connection_for_user(db, current_user["id"], connection_id)
     source = _connection_source(connection)
 
@@ -1151,7 +1311,7 @@ async def disconnect_integration(
     # Update local status
     connection.status = ConnectionStatus.DISCONNECTED.value
     connection.disconnected_at = datetime.utcnow()
-    connection.disconnected_by = UUID(current_user["id"])
+    connection.disconnected_by = user_uuid
 
     # Mark all tasks from this connection as source_disconnected
     tasks_result = await db.execute(
@@ -1191,6 +1351,7 @@ async def trigger_resync(
     """
     Trigger a manual data sync for an integration.
     """
+    user_uuid = _user_uuid_from_current_user(current_user)
     # Handle case where no body is sent
     if request is None:
         request = ResyncRequest()
@@ -1211,7 +1372,7 @@ async def trigger_resync(
         status=SyncStatus.RUNNING.value,
         started_at=datetime.utcnow(),
         triggered_by=SyncTrigger.MANUAL.value,
-        triggered_by_user_id=UUID(current_user["id"])
+        triggered_by_user_id=user_uuid,
     )
     db.add(telemetry)
     source = _connection_source(connection)
@@ -1247,6 +1408,7 @@ async def trigger_resync(
                         params={
                             "business_profile_id": str(connection.business_profile_id),
                             "provider": connection.provider,
+                            "user_id": str(current_user["id"]),
                         },
                     )
                     if isinstance(tx_rows, list):
@@ -1350,6 +1512,7 @@ async def acknowledge_alert(
     """
     Acknowledge an alert.
     """
+    user_uuid = _user_uuid_from_current_user(current_user)
     connection = await get_connection_for_user(db, current_user["id"], connection_id)
 
     result = await db.execute(
@@ -1364,7 +1527,7 @@ async def acknowledge_alert(
         raise HTTPException(status_code=404, detail="Alert not found")
 
     alert.status = AlertStatus.ACKNOWLEDGED.value
-    alert.acknowledged_by = UUID(current_user["id"])
+    alert.acknowledged_by = user_uuid
     alert.acknowledged_at = datetime.utcnow()
 
     await db.commit()
@@ -1406,6 +1569,7 @@ async def get_bank_transactions(
                 params={
                     "business_profile_id": str(connection.business_profile_id),
                     "provider": connection.provider,
+                    "user_id": str(current_user["id"]),
                 },
             )
             data = {"bank_transactions": rows}
@@ -1470,6 +1634,7 @@ async def get_invoices(
                 params={
                     "business_profile_id": str(connection.business_profile_id),
                     "provider": connection.provider,
+                    "user_id": str(current_user["id"]),
                 },
             )
             data = {"invoices": rows}

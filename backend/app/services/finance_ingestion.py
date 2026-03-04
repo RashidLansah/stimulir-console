@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import unquote, urlparse
 from uuid import UUID
 
 import httpx
@@ -13,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
-from app.models.finance_documents import IngestionRun
+from app.models.finance_documents import FinanceDocument, IngestionRun
 from app.models.task import Task
+from app.services.finance_documents import DocumentCreateInput, create_finance_document
 from app.services.growth_llm import get_growth_llm
 from app.services.prompt_assembly import assemble_prompt
 from app.services.prompt_manager import PromptManager
@@ -62,6 +66,160 @@ def _to_float(value: Any) -> float | None:
 
 def _to_text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _infer_content_type(filename: str, storage_key: str, url: str, declared: str) -> str:
+    raw = _to_text(declared).lower()
+    if raw and raw != "application/octet-stream":
+        return raw
+
+    for candidate in (filename, storage_key, url):
+        guess, _ = mimetypes.guess_type(_to_text(candidate))
+        if guess:
+            return guess
+
+    return "application/octet-stream"
+
+
+def _extract_match_text_and_attachments(match: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    attachments = [att for att in (match.get("attachments") or []) if isinstance(att, dict)]
+    text_parts = [_to_text(match.get("subject")), _to_text(match.get("snippet"))]
+    for att in attachments:
+        filename = _to_text(att.get("filename"))
+        if filename:
+            text_parts.append(filename)
+    return " ".join([part for part in text_parts if part]).strip(), attachments
+
+
+def _mail_match_relevance(
+    *,
+    extracted: dict[str, Any],
+    provider: str,
+    match: dict[str, Any],
+) -> dict[str, Any]:
+    raw_text, attachments = _extract_match_text_and_attachments(match)
+    invoice_like = _is_invoice_like_text(raw_text)
+    parsed_candidates = _extract_amount_currency_candidates(raw_text)
+
+    expected_amount = _to_float(extracted.get("amount"))
+    expected_currency = _normalize_currency(extracted.get("currency"))
+    expected_vendor = _sanitize_query_token(
+        extracted.get("vendor_name")
+        or extracted.get("vendor")
+        or extracted.get("contact_name")
+        or extracted.get("description"),
+        max_words=10,
+    ).lower()
+    expected_ref_tokens = _collect_reference_tokens(extracted)
+
+    lowered_text = raw_text.lower()
+    normalized_text_token = _normalize_reference_token(raw_text)
+    reference_match = bool(
+        expected_ref_tokens
+        and any(token and token in normalized_text_token for token in expected_ref_tokens)
+    )
+
+    vendor_match = False
+    if expected_vendor:
+        if expected_vendor in lowered_text:
+            vendor_match = True
+        else:
+            expected_vendor_tokens = {
+                token for token in re.split(r"\W+", expected_vendor) if len(token) >= 4
+            }
+            if expected_vendor_tokens:
+                observed_tokens = {
+                    token for token in re.split(r"\W+", lowered_text) if len(token) >= 4
+                }
+                vendor_match = bool(expected_vendor_tokens.intersection(observed_tokens))
+
+    has_any_attachment = bool(attachments)
+    has_pdf_attachment = False
+    for att in attachments:
+        filename = _to_text(att.get("filename")).lower()
+        content_type = _to_text(att.get("content_type")).lower()
+        if filename.endswith(".pdf") or content_type == "application/pdf":
+            has_pdf_attachment = True
+            break
+
+    match_exact = False
+    match_near = False
+    match_fx = False
+    candidate_amounts: list[float] = []
+    fx_instances: list[dict[str, Any]] = []
+
+    for observed_amount, observed_currency in parsed_candidates:
+        candidate_amounts.append(round(observed_amount, 2))
+        if expected_amount is not None and expected_amount > 0:
+            relative_gap = abs(observed_amount - expected_amount) / expected_amount
+            same_currency = (
+                observed_currency is None
+                or expected_currency is None
+                or observed_currency == expected_currency
+            )
+            if same_currency and abs(observed_amount - expected_amount) <= 0.01:
+                match_exact = True
+            elif same_currency and relative_gap <= 0.35:
+                match_near = True
+
+            if _is_plausible_fx_amount(
+                expected_amount=expected_amount,
+                observed_amount=observed_amount,
+                expected_currency=expected_currency,
+                observed_currency=observed_currency,
+            ):
+                match_fx = True
+                fx_instances.append(
+                    {
+                        "provider": provider,
+                        "provider_message_id": _to_text(match.get("provider_message_id")) or None,
+                        "subject": _to_text(match.get("subject"))[:200] or None,
+                        "expected_currency": expected_currency,
+                        "observed_currency": observed_currency,
+                        "expected_amount": round(expected_amount, 2),
+                        "observed_amount": round(observed_amount, 2),
+                        "relative_gap": round(relative_gap, 4),
+                    }
+                )
+
+    # Relevance gate:
+    # - strong signals: exact amount, FX plausible amount, or explicit reference token.
+    # - if amount exists on the task, require corroboration (not just invoice-like + PDF).
+    # - if amount is missing, allow invoice-like + vendor/pdf fallback.
+    has_expected_amount = bool(expected_amount is not None and expected_amount > 0)
+    if has_expected_amount:
+        relevant = bool(
+            (
+                match_exact
+                and (invoice_like or vendor_match or has_pdf_attachment or reference_match)
+            )
+            or (
+                match_fx
+                and (invoice_like or vendor_match or has_pdf_attachment or reference_match)
+            )
+            or reference_match
+            or (match_near and (invoice_like or vendor_match))
+        )
+    else:
+        relevant = bool(
+            reference_match
+            or (invoice_like and (vendor_match or has_pdf_attachment))
+        )
+
+    return {
+        "relevant": relevant,
+        "invoice_like": invoice_like,
+        "reference_match": reference_match,
+        "vendor_match": vendor_match,
+        "match_exact": match_exact,
+        "match_near": match_near,
+        "match_fx": match_fx,
+        "has_any_attachment": has_any_attachment,
+        "has_pdf_attachment": has_pdf_attachment,
+        "attachments": attachments,
+        "candidate_amounts": candidate_amounts,
+        "fx_instances": fx_instances,
+    }
 
 
 def _signature_for_task(task: Task, extracted: dict[str, Any]) -> str:
@@ -247,6 +405,18 @@ def _normalize_planner_queries(raw: Any) -> list[dict[str, str | None]]:
     return deduped
 
 
+def _extract_date_hints_from_query_text(query: str) -> tuple[str | None, str | None]:
+    text = _to_text(query)
+    if not text:
+        return None, None
+
+    after_match = re.search(r"(?:^|\s)after:(\d{4}/\d{2}/\d{2})\b", text, re.IGNORECASE)
+    before_match = re.search(r"(?:^|\s)before:(\d{4}/\d{2}/\d{2})\b", text, re.IGNORECASE)
+    date_from = after_match.group(1) if after_match else None
+    date_to = before_match.group(1) if before_match else None
+    return date_from, date_to
+
+
 async def _build_mail_query_plan(
     db: AsyncSession,
     *,
@@ -311,6 +481,10 @@ async def _build_mail_query_plan(
             "planner_context": context,
             "task_prompt": rendered_task_prompt,
         }
+
+    # Release the DB connection before the LLM network call so concurrent
+    # ingestion runs do not hold pool slots while waiting on external I/O.
+    await db.commit()
 
     llm = get_growth_llm()
     if not llm.is_configured():
@@ -760,8 +934,6 @@ def _summarize_mail_provider_matches(
     provider: str,
     matches: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    expected_amount = _to_float(extracted.get("amount"))
-    expected_currency = _normalize_currency(extracted.get("currency"))
     candidate_amounts: list[float] = []
     fx_instances: list[dict[str, Any]] = []
     fx_seen: set[str] = set()
@@ -777,73 +949,37 @@ def _summarize_mail_provider_matches(
         if not isinstance(match, dict):
             continue
         total_matches += 1
-        attachments = [att for att in (match.get("attachments") or []) if isinstance(att, dict)]
+        assessment = _mail_match_relevance(
+            extracted=extracted,
+            provider=provider,
+            match=match,
+        )
+        attachments = assessment["attachments"]
         total_attachments += len(attachments)
 
-        text_parts = [_to_text(match.get("subject")), _to_text(match.get("snippet"))]
-        for att in attachments:
-            filename = _to_text(att.get("filename"))
-            if filename:
-                text_parts.append(filename)
-        raw_text = " ".join([part for part in text_parts if part]).strip()
-        invoice_like = _is_invoice_like_text(raw_text)
-        parsed_candidates = _extract_amount_currency_candidates(raw_text)
-
-        match_exact = False
-        match_near = False
-        match_fx = False
-        for observed_amount, observed_currency in parsed_candidates:
-            candidate_amounts.append(round(observed_amount, 2))
-            if expected_amount is not None and expected_amount > 0:
-                relative_gap = abs(observed_amount - expected_amount) / expected_amount
-                same_currency = (
-                    observed_currency is None
-                    or expected_currency is None
-                    or observed_currency == expected_currency
-                )
-                if same_currency and abs(observed_amount - expected_amount) <= 0.01:
-                    match_exact = True
-                elif same_currency and relative_gap <= 0.35:
-                    match_near = True
-                if _is_plausible_fx_amount(
-                    expected_amount=expected_amount,
-                    observed_amount=observed_amount,
-                    expected_currency=expected_currency,
-                    observed_currency=observed_currency,
-                ):
-                    match_fx = True
-                    fx_key = "|".join(
-                        [
-                            provider,
-                            _to_text(match.get("provider_message_id")),
-                            str(round(observed_amount, 2)),
-                            str(observed_currency),
-                        ]
-                    )
-                    if fx_key not in fx_seen:
-                        fx_seen.add(fx_key)
-                        fx_instances.append(
-                            {
-                                "provider": provider,
-                                "provider_message_id": _to_text(match.get("provider_message_id")) or None,
-                                "subject": _to_text(match.get("subject"))[:200] or None,
-                                "expected_currency": expected_currency,
-                                "observed_currency": observed_currency,
-                                "expected_amount": round(expected_amount, 2),
-                                "observed_amount": round(observed_amount, 2),
-                                "relative_gap": round(relative_gap, 4),
-                            }
-                        )
-
-        if match_exact:
+        if assessment["match_exact"]:
             amount_exact_matches += 1
-        if match_near:
+        if assessment["match_near"]:
             amount_near_matches += 1
 
-        relevant = bool(invoice_like or match_exact or match_near or match_fx or attachments)
-        if relevant:
+        if assessment["relevant"]:
             relevant_matches += 1
             relevant_attachments += len(attachments)
+            for amount in assessment["candidate_amounts"]:
+                candidate_amounts.append(round(float(amount), 2))
+            for fx in assessment["fx_instances"]:
+                key = "|".join(
+                    [
+                        _to_text(fx.get("provider")),
+                        _to_text(fx.get("provider_message_id")),
+                        _to_text(fx.get("observed_currency")),
+                        _to_text(fx.get("observed_amount")),
+                    ]
+                )
+                if key in fx_seen:
+                    continue
+                fx_seen.add(key)
+                fx_instances.append(fx)
 
     deduped_candidate_amounts: list[float] = []
     seen_amounts: set[float] = set()
@@ -886,11 +1022,17 @@ def _build_ingestion_decision(
         if not isinstance(data, dict):
             continue
         try:
-            total_matches += int(data.get("relevant_matches") or data.get("matches") or 0)
+            if "relevant_matches" in data:
+                total_matches += int(data.get("relevant_matches") or 0)
+            else:
+                total_matches += int(data.get("matches") or 0)
         except Exception:
             pass
         try:
-            total_attachments += int(data.get("relevant_attachments") or data.get("attachments") or 0)
+            if "relevant_attachments" in data:
+                total_attachments += int(data.get("relevant_attachments") or 0)
+            else:
+                total_attachments += int(data.get("attachments") or 0)
         except Exception:
             pass
         try:
@@ -951,9 +1093,10 @@ def _build_ingestion_decision(
     invoice_found = bool(has_invoice_details or total_attachments > 0 or total_matches > 0)
     invoice_extracted = bool(
         has_invoice_details
-        or total_attachments > 0
         or amount_exact_matches > 0
+        or amount_near_matches > 0
         or (fx_instances and total_matches > 0)
+        or accounting_matched
     )
 
     confidence = 0.0
@@ -1060,6 +1203,143 @@ def _normalize_ts(date_value: Any, *, end_of_day: bool = False) -> int | None:
     return int(normalized.timestamp())
 
 
+def _extract_bucket_key_from_storage_url(url: str) -> tuple[str | None, str | None]:
+    value = _to_text(url)
+    if not value:
+        return None, None
+    try:
+        parsed = urlparse(value)
+    except Exception:
+        return None, None
+
+    path = unquote(_to_text(parsed.path))
+    markers = (
+        "/storage/v1/object/public/",
+        "/storage/v1/object/sign/",
+        "/storage/v1/object/authenticated/",
+    )
+    suffix = ""
+    for marker in markers:
+        if marker in path:
+            suffix = path.split(marker, 1)[1]
+            break
+
+    if not suffix:
+        return None, None
+
+    bucket, sep, key = suffix.partition("/")
+    bucket = bucket.strip()
+    key = key.strip()
+    if not sep or not bucket or not key:
+        return None, None
+    return bucket, key
+
+
+async def _ensure_mail_attachment_document(
+    db: AsyncSession,
+    *,
+    task: Task,
+    provider: str,
+    provider_message_id: str | None,
+    attachment: dict[str, Any],
+) -> str | None:
+    existing_doc_id = _to_text(attachment.get("document_id"))
+    if existing_doc_id:
+        return existing_doc_id
+
+    bucket = _to_text(attachment.get("bucket"))
+    key = _to_text(attachment.get("key")) or _to_text(attachment.get("storage_key"))
+    url = _to_text(attachment.get("url"))
+    if (not bucket or not key) and url:
+        parsed_bucket, parsed_key = _extract_bucket_key_from_storage_url(url)
+        if not bucket:
+            bucket = _to_text(parsed_bucket)
+        if not key:
+            key = _to_text(parsed_key)
+
+    if not bucket or not key:
+        return None
+
+    existing_res = await db.execute(
+        select(FinanceDocument).where(
+            FinanceDocument.bucket == bucket,
+            FinanceDocument.storage_key == key,
+        )
+    )
+    existing_doc = existing_res.scalar_one_or_none()
+    if existing_doc:
+        return str(existing_doc.id)
+
+    size_raw = attachment.get("size_bytes")
+    if size_raw is None:
+        size_raw = attachment.get("size")
+    try:
+        size_bytes = int(size_raw or 0)
+    except Exception:
+        size_bytes = 0
+
+    filename = _to_text(attachment.get("filename")) or key.split("/")[-1]
+    content_type = _infer_content_type(
+        filename=filename,
+        storage_key=key,
+        url=url,
+        declared=_to_text(attachment.get("content_type")),
+    )
+    source_ref = {
+        "provider": provider,
+        "provider_message_id": provider_message_id,
+        "filename": filename,
+        "url": url,
+    }
+
+    doc = await create_finance_document(
+        db,
+        DocumentCreateInput(
+            business_profile_id=task.business_profile_id,
+            task_id=task.id,
+            bucket=bucket,
+            storage_key=key,
+            document_kind="invoice_attachment",
+            content_type=content_type,
+            size_bytes=max(size_bytes, 0),
+            source="mailcli_search",
+            source_ref=source_ref,
+        ),
+    )
+    return str(doc.id)
+
+
+async def _delete_task_scoped_attachment_if_unrelated(
+    *,
+    task_id: UUID,
+    attachment: dict[str, Any],
+) -> bool:
+    bucket = _to_text(attachment.get("bucket"))
+    key = _to_text(attachment.get("key")) or _to_text(attachment.get("storage_key"))
+    url = _to_text(attachment.get("url"))
+    if (not bucket or not key) and url:
+        parsed_bucket, parsed_key = _extract_bucket_key_from_storage_url(url)
+        if not bucket:
+            bucket = _to_text(parsed_bucket)
+        if not key:
+            key = _to_text(parsed_key)
+
+    if not bucket or not key:
+        return False
+
+    task_prefix = f"tool-artifacts/{task_id}/"
+    normalized_key = key.lstrip("/")
+    if not normalized_key.startswith(task_prefix):
+        return False
+
+    from app.services.supabase_storage import supabase_storage_service
+
+    deleted = await supabase_storage_service.delete_object(bucket=bucket, key=key)
+    if deleted:
+        logger.info("Dropped unrelated attachment object bucket=%s key=%s task_id=%s", bucket, key, task_id)
+    return deleted
+
+
 async def _doccli_job_metadata(job_id: str) -> dict[str, Any] | None:
     if not settings.DOCCLI_URL:
         return None
@@ -1106,6 +1386,14 @@ async def _mail_search(
             )
         if resp.status_code == 404:
             return {"provider": provider, "status": "unsupported", "matches": []}
+        if resp.status_code in {401, 403}:
+            return {
+                "provider": provider,
+                "status": "needs_reauth",
+                "blocked_reason": "login_wall",
+                "error": (resp.text or f"http_{resp.status_code}")[:500],
+                "matches": [],
+            }
         resp.raise_for_status()
         payload = resp.json()
         if not isinstance(payload, dict):
@@ -1113,7 +1401,33 @@ async def _mail_search(
         return payload
     except Exception as exc:
         logger.warning("Mail ingestion search failed provider=%s error=%s", provider, exc)
-        return {"provider": provider, "status": "error", "error": str(exc), "matches": []}
+        error_text = str(exc)
+        lowered = error_text.lower()
+        auth_failure = any(
+            token in lowered
+            for token in (
+                "401",
+                "403",
+                "unauthorized",
+                "forbidden",
+                "auth",
+                "authentication",
+                "login",
+                "sign in",
+                "session expired",
+                "invalid_grant",
+                "token expired",
+            )
+        )
+        if auth_failure:
+            return {
+                "provider": provider,
+                "status": "needs_reauth",
+                "blocked_reason": "login_wall",
+                "error": error_text[:500],
+                "matches": [],
+            }
+        return {"provider": provider, "status": "error", "error": error_text[:500], "matches": []}
 
 
 async def _accounting_context(
@@ -1270,6 +1584,9 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
         run.completed_at = None
         run.result_meta = {}
     await db.flush()
+    # Persist run-start state and release DB connection before slow external
+    # I/O (mail/accounting/doc/LLM) to improve multi-task scalability.
+    await db.commit()
 
     evidence_doc_ids = _extract_existing_doc_ids(extracted)
     result_meta: dict[str, Any] = {
@@ -1393,21 +1710,51 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             planner_queries.append(next_step)
             round_matches = 0
             round_new_matches = 0
-            for provider_name in ("gmail", "outlook"):
+            provider_names = ("gmail", "outlook")
+            query_text = _to_text(next_step.get("query"))
+            query_date_from, query_date_to = _extract_date_hints_from_query_text(query_text)
+            effective_date_from = _to_text(next_step.get("date_from")) or query_date_from
+            effective_date_to = _to_text(next_step.get("date_to")) or query_date_to
+            step_from_ts = _normalize_ts(effective_date_from) if effective_date_from else from_ts
+            step_to_ts = (
+                _normalize_ts(effective_date_to, end_of_day=True)
+                if effective_date_to
+                else to_ts
+            )
+
+            # Run provider searches in parallel so one slow provider doesn't
+            # block the entire ingestion round for this task.
+            provider_results = await asyncio.gather(
+                *[
+                    _mail_search(
+                        business_profile_id=business_profile_id,
+                        provider=provider_name,
+                        query=query_text,
+                        from_ts=step_from_ts,
+                        to_ts=step_to_ts,
+                    )
+                    for provider_name in provider_names
+                ],
+                return_exceptions=True,
+            )
+
+            for provider_name, provider_result in zip(provider_names, provider_results):
                 provider_slot = provider_state[provider_name]
-                step_from_ts = _normalize_ts(next_step.get("date_from")) if next_step.get("date_from") else from_ts
-                step_to_ts = (
-                    _normalize_ts(next_step.get("date_to"), end_of_day=True)
-                    if next_step.get("date_to")
-                    else to_ts
-                )
-                search_payload = await _mail_search(
-                    business_profile_id=business_profile_id,
-                    provider=provider_name,
-                    query=_to_text(next_step.get("query")),
-                    from_ts=step_from_ts,
-                    to_ts=step_to_ts,
-                )
+                if isinstance(provider_result, Exception):
+                    search_payload = {
+                        "provider": provider_name,
+                        "status": "error",
+                        "error": str(provider_result)[:500],
+                        "matches": [],
+                    }
+                elif isinstance(provider_result, dict):
+                    search_payload = provider_result
+                else:
+                    search_payload = {
+                        "provider": provider_name,
+                        "status": "invalid_response",
+                        "matches": [],
+                    }
                 provider_slot["status"] = (
                     search_payload.get("status") if isinstance(search_payload, dict) else "unknown"
                 )
@@ -1439,15 +1786,17 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 provider_slot["query_attempts"].append(
                     {
                         "round": round_idx + 1,
-                        "query": _to_text(next_step.get("query")),
+                        "query": query_text,
                         "reason": _to_text(next_step.get("reason")) or "llm_planned",
-                        "date_from": next_step.get("date_from"),
-                        "date_to": next_step.get("date_to"),
+                        "date_from": effective_date_from,
+                        "date_to": effective_date_to,
                         "from_ts": step_from_ts,
                         "to_ts": step_to_ts,
                         "status": provider_slot["status"],
                         "matches": len(step_matches),
                         "new_matches": new_matches,
+                        "error": _to_text(search_payload.get("error")) or None,
+                        "blocked_reason": _to_text(search_payload.get("blocked_reason")) or None,
                     }
                 )
 
@@ -1492,10 +1841,42 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
             for match in merged_matches:
                 if not isinstance(match, dict):
                     continue
-                for att in match.get("attachments") or []:
+                match_assessment = _mail_match_relevance(
+                    extracted=extracted,
+                    provider=provider_name,
+                    match=match,
+                )
+                provider_message_id = _to_text(match.get("provider_message_id")) or None
+                attachments = match_assessment["attachments"]
+                if not match_assessment["relevant"]:
+                    for att in attachments:
+                        if not isinstance(att, dict):
+                            continue
+                        try:
+                            await _delete_task_scoped_attachment_if_unrelated(task_id=task.id, attachment=att)
+                        except Exception as cleanup_exc:
+                            logger.debug(
+                                "Ignored attachment cleanup error task_id=%s provider=%s error=%s",
+                                task.id,
+                                provider_name,
+                                cleanup_exc,
+                            )
+                    continue
+
+                for att in attachments:
                     if not isinstance(att, dict):
                         continue
-                    doc_id = att.get("document_id")
+                    doc_id = _to_text(att.get("document_id"))
+                    if not doc_id:
+                        doc_id = await _ensure_mail_attachment_document(
+                            db,
+                            task=task,
+                            provider=provider_name,
+                            provider_message_id=provider_message_id,
+                            attachment=att,
+                        )
+                        if doc_id:
+                            att["document_id"] = doc_id
                     if doc_id:
                         evidence_doc_ids.append(str(doc_id))
                         doc_evidence_attachments += 1
@@ -1515,6 +1896,14 @@ async def run_ingestion_for_task(db: AsyncSession, *, task_id: str, business_pro
                 "candidate_amounts": provider_summary["candidate_amounts"],
                 "fx_instances": provider_summary["fx_instances"],
                 "doc_evidence_attachments": doc_evidence_attachments,
+                "dropped_matches": max(
+                    0,
+                    int(provider_summary["matches"]) - int(provider_summary["relevant_matches"]),
+                ),
+                "dropped_attachments": max(
+                    0,
+                    int(provider_summary["attachments"]) - int(provider_summary["relevant_attachments"]),
+                ),
                 "query_attempts": query_attempts,
             }
 

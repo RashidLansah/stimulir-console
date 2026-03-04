@@ -15,12 +15,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api import deps, rbac
+from app.api import deps
+from app.api.v1.business_settings import check_business_access
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.engineering_oauth import EngineeringOAuthState
 from app.models.engineering_ops import EngineeringIntegrationConfig
 from app.models.task import BusinessProfile
+from app.models.user import User
 from app.services.integration_crypto import encrypt_secret, has_configured_key
 
 logger = logging.getLogger(__name__)
@@ -47,12 +49,14 @@ async def _get_or_create_config(
     *,
     business_profile_id: UUID,
     provider: str,
+    owner_user_id: UUID,
     created_by: Optional[UUID],
 ) -> EngineeringIntegrationConfig:
     result = await db.execute(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
         )
     )
     row = result.scalar_one_or_none()
@@ -65,12 +69,40 @@ async def _get_or_create_config(
         auth_type="oauth",
         token_encrypted=None,
         config={},
+        owner_user_id=owner_user_id,
         created_by=created_by,
     )
     db.add(row)
     await db.commit()
     await db.refresh(row)
     return row
+
+
+def _current_user_uuid(current_user: dict) -> UUID:
+    raw = str(current_user.get("id") or "").strip()
+    try:
+        return UUID(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid authenticated user id") from exc
+
+
+async def _assert_business_access_or_superadmin(
+    db: AsyncSession,
+    business_profile_id: UUID,
+    current_user: dict,
+) -> None:
+    try:
+        await check_business_access(db, business_profile_id, str(current_user.get("id") or ""))
+        return
+    except HTTPException as exc:
+        if exc.status_code not in (status.HTTP_403_FORBIDDEN, status.HTTP_401_UNAUTHORIZED):
+            raise
+        user_id = _current_user_uuid(current_user)
+        result = await db.execute(select(User.is_superadmin).where(User.id == user_id))
+        if bool(result.scalar_one_or_none()):
+            await _require_business_exists(db, business_profile_id)
+            return
+        raise
 
 
 def _callback_url(provider: str) -> str:
@@ -94,14 +126,19 @@ async def start_oauth(
     provider: Provider,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(deps.get_current_user),
-    _: Any = Depends(rbac.superadmin_only),
 ):
     if not has_configured_key():
         raise HTTPException(status_code=400, detail="INTEGRATION_ENCRYPTION_KEY is not configured")
-    await _require_business_exists(db, business_profile_id)
+    await _assert_business_access_or_superadmin(db, business_profile_id, current_user)
 
-    created_by = UUID(current_user["id"])
-    await _get_or_create_config(db, business_profile_id=business_profile_id, provider=provider, created_by=created_by)
+    created_by = _current_user_uuid(current_user)
+    await _get_or_create_config(
+        db,
+        business_profile_id=business_profile_id,
+        provider=provider,
+        owner_user_id=created_by,
+        created_by=created_by,
+    )
 
     state_token = secrets.token_urlsafe(32)
     row = EngineeringOAuthState(
@@ -190,6 +227,9 @@ async def oauth_callback(
     try:
         st = await _consume_state(db, provider, state or "")
         business_profile_id = st.business_profile_id
+        owner_user_id = st.created_by
+        if not owner_user_id:
+            return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error="invalid_state_owner"))
     except Exception as exc:
         return RedirectResponse(_frontend_callback_redirect(provider, ok=False, error=str(exc)))
 
@@ -274,6 +314,7 @@ async def oauth_callback(
         select(EngineeringIntegrationConfig).where(
             EngineeringIntegrationConfig.business_profile_id == business_profile_id,
             EngineeringIntegrationConfig.provider == provider,
+            EngineeringIntegrationConfig.owner_user_id == owner_user_id,
         )
     )
     cfg = result.scalar_one_or_none()
@@ -285,9 +326,12 @@ async def oauth_callback(
             auth_type="oauth",
             token_encrypted=None,
             config={},
+            owner_user_id=owner_user_id,
+            created_by=owner_user_id,
         )
         db.add(cfg)
 
+    cfg.owner_user_id = owner_user_id
     cfg.enabled = True
     cfg.auth_type = "oauth"
     cfg.token_encrypted = encrypt_secret(access_token).value

@@ -141,6 +141,15 @@ export type DocumentAccessUrlResponse = {
   source: string;
 };
 
+export type BankStatementJobStatus = {
+  job_id: string;
+  status: 'queued' | 'processing' | 'completed' | 'failed' | string;
+  progress?: number;
+  output_csv_url?: string | null;
+  output_json_url?: string | null;
+  error?: string | null;
+};
+
 export type GrowthWorkerActivity = {
   success: boolean;
   has_activity: boolean;
@@ -430,6 +439,12 @@ export async function createDocumentAccessUrl(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function getBankStatementJob(jobId: string): Promise<BankStatementJobStatus> {
+  const id = String(jobId || '').trim();
+  if (!id) throw new Error('Missing bank statement job id');
+  return authFetch(`/api/v1/bank-statements/jobs/${encodeURIComponent(id)}`);
 }
 
 export async function updateTaskDetails(params: {
@@ -831,11 +846,13 @@ export async function fetchAdminIntegrationProviderToggles(): Promise<
 
 export async function fetchIntegrations(params?: {
   businessProfileId?: string;
+  scope?: 'mine' | 'business';
 }): Promise<IntegrationConnection[]> {
   const qs = new URLSearchParams();
   if (params?.businessProfileId) {
     qs.set('business_profile_id', params.businessProfileId);
   }
+  qs.set('scope', params?.scope || 'mine');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return authFetch(`/api/v1/integrations${suffix}`);
 }

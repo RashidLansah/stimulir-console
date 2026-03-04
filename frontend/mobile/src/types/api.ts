@@ -190,6 +190,9 @@ export interface IntegrationConnection {
   business_profile_id: string;
   provider: string;
   connection_id: string;
+  owner_user_id?: string;
+  owner_email?: string | null;
+  ownership_scope?: 'user' | string;
   tenant_id?: string | null;
   tenant_name?: string | null;
   status: 'active' | 'expired' | 'error' | 'disconnected' | string;

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Text, JSON
+from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Boolean, Text, JSON, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -89,10 +89,8 @@ class NangoConnection(Base):
     Stores OAuth connections to accounting providers.
     This table now stores both Nango and tool-accounting sourced connections.
 
-    BUSINESS RULE: A business can only have ONE active accounting integration at a time.
-    This constraint is enforced at the API level (not database level) to allow
-    soft-deletes and historical records. When connecting a new provider, the existing
-    active connection must be disconnected first.
+    User-scoped semantics: each user can have at most one active credential per
+    (business_profile_id, provider). Historical/disconnected rows are retained.
     """
     __tablename__ = "nango_connections"
 
@@ -135,6 +133,17 @@ class NangoConnection(Base):
     sync_telemetry = relationship("SyncTelemetry", back_populates="connection", cascade="all, delete-orphan")
     alerts = relationship("IntegrationAlert", back_populates="connection", cascade="all, delete-orphan")
     tasks = relationship("Task", back_populates="source_connection")
+
+    __table_args__ = (
+        Index(
+            "uq_nango_connection_active_owner_provider",
+            "business_profile_id",
+            "provider",
+            "connected_by",
+            unique=True,
+            postgresql_where=text("status <> 'disconnected'"),
+        ),
+    )
 
     @property
     def source(self) -> str:

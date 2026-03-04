@@ -1,0 +1,120 @@
+import sys
+import types
+
+if "supabase" not in sys.modules:
+    supabase_stub = types.ModuleType("supabase")
+    supabase_stub.create_client = lambda *args, **kwargs: None
+    supabase_stub.Client = object
+    sys.modules["supabase"] = supabase_stub
+
+from app.models.task import TaskType
+from app.services.choreo_worker import (
+    _classify_research_probe_result,
+    _classify_auth_failure_reason,
+    _extract_ingestion_auth_handoff_signal,
+    _extract_research_auth_handoff_signal,
+    _infer_managed_auth_provider,
+)
+
+
+def test_classify_auth_failure_reason_detects_known_auth_walls():
+    assert _classify_auth_failure_reason("Authentication required - sign in to continue") == "login_wall"
+    assert _classify_auth_failure_reason("Access denied by Akamai challenge page") == "waf_block"
+    assert _classify_auth_failure_reason("MFA required before continuing") == "mfa_required"
+
+
+def test_infer_managed_auth_provider_prefers_google_for_bank_transaction():
+    provider = _infer_managed_auth_provider(
+        task_type=TaskType.BANK_TRANSACTION.value,
+        existing_data={"provider": "xero"},
+        blocked_reason="login_wall",
+        reason="Session expired while loading login.xero.com",
+        probe_final_url="https://login.xero.com/identity/user/login",
+    )
+    assert provider == "google"
+
+
+def test_infer_managed_auth_provider_prefers_google_from_gmail_context():
+    provider = _infer_managed_auth_provider(
+        task_type=TaskType.BANK_TRANSACTION.value,
+        existing_data={
+            "ingestion_result_meta": {
+                "mail": {
+                    "providers": {
+                        "gmail": {"status": "needs_reauth"},
+                    }
+                }
+            }
+        },
+        blocked_reason=None,
+        reason="gmail authorization expired",
+        probe_final_url=None,
+    )
+    assert provider == "google"
+
+
+def test_extract_ingestion_auth_handoff_signal_detects_gmail_auth_failure():
+    ingestion_result = {
+        "result_meta": {
+            "mail": {
+                "providers": {
+                    "gmail": {
+                        "status": "error",
+                        "query_attempts": [
+                            {
+                                "status": "needs_reauth",
+                                "error": "401 Unauthorized: invalid_grant",
+                                "blocked_reason": "login_wall",
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    needs_handoff, blocked_reason, reason = _extract_ingestion_auth_handoff_signal(ingestion_result)
+    assert needs_handoff is True
+    assert blocked_reason == "login_wall"
+    assert "401" in (reason or "")
+
+
+def test_extract_research_auth_handoff_signal_detects_auth_wall_from_success_output():
+    research_result = {
+        "success": True,
+        "output": (
+            "Gmail invoice search FAILED - Authentication blocked by Google security challenge. "
+            "This browser or app may not be secure."
+        ),
+    }
+    needs_handoff, blocked_reason, reason = _extract_research_auth_handoff_signal(research_result)
+    assert needs_handoff is True
+    assert blocked_reason in {"waf_block", "login_wall"}
+    assert "authentication" in (reason or "").lower()
+
+
+def test_extract_research_auth_handoff_signal_ignores_benign_signin_text():
+    research_result = {
+        "success": True,
+        "output": (
+            '{"gmail_invoice_search":{"found_invoice":true,'
+            '"invoice_details":{"email_subject":"Your sign in alert"}}}'
+        ),
+    }
+    needs_handoff, blocked_reason, reason = _extract_research_auth_handoff_signal(research_result)
+    assert needs_handoff is False
+    assert blocked_reason is None
+    assert reason is None
+
+
+def test_classify_research_probe_result_fails_closed_for_google_session_only():
+    auth_state, needs_handoff, blocked_reason = _classify_research_probe_result(
+        probe_authenticated=False,
+        probe_blocked_reason=None,
+        probe_final_url=None,
+        probe_message=None,
+        auth_mode="session_only",
+        managed_auth_provider="google",
+    )
+    assert auth_state == "unauthenticated"
+    assert needs_handoff is True
+    assert blocked_reason == "login_wall"

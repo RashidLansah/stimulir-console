@@ -29,6 +29,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -256,6 +257,222 @@ class SupabaseStorageService:
         except Exception as e:
             logger.exception(f"Error uploading file: {e}")
         return None
+
+    async def create_signed_url(
+        self,
+        *,
+        bucket: str,
+        key: str,
+        expires_in_seconds: int = 300,
+        download: bool | None = None,
+    ) -> str | None:
+        """
+        Create a signed URL for a private object.
+
+        Args:
+            bucket: Storage bucket name.
+            key: Object key/path within the bucket.
+            expires_in_seconds: Signed URL TTL in seconds.
+            download: Whether to request download disposition for the signed URL.
+
+        Returns:
+            Signed URL, or None on failure.
+        """
+        bucket_name = (bucket or "").strip()
+        object_key = (key or "").strip().lstrip("/")
+        if not bucket_name or not object_key:
+            logger.warning("Cannot sign URL without bucket + key")
+            return None
+
+        ttl = max(60, min(int(expires_in_seconds or 300), 3600))
+        encoded_key = quote(object_key, safe="/")
+        sign_url = f"{self._storage_url}/object/sign/{bucket_name}/{encoded_key}"
+
+        try:
+            payload: dict[str, object] = {"expiresIn": ttl}
+            if isinstance(download, bool):
+                payload["download"] = download
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    sign_url,
+                    headers={**self._headers, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=30.0,
+                )
+
+            if response.status_code not in (200, 201):
+                logger.error(
+                    "Failed to create signed URL for %s/%s: %s %s",
+                    bucket_name,
+                    object_key,
+                    response.status_code,
+                    response.text[:200],
+                )
+                return None
+
+            payload = response.json() if response.content else {}
+            signed = str(
+                payload.get("signedURL")
+                or payload.get("signedUrl")
+                or payload.get("signed_url")
+                or ""
+            ).strip()
+            if not signed:
+                logger.error("Signed URL response missing signedURL for %s/%s", bucket_name, object_key)
+                return None
+
+            if signed.startswith(("http://", "https://")):
+                return signed
+            if signed.startswith("/storage/v1/"):
+                return f"{self._base_url}{signed}"
+            if signed.startswith("/"):
+                return f"{self._storage_url}{signed}"
+            return f"{self._storage_url}/{signed}"
+        except Exception as e:
+            logger.exception("Error creating signed URL for %s/%s: %s", bucket_name, object_key, e)
+            return None
+
+    def build_public_object_url(self, *, bucket: str, key: str) -> str | None:
+        """
+        Build a public URL for an object path.
+
+        Returns:
+            Public object URL, or None if bucket/key is invalid.
+        """
+        bucket_name = (bucket or "").strip()
+        object_key = (key or "").strip().lstrip("/")
+        if not bucket_name or not object_key:
+            return None
+        encoded_key = quote(object_key, safe="/")
+        return f"{self._base_url}/storage/v1/object/public/{bucket_name}/{encoded_key}"
+
+    async def delete_object(self, *, bucket: str, key: str) -> bool:
+        """
+        Delete a single object from Supabase Storage.
+
+        Returns:
+            True if deleted or already missing.
+        """
+        bucket_name = (bucket or "").strip()
+        object_key = (key or "").strip().lstrip("/")
+        if not bucket_name or not object_key:
+            logger.warning("Cannot delete object without bucket + key")
+            return False
+
+        # Supabase Storage remove API is more stable when deleting via prefixes payload.
+        # It returns HTTP 200 with [] even when the object is already missing.
+        delete_url = f"{self._storage_url}/object/{bucket_name}"
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.request(
+                    "DELETE",
+                    delete_url,
+                    headers={**self._headers, "Content-Type": "application/json"},
+                    json={"prefixes": [object_key]},
+                )
+            if response.status_code in (200, 204):
+                return True
+            # Some deployments respond with HTTP 400 + not_found payload for missing objects.
+            body = str(response.text or "")[:500].lower()
+            if response.status_code == 400 and ("not_found" in body or "object not found" in body):
+                return True
+            logger.error(
+                "Failed to delete storage object %s/%s: %s %s",
+                bucket_name,
+                object_key,
+                response.status_code,
+                response.text[:200],
+            )
+            return False
+        except Exception as e:
+            logger.exception("Error deleting storage object %s/%s: %s", bucket_name, object_key, e)
+            return False
+
+    async def delete_prefix(self, *, bucket: str, prefix: str, limit: int = 1000) -> int:
+        """
+        Delete all objects under a storage prefix.
+
+        Returns:
+            Number of objects deleted.
+        """
+        bucket_name = (bucket or "").strip()
+        normalized_prefix = (prefix or "").strip().lstrip("/")
+        if normalized_prefix and not normalized_prefix.endswith("/"):
+            normalized_prefix = f"{normalized_prefix}/"
+        if not bucket_name or not normalized_prefix:
+            return 0
+
+        list_url = f"{self._storage_url}/object/list/{bucket_name}"
+        page_size = max(1, min(int(limit or 1000), 1000))
+        offset = 0
+        keys: list[str] = []
+
+        try:
+            async with httpx.AsyncClient() as client:
+                while True:
+                    response = await client.post(
+                        list_url,
+                        headers=self._headers,
+                        json={
+                            "prefix": normalized_prefix,
+                            "limit": page_size,
+                            "offset": offset,
+                            "sortBy": {"column": "name", "order": "asc"},
+                        },
+                        timeout=30.0,
+                    )
+                    if response.status_code != 200:
+                        logger.warning(
+                            "Failed to list prefix %s in %s: %s %s",
+                            normalized_prefix,
+                            bucket_name,
+                            response.status_code,
+                            response.text[:200],
+                        )
+                        break
+
+                    rows = response.json()
+                    if not isinstance(rows, list) or not rows:
+                        break
+
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        name = str(row.get("name") or "").strip().lstrip("/")
+                        if not name:
+                            continue
+                        if not name.startswith(normalized_prefix):
+                            name = f"{normalized_prefix}{name}"
+                        if name.endswith("/"):
+                            continue
+                        keys.append(name)
+
+                    if len(rows) < page_size:
+                        break
+                    offset += page_size
+
+        except Exception as e:
+            logger.warning(
+                "Error listing prefix %s in %s for deletion: %s",
+                normalized_prefix,
+                bucket_name,
+                e,
+            )
+            return 0
+
+        deleted = 0
+        for key in keys:
+            if await self.delete_object(bucket=bucket_name, key=key):
+                deleted += 1
+        if deleted:
+            logger.info(
+                "Deleted %s object(s) under prefix %s in bucket %s",
+                deleted,
+                normalized_prefix,
+                bucket_name,
+            )
+        return deleted
 
     async def download_recording_from_browser_service(
         self,

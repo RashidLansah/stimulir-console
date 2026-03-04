@@ -7,16 +7,24 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
 import uuid
+import logging
 
 from app.core.database import get_db
+from app.core.config import settings
 from app.models.task import BusinessProfile, Task, TaskStatus
 from app.models.user import SignupStatus, User, ProfileMember, UserRole
 from app.models.profile_invite import ProfileInvite, ProfileInviteStatus
 from app.models.integration import NangoConnection, ConnectionStatus
 from app.api import deps, rbac
 from app.services.profile_invites import normalize_invite_email, send_profile_invite_email
+from app.services.autumn import AutumnError
+from app.services.autumn_customer_provisioning import (
+    ensure_business_customer,
+    is_autumn_not_configured_error,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 async def _resolve_current_user_id(current_user: dict, db: AsyncSession) -> uuid.UUID:
@@ -225,6 +233,29 @@ async def create_business_profile(
         role=UserRole.OWNER.value
     )
     db.add(membership)
+
+    # Provision organization-scoped Autumn customer at profile creation.
+    owner_email = str(current_user.get("email") or "").strip() or None
+    try:
+        await ensure_business_customer(
+            business_profile_id=db_profile.id,
+            business_name=db_profile.name,
+            owner_email=owner_email,
+        )
+    except AutumnError as exc:
+        if is_autumn_not_configured_error(exc):
+            if str(getattr(settings, "ENVIRONMENT", "development")).strip().lower() == "production":
+                raise HTTPException(status_code=503, detail="Billing is not configured in production")
+            logger.warning(
+                "Skipping Autumn provisioning for business %s: %s",
+                db_profile.id,
+                exc.message,
+            )
+        else:
+            detail: dict[str, object] = {"message": "Failed to provision billing customer"}
+            if exc.details is not None:
+                detail["provider_error"] = exc.details
+            raise HTTPException(status_code=502, detail=detail)
 
     await db.commit()
     await db.refresh(db_profile)

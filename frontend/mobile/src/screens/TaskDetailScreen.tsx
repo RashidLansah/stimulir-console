@@ -35,6 +35,7 @@ import {
   analyzeGrowthSignals,
   completeBrowserContextTakeover,
   createDocumentAccessUrl,
+  getBankStatementJob,
   startBrowserContextTakeover,
   dismissGrowthSignal,
   fetchTaskExecutionDetail,
@@ -360,14 +361,53 @@ function buildEngineeringIssueRows(task: Task): DetailFieldRow[] {
   return rows;
 }
 
-function collectEvidenceDocumentIds(extracted: Record<string, unknown>): string[] {
-  const ids: string[] = [];
+type AttachmentRef =
+  | { kind: 'document_id'; value: string }
+  | { kind: 'url'; value: string };
+
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_HEX_RE = /^[0-9a-f]{32}$/i;
+
+function isLikelyFileUrl(urlValue: string): boolean {
+  const value = String(urlValue || '').trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    const path = String(parsed.pathname || '').toLowerCase();
+    if (path.includes('/storage/v1/object/')) return true;
+    return /\.(pdf|png|jpe?g|webp|heic|csv|json|zip|txt)$/i.test(path);
+  } catch {
+    return false;
+  }
+}
+
+function toAttachmentRef(value: unknown): AttachmentRef | null {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    return isLikelyFileUrl(raw) ? { kind: 'url', value: raw } : null;
+  }
+  if (UUID_LIKE_RE.test(raw) || UUID_HEX_RE.test(raw)) return { kind: 'document_id', value: raw };
+  return null;
+}
+
+function collectAttachmentRefs(extracted: Record<string, unknown>): AttachmentRef[] {
+  const refs: AttachmentRef[] = [];
+  const seen = new Set<string>();
   const pushIfPresent = (value: unknown) => {
-    const id = String(value || '').trim();
-    if (id) ids.push(id);
+    const ref = toAttachmentRef(value);
+    if (!ref) return;
+    const key = `${ref.kind}:${ref.value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push(ref);
   };
 
   for (const key of ['input_document_id', 'output_csv_document_id', 'output_json_document_id']) {
+    pushIfPresent(extracted?.[key]);
+  }
+
+  for (const key of ['attachment_url', 'input_file_url', 'output_csv_url', 'output_json_url', 'document_url', 'file_url', 'url']) {
     pushIfPresent(extracted?.[key]);
   }
 
@@ -382,11 +422,88 @@ function collectEvidenceDocumentIds(extracted: Record<string, unknown>): string[
       const maybeDoc = value as Record<string, unknown>;
       pushIfPresent(maybeDoc.document_id);
       pushIfPresent(maybeDoc.doc_id);
-      pushIfPresent(maybeDoc.id);
+      pushIfPresent(maybeDoc.url);
+      pushIfPresent(maybeDoc.attachment_url);
+      pushIfPresent(maybeDoc.file_url);
+      pushIfPresent(maybeDoc.document_url);
     }
   }
 
-  return Array.from(new Set(ids));
+  return refs;
+}
+
+function extractStorageKeyFromUrl(urlValue: string): string {
+  const value = String(urlValue || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    const path = decodeURIComponent(parsed.pathname || '');
+    const markers = [
+      '/storage/v1/object/public/',
+      '/storage/v1/object/sign/',
+      '/storage/v1/object/authenticated/',
+    ];
+    for (const marker of markers) {
+      if (!path.includes(marker)) continue;
+      const suffix = path.split(marker, 1)[1];
+      const bucketSlash = suffix.indexOf('/');
+      if (bucketSlash === -1) return '';
+      return suffix.slice(bucketSlash + 1);
+    }
+    const leaf = (path.split('/').pop() || '').trim();
+    return leaf;
+  } catch {
+    return '';
+  }
+}
+
+function inferContentTypeFromStorageKey(storageKey: string): string {
+  const key = String(storageKey || '').toLowerCase();
+  if (key.endsWith('.pdf')) return 'application/pdf';
+  if (key.endsWith('.png')) return 'image/png';
+  if (key.endsWith('.jpg') || key.endsWith('.jpeg')) return 'image/jpeg';
+  if (key.endsWith('.webp')) return 'image/webp';
+  if (key.endsWith('.heic')) return 'image/heic';
+  return 'application/octet-stream';
+}
+
+function directUrlToAttachmentDoc(url: string, index: number): DocumentAccessUrlResponse {
+  const storageKey = extractStorageKeyFromUrl(url);
+  const fallbackLeaf = (() => {
+    try {
+      const parsed = new URL(url);
+      return decodeURIComponent((parsed.pathname.split('/').pop() || '').trim());
+    } catch {
+      return '';
+    }
+  })();
+  const effectiveKey = storageKey || fallbackLeaf || `document-${index + 1}`;
+  const suffix = Math.abs(
+    Array.from(url).reduce((acc, ch) => ((acc * 31) ^ ch.charCodeAt(0)) >>> 0, 0)
+  ).toString(36);
+  return {
+    document_id: `direct-url-${suffix}`,
+    access_url: url,
+    expires_at: '',
+    bucket: '',
+    storage_key: effectiveKey,
+    document_kind: 'document',
+    content_type: inferContentTypeFromStorageKey(effectiveKey),
+    size_bytes: 0,
+    source: 'direct_url',
+  };
+}
+
+function dedupeAttachments(items: DocumentAccessUrlResponse[]): DocumentAccessUrlResponse[] {
+  const out: DocumentAccessUrlResponse[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = `${String(item.access_url || '').trim()}|${String(item.document_id || '').trim()}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 function attachmentDisplayName(doc: DocumentAccessUrlResponse): string {
@@ -1304,8 +1421,9 @@ export function TaskDetailScreen() {
     0,
     Math.min(100, Math.round(Number(growthInsight?.intent_score || 0)))
   );
-  const attachmentDocIds = collectEvidenceDocumentIds(extracted);
-  const attachmentSignature = attachmentDocIds.join('|');
+  const attachmentRefs = collectAttachmentRefs(extracted);
+  const attachmentSignature = attachmentRefs.map((ref) => `${ref.kind}:${ref.value}`).join('|');
+  const doccliJobId = String(extracted.doccli_job_id || '').trim();
   const authState = String(executionDetail?.auth_state || extracted.auth_state || 'unknown')
     .trim()
     .toLowerCase();
@@ -1409,6 +1527,48 @@ export function TaskDetailScreen() {
       Alert.alert(title, 'Please try again.');
     }
   }, []);
+  const openInAppDocumentViaDeepLink = useCallback(
+    async (url: string): Promise<boolean> => {
+      const target = String(url || '').trim();
+      if (!target) return false;
+
+      const deepLink = `stimulir://webapp?url=${encodeURIComponent(target)}`;
+      try {
+        await Linking.openURL(deepLink);
+        return true;
+      } catch {
+        // Fall through to direct in-app navigation.
+      }
+
+      try {
+        navigation.navigate('WebApp', { url: target });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [navigation]
+  );
+  const resolveAttachmentAccessUrl = useCallback(
+    async (doc: DocumentAccessUrlResponse): Promise<string> => {
+      const fallback = String(doc.access_url || '').trim();
+      const documentId = String(doc.document_id || '').trim();
+      const source = String(doc.source || '').trim().toLowerCase();
+      if (!documentId || documentId.startsWith('direct-url-') || source === 'direct_url') {
+        return fallback;
+      }
+
+      try {
+        const refreshed = await createDocumentAccessUrl(documentId, { download: false });
+        const nextUrl = String(refreshed?.access_url || '').trim();
+        if (!nextUrl) return fallback;
+        return nextUrl;
+      } catch {
+        return fallback;
+      }
+    },
+    []
+  );
   const openInAppWebViewViaDeepLink = useCallback(
     async (url: string): Promise<boolean> => {
       const target = String(url || '').trim();
@@ -1496,10 +1656,10 @@ export function TaskDetailScreen() {
 
   useEffect(() => {
     let cancelled = false;
-    const docIds = attachmentSignature ? attachmentSignature.split('|').filter(Boolean) : [];
+    const refs = attachmentRefs;
 
     const run = async () => {
-      if (!task || docIds.length === 0) {
+      if (!task || (refs.length === 0 && !doccliJobId)) {
         setAttachments([]);
         setAttachmentsError(null);
         setAttachmentsLoading(false);
@@ -1509,20 +1669,39 @@ export function TaskDetailScreen() {
       setAttachmentsLoading(true);
       setAttachmentsError(null);
       try {
-        const resolved = await Promise.all(
-          docIds.map(async (documentId) => {
-            try {
-              return await createDocumentAccessUrl(documentId);
-            } catch {
-              return null;
-            }
-          })
-        );
+        const resolved = refs.length > 0
+          ? await Promise.all(
+              refs.map(async (ref, index) => {
+                if (ref.kind === 'url') {
+                  return directUrlToAttachmentDoc(ref.value, index);
+                }
+                try {
+                  return await createDocumentAccessUrl(ref.value, { download: false });
+                } catch {
+                  return null;
+                }
+              })
+            )
+          : [];
 
         if (cancelled) return;
-        const available = resolved.filter(
+        let available = resolved.filter(
           (item): item is DocumentAccessUrlResponse => Boolean(item && item.access_url)
         );
+
+        if (available.length === 0 && doccliJobId) {
+          try {
+            const job = await getBankStatementJob(doccliJobId);
+            const fallbackUrls = [job?.output_csv_url, job?.output_json_url]
+              .map((value) => String(value || '').trim())
+              .filter((value) => isLikelyFileUrl(value));
+            available = fallbackUrls.map((url, index) => directUrlToAttachmentDoc(url, index));
+          } catch {
+            // Ignore fallback errors and keep default warning.
+          }
+        }
+
+        available = dedupeAttachments(available);
         setAttachments(available);
         if (available.length === 0) {
           setAttachmentsError('Attachment references were found, but no accessible files could be loaded.');
@@ -1540,7 +1719,7 @@ export function TaskDetailScreen() {
     return () => {
       cancelled = true;
     };
-  }, [attachmentSignature, task?.id]);
+  }, [attachmentSignature, doccliJobId, task?.id]);
 
   const showExecutionFlowSection =
     entity.kind === 'task' &&
@@ -2030,7 +2209,7 @@ export function TaskDetailScreen() {
             </>
           ) : null}
 
-          {attachmentDocIds.length > 0 ? (
+          {(attachmentRefs.length > 0 || !!doccliJobId) ? (
             <>
               <Text style={styles.sectionLabel}>ATTACHMENTS</Text>
               <View style={styles.attachmentsCard}>
@@ -2073,9 +2252,17 @@ export function TaskDetailScreen() {
                           </View>
                           <TouchableOpacity
                             style={styles.attachmentOpenBtn}
-                            onPress={() => void openExternalUrl(doc.access_url, 'Cannot open attachment')}
+                            onPress={() => {
+                              void (async () => {
+                                const freshUrl = await resolveAttachmentAccessUrl(doc);
+                                const opened = await openInAppDocumentViaDeepLink(freshUrl);
+                                if (!opened) {
+                                  Alert.alert('Cannot open attachment', 'Unable to open this file in-app right now.');
+                                }
+                              })();
+                            }}
                           >
-                            <Text style={styles.attachmentOpenBtnText}>{pdf ? 'Open PDF' : 'Open'}</Text>
+                            <Text style={styles.attachmentOpenBtnText}>{pdf ? 'View PDF' : 'Open'}</Text>
                           </TouchableOpacity>
                         </View>
 
